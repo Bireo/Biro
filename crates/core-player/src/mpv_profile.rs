@@ -65,6 +65,12 @@ pub fn build_mpv_plan(
         if cfg.super_res == SuperResMode::RtxVsr {
             warnings.push("Stage 1 基础内核暂未启用 D3D11VPP，已自动切换为 ArtCNN 神经网络着色器超分".into());
             cfg.super_res = SuperResMode::ArtCnnC4F16;
+        } else if cfg.super_res == SuperResMode::SpanOnnx {
+            warnings.push("Stage 1 基础内核暂未启用 L4 ONNX 超分，已平滑回退至 L3 ArtCNN C4F32 着色器超分".into());
+            cfg.super_res = SuperResMode::ArtCnnC4F32;
+        } else if cfg.super_res == SuperResMode::AnimeJanaiOnnx {
+            warnings.push("Stage 1 基础内核暂未启用 L4 ONNX 超分，已平滑回退至 L3 Anime4K v4 L 动漫超分".into());
+            cfg.super_res = SuperResMode::Anime4kLarge;
         }
         if cfg.hdr_mode == HdrColorMode::RtxVideoHdr {
             warnings.push("Stage 1 基础内核暂未启用 RTX Video HDR，已回退为 libplacebo 动态色调映射".into());
@@ -151,6 +157,34 @@ pub fn build_mpv_plan(
                 push_shader(&mut glsl_shaders, &assets.shaders_dir, "ArtCNN_C4F32.glsl");
             }
             SuperResMode::RtxVsr => {}
+            SuperResMode::SpanOnnx => {
+                if let Some(pack_dir) = &assets.windows_enhancer_pack_dir {
+                    let script_path = pack_dir.join("scripts").join("sr_l4_span.vpy");
+                    video_filters.push(format!(
+                        "vapoursynth=file={}:buffered-frames=4:concurrent-frames=2",
+                        escape_lavfi_path(&script_path)
+                    ));
+                } else {
+                    warnings.push("未安装 L4 超分扩展包，已平滑回落至 L3 ArtCNN C4F32 着色器超分".into());
+                    cfg.super_res = SuperResMode::ArtCnnC4F32;
+                    push_shader(&mut glsl_shaders, &assets.shaders_dir, "ArtCNN_C4F32.glsl");
+                }
+            }
+            SuperResMode::AnimeJanaiOnnx => {
+                if let Some(pack_dir) = &assets.windows_enhancer_pack_dir {
+                    let script_path = pack_dir.join("scripts").join("sr_l4_animejanai.vpy");
+                    video_filters.push(format!(
+                        "vapoursynth=file={}:buffered-frames=4:concurrent-frames=2",
+                        escape_lavfi_path(&script_path)
+                    ));
+                } else {
+                    warnings.push("未安装 L4 超分扩展包，已平滑回落至 L3 Anime4K v4 L 动漫超分".into());
+                    cfg.super_res = SuperResMode::Anime4kLarge;
+                    push_shader(&mut glsl_shaders, &assets.shaders_dir, "Anime4K_Clamp_Highlights.glsl");
+                    push_shader(&mut glsl_shaders, &assets.shaders_dir, "Anime4K_Restore_CNN_L.glsl");
+                    push_shader(&mut glsl_shaders, &assets.shaders_dir, "Anime4K_Upscale_CNN_x2_L.glsl");
+                }
+            }
         }
     }
 
@@ -347,4 +381,94 @@ fn lut_filename(preset: LutPreset) -> Option<&'static str> {
 pub fn escape_lavfi_path(path: &Path) -> String {
     let normalized = path.to_string_lossy().replace('\\', "/");
     normalized.replace(':', r"\:")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win_6gb_gpu() -> HardwareProfile {
+        HardwareProfile {
+            os: PlatformOs::Windows,
+            gpu_vendor: GpuVendor::Nvidia,
+            is_discrete_gpu: true,
+            vram_mb: 6144,
+            supports_rtx_video: true,
+            ..HardwareProfile::default()
+        }
+    }
+
+    #[test]
+    fn l4_onnx_modes_serde_and_mpv_plan_work_with_fallback() {
+        assert_eq!(serde_json::to_string(&SuperResMode::SpanOnnx).unwrap(), "\"span_onnx\"");
+        assert_eq!(
+            serde_json::from_str::<SuperResMode>("\"span_onnx\"").unwrap(),
+            SuperResMode::SpanOnnx
+        );
+        assert_eq!(
+            serde_json::to_string(&SuperResMode::AnimeJanaiOnnx).unwrap(),
+            "\"animejanai_onnx\""
+        );
+        assert_eq!(
+            serde_json::from_str::<SuperResMode>("\"animejanai_onnx\"").unwrap(),
+            SuperResMode::AnimeJanaiOnnx
+        );
+
+        let profile = win_6gb_gpu();
+        let specs = MediaSpecs {
+            height: Some(1080),
+            ..MediaSpecs::default()
+        };
+        let with_pack = PlayerAssetPaths {
+            shaders_dir: PathBuf::from(r"C:\Cinema\shaders"),
+            luts_dir: PathBuf::from(r"C:\Cinema\luts"),
+            sofa_file: None,
+            windows_enhancer_pack_dir: Some(PathBuf::from(r"C:\Cinema\enhancer-pack")),
+        };
+        let without_pack = PlayerAssetPaths {
+            windows_enhancer_pack_dir: None,
+            ..with_pack.clone()
+        };
+
+        let span_cfg = EnhancementConfig {
+            super_res: SuperResMode::SpanOnnx,
+            ..EnhancementConfig::default()
+        };
+        let plan_ok = build_mpv_plan(
+            MpvBackendStage::Stage2CustomLibplacebo,
+            &span_cfg,
+            &profile,
+            &specs,
+            &with_pack,
+        );
+        assert_eq!(plan_ok.effective_config.super_res, SuperResMode::SpanOnnx);
+        assert!(plan_ok.video_filters.iter().any(|f| f.contains("sr_l4_span.vpy")));
+        assert!(plan_ok.warnings.is_empty());
+
+        let plan_no_pack = build_mpv_plan(
+            MpvBackendStage::Stage2CustomLibplacebo,
+            &span_cfg,
+            &profile,
+            &specs,
+            &without_pack,
+        );
+        assert_eq!(plan_no_pack.effective_config.super_res, SuperResMode::ArtCnnC4F32);
+        assert!(plan_no_pack.glsl_shaders.iter().any(|s| s.ends_with("ArtCNN_C4F32.glsl")));
+        assert!(!plan_no_pack.warnings.is_empty());
+
+        let anime_cfg = EnhancementConfig {
+            super_res: SuperResMode::AnimeJanaiOnnx,
+            ..EnhancementConfig::default()
+        };
+        let plan_stage1 = build_mpv_plan(
+            MpvBackendStage::Stage1MediaKit,
+            &anime_cfg,
+            &profile,
+            &specs,
+            &with_pack,
+        );
+        assert_eq!(plan_stage1.effective_config.super_res, SuperResMode::Anime4kLarge);
+        assert!(plan_stage1.glsl_shaders.iter().any(|s| s.ends_with("Anime4K_Upscale_CNN_x2_L.glsl")));
+        assert!(!plan_stage1.warnings.is_empty());
+    }
 }

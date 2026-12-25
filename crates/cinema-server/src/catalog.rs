@@ -219,6 +219,40 @@ impl LiveCatalogCache {
             .unwrap_or_default()
     }
 
+    /// Instant zero-network lookup of the richest cached catalog card matching a normalized title.
+    pub async fn find_best_card_by_title(&self, title: &str) -> Option<WebMediaCard> {
+        let needle = vod::normalize_dedup_title(title);
+        if needle.is_empty() {
+            return None;
+        }
+        let idx = self.item_index.read().await;
+        let mut best: Option<(i32, &WebMediaCard)> = None;
+        for card in idx.values() {
+            let ct = vod::normalize_dedup_title(&card.title);
+            let orig_match = card
+                .original_title
+                .as_deref()
+                .map(|o| vod::normalize_dedup_title(o) == needle)
+                .unwrap_or(false);
+            let score = if ct == needle || orig_match {
+                100
+            } else if !ct.is_empty() && needle.chars().count() >= 2 && (ct.starts_with(&needle) || needle.starts_with(&ct)) {
+                65
+            } else {
+                continue;
+            };
+            let bonus = (if card.backdrop_url.is_some() { 25 } else { 0 })
+                + (if card.poster_url.is_some() { 20 } else { 0 })
+                + (card.rating.unwrap_or(0.0) * 5.0) as i32
+                + (if card.overview.chars().count() > 16 { 10 } else { 0 });
+            let total = score + bonus;
+            if best.map(|(bs, _)| total > bs).unwrap_or(true) {
+                best = Some((total, card));
+            }
+        }
+        best.map(|(_, c)| c.clone())
+    }
+
     pub async fn list_vod_sources(&self) -> Vec<VodSourceConfig> {
         self.vod_sources.read().await.clone()
     }

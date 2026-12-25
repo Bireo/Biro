@@ -4,10 +4,12 @@ import WebKit
 
 final class BiroWebBridgeState: ObservableObject {
     @Published var activeTab: String = "home"
+    @Published var activeView: String = "home"
     @Published var isDarkTheme: Bool = true
     @Published var playerOpen: Bool = false
     @Published var searchOpen: Bool = false
     @Published var detailOpen: Bool = false
+    @Published var modalOpen: Bool = false
     @Published var serverUrl: URL? = nil
     @Published var startupError: String? = nil
 
@@ -15,8 +17,13 @@ final class BiroWebBridgeState: ObservableObject {
 
     func navigateTo(_ tab: String) {
         activeTab = tab
+        activeView = tab
         let escaped = tab.replacingOccurrences(of: "'", with: "")
         webView?.evaluateJavaScript("window.__biroNavigate && window.__biroNavigate('\(escaped)');", completionHandler: nil)
+    }
+
+    func openSearch() {
+        webView?.evaluateJavaScript("window.__biroOpenSearch && window.__biroOpenSearch();", completionHandler: nil)
     }
 }
 
@@ -40,7 +47,9 @@ struct BiroWebView: UIViewRepresentable {
         let liquidGlass = osMajor >= 26
         let platformName = isIpad ? "ipados" : "ios"
         let nativeTabBar = !isIpad
-        let nativeDetailBack = liquidGlass && !isIpad
+        let nativeIpadNav = liquidGlass && isIpad
+        let nativeDetailBack = liquidGlass
+        let nativeSearchBtn = liquidGlass && !isIpad
 
         let initScript = """
         (function() {
@@ -59,7 +68,9 @@ struct BiroWebView: UIViewRepresentable {
             iosVersion: \(osMajor),
             liquidGlass: \(liquidGlass ? "true" : "false"),
             nativeTabBar: \(nativeTabBar ? "true" : "false"),
+            nativeIpadNav: \(nativeIpadNav ? "true" : "false"),
             nativeDetailBack: \(nativeDetailBack ? "true" : "false"),
+            nativeSearchBtn: \(nativeSearchBtn ? "true" : "false"),
             ocrEngine: 'apple-vision-ane',
             syncState: function(payload) {
               try {
@@ -152,6 +163,9 @@ struct BiroWebView: UIViewRepresentable {
                         if let tab = payload["tab"] as? String {
                             self.bridgeState.activeTab = tab
                         }
+                        if let view = payload["view"] as? String {
+                            self.bridgeState.activeView = view
+                        }
                         if let theme = payload["theme"] as? String {
                             self.bridgeState.isDarkTheme = (theme != "light")
                         }
@@ -163,6 +177,9 @@ struct BiroWebView: UIViewRepresentable {
                         }
                         if let detailOpen = payload["detailOpen"] as? Bool {
                             self.bridgeState.detailOpen = detailOpen
+                        }
+                        if let modalOpen = payload["modalOpen"] as? Bool {
+                            self.bridgeState.modalOpen = modalOpen
                         }
                     }
                 }

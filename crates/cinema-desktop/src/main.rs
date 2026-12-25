@@ -235,6 +235,107 @@ fn show_fatal_box(title: &str, msg: &str) {
     }
 }
 
+/// RAII daemon guard that auto-starts local `rqbit.exe` on Biro Desktop launch when enabled,
+/// and terminates ONLY the child instance Biro itself spawned on clean window exit.
+struct RqbitDaemonGuard {
+    child: Option<std::process::Child>,
+}
+
+impl RqbitDaemonGuard {
+    fn maybe_spawn(data_dir: &Path) -> Self {
+        let cfg_path = data_dir.join("biro_hub_config.json");
+        let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+            return Self { child: None };
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Self { child: None };
+        };
+        let enabled = val
+            .pointer("/stremio_magnet/rqbit_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !enabled {
+            return Self { child: None };
+        }
+        let rqbit_url = val
+            .pointer("/stremio_magnet/rqbit_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("http://127.0.0.1:3030");
+        if !rqbit_url.contains("127.0.0.1") && !rqbit_url.contains("localhost") {
+            return Self { child: None };
+        }
+        let listen_addr = rqbit_url
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .split('/')
+            .next()
+            .filter(|s| s.contains(':'))
+            .unwrap_or("127.0.0.1:3030")
+            .to_string();
+
+        // Skip spawning if an external rqbit daemon is already listening on the configured port.
+        if let Ok(sock_addr) = listen_addr.parse::<std::net::SocketAddr>() {
+            if std::net::TcpStream::connect_timeout(
+                &sock_addr,
+                std::time::Duration::from_millis(250),
+            )
+            .is_ok()
+            {
+                return Self { child: None };
+            }
+        }
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(&local_app).join("Biro").join("tools").join("rqbit.exe"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("tools").join("rqbit.exe"));
+                candidates.push(dir.join("rqbit.exe"));
+            }
+        }
+        let Some(bin) = candidates.into_iter().find(|p| p.is_file()) else {
+            return Self { child: None };
+        };
+
+        let cache_dir = std::env::temp_dir().join("biro_rqbit_stream");
+        let _ = std::fs::create_dir_all(&cache_dir);
+
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--http-api-listen-addr")
+            .arg(&listen_addr)
+            .arg("server")
+            .arg("start")
+            .arg("--disable-persistence")
+            .arg(&cache_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = cmd.spawn().ok();
+        Self { child }
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for RqbitDaemonGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 fn push_window_state(
     webview: &wry::WebView,
     maximized: bool,
@@ -259,6 +360,7 @@ fn main() {
     let _ = std::fs::create_dir_all(&data_dir);
     let _ = std::fs::create_dir_all(&webview_dir);
     sync_bundled_shaders(&data_dir);
+    let mut rqbit_guard = RqbitDaemonGuard::maybe_spawn(&data_dir);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -373,7 +475,11 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                rqbit_guard.shutdown();
                 *control_flow = ControlFlow::Exit;
+            }
+            Event::LoopDestroyed => {
+                rqbit_guard.shutdown();
             }
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),
@@ -427,6 +533,7 @@ fn main() {
                         push_window_state(&webview, max, is_pinned, is_fullscreen, is_mini_pip);
                     }
                     "close" => {
+                        rqbit_guard.shutdown();
                         *control_flow = ControlFlow::Exit;
                     }
                     "toggle_pin" => {

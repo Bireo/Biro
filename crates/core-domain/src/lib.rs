@@ -352,6 +352,11 @@ pub enum SuperResMode {
     ArtCnnC4F16,
     ArtCnnC4F32,
     RtxVsr,
+    /// L4 Real-World SPAN x2 ONNX (DirectML / VapourSynth)
+    SpanOnnx,
+    /// L4 Anime 2x-AnimeJaNai / Real-CUGAN ONNX (DirectML / VapourSynth)
+    #[serde(rename = "animejanai_onnx", alias = "anime_janai_onnx")]
+    AnimeJanaiOnnx,
 }
 
 /// HDR & "Zhencai" color rendering mode.

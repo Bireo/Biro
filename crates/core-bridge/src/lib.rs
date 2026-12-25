@@ -451,10 +451,18 @@ impl CinemaCore {
         advertise_host: &str,
         candidate: StreamCandidate,
     ) -> Result<(String, String), BridgeError> {
-        let mut slot = self.cast_proxy.lock().map_err(|_| BridgeError::LockPoisoned)?;
-        if slot.is_none() {
-            *slot = Some(LocalCastProxy::start(bind).await?);
+        let already_started = {
+            let slot = self.cast_proxy.lock().map_err(|_| BridgeError::LockPoisoned)?;
+            slot.is_some()
+        };
+        if !already_started {
+            let started = LocalCastProxy::start(bind).await?;
+            let mut slot = self.cast_proxy.lock().map_err(|_| BridgeError::LockPoisoned)?;
+            if slot.is_none() {
+                *slot = Some(started);
+            }
         }
+        let slot = self.cast_proxy.lock().map_err(|_| BridgeError::LockPoisoned)?;
         let proxy = slot.as_ref().expect("proxy initialized");
         Ok(proxy.register_session(advertise_host, candidate))
     }

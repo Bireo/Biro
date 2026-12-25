@@ -1,21 +1,24 @@
 /**
- * Biro Isolated Mobile & iPad Interaction Engine
- * Zero impact on PC Desktop — strictly operates when body.biro-mobile or body.biro-ipad is active.
- * Provides:
- *  - Q-Bounce Jelly Tab Bar Physics + Dynamic Touch Specular Highlight (Imitation Liquid Glass)
- *  - Hero Quick Action Sheet (查看详情 / 换一批 / 不感兴趣)
- *  - Unified 4-Tab Mobile Cinema Player Bottom Sheet (选集 / 画质 / 净化 / 更多) with rubber-band swipe dismiss
- *  - Mobile Center Transport Controls (-10s / Play-Pause / +10s) & Screen Lock Mode
+ * Biro Isolated Mobile & iPad Interaction Engine v2
+ * First-Principles Architecture:
+ *  - ZERO full-width bottom drawers: uses Apple iOS compact floating Liquid Glass popovers
+ *    anchored right beside trigger buttons (>70% video stays unobstructed!)
+ *  - Mobile Silicon Thermal & Capability Guard:
+ *    * Prunes heavy desktop-only features on phone (MEMC/RIFE, 18-layer 4K SR, RTX, manual ROI draw)
+ *    * Auto-enforces mutual exclusion between GPU sharpening and iOS Vision OCR watermark removal
+ *    * Hides non-functional watermark OCR toggle on Android/Web without native OCR engine
+ *  - Q-Bounce Jelly Bottom Tab Bar Physics with pixel-exact offsetLeft/offsetWidth tracking
  */
 
-const TAB_ORDER = ['home', 'all', 'calendar', 'library', 'settings'];
+const TAB_ORDER = ['home', 'all', 'calendar', 'library', 'profile'];
 
 let ctx = null;
-let activeSheetKind = null; // 'player' | 'hero'
-let playerSheetTab = 'quality'; // 'episodes' | 'quality' | 'purify' | 'more'
+let activePopoverKind = null; // 'hero' | 'speed' | 'lines' | 'episodes' | 'more'
+let activeAnchorEl = null;
 let heroActionItemId = null;
 let heroActionKind = 'movie';
 let isScreenLocked = false;
+let isFillMode = false;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -36,13 +39,17 @@ function haptic(style = 'light') {
   }
 }
 
-/* ==================== Dynamic Specular Highlight for Imitation Liquid Glass ==================== */
+function hasNativeMobileOcr() {
+  return typeof window.__BIRO_NATIVE__?.ocrProbe === 'function';
+}
+
+/* ==================== Dynamic Touch Specular Highlight (Imitation Liquid Glass) ==================== */
 function bindLiquidSpecularTracking() {
   document.addEventListener(
     'pointermove',
     (e) => {
       if (!document.body.classList.contains('imitation-glass')) return;
-      const target = e.target?.closest?.('.mobile-tab-bar, .m-sheet, .lg-surface');
+      const target = e.target?.closest?.('.mobile-tab-bar, .m-popover, .lg-surface');
       if (!target) return;
       const rect = target.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
@@ -55,12 +62,42 @@ function bindLiquidSpecularTracking() {
   );
 }
 
-/* ==================== Q-Bounce Jelly Bottom Tab Bar Physics ==================== */
-export function syncMobileTabBarThumb(overrideIdx = null, { dragging = false, stretchX = 1.0, popIdx = -1 } = {}) {
+let lastRenderedTabIdx = 0;
+
+function ensureThumbLens(thumb) {
+  let lens = thumb.querySelector('.mobile-tab-thumb-lens');
+  if (!lens) {
+    lens = document.createElement('span');
+    lens.className = 'mobile-tab-thumb-lens';
+    thumb.appendChild(lens);
+  }
+  return lens;
+}
+
+function triggerClassAnim(el, cls) {
+  if (!el) return;
+  el.classList.remove(cls);
+  void el.offsetWidth;
+  el.classList.add(cls);
+  el.addEventListener(
+    'animationend',
+    (e) => {
+      if (e.target === el) el.classList.remove(cls);
+    },
+    { once: true }
+  );
+}
+
+/* ==================== Pixel-Exact iOS 26 Liquid Glass Dock (Zero Jitter, Unified Optical Coupling) ==================== */
+export function syncMobileTabBarThumb(
+  overrideIdx = null,
+  { dragging = false, stretchX = 1.0, popIdx = -1, animateJump = false, landDrop = false } = {}
+) {
   const bar = $('#mobileTabBar');
   const thumb = $('#mobileTabThumb');
   if (!bar || !thumb || !ctx) return;
 
+  const lens = ensureThumbLens(thumb);
   const activeTab = overrideIdx != null ? TAB_ORDER[overrideIdx] : ctx.mapViewToMobileTab(ctx.getView());
   const items = $$('.mobile-tab-item', bar);
   let activeIdx = 0;
@@ -69,26 +106,47 @@ export function syncMobileTabBarThumb(overrideIdx = null, { dragging = false, st
     btn.classList.toggle('active', isAct);
     if (isAct) activeIdx = idx;
     if (idx === popIdx) {
-      btn.classList.remove('just-popped');
-      void btn.offsetWidth;
-      btn.classList.add('just-popped');
+      triggerClassAnim(btn, 'just-popped');
     }
   });
+  // Optical proximity coupling so neighboring tabs subtly respond to the refractive lens
+  items.forEach((btn, idx) => {
+    const dist = Math.abs(idx - activeIdx);
+    btn.dataset.prox = dist <= 1 ? String(dist) : '2';
+  });
 
-  const sx = dragging ? Math.min(1.14, Math.max(1.04, stretchX)) : 1.0;
-  const sy = dragging ? Math.max(0.88, 1 / sx) : 1.0;
+  const movedDist = Math.abs(activeIdx - lastRenderedTabIdx);
+  lastRenderedTabIdx = activeIdx;
+
   const activeBtn = items[activeIdx];
   if (activeBtn && activeBtn.offsetWidth > 0) {
     thumb.style.left = '0px';
     thumb.style.width = `${activeBtn.offsetWidth}px`;
-    thumb.style.transform = `translate3d(${activeBtn.offsetLeft}px, 0, 0) scaleX(${sx.toFixed(3)}) scaleY(${sy.toFixed(3)})`;
+    thumb.style.transform = `translate3d(${activeBtn.offsetLeft}px, 0, 0)`;
+    const centerPct = ((activeBtn.offsetLeft + activeBtn.offsetWidth * 0.5) / Math.max(1, bar.clientWidth)) * 100;
+    bar.style.setProperty('--dock-light-x', `${centerPct.toFixed(1)}%`);
   } else {
     const count = Math.max(1, items.length);
-    thumb.style.left = '5px';
-    thumb.style.width = `calc((100% - 10px) / ${count})`;
-    thumb.style.transform = `translate3d(${activeIdx * 100}%, 0, 0) scaleX(${sx.toFixed(3)}) scaleY(${sy.toFixed(3)})`;
+    thumb.style.left = '4px';
+    thumb.style.width = `calc((100% - 8px) / ${count})`;
+    thumb.style.transform = `translate3d(${activeIdx * 100}%, 0, 0)`;
+    bar.style.setProperty('--dock-light-x', `${(((activeIdx + 0.5) / count) * 100).toFixed(1)}%`);
   }
+
   bar.classList.toggle('is-scrubbing', dragging);
+  if (dragging) {
+    const sx = Math.min(1.16, Math.max(1.06, stretchX));
+    const sy = Math.max(0.96, Math.min(1.08, 1.15 / sx));
+    lens.style.setProperty('--scrub-sx', sx.toFixed(3));
+    lens.style.setProperty('--scrub-sy', sy.toFixed(3));
+    lens.classList.remove('is-morphing', 'is-landing');
+  } else if (animateJump && movedDist > 0) {
+    lens.classList.remove('is-landing');
+    triggerClassAnim(lens, 'is-morphing');
+  } else if (landDrop) {
+    lens.classList.remove('is-morphing');
+    triggerClassAnim(lens, 'is-landing');
+  }
 }
 
 function bindJellyTabBar() {
@@ -97,8 +155,10 @@ function bindJellyTabBar() {
   bar.dataset.jellyBound = '1';
 
   let active = false;
-  let lastIdx = -1;
+  let isDragging = false;
+  let startX = 0;
   let lastX = 0;
+  let lastIdx = -1;
 
   const idxFromX = (clientX) => {
     const rect = bar.getBoundingClientRect();
@@ -109,18 +169,29 @@ function bindJellyTabBar() {
   bar.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     active = true;
+    isDragging = false;
+    startX = e.clientX;
     lastX = e.clientX;
+    lastIdx = idxFromX(e.clientX);
     bar.setPointerCapture?.(e.pointerId);
-    const idx = idxFromX(e.clientX);
-    lastIdx = idx;
-    syncMobileTabBarThumb(idx, { dragging: true, stretchX: 1.07 });
+    const rect = bar.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      const pctX = (((e.clientX - rect.left) / rect.width) * 100).toFixed(1);
+      bar.style.setProperty('--lg-x', `${pctX}%`);
+      bar.style.setProperty('--lg-y', `${(((e.clientY - rect.top) / rect.height) * 100).toFixed(1)}%`);
+    }
   });
 
   bar.addEventListener('pointermove', (e) => {
     if (!active) return;
+    const totalDx = Math.abs(e.clientX - startX);
+    if (!isDragging && totalDx > 6) {
+      isDragging = true;
+    }
+    if (!isDragging) return;
     const vx = Math.abs(e.clientX - lastX);
     lastX = e.clientX;
-    const stretch = 1.06 + Math.min(0.12, vx * 0.008);
+    const stretch = 1.07 + Math.min(0.09, vx * 0.006);
     const idx = idxFromX(e.clientX);
     if (idx !== lastIdx) {
       lastIdx = idx;
@@ -132,10 +203,17 @@ function bindJellyTabBar() {
   const finish = (e) => {
     if (!active) return;
     active = false;
+    const wasDragging = isDragging;
+    isDragging = false;
     const idx = e && Number.isFinite(e.clientX) ? idxFromX(e.clientX) : lastIdx;
     const finalIdx = idx >= 0 ? idx : 0;
     const target = TAB_ORDER[finalIdx];
-    syncMobileTabBarThumb(finalIdx, { dragging: false, popIdx: finalIdx });
+    syncMobileTabBarThumb(finalIdx, {
+      dragging: false,
+      popIdx: finalIdx,
+      animateJump: !wasDragging,
+      landDrop: wasDragging,
+    });
     if (target && ctx) {
       haptic('light');
       ctx.navigate(target);
@@ -146,144 +224,325 @@ function bindJellyTabBar() {
   bar.addEventListener('pointerup', finish);
   bar.addEventListener('pointercancel', () => {
     active = false;
+    isDragging = false;
     lastIdx = -1;
-    syncMobileTabBarThumb();
+    syncMobileTabBarThumb(null, { dragging: false, landDrop: true });
   });
 }
 
-/* ==================== Rubber-Band Swipe-to-Dismiss Bottom Sheet Container ==================== */
-function ensureSheetDom() {
-  if ($('#mobileSheet')) return;
-  const backdrop = document.createElement('div');
-  backdrop.id = 'mobileSheetBackdrop';
-  backdrop.className = 'm-sheet-backdrop';
-  backdrop.addEventListener('click', closeMobileSheet);
-
-  const sheet = document.createElement('div');
-  sheet.id = 'mobileSheet';
-  sheet.className = 'm-sheet lg-surface';
-  sheet.setAttribute('role', 'dialog');
-  sheet.setAttribute('aria-modal', 'true');
-  sheet.innerHTML = `
-    <div class="m-sheet-handle-bar" id="mobileSheetHandle"><div class="m-sheet-handle"></div></div>
-    <div class="m-sheet-tabs hidden" id="mobileSheetTabs">
-      <button class="m-sheet-tab" data-ms-tab="episodes">选集</button>
-      <button class="m-sheet-tab active" data-ms-tab="quality">画质</button>
-      <button class="m-sheet-tab" data-ms-tab="purify">净化</button>
-      <button class="m-sheet-tab" data-ms-tab="more">更多</button>
-    </div>
-    <div class="m-sheet-body" id="mobileSheetBody"></div>
-  `;
-
-  document.body.appendChild(backdrop);
-  document.body.appendChild(sheet);
-
-  // Stop click bubbling to player stage
-  sheet.addEventListener('pointerdown', (e) => e.stopPropagation());
-  sheet.addEventListener('click', (e) => e.stopPropagation());
-
-  // Tab switcher
-  $('#mobileSheetTabs')?.addEventListener('click', (e) => {
-    const btn = e.target.closest?.('[data-ms-tab]');
-    if (!btn) return;
-    playerSheetTab = btn.dataset.msTab;
-    haptic('light');
-    renderPlayerSheetContent();
-  });
-
-  // Rubber-band drag-to-dismiss on handle bar
-  const handle = $('#mobileSheetHandle');
-  let dragStartY = null;
-  let dragDeltaY = 0;
-
-  handle?.addEventListener('pointerdown', (e) => {
-    dragStartY = e.clientY;
-    dragDeltaY = 0;
-    sheet.classList.add('is-dragging');
-    handle.setPointerCapture?.(e.pointerId);
-  });
-  handle?.addEventListener('pointermove', (e) => {
-    if (dragStartY == null) return;
-    const raw = e.clientY - dragStartY;
-    // Elastic rubber-band resistance if pulled upward; 1:1 follow downward
-    dragDeltaY = raw < 0 ? raw * 0.22 : raw;
-    sheet.style.transform = `translate3d(0, ${dragDeltaY.toFixed(1)}px, 0)`;
-  });
-  const endDrag = () => {
-    if (dragStartY == null) return;
-    dragStartY = null;
-    sheet.classList.remove('is-dragging');
-    sheet.style.transform = '';
-    if (dragDeltaY > 92) {
+/* ==================== Compact Anchored Floating Liquid Glass Popover System ==================== */
+function ensurePopoverDom() {
+  if ($('#mobilePopover')) return;
+  const layer = document.createElement('div');
+  layer.id = 'mobilePopoverLayer';
+  layer.className = 'm-popover-layer';
+  layer.addEventListener('pointerdown', (e) => {
+    if (e.target === layer) {
+      e.stopPropagation();
       closeMobileSheet();
     }
-    dragDeltaY = 0;
-  };
-  handle?.addEventListener('pointerup', endDrag);
-  handle?.addEventListener('pointercancel', endDrag);
+  });
 
-  // Action delegation inside sheet body
-  $('#mobileSheetBody')?.addEventListener('click', (e) => handleSheetBodyClick(e));
-  $('#mobileSheetBody')?.addEventListener('change', (e) => handleSheetBodyChange(e));
-  $('#mobileSheetBody')?.addEventListener('input', (e) => handleSheetBodyInput(e));
+  const pop = document.createElement('div');
+  pop.id = 'mobilePopover';
+  pop.className = 'm-popover lg-surface';
+  pop.setAttribute('role', 'menu');
+  pop.addEventListener('pointerdown', (e) => e.stopPropagation());
+  pop.addEventListener('click', (e) => {
+    e.stopPropagation();
+    handlePopoverClick(e);
+  });
+  pop.addEventListener('change', (e) => {
+    e.stopPropagation();
+    handlePopoverChange(e);
+  });
+
+  document.body.appendChild(layer);
+  document.body.appendChild(pop);
+}
+
+function positionPopover(pop, anchorEl, { width = 220, prefer = 'above' } = {}) {
+  const vw = window.innerWidth || 393;
+  const vh = window.innerHeight || 852;
+  const pad = 10;
+  const w = Math.min(width, vw - pad * 2);
+  pop.style.width = `${w}px`;
+  pop.style.top = '';
+  pop.style.bottom = '';
+  pop.style.left = '';
+  pop.style.right = '';
+
+  if (!anchorEl) {
+    pop.style.right = `${pad}px`;
+    pop.style.top = '58px';
+    pop.style.transformOrigin = 'top right';
+    return;
+  }
+
+  const r = anchorEl.getBoundingClientRect();
+  let left = r.right - w;
+  if (left < pad) left = Math.max(pad, r.left);
+  if (left + w > vw - pad) left = vw - pad - w;
+  pop.style.left = `${Math.round(left)}px`;
+
+  if (prefer === 'below' || r.top < vh * 0.42) {
+    const top = Math.min(vh - 180, Math.round(r.bottom + 8));
+    pop.style.top = `${top}px`;
+    pop.style.transformOrigin = `${Math.round(Math.max(16, Math.min(w - 16, r.left + r.width * 0.5 - left)))}px top`;
+  } else {
+    const bottom = Math.max(pad, Math.round(vh - r.top + 8));
+    pop.style.bottom = `${bottom}px`;
+    pop.style.transformOrigin = `${Math.round(Math.max(16, Math.min(w - 16, r.left + r.width * 0.5 - left)))}px bottom`;
+  }
+}
+
+export function isMobilePopoverOpen() {
+  return Boolean(activePopoverKind && $('#mobilePopover')?.classList.contains('is-open'));
 }
 
 export function closeMobileSheet() {
-  activeSheetKind = null;
-  $('#mobileSheet')?.classList.remove('is-open');
-  $('#mobileSheetBackdrop')?.classList.remove('is-open');
+  activePopoverKind = null;
+  activeAnchorEl = null;
+  $('#mobilePopover')?.classList.remove('is-open');
+  $('#mobilePopoverLayer')?.classList.remove('is-open');
 }
 
-/* ==================== Hero Quick Action Sheet (⋯) ==================== */
-export function openHeroActionSheet(itemId, kind = 'movie') {
-  ensureSheetDom();
-  activeSheetKind = 'hero';
+function openFloatingPopover(kind, anchorEl, html, { width = 220, prefer = 'above' } = {}) {
+  ensurePopoverDom();
+  if (activePopoverKind === kind && $('#mobilePopover')?.classList.contains('is-open')) {
+    closeMobileSheet();
+    return;
+  }
+  activePopoverKind = kind;
+  activeAnchorEl = anchorEl;
+  const pop = $('#mobilePopover');
+  pop.innerHTML = html;
+  positionPopover(pop, anchorEl, { width, prefer });
+  $('#mobilePopoverLayer')?.classList.add('is-open');
+  requestAnimationFrame(() => pop.classList.add('is-open'));
+  haptic('light');
+}
+
+/* ==================== Hero Compact ⋯ Context Menu (172px Floating Glass) ==================== */
+export function openHeroActionSheet(itemId, kind = 'movie', anchorEl = null) {
   heroActionItemId = itemId;
   heroActionKind = kind || 'movie';
-
-  $('#mobileSheetTabs')?.classList.add('hidden');
-  const body = $('#mobileSheetBody');
-  if (!body) return;
-  body.innerHTML = `
-    <button class="m-action-item" data-m-hero-act="detail">
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"></circle><path d="M12 16v-4M12 8h.01"></path></svg>
-      <span>查看影片详情与选集</span>
-    </button>
-    <button class="m-action-item" data-m-hero-act="shuffle">
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"></path><path d="M21 3v5h-5"></path></svg>
-      <span>换一批精选推荐</span>
-    </button>
-    <button class="m-action-item danger" data-m-hero-act="dislike">
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"></circle><path d="m4.9 4.9 14.2 14.2"></path></svg>
-      <span>不感兴趣（减少此类推荐）</span>
-    </button>
-  `;
-  $('#mobileSheetBackdrop')?.classList.add('is-open');
-  $('#mobileSheet')?.classList.add('is-open');
-  haptic('light');
+  openFloatingPopover(
+    'hero',
+    anchorEl,
+    `
+      <button class="m-menu-item" data-m-hero-act="detail">
+        <span>影片详情</span>
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"></circle><path d="M12 16v-4M12 8h.01"></path></svg>
+      </button>
+      <button class="m-menu-item" data-m-hero-act="shuffle">
+        <span>换一批精选</span>
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"></path><path d="M21 3v5h-5"></path></svg>
+      </button>
+      <button class="m-menu-item danger" data-m-hero-act="dislike">
+        <span>不感兴趣</span>
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"></circle><path d="m4.9 4.9 14.2 14.2"></path></svg>
+      </button>
+    `,
+    { width: 168, prefer: 'above' }
+  );
 }
 
-/* ==================== Unified 4-Tab Mobile Player Bottom Sheet ==================== */
-export function openMobilePlayerSheet(tab = 'quality') {
-  if (!ctx) return;
-  ensureSheetDom();
-  const state = ctx.state;
-  const eps = state.player.detail?.episodes || [];
-  if (tab === 'episodes' && eps.length <= 1) tab = 'quality';
-  playerSheetTab = tab;
-  activeSheetKind = 'player';
+/* ==================== Mobile Player Floating Glass Popovers ==================== */
+function renderSpeedPopover(anchorEl) {
+  const curRate = Number($('#cinemaVideo')?.playbackRate || 1);
+  const rates = [2.0, 1.5, 1.25, 1.0, 0.75, 0.5];
+  openFloatingPopover(
+    'speed',
+    anchorEl,
+    rates
+      .map(
+        (r) =>
+          `<button class="m-menu-item ${Math.abs(curRate - r) < 0.01 ? 'active' : ''}" data-m-rate="${r}">
+            <span>${r === 1 ? '1.0× 正常' : `${r}×`}</span>
+            ${Math.abs(curRate - r) < 0.01 ? '<span>✓</span>' : ''}
+          </button>`
+      )
+      .join(''),
+    { width: 124, prefer: 'above' }
+  );
+}
 
-  const tabsEl = $('#mobileSheetTabs');
-  if (tabsEl) {
-    tabsEl.classList.remove('hidden');
-    const epTabBtn = $('[data-ms-tab="episodes"]', tabsEl);
-    if (epTabBtn) epTabBtn.style.display = eps.length > 1 ? '' : 'none';
-    tabsEl.style.gridTemplateColumns = eps.length > 1 ? 'repeat(4, minmax(0, 1fr))' : 'repeat(3, minmax(0, 1fr))';
+function renderLinesPopover(anchorEl) {
+  if (!ctx) return;
+  const streams = ctx.getActiveEpisodeStreams();
+  const curIdx = ctx.state.player.streamIdx || 0;
+  openFloatingPopover(
+    'lines',
+    anchorEl,
+    `<div class="m-pop-scroll" style="padding:4px 0">
+      ${streams
+        .map(
+          (st, idx) =>
+            `<button class="m-menu-item ${idx === curIdx ? 'active' : ''}" data-m-line="${idx}">
+              <span style="overflow:hidden;text-overflow:ellipsis">${esc(st.label || `线路 ${idx + 1}`)}</span>
+              ${idx === curIdx ? '<span>✓</span>' : ''}
+            </button>`
+        )
+        .join('')}
+    </div>`,
+    { width: 176, prefer: 'above' }
+  );
+}
+
+function renderEpisodesPopover(anchorEl) {
+  if (!ctx) return;
+  const eps = ctx.state.player.detail?.episodes || [];
+  const curIdx = ctx.state.player.episodeIdx || 0;
+  openFloatingPopover(
+    'episodes',
+    anchorEl,
+    `<div class="m-pop-scroll">
+      <div class="m-pop-label"><span>选集 (${eps.length})</span><span>第 ${curIdx + 1} 集</span></div>
+      <div class="m-ep-grid">
+        ${eps
+          .map((ep, idx) => {
+            const lbl = String(ep.episode ?? idx + 1).padStart(2, '0');
+            return `<button class="m-chip ${idx === curIdx ? 'active' : ''}" data-m-play-ep="${idx}" style="text-align:center;padding:6px 2px">${esc(lbl)}</button>`;
+          })
+          .join('')}
+      </div>
+    </div>`,
+    { width: 244, prefer: 'above' }
+  );
+}
+
+function getMobileSrTier(sr) {
+  if (!sr || sr === 'off') return 'off';
+  if (sr === 'cas_light') return 'cas_light';
+  return 'anime4k_small';
+}
+
+function applyMobileSuperRes(nextVal) {
+  if (!ctx) return;
+  const hadWm = nextVal !== 'off' && (ctx.state.player.enhancement?.purify?.watermark_mode || 'off') !== 'off';
+  if (hadWm) {
+    ctx.setWatermarkMode('off');
   }
-  renderPlayerSheetContent();
-  $('#mobileSheetBackdrop')?.classList.add('is-open');
-  $('#mobileSheet')?.classList.add('is-open');
-  haptic('light');
+  // Always keep MEMC off on phone/iPad
+  ctx.state.player.enhancement.interp = 'off';
+  ctx.setEnhancementField('super_res', nextVal);
+  if (hadWm) {
+    ctx.showGestureToast('为防发热掉帧，已自动暂停去水印', 1700);
+  } else if (nextVal === 'cas_light') {
+    ctx.showGestureToast('已开启 L1 清晰锐化 (CAS)', 1200);
+  } else if (nextVal === 'anime4k_small') {
+    ctx.showGestureToast('已开启 L2 轻量超分 (Anime4K-S · 温控护航)', 1500);
+  } else {
+    ctx.showGestureToast('已切回原画省电', 1100);
+  }
+  refreshMobilePlayerUi();
+}
+
+function buildMorePopoverHtml() {
+  if (!ctx) return '';
+  const s = ctx.state;
+  const enh = s.player.enhancement || {};
+  const pur = enh.purify || {};
+  const wmActive = (pur.watermark_mode || 'off') !== 'off';
+  const canOcr = hasNativeMobileOcr();
+  const srTier = getMobileSrTier(enh.super_res);
+  const isIpad = document.body.classList.contains('biro-ipad');
+  const srHint =
+    srTier === 'anime4k_small'
+      ? isIpad
+        ? '≤900p 温控'
+        : '≤720p 温控'
+      : srTier === 'cas_light'
+        ? '轻量 CAS'
+        : '硬解省电';
+
+  return `
+    <div class="m-pop-scroll">
+      <div class="m-pop-label"><span>画质增强</span><span class="m-pop-hint">${srHint}</span></div>
+      <div class="m-pop-chips">
+        ${[
+          ['off', '原画省电'],
+          ['cas_light', 'L1 锐化'],
+          ['anime4k_small', 'L2 轻超分'],
+        ]
+          .map(
+            ([val, lbl]) =>
+              `<button class="m-chip ${srTier === val ? 'active' : ''}" data-m-sr="${val}">${lbl}</button>`
+          )
+          .join('')}
+      </div>
+
+      <div class="m-pop-label"><span>色彩</span></div>
+      <div class="m-pop-chips">
+        ${[
+          ['none', '原色'],
+          ['cinema_vivid', '臻彩'],
+          ['anime_clear', '动漫'],
+          ['night_warm', '暖光'],
+        ]
+          .map(
+            ([val, lbl]) =>
+              `<button class="m-chip ${enh.lut === val ? 'active' : ''}" data-m-lut="${val}">${lbl}</button>`
+          )
+          .join('')}
+      </div>
+
+      <div class="m-pop-label"><span>画面比例</span></div>
+      <div class="m-pop-chips">
+        <button class="m-chip ${!isFillMode ? 'active' : ''}" data-m-fit="contain">适应</button>
+        <button class="m-chip ${isFillMode ? 'active' : ''}" data-m-fit="cover">满屏</button>
+      </div>
+
+      <div class="m-pop-row" style="margin-top:8px">
+        <div>
+          <div>去插播广告</div>
+          <div class="m-pop-hint">切片层剔除 · 零耗电</div>
+        </div>
+        <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_hls" ${pur.clean_hls_ads !== false ? 'checked' : ''} /><i></i></label>
+      </div>
+
+      ${
+        canOcr
+          ? `<div class="m-pop-row">
+              <div>
+                <div>智能去水印</div>
+                <div class="m-pop-hint">Vision 引擎 · 与画质增强互斥</div>
+              </div>
+              <label class="ios-switch sm"><input type="checkbox" data-m-toggle="mobile_wm" ${wmActive ? 'checked' : ''} /><i></i></label>
+            </div>`
+          : `<div class="m-pop-row">
+              <div>
+                <div>黑边净化</div>
+                <div class="m-pop-hint">宽屏黑边硬字无损清零</div>
+              </div>
+              <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_lb" ${pur.clean_letterbox_ads !== false ? 'checked' : ''} /><i></i></label>
+            </div>`
+      }
+    </div>
+  `;
+}
+
+function renderMorePopover(anchorEl) {
+  openFloatingPopover('more', anchorEl, buildMorePopoverHtml(), { width: 238, prefer: 'below' });
+}
+
+function applyVideoFitMode(cover) {
+  isFillMode = Boolean(cover);
+  const fit = isFillMode ? 'cover' : 'contain';
+  const v = $('#cinemaVideo');
+  const c = $('#cinemaCanvas');
+  if (v) v.style.objectFit = fit;
+  if (c) c.style.objectFit = fit;
+}
+
+function refreshActivePopover() {
+  if (!isMobilePopoverOpen()) return;
+  const pop = $('#mobilePopover');
+  if (!pop) return;
+  if (activePopoverKind === 'more') {
+    pop.innerHTML = buildMorePopoverHtml();
+  }
 }
 
 export function refreshMobilePlayerUi() {
@@ -292,19 +551,26 @@ export function refreshMobilePlayerUi() {
   const video = $('#cinemaVideo');
   const paused = Boolean(video?.paused);
 
-  // Sync center play/pause button
   const centerPlay = $('#mCenterPlayBtn');
   if (centerPlay) centerPlay.classList.toggle('is-paused', paused);
 
-  // Sync mobile quick bar time, episodes button, speed pill, purify dot
   const curEl = $('#mTimeCurrent');
   const totEl = $('#mTimeTotal');
   if (curEl) curEl.textContent = $('#timeCurrent')?.textContent || '00:00';
   if (totEl) totEl.textContent = $('#timeTotal')?.textContent || '00:00';
 
+  const dmOn = Boolean(s.settings?.danmakuEnabled);
+  $('#mQuickDanmakuBtn')?.classList.toggle('active', dmOn);
+
+  const sharpBtn = $('#mQuickSharpBtn');
+  if (sharpBtn) {
+    const srTier = getMobileSrTier(s.player.enhancement?.super_res);
+    sharpBtn.classList.toggle('active', srTier !== 'off');
+    sharpBtn.textContent = srTier === 'anime4k_small' ? 'L2 超分' : srTier === 'cas_light' ? 'L1 锐化' : '画质';
+  }
+
   const eps = s.player.detail?.episodes || [];
-  const epPill = $('#mQuickEpBtn');
-  if (epPill) epPill.classList.toggle('hidden', eps.length <= 1);
+  $('#mQuickEpBtn')?.classList.toggle('hidden', eps.length <= 1);
 
   const speedPill = $('#mQuickSpeedBtn');
   if (speedPill && video) {
@@ -312,198 +578,13 @@ export function refreshMobilePlayerUi() {
     speedPill.textContent = `${r === 1 ? '1.0' : r}×`;
   }
 
-  const purActive =
-    (s.player.enhancement?.purify?.watermark_mode || 'off') !== 'off' ||
-    (s.player.enhancement?.purify?.fallback_rois?.length || 0) > 0;
-  $('#mQuickEnhBtn')?.classList.toggle('accent', purActive || s.player.enhancement?.super_res !== 'off');
-
-  if (activeSheetKind === 'player' && $('#mobileSheet')?.classList.contains('is-open')) {
-    renderPlayerSheetContent();
-  }
+  refreshActivePopover();
 }
 
-function renderPlayerSheetContent() {
+/* ==================== Popover Action Handlers (with Mobile Thermal Mutual Exclusion) ==================== */
+function handlePopoverClick(e) {
   if (!ctx) return;
-  const s = ctx.state;
-  const enh = s.player.enhancement || {};
-  const pur = enh.purify || {};
-  const body = $('#mobileSheetBody');
-  if (!body) return;
 
-  $$('#mobileSheetTabs .m-sheet-tab').forEach((b) => {
-    b.classList.toggle('active', b.dataset.msTab === playerSheetTab);
-  });
-
-  if (playerSheetTab === 'episodes') {
-    const eps = s.player.detail?.episodes || [];
-    const curIdx = s.player.episodeIdx || 0;
-    body.innerHTML = `
-      <div class="m-sheet-group-label">
-        <span>共 ${eps.length} 集</span>
-        <span>当前第 ${curIdx + 1} 集</span>
-      </div>
-      <div class="m-ep-grid">
-        ${eps
-          .map((ep, idx) => {
-            const lbl = String(ep.episode ?? idx + 1).padStart(2, '0');
-            return `<button class="m-chip ${idx === curIdx ? 'active' : ''}" data-m-play-ep="${idx}" style="text-align:center;padding:9px 4px">${esc(lbl)}</button>`;
-          })
-          .join('')}
-      </div>
-    `;
-    return;
-  }
-
-  if (playerSheetTab === 'quality') {
-    const streams = ctx.getActiveEpisodeStreams();
-    const curStreamIdx = s.player.streamIdx || 0;
-    body.innerHTML = `
-      <div class="m-sheet-group-label"><span>高清线路 (${streams.length})</span></div>
-      <div class="m-chip-grid">
-        ${streams
-          .map(
-            (st, idx) =>
-              `<button class="m-chip ${idx === curStreamIdx ? 'active' : ''}" data-m-line="${idx}">${esc(st.label || `线路 ${idx + 1}`)}</button>`
-          )
-          .join('')}
-      </div>
-
-      <div class="m-sheet-group-label"><span>AI 画质超分</span></div>
-      <div class="m-chip-grid">
-        ${[
-          ['off', '关闭'],
-          ['cas_light', '标准超分'],
-          ['anime4k_medium', '动漫超分'],
-          ['art_cnn_c4_f16', 'DLSS 细节'],
-          ['art_cnn_c4_f32', '极致 4K'],
-        ]
-          .map(
-            ([val, lbl]) =>
-              `<button class="m-chip ${enh.super_res === val ? 'active' : ''}" data-m-enh="super_res" data-val="${val}">${lbl}</button>`
-          )
-          .join('')}
-      </div>
-
-      <div class="m-sheet-group-label"><span>运动补帧</span></div>
-      <div class="m-chip-grid">
-        ${[
-          ['off', '原帧率'],
-          ['temporal_smooth', '影院平滑'],
-          ['rife_lite_half_scale', '高帧补帧'],
-        ]
-          .map(
-            ([val, lbl]) =>
-              `<button class="m-chip ${enh.interp === val ? 'active' : ''}" data-m-enh="interp" data-val="${val}">${lbl}</button>`
-          )
-          .join('')}
-      </div>
-
-      <div class="m-sheet-group-label"><span>臻彩与光影</span></div>
-      <div class="m-chip-grid">
-        ${[
-          ['none', '原色'],
-          ['cinema_vivid', '臻彩影院'],
-          ['anime_clear', '通透动漫'],
-          ['film_dark', '胶片暗调'],
-          ['night_warm', '护眼暖光'],
-        ]
-          .map(
-            ([val, lbl]) =>
-              `<button class="m-chip ${enh.lut === val ? 'active' : ''}" data-m-enh="lut" data-val="${val}">${lbl}</button>`
-          )
-          .join('')}
-      </div>
-
-      <div class="m-sheet-row" style="margin-top:8px">
-        <div><div>原画分屏对比</div><div class="m-sheet-row-sub">左右拖动中线实时对比增强效果</div></div>
-        <label class="ios-switch sm"><input type="checkbox" data-m-toggle="split" ${enh.split_compare_ratio != null ? 'checked' : ''} /><i></i></label>
-      </div>
-    `;
-    return;
-  }
-
-  if (playerSheetTab === 'purify') {
-    const wmMode = pur.watermark_mode || 'off';
-    const lookaheadText = $('#purifyLookaheadStatus')?.textContent || '智能守护待命';
-    const adBadgeText = $('#purifyAdBadge')?.textContent || '切片层智能守护中';
-    body.innerHTML = `
-      <div class="m-sheet-row">
-        <div><div>智能去插播广告</div><div class="m-sheet-row-sub">${esc(adBadgeText)}</div></div>
-        <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_hls" ${pur.clean_hls_ads !== false ? 'checked' : ''} /><i></i></label>
-      </div>
-      <div class="m-sheet-row">
-        <div><div>黑边硬字无损净化</div><div class="m-sheet-row-sub">16:9 满屏自动休眠，零额外负载</div></div>
-        <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_lb" ${pur.clean_letterbox_ads !== false ? 'checked' : ''} /><i></i></label>
-      </div>
-      <div class="m-sheet-group-label"><span>广告条 / 跑马灯 / 角标消除</span></div>
-      <div class="m-chip-grid">
-        ${[
-          ['off', '关闭'],
-          ['auto_temporal', '自动无痕'],
-          ['auto_ai_inpaint', 'AI 深度'],
-        ]
-          .map(
-            ([val, lbl]) =>
-              `<button class="m-chip ${wmMode === val ? 'active' : ''}" data-m-wm="${val}">${lbl}</button>`
-          )
-          .join('')}
-      </div>
-      <div class="m-sheet-row-sub" style="margin-top:8px">${esc(lookaheadText)}</div>
-      <div class="m-chip-grid" style="margin-top:12px">
-        <button class="m-chip" data-m-roi="draw">在画面框选水印</button>
-        <button class="m-chip" data-m-roi="clear">清空手动框选 (${pur.fallback_rois?.length || 0}/2)</button>
-      </div>
-    `;
-    return;
-  }
-
-  // 'more' tab: Speed, Danmaku, Audio, PiP/Cast
-  const curRate = Number($('#cinemaVideo')?.playbackRate || 1);
-  const dmOn = Boolean(s.settings?.danmakuEnabled);
-  const dmOp = Math.round((s.settings?.danmakuOpacity ?? 0.8) * 100);
-  body.innerHTML = `
-    <div class="m-sheet-group-label"><span>播放倍速</span></div>
-    <div class="m-chip-grid">
-      ${[0.5, 0.75, 1, 1.25, 1.5, 2]
-        .map(
-          (r) =>
-            `<button class="m-chip ${Math.abs(curRate - r) < 0.01 ? 'active' : ''}" data-m-rate="${r}">${r === 1 ? '1.0× 正常' : `${r}×`}</button>`
-        )
-        .join('')}
-    </div>
-
-    <div class="m-sheet-group-label"><span>影院声场</span></div>
-    <div class="m-chip-grid">
-      ${[
-        ['native', '原声'],
-        ['spatial_hrtf', '空间环绕'],
-        ['night_dialogue_boost', '人声增强'],
-        ['spatial_night_combo', '环绕+人声'],
-      ]
-        .map(
-          ([val, lbl]) =>
-            `<button class="m-chip ${enh.audio_dsp === val ? 'active' : ''}" data-m-enh="audio_dsp" data-val="${val}">${lbl}</button>`
-        )
-        .join('')}
-    </div>
-
-    <div class="m-sheet-row" style="margin-top:6px">
-      <div><div>弹幕显示</div><div class="m-sheet-row-sub">不透明度 ${dmOp}%</div></div>
-      <label class="ios-switch sm"><input type="checkbox" data-m-toggle="danmaku" ${dmOn ? 'checked' : ''} /><i></i></label>
-    </div>
-    <div class="m-sheet-row">
-      <div><div>暗场去色带</div></div>
-      <label class="ios-switch sm"><input type="checkbox" data-m-toggle="deband" ${enh.deband ? 'checked' : ''} /><i></i></label>
-    </div>
-    <div class="m-chip-grid" style="margin-top:10px">
-      <button class="m-chip" data-m-action="pip">小窗画中画</button>
-      <button class="m-chip" data-m-action="cast">投屏到电视</button>
-    </div>
-  `;
-}
-
-function handleSheetBodyClick(e) {
-  if (!ctx) return;
   const heroBtn = e.target.closest?.('[data-m-hero-act]');
   if (heroBtn) {
     const act = heroBtn.dataset.mHeroAct;
@@ -515,76 +596,82 @@ function handleSheetBodyClick(e) {
     return;
   }
 
-  const epBtn = e.target.closest?.('[data-m-play-ep]');
-  if (epBtn) {
-    const idx = Number(epBtn.dataset.mPlayEp);
+  const rateBtn = e.target.closest?.('[data-m-rate]');
+  if (rateBtn) {
     haptic('light');
+    ctx.setPlaybackRate(Number(rateBtn.dataset.mRate));
     closeMobileSheet();
-    ctx.switchEpisode(idx);
+    refreshMobilePlayerUi();
     return;
   }
 
   const lineBtn = e.target.closest?.('[data-m-line]');
   if (lineBtn) {
-    const idx = Number(lineBtn.dataset.mLine);
     haptic('light');
-    ctx.switchLine(idx);
-    renderPlayerSheetContent();
-    return;
-  }
-
-  const enhBtn = e.target.closest?.('[data-m-enh]');
-  if (enhBtn) {
-    haptic('light');
-    ctx.setEnhancementField(enhBtn.dataset.mEnh, enhBtn.dataset.val);
-    renderPlayerSheetContent();
-    return;
-  }
-
-  const wmBtn = e.target.closest?.('[data-m-wm]');
-  if (wmBtn) {
-    haptic('light');
-    ctx.setWatermarkMode(wmBtn.dataset.mWm);
-    renderPlayerSheetContent();
-    return;
-  }
-
-  const rateBtn = e.target.closest?.('[data-m-rate]');
-  if (rateBtn) {
-    const r = Number(rateBtn.dataset.mRate);
-    haptic('light');
-    ctx.setPlaybackRate(r);
-    refreshMobilePlayerUi();
-    return;
-  }
-
-  const roiBtn = e.target.closest?.('[data-m-roi]');
-  if (roiBtn) {
+    ctx.switchLine(Number(lineBtn.dataset.mLine));
     closeMobileSheet();
-    if (roiBtn.dataset.mRoi === 'draw') $('#btnStartRoiDraw')?.click();
-    else $('#btnClearRoiDraw')?.click();
+    return;
+  }
+
+  const epBtn = e.target.closest?.('[data-m-play-ep]');
+  if (epBtn) {
+    haptic('light');
+    closeMobileSheet();
+    ctx.switchEpisode(Number(epBtn.dataset.mPlayEp));
+    return;
+  }
+
+  const srBtn = e.target.closest?.('[data-m-sr]');
+  if (srBtn) {
+    haptic('light');
+    applyMobileSuperRes(srBtn.dataset.mSr);
+    return;
+  }
+
+  const lutBtn = e.target.closest?.('[data-m-lut]');
+  if (lutBtn) {
+    haptic('light');
+    ctx.setEnhancementField('lut', lutBtn.dataset.mLut);
+    refreshActivePopover();
+    return;
+  }
+
+  const fitBtn = e.target.closest?.('[data-m-fit]');
+  if (fitBtn) {
+    haptic('light');
+    applyVideoFitMode(fitBtn.dataset.mFit === 'cover');
+    ctx.showGestureToast(isFillMode ? '已切换满屏铺满' : '已切换比例适应', 1100);
+    refreshActivePopover();
     return;
   }
 
   const actBtn = e.target.closest?.('[data-m-action]');
   if (actBtn) {
+    const act = actBtn.dataset.mAction;
     closeMobileSheet();
-    if (actBtn.dataset.mAction === 'pip') $('#playerPipBtn')?.click();
-    else if (actBtn.dataset.mAction === 'cast') $('#playerCastBtn')?.click();
+    if (act === 'lock') setPlayerLocked(true);
+    else if (act === 'pip') $('#playerPipBtn')?.click();
   }
 }
 
-function handleSheetBodyChange(e) {
+function handlePopoverChange(e) {
   const input = e.target;
   const key = input?.dataset?.mToggle;
   if (!key || !ctx) return;
   haptic('light');
-  if (key === 'split') {
-    const el = $('#toggleSplitCompare');
-    if (el) {
-      el.checked = input.checked;
-      el.dispatchEvent(new Event('change', { bubbles: true }));
+
+  if (key === 'mobile_wm') {
+    if (input.checked) {
+      // Thermal mutual exclusion: disable GPU sharpening when running Vision OCR watermark removal
+      if (ctx.state.player.enhancement?.super_res !== 'off') {
+        ctx.setEnhancementField('super_res', 'off');
+        ctx.showGestureToast('为防发热掉帧，已切回原画省电以运行去水印', 1800);
+      }
+      ctx.setWatermarkMode('auto_temporal');
+    } else {
+      ctx.setWatermarkMode('off');
     }
+    refreshActivePopover();
   } else if (key === 'purify_hls') {
     const el = $('#togglePurifyHls');
     if (el) {
@@ -603,31 +690,20 @@ function handleSheetBodyChange(e) {
       el.checked = input.checked;
       el.dispatchEvent(new Event('change', { bubbles: true }));
     }
-  } else if (key === 'deband') {
-    const el = $('#toggleDeband');
-    if (el) {
-      el.checked = input.checked;
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    }
   }
 }
 
-function handleSheetBodyInput() {
-  // reserved for future mobile sliders
-}
-
-/* ==================== Mobile Player Lock Screen & Transport Controls ==================== */
+/* ==================== Screen Lock & Mobile Player Chrome Bindings ==================== */
 function setPlayerLocked(locked) {
   isScreenLocked = Boolean(locked);
   const stage = $('#playerStage');
   stage?.classList.toggle('is-locked', isScreenLocked);
-  $('#mPlayerLockBtn')?.classList.toggle('active', isScreenLocked);
   if (isScreenLocked) {
     closeMobileSheet();
     ctx?.showGestureToast?.('屏幕已锁定，点击左侧图标解锁', 1500);
   } else {
     ctx?.bumpHud?.();
-    ctx?.showGestureToast?.('屏幕已解锁', 1200);
+    ctx?.showGestureToast?.('屏幕已解锁', 1100);
   }
 }
 
@@ -637,62 +713,85 @@ export function isMobilePlayerLocked() {
 
 export function resetMobilePlayerState() {
   isScreenLocked = false;
+  applyVideoFitMode(false);
   $('#playerStage')?.classList.remove('is-locked');
-  $('#mPlayerLockBtn')?.classList.remove('active');
   closeMobileSheet();
 }
 
 function bindMobilePlayerButtons() {
-  $('#mCenterBackBtn')?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    haptic('light');
-    ctx?.seekBy(-10);
-  });
   $('#mCenterPlayBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     haptic('light');
     ctx?.togglePlayPause(false);
     refreshMobilePlayerUi();
   });
-  $('#mCenterFwdBtn')?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    haptic('light');
-    ctx?.seekBy(10);
-  });
-  $('#mPlayerLockBtn')?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    haptic('medium');
-    setPlayerLocked(!isScreenLocked);
-  });
   $('#mUnlockBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     haptic('medium');
     setPlayerLocked(false);
   });
+  $('#mPlayerLockBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    haptic('medium');
+    setPlayerLocked(true);
+  });
+  $('#mPlayerPipBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    haptic('light');
+    closeMobileSheet();
+    $('#playerPipBtn')?.click();
+  });
   $('#mPlayerCastBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     haptic('light');
+    closeMobileSheet();
     $('#playerCastBtn')?.click();
   });
   $('#mPlayerMoreBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    openMobilePlayerSheet('quality');
+    ctx?.bumpHud?.();
+    renderMorePopover(e.currentTarget);
+  });
+  $('#mQuickDanmakuBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    haptic('light');
+    ctx?.bumpHud?.();
+    const el = $('#toggleDanmakuChk');
+    if (el) {
+      el.checked = !el.checked;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      ctx?.showGestureToast?.(el.checked ? '弹幕已开启' : '弹幕已关闭', 1100);
+    }
+    setTimeout(refreshMobilePlayerUi, 0);
+  });
+  $('#mQuickSharpBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    haptic('light');
+    ctx?.bumpHud?.();
+    if (!ctx) return;
+    const cur = getMobileSrTier(ctx.state.player.enhancement?.super_res);
+    const next = cur === 'off' ? 'cas_light' : cur === 'cas_light' ? 'anime4k_small' : 'off';
+    applyMobileSuperRes(next);
   });
   $('#mQuickEpBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    openMobilePlayerSheet('episodes');
+    ctx?.bumpHud?.();
+    renderEpisodesPopover(e.currentTarget);
   });
   $('#mQuickSpeedBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    openMobilePlayerSheet('more');
+    ctx?.bumpHud?.();
+    renderSpeedPopover(e.currentTarget);
   });
-  $('#mQuickEnhBtn')?.addEventListener('click', (e) => {
+  $('#mQuickLineBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    openMobilePlayerSheet('quality');
+    ctx?.bumpHud?.();
+    renderLinesPopover(e.currentTarget);
   });
   $('#mQuickFsBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     haptic('light');
+    closeMobileSheet();
     ctx?.toggleFullscreen();
   });
 }
@@ -702,14 +801,23 @@ export function initMobileUi(bridgeCtx) {
   bindLiquidSpecularTracking();
   bindJellyTabBar();
   bindMobilePlayerButtons();
-  ensureSheetDom();
+  ensurePopoverDom();
 
-  // Delegate clicks on mobile Hero ⋯ quick actions button
+  // Delegate Hero ⋯ compact floating glass menu
   $('#appMain')?.addEventListener('click', (e) => {
     const moreBtn = e.target.closest?.('[data-hero-more]');
     if (moreBtn) {
       e.stopPropagation();
-      openHeroActionSheet(moreBtn.dataset.heroMore, moreBtn.dataset.kind || 'movie');
+      openHeroActionSheet(moreBtn.dataset.heroMore, moreBtn.dataset.kind || 'movie', moreBtn);
     }
   });
+
+  window.addEventListener(
+    'resize',
+    () => {
+      closeMobileSheet();
+      requestAnimationFrame(() => syncMobileTabBarThumb());
+    },
+    { passive: true }
+  );
 }

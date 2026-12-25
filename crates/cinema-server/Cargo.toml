@@ -27,6 +27,7 @@ core-storage.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 image.workspace = true
+ort = { version = "2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic", "directml"] }
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true

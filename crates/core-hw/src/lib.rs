@@ -214,6 +214,49 @@ pub fn clamp_enhancement_config(
     let caps = compute_capabilities(profile);
     let mut cfg = requested.clone();
 
+    // Enforce L4 ONNX hardware unlock: require Windows discrete GPU with >= 6GB (6000 MB) VRAM.
+    let low_battery = profile.on_battery && profile.battery_percent.is_some_and(|p| p < 20);
+    let thermally_constrained = profile.thermal_state >= ThermalState::Moderate;
+    let is_l4_requested = matches!(
+        cfg.super_res,
+        SuperResMode::SpanOnnx | SuperResMode::AnimeJanaiOnnx
+    );
+    let l4_hw_eligible = profile.os == PlatformOs::Windows
+        && profile.is_discrete_gpu
+        && profile.vram_mb >= 6000
+        && !low_battery
+        && !thermally_constrained;
+    let mut l4_clamped_fallback = false;
+
+    if is_l4_requested {
+        if low_battery || thermally_constrained {
+            cfg.super_res = SuperResMode::CasLight;
+        } else if !l4_hw_eligible {
+            let is_mobile = matches!(
+                caps.tier,
+                HardwareTier::MobileTierA | HardwareTier::MobileTierB
+            );
+            cfg.super_res = match cfg.super_res {
+                SuperResMode::SpanOnnx => {
+                    if is_mobile {
+                        SuperResMode::CasLight
+                    } else {
+                        SuperResMode::ArtCnnC4F16
+                    }
+                }
+                SuperResMode::AnimeJanaiOnnx => {
+                    if is_mobile {
+                        SuperResMode::Anime4kSmall
+                    } else {
+                        SuperResMode::Anime4kMedium
+                    }
+                }
+                other => other,
+            };
+            l4_clamped_fallback = true;
+        }
+    }
+
     // Enforce RTX VSR availability.
     if cfg.super_res == SuperResMode::RtxVsr && !caps.allow_rtx_vsr {
         cfg.super_res = match caps.tier {
@@ -223,20 +266,23 @@ pub fn clamp_enhancement_config(
         };
     }
 
-    // Clamp heavy shaders strictly against both hardware tier AND thermal/battery caps.
-    if super_res_rank(cfg.super_res) > super_res_rank(caps.max_super_res) {
-        cfg.super_res = caps.max_super_res;
+    // Clamp heavy shaders strictly against both hardware tier AND thermal/battery caps
+    // (skip overwriting explicitly unlocked L4 modes and their smooth desktop/mobile fallbacks).
+    if !(is_l4_requested && (l4_hw_eligible || l4_clamped_fallback)) {
+        if super_res_rank(cfg.super_res) > super_res_rank(caps.max_super_res) {
+            cfg.super_res = caps.max_super_res;
+        }
+        cfg.super_res = match (caps.tier, cfg.super_res) {
+            (HardwareTier::MobileTierB, SuperResMode::Off | SuperResMode::CasLight) => cfg.super_res,
+            (HardwareTier::MobileTierB, _) => SuperResMode::CasLight,
+            (
+                HardwareTier::MobileTierA,
+                SuperResMode::Anime4kLarge | SuperResMode::ArtCnnC4F16 | SuperResMode::ArtCnnC4F32,
+            ) => SuperResMode::Anime4kSmall,
+            (HardwareTier::DesktopTierB, SuperResMode::ArtCnnC4F32) => SuperResMode::Anime4kMedium,
+            _ => cfg.super_res,
+        };
     }
-    cfg.super_res = match (caps.tier, cfg.super_res) {
-        (HardwareTier::MobileTierB, SuperResMode::Off | SuperResMode::CasLight) => cfg.super_res,
-        (HardwareTier::MobileTierB, _) => SuperResMode::CasLight,
-        (
-            HardwareTier::MobileTierA,
-            SuperResMode::Anime4kLarge | SuperResMode::ArtCnnC4F16 | SuperResMode::ArtCnnC4F32,
-        ) => SuperResMode::Anime4kSmall,
-        (HardwareTier::DesktopTierB, SuperResMode::ArtCnnC4F32) => SuperResMode::Anime4kMedium,
-        _ => cfg.super_res,
-    };
 
     // Enforce RTX Video HDR availability & prevent double inverse tone mapping.
     if cfg.hdr_mode == HdrColorMode::RtxVideoHdr && !caps.allow_rtx_video_hdr {
@@ -276,7 +322,11 @@ pub fn clamp_enhancement_config(
     {
         let heavy_sr = matches!(
             cfg.super_res,
-            SuperResMode::RtxVsr | SuperResMode::ArtCnnC4F16 | SuperResMode::ArtCnnC4F32
+            SuperResMode::RtxVsr
+                | SuperResMode::ArtCnnC4F16
+                | SuperResMode::ArtCnnC4F32
+                | SuperResMode::SpanOnnx
+                | SuperResMode::AnimeJanaiOnnx
         );
         max_interp = if heavy_sr {
             InterpMode::TemporalSmooth
@@ -285,6 +335,18 @@ pub fn clamp_enhancement_config(
         };
     }
     cfg.interp = clamp_interp(cfg.interp, max_interp);
+
+    // L4 ONNX + RIFE VRAM Mutual Exclusion: require >= 10GB (10240 MB) VRAM for concurrent L4 + RIFE.
+    if matches!(
+        cfg.super_res,
+        SuperResMode::SpanOnnx | SuperResMode::AnimeJanaiOnnx
+    ) && matches!(
+        cfg.interp,
+        InterpMode::RifeLiteHalfScale | InterpMode::RifeLiteFull | InterpMode::RifeHighFull
+    ) && profile.vram_mb < 10_240
+    {
+        cfg.interp = InterpMode::TemporalSmooth;
+    }
 
     // Clamp split compare ratio to [0.05, 0.95] when enabled.
     if let Some(r) = cfg.split_compare_ratio {
@@ -304,6 +366,7 @@ fn super_res_rank(mode: SuperResMode) -> u8 {
         SuperResMode::ArtCnnC4F16 => 5,
         SuperResMode::ArtCnnC4F32 => 6,
         SuperResMode::RtxVsr => 7,
+        SuperResMode::SpanOnnx | SuperResMode::AnimeJanaiOnnx => 8,
     }
 }
 
@@ -413,6 +476,8 @@ impl AdaptiveWatchdog {
 
         // Step 3: Step down heavy super-resolution shader.
         let stepped_sr = match next.super_res {
+            SuperResMode::SpanOnnx => Some(SuperResMode::ArtCnnC4F32),
+            SuperResMode::AnimeJanaiOnnx => Some(SuperResMode::Anime4kLarge),
             SuperResMode::ArtCnnC4F32 => Some(SuperResMode::ArtCnnC4F16),
             SuperResMode::Anime4kLarge => Some(SuperResMode::Anime4kMedium),
             SuperResMode::ArtCnnC4F16 | SuperResMode::Anime4kMedium => Some(SuperResMode::Anime4kSmall),
@@ -710,6 +775,116 @@ mod tests {
         assert!(d2.degraded);
         assert_eq!(d2.updated_config.purify.watermark_mode, WatermarkPurifyMode::AutoTemporal);
         assert_eq!(d2.updated_config.super_res, SuperResMode::RtxVsr);
+    }
+
+    #[test]
+    fn l4_onnx_unlocks_on_6gb_dgpu_and_clamps_on_igpu_or_4gb_or_mobile() {
+        let specs = MediaSpecs {
+            height: Some(1080),
+            ..MediaSpecs::default()
+        };
+
+        // 1. 6GB Windows dGPU unlocks both SpanOnnx and AnimeJanaiOnnx.
+        let rtx3060 = rtx_3060_laptop_6gb();
+        let span_req = EnhancementConfig {
+            super_res: SuperResMode::SpanOnnx,
+            ..EnhancementConfig::default()
+        };
+        let anime_req = EnhancementConfig {
+            super_res: SuperResMode::AnimeJanaiOnnx,
+            ..EnhancementConfig::default()
+        };
+        assert_eq!(
+            clamp_enhancement_config(&span_req, &rtx3060, &specs).super_res,
+            SuperResMode::SpanOnnx
+        );
+        assert_eq!(
+            clamp_enhancement_config(&anime_req, &rtx3060, &specs).super_res,
+            SuperResMode::AnimeJanaiOnnx
+        );
+
+        // 2. Windows iGPU clamps SpanOnnx -> ArtCnnC4F16 and AnimeJanaiOnnx -> Anime4kMedium.
+        let igpu = HardwareProfile {
+            os: PlatformOs::Windows,
+            gpu_vendor: GpuVendor::Intel,
+            is_discrete_gpu: false,
+            vram_mb: 2048,
+            ..HardwareProfile::default()
+        };
+        assert_eq!(
+            clamp_enhancement_config(&span_req, &igpu, &specs).super_res,
+            SuperResMode::ArtCnnC4F16
+        );
+        assert_eq!(
+            clamp_enhancement_config(&anime_req, &igpu, &specs).super_res,
+            SuperResMode::Anime4kMedium
+        );
+
+        // 3. 4GB dGPU (<6000 MB) also clamps smoothly.
+        let dgpu_4gb = HardwareProfile {
+            os: PlatformOs::Windows,
+            gpu_vendor: GpuVendor::Nvidia,
+            is_discrete_gpu: true,
+            vram_mb: 4096,
+            ..HardwareProfile::default()
+        };
+        assert_eq!(
+            clamp_enhancement_config(&span_req, &dgpu_4gb, &specs).super_res,
+            SuperResMode::ArtCnnC4F16
+        );
+        assert_eq!(
+            clamp_enhancement_config(&anime_req, &dgpu_4gb, &specs).super_res,
+            SuperResMode::Anime4kMedium
+        );
+
+        // 4. Mobile clamps SpanOnnx -> CasLight and AnimeJanaiOnnx -> Anime4kSmall.
+        let phone = HardwareProfile {
+            os: PlatformOs::Android,
+            gpu_vendor: GpuVendor::Qualcomm,
+            system_ram_mb: 12288,
+            ..HardwareProfile::default()
+        };
+        assert_eq!(
+            clamp_enhancement_config(&span_req, &phone, &specs).super_res,
+            SuperResMode::CasLight
+        );
+        assert_eq!(
+            clamp_enhancement_config(&anime_req, &phone, &specs).super_res,
+            SuperResMode::Anime4kSmall
+        );
+    }
+
+    #[test]
+    fn l4_and_rife_mutually_exclusive_on_6gb_but_concurrent_on_12gb() {
+        let specs = MediaSpecs {
+            height: Some(1080),
+            ..MediaSpecs::default()
+        };
+        let combo = EnhancementConfig {
+            super_res: SuperResMode::SpanOnnx,
+            interp: InterpMode::RifeLiteFull,
+            ..EnhancementConfig::default()
+        };
+
+        // 6GB GPU: L4 stays unlocked, RIFE clamped to TemporalSmooth to prevent OOM.
+        let rtx3060 = rtx_3060_laptop_6gb();
+        let clamped_6gb = clamp_enhancement_config(&combo, &rtx3060, &specs);
+        assert_eq!(clamped_6gb.super_res, SuperResMode::SpanOnnx);
+        assert_eq!(clamped_6gb.interp, InterpMode::TemporalSmooth);
+
+        // 8GB GPU (<10240 MB): still mutually exclusive with RIFE.
+        let mut gpu_8gb = rtx_3060_laptop_6gb();
+        gpu_8gb.vram_mb = 8192;
+        let clamped_8gb = clamp_enhancement_config(&combo, &gpu_8gb, &specs);
+        assert_eq!(clamped_8gb.super_res, SuperResMode::SpanOnnx);
+        assert_eq!(clamped_8gb.interp, InterpMode::TemporalSmooth);
+
+        // 12GB GPU (>=10240 MB): L4 + RIFE concurrent allowed!
+        let mut gpu_12gb = rtx_3060_laptop_6gb();
+        gpu_12gb.vram_mb = 12288;
+        let clamped_12gb = clamp_enhancement_config(&combo, &gpu_12gb, &specs);
+        assert_eq!(clamped_12gb.super_res, SuperResMode::SpanOnnx);
+        assert_eq!(clamped_12gb.interp, InterpMode::RifeLiteFull);
     }
 
     #[test]

@@ -83,6 +83,7 @@ export class WebGLNeuralSR {
     this.lastInputScale = 1.0;
     this._lastMode = 0;
     this._lastIsNvidia = null;
+    this._lastDeviceClass = 'desktop';
     this._slowStreak = 0;
     this.adaptiveCapScale = 1.0;
     this._compiledDuringRun = false;
@@ -285,13 +286,14 @@ export class WebGLNeuralSR {
     return finalTarget;
   }
 
-  _updateWatchdog(elapsedMs, isNvidia) {
+  _updateWatchdog(elapsedMs, isNvidia, deviceClass = 'desktop') {
     this.lastRunMs = elapsedMs;
-    if (isNvidia || this._compiledDuringRun) {
+    if ((isNvidia && deviceClass === 'desktop') || this._compiledDuringRun) {
       this._slowStreak = 0;
       return;
     }
-    if (elapsedMs > 44) {
+    const slowThreshold = deviceClass === 'phone' ? 28 : deviceClass === 'ipad' ? 26 : 44;
+    if (elapsedMs > slowThreshold) {
       this._slowStreak += 1;
       if (this._slowStreak >= 3) {
         if (this.adaptiveCapScale > 0.85) {
@@ -307,17 +309,22 @@ export class WebGLNeuralSR {
   }
 
   // Runs authentic trained neural network super-resolution on `inputTex` (bottom-up clean video FBO).
-  // Adapts resolution budget smoothly between NVIDIA RTX dGPU (full 1080p->4K) and iGPU (<=35ms real-time):
-  //   mode 1 (标准超分): Anime4K Restore-CNN (S) — 4-layer neural restoration (1x, up to 1920x1080)
+  // Adapts resolution budget smoothly across phone/iPad/iGPU/RTX:
+  //   mode 1 (compat alias): Anime4K Restore-CNN (S) — 4-layer neural restoration (1x, up to 1920x1080)
   //   mode 2 (动漫超分): RTX: Restore-M + Upscale-S (4K) | iGPU: Restore-S + Upscale-S (<=1152x648 -> 2304x1296)
   //   mode 3 (DLSS 细节): FSRCNNX x2 (8-0-4-1) — RTX: 1920x1080->4K | iGPU: <=896x504 -> 1792x1008 + native detail
   //   mode 4 (极致 4K):  Dual-CNN Restore-S -> FSRCNNX x2 — RTX: 1920x1080->4K | iGPU: <=960x540 -> 1920x1080
-  run(mode, inputTex, vidW, vidH, isNvidia = false) {
+  //   mode 5 (L2 轻超分): Anime4K Restore-CNN (S) single-stage 4-layer L2 with device cap (phone <=720p, ipad <=900p, desktop <=1080p)
+  run(mode, inputTex, vidW, vidH, isNvidia = false, opts = {}) {
     if (!this.supported || mode <= 0 || vidW < 16 || vidH < 16) return null;
 
-    if (mode !== this._lastMode || isNvidia !== this._lastIsNvidia) {
+    const deviceClass = opts?.deviceClass || 'desktop';
+    const isTouchDevice = deviceClass === 'phone' || deviceClass === 'ipad';
+
+    if (mode !== this._lastMode || isNvidia !== this._lastIsNvidia || deviceClass !== this._lastDeviceClass) {
       this._lastMode = mode;
       this._lastIsNvidia = isNvidia;
+      this._lastDeviceClass = deviceClass;
       this._slowStreak = 0;
       this.adaptiveCapScale = 1.0;
     }
@@ -327,7 +334,19 @@ export class WebGLNeuralSR {
 
     let maxW = 1920;
     let maxH = 1080;
-    if (!isNvidia) {
+    if (mode === 5) {
+      if (deviceClass === 'phone') {
+        maxW = 1280;
+        maxH = 720;
+      } else if (deviceClass === 'ipad') {
+        maxW = 1600;
+        maxH = 900;
+      }
+      if (isTouchDevice || !isNvidia) {
+        maxW = Math.max(320, Math.round(maxW * this.adaptiveCapScale));
+        maxH = Math.max(180, Math.round(maxH * this.adaptiveCapScale));
+      }
+    } else if (!isNvidia) {
       if (mode === 2) {
         maxW = 1152;
         maxH = 648;
@@ -353,9 +372,17 @@ export class WebGLNeuralSR {
     if (!this.output1x) this.output1x = this._createTarget(baseW, baseH, false);
     if (!this.output1x) return null;
 
+    if (mode === 5) {
+      const out = this._runNetwork('anime4k_restore_s', inputTex, baseW, baseH, this.output1x);
+      this._updateWatchdog(performance.now() - t0, isNvidia, deviceClass);
+      this.lastActiveModel = 'L2 Anime4K Restore-CNN (S)';
+      if (out) out.inputScale = inputScale;
+      return out;
+    }
+
     if (mode === 1) {
       const out = this._runNetwork('anime4k_restore_s', inputTex, baseW, baseH, this.output1x);
-      this._updateWatchdog(performance.now() - t0, isNvidia);
+      this._updateWatchdog(performance.now() - t0, isNvidia, deviceClass);
       this.lastActiveModel = 'Anime4K Restore-CNN (S)';
       if (out) out.inputScale = inputScale;
       return out;

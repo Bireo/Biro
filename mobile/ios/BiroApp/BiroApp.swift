@@ -53,13 +53,24 @@ struct BiroRootView: View {
     @ObservedObject var bridgeState: BiroWebBridgeState
     private let isIpad = UIDevice.current.userInterfaceIdiom == .pad
 
+    private var isLiquidGlassOS: Bool {
+        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+    }
+
     private var showNativeTabBar: Bool {
-        !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen
+        !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+    }
+
+    private var showNativeSearchBtn: Bool {
+        isLiquidGlassOS && !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+    }
+
+    private var showNativeIpadNav: Bool {
+        isLiquidGlassOS && isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
     }
 
     private var showNativeDetailBack: Bool {
-        let isIos26 = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
-        return isIos26 && !isIpad && bridgeState.detailOpen && !bridgeState.playerOpen && !bridgeState.searchOpen
+        isLiquidGlassOS && bridgeState.detailOpen && !bridgeState.playerOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
     }
 
     var body: some View {
@@ -100,15 +111,15 @@ struct BiroRootView: View {
                 }
             }
 
-            // Native iOS 26+ Liquid Glass Circular Back Button on Detail screen
+            // Native iOS / iPadOS 26+ (incl. iOS 27) Liquid Glass Circular Back Button on Detail screen
             if bridgeState.serverUrl != nil && showNativeDetailBack {
                 VStack {
                     HStack {
                         BiroGlassBackCircleButton(isDark: bridgeState.isDarkTheme) {
                             bridgeState.webView?.evaluateJavaScript("window.__biroGoBack && window.__biroGoBack();", completionHandler: nil)
                         }
-                        .padding(.leading, 14)
-                        .padding(.top, 10)
+                        .padding(.leading, isIpad ? 22 : 14)
+                        .padding(.top, isIpad ? 12 : 8)
                         Spacer()
                     }
                     Spacer()
@@ -116,7 +127,38 @@ struct BiroRootView: View {
                 .transition(.scale(scale: 0.85).combined(with: .opacity))
             }
 
-            // Native iOS 26+ Liquid Glass Floating Tab Bar (iPhone only; iPad uses spacious top Liquid Glass pill)
+            // Native iOS 26 / 27+ Liquid Glass Circular Search Button on iPhone top-right
+            if bridgeState.serverUrl != nil && showNativeSearchBtn {
+                VStack {
+                    HStack {
+                        Spacer()
+                        BiroGlassSearchCircleButton(isDark: bridgeState.isDarkTheme) {
+                            bridgeState.openSearch()
+                        }
+                        .padding(.trailing, 14)
+                        .padding(.top, 8)
+                    }
+                    Spacer()
+                }
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+
+            // Native iPadOS 26 / 27+ Liquid Glass Centered Top Navigation Pill (PC-parity iPad navigation)
+            if bridgeState.serverUrl != nil && showNativeIpadNav {
+                VStack {
+                    BiroIpadLiquidGlassNavPill(
+                        activeView: bridgeState.activeView,
+                        isDark: bridgeState.isDarkTheme
+                    ) { targetView in
+                        bridgeState.navigateTo(targetView)
+                    }
+                    .padding(.top, 8)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            // Native iOS 26 / 27+ Liquid Glass Floating Tab Bar (iPhone; Q-bounce fallback on iOS 16–18)
             if bridgeState.serverUrl != nil && showNativeTabBar {
                 BiroLiquidGlassTabBar(
                     activeTab: bridgeState.activeTab,
@@ -129,6 +171,9 @@ struct BiroRootView: View {
             }
         }
         .animation(.spring(response: 0.30, dampingFraction: 0.82), value: showNativeTabBar)
+        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: showNativeSearchBtn)
+        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: showNativeIpadNav)
+        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: showNativeDetailBack)
         .onAppear {
             if bridgeState.serverUrl == nil {
                 bootEmbeddedServer()

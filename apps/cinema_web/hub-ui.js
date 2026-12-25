@@ -1,0 +1,1859 @@
+// Biro Personal Center ("我的") + Focused Channel Sheets + Clean Apple/Infuse Settings
+// Zero visual clutter on landing screens; every capability stays 1 click away in a focused sheet.
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+const SVG_CHEVRON = `<svg class="biro-chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"></path></svg>`;
+
+export const REVAMPED_SETTINGS_TABS = [
+  {
+    id: 'appearance',
+    label: '通用',
+    desc: '外观主题、设备名称与动效',
+    icon: `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path></svg>`,
+  },
+  {
+    id: 'playback',
+    label: '播放与净化',
+    desc: '画质色彩、播放习惯与广告净化',
+    icon: `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>`,
+  },
+  {
+    id: 'system',
+    label: '存储与关于',
+    desc: '缓存空间、多端同步与本机信息',
+    icon: `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M8 20h8M12 16v4"></path></svg>`,
+  },
+];
+
+const POLICY_LABELS = [
+  ['4k_first', '4K 优先'],
+  ['emby_first', '媒体服'],
+  ['free_fast', '秒播优先'],
+];
+
+const PROVIDER_LABELS = {
+  quark: '夸克网盘',
+  uc: 'UC 网盘',
+  baidu: '百度网盘',
+  aliyun: '阿里云盘',
+  '123': '123 云盘',
+  '115': '115 网盘',
+  tianyi: '天翼云盘',
+  xunlei: '迅雷云盘',
+  mobile: '移动云盘',
+  pikpak: 'PikPak',
+  openlist: 'OpenList',
+};
+
+const DRIVE_HELP = {
+  quark: {
+    btn: '打开夸克网盘 ↗',
+    url: 'https://pan.quark.cn/',
+    placeholder: '粘贴夸克网盘 Cookie（原生免囤片 4K 直连）',
+    hint: '登录 → F12 → Network 刷新任一请求 → 复制请求头 Cookie 粘贴即可（播完自动清理）',
+  },
+  uc: {
+    btn: '打开 UC 网盘 ↗',
+    url: 'https://drive.uc.cn/',
+    placeholder: '粘贴 UC 网盘 Cookie（原生免囤片 4K 直连）',
+    hint: '登录 → F12 → Network 刷新任一请求 → 复制请求头 Cookie 粘贴即可（播完自动清理）',
+  },
+  baidu: {
+    btn: '打开百度网盘 ↗',
+    url: 'https://pan.baidu.com/disk/main',
+    placeholder: '粘贴百度网盘 Cookie（含 BDUSS 与 STOKEN）',
+    hint: '登录 → F12 → Network 刷新任一请求 → 复制请求头 Cookie 粘贴即可（支持自动转存直连与清理）',
+  },
+  aliyun: {
+    btn: '打开阿里云盘 ↗',
+    url: 'https://www.alipan.com/drive',
+    placeholder: '粘贴阿里云盘 Refresh Token（原生免囤片 4K 直连）',
+    hint: '登录后按 F12 → 控制台粘贴「复制提取命令」回车，Refresh Token 自动复制（播完自动进回收站）',
+    snippet: "copy(JSON.parse(localStorage.getItem('token')||'{}').refresh_token||'')",
+  },
+  '123': {
+    btn: '打开 123 云盘 ↗',
+    url: 'https://www.123pan.com/',
+    placeholder: '可选：Bearer Token（123 公开分享默认可直连）',
+    hint: '123 云盘公开分享已默认免绑直连；登录填入 Token 可解除大文件/频控限制',
+    snippet: "copy(localStorage.getItem('authorToken')||'')",
+  },
+  '115': {
+    btn: '打开 115 网盘 ↗',
+    url: 'https://115.com/',
+    placeholder: '粘贴 115 Cookie（含 UID / CID / SEID）',
+    hint: '登录 → F12 → Network 刷新任一请求 → 复制请求头 Cookie 粘贴即可（建议配合 OpenList 满速直连）',
+  },
+  tianyi: {
+    btn: '打开天翼云盘 ↗',
+    url: 'https://cloud.189.cn/',
+    placeholder: '粘贴天翼云盘 Cookie（含 COOKIE_LOGIN_USER）',
+    hint: '登录 → F12 → Network 刷新任一请求 → 复制请求头 Cookie 粘贴即可（建议配合 OpenList 直连）',
+  },
+  xunlei: {
+    btn: '打开迅雷云盘 ↗',
+    url: 'https://pan.xunlei.com/',
+    placeholder: '粘贴迅雷云盘 Cookie / Token',
+    hint: '登录 → F12 → Network 复制请求头 Cookie 或挂载至 OpenList 统一直连',
+  },
+  mobile: {
+    btn: '打开移动云盘 ↗',
+    url: 'https://yun.139.com/',
+    placeholder: '粘贴移动云盘 Authorization / Cookie',
+    hint: '登录 → F12 → Network 复制请求头 Cookie 或挂载至 OpenList 统一直连',
+  },
+  pikpak: {
+    btn: '打开 PikPak ↗',
+    url: 'https://mypikpak.com/',
+    placeholder: '粘贴 PikPak Refresh Token / Cookie',
+    hint: '登录 → F12 → Application/LocalStorage 获取 Token，或配合 OpenList 挂载直连',
+  },
+  openlist: {
+    btn: '查看 OpenList 文档 ↗',
+    url: 'https://doc.oplist.org/',
+    placeholder: '可选：Bearer Token（未设鉴权可留空）',
+    hint: '填入自建 OpenList / AList 地址，可将上述任意网盘统一挂载为满速直链',
+  },
+};
+
+let hubCache = null;
+let activeSheetKind = null;
+let pansouTestHits = [];
+let pansouFilterDead = (() => {
+  try {
+    const raw = localStorage.getItem('biro_pansou_filter_dead_v1');
+    return raw === null ? true : raw === '1';
+  } catch {
+    return true;
+  }
+})();
+let lastDriveProvider = (() => {
+  try {
+    return localStorage.getItem('biro_drive_provider_v1') || 'quark';
+  } catch {
+    return 'quark';
+  }
+})();
+let pansouFilterStats = null;
+let lastProfileCtx = null;
+
+export function getCachedHubState() {
+  return hubCache;
+}
+
+export async function fetchHubState(apiGet) {
+  try {
+    const res = await apiGet('/api/hub/state');
+    if (res?.ok && res.hub) {
+      hubCache = res.hub;
+      return hubCache;
+    }
+  } catch {
+    // non-fatal
+  }
+  return hubCache;
+}
+
+export async function cleanupHubOnPlayerClose(apiPost) {
+  if (!hubCache) return;
+  const tasks = [];
+  if (hubCache.pansou?.auto_clean_temp && (hubCache.pansou?.active_temp_count || 0) > 0) {
+    tasks.push(
+      apiPost('/api/hub/pansou/cleanup', {})
+        .then((r) => {
+          if (r?.hub) hubCache = r.hub;
+        })
+        .catch(() => {})
+    );
+  }
+  if (hubCache.stremio_magnet?.auto_delete_on_stop && (hubCache.stremio_magnet?.active_torrent_count || 0) > 0) {
+    tasks.push(
+      apiPost('/api/hub/rqbit/cleanup', {})
+        .then((r) => {
+          if (r?.hub) hubCache = r.hub;
+        })
+        .catch(() => {})
+    );
+  }
+  if (tasks.length) await Promise.allSettled(tasks);
+}
+
+function getHubSnapshot() {
+  return (
+    hubCache || {
+      priority_policy: '4k_first',
+      pansou: { enabled: false, api_url: '', auto_clean_temp: true, temp_folder_name: 'BiroTempCache', drives: [], active_temp_count: 0 },
+      stremio_magnet: { addons: [], rqbit_url: 'http://127.0.0.1:3030', rqbit_enabled: false, allow_mobile_p2p: false, auto_delete_on_stop: true, active_torrent_count: 0 },
+      emby_servers: [],
+      watermark_demoted_vods: [],
+    }
+  );
+}
+
+// ==========================================================================
+// 1. Personal Center ("我的") — Calm, Serene Grouped List
+// ==========================================================================
+
+export function renderProfilePage(ctx, initialSubpage = null) {
+  lastProfileCtx = ctx;
+  if (initialSubpage) activeSheetKind = initialSubpage;
+  if (activeSheetKind) {
+    renderHubSubpage(activeSheetKind, ctx);
+    return;
+  }
+  const { main, state, apiPost, showToast, openSettingsPage, resetTasteProfile } = ctx;
+  const hub = getHubSnapshot();
+  const vodSources = state.vodSources || [];
+  const enabledVods = vodSources.filter((v) => v.enabled).length;
+  const favCount = (state.favorites || []).length;
+  const isTouchUi = document.body.classList.contains('biro-mobile') || document.body.classList.contains('biro-ipad');
+
+  const pansouDrives = hub.pansou?.drives || [];
+  const pansouOn = Boolean(hub.pansou?.enabled && hub.pansou?.api_url);
+  const embyCount = (hub.emby_servers || []).filter((s) => s.enabled).length;
+  const addonCount = (hub.stremio_magnet?.addons || []).filter((a) => a.enabled).length;
+  const rqbitOn = Boolean(hub.stremio_magnet?.rqbit_enabled);
+  const installedPacks = (state.packsData?.packs || []).filter((p) => p.installed).length;
+
+  main.innerHTML = `
+    <div class="profile-page-shell view-enter" id="profilePageShell">
+      <header class="me-header">
+        <div class="me-identity">
+          <div class="me-avatar">
+            <img class="brand-icon-dark" src="/assets/biro-logo-dark.png" alt="Biro" />
+            <img class="brand-icon-light" src="/assets/biro-logo-light.png" alt="Biro" />
+          </div>
+          <div style="min-width:0">
+            <h1 class="me-title">${esc(state.settings.deviceName || 'Biro 影院')}</h1>
+            <p class="me-subtitle">${enabledVods} 个片源 · ${favCount} 部收藏</p>
+          </div>
+        </div>
+        <div class="me-header-actions">
+          <button class="me-pill-btn" id="profOpenSettingsBtn" type="button">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"></circle>
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+            </svg>
+            <span>设置</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="biro-group-label">片源与服务</div>
+      <div class="biro-list-group">
+        <button class="biro-list-row" data-open-sheet="vod" type="button">
+          <div class="biro-row-left">
+            <span class="biro-row-icon">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 11a9 9 0 0 1 9 9"></path><path d="M4 4a16 16 0 0 1 16 16"></path><circle cx="5" cy="19" r="1"></circle></svg>
+            </span>
+            <div>
+              <div class="biro-row-title">在线影视源</div>
+              <div class="biro-row-sub">高清采集站、JSON 订阅导入与水印降权</div>
+            </div>
+          </div>
+          <div class="biro-row-right">
+            <i class="biro-dot ${enabledVods > 0 ? 'on' : ''}"></i>
+            <span>${enabledVods} 个可用</span>
+            ${SVG_CHEVRON}
+          </div>
+        </button>
+
+        <button class="biro-list-row" data-open-sheet="pansou" type="button">
+          <div class="biro-row-left">
+            <span class="biro-row-icon">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"></path></svg>
+            </span>
+            <div>
+              <div class="biro-row-title">网盘 4K 直链</div>
+              <div class="biro-row-sub">PanSou 检索与空盘临时转存，播完自动清理</div>
+            </div>
+          </div>
+          <div class="biro-row-right">
+            <i class="biro-dot ${pansouOn ? 'on' : ''}"></i>
+            <span>${pansouOn ? (pansouDrives.length ? `${pansouDrives.length} 个网盘` : '已联 PanSou') : '未配置'}</span>
+            ${SVG_CHEVRON}
+          </div>
+        </button>
+
+        <button class="biro-list-row" data-open-sheet="servers" type="button">
+          <div class="biro-row-left">
+            <span class="biro-row-icon">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"></rect><path d="m10 9 5 3-5 3V9Z"></path></svg>
+            </span>
+            <div>
+              <div class="biro-row-title">媒体服务器与本地库</div>
+              <div class="biro-row-sub">Emby、Jellyfin、WebDAV、AList 与 NAS 文件夹</div>
+            </div>
+          </div>
+          <div class="biro-row-right">
+            <i class="biro-dot ${embyCount > 0 ? 'on' : ''}"></i>
+            <span>${embyCount > 0 ? `${embyCount} 台在线` : '未添加'}</span>
+            ${SVG_CHEVRON}
+          </div>
+        </button>
+
+        <button class="biro-list-row" data-open-sheet="stremio" type="button">
+          <div class="biro-row-left">
+            <span class="biro-row-icon">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7l9 5 9-5-9-5Z"></path><path d="M3 17l9 5 9-5"></path><path d="M3 12l9 5 9-5"></path></svg>
+            </span>
+            <div>
+              <div class="biro-row-title">扩展源与磁力</div>
+              <div class="biro-row-sub">Stremio 4K 插件${isTouchUi ? '' : '与 PC 本地磁力流式播放'}</div>
+            </div>
+          </div>
+          <div class="biro-row-right">
+            <i class="biro-dot ${addonCount > 0 || rqbitOn ? 'on' : ''}"></i>
+            <span>${addonCount > 0 ? `${addonCount} 个插件` : rqbitOn ? '磁力已启' : '未添加'}</span>
+            ${SVG_CHEVRON}
+          </div>
+        </button>
+
+        ${
+          !isTouchUi
+            ? `
+        <button class="biro-list-row" data-open-sheet="packs" type="button">
+          <div class="biro-row-left">
+            <span class="biro-row-icon">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path></svg>
+            </span>
+            <div>
+              <div class="biro-row-title">AI 画质扩展包</div>
+              <div class="biro-row-sub">桌面超分着色器、补帧与去水印模型按需下载</div>
+            </div>
+          </div>
+          <div class="biro-row-right">
+            <span>${installedPacks > 0 ? `已装 ${installedPacks} 项` : '按需下载'}</span>
+            ${SVG_CHEVRON}
+          </div>
+        </button>`
+            : ''
+        }
+      </div>
+
+      <div class="biro-group-label">观影策略</div>
+      <div class="biro-list-group">
+        <div class="biro-list-row biro-row-responsive">
+          <div class="biro-row-left">
+            <div>
+              <div class="biro-row-title">片源优先顺序</div>
+              <div class="biro-row-sub">控制详情页默认优先起播的通道</div>
+            </div>
+          </div>
+          <div class="seg-row biro-policy-seg">
+            ${POLICY_LABELS.map(
+              ([val, lbl]) =>
+                `<button class="seg-btn ${hub.priority_policy === val ? 'active' : ''}" data-hub-policy="${val}" type="button">${lbl}</button>`
+            ).join('')}
+          </div>
+        </div>
+
+        <div class="biro-list-row">
+          <div class="biro-row-left">
+            <div>
+              <div class="biro-row-title">首页推荐偏好</div>
+              <div class="biro-row-sub">清空已学习的口味权重重新推荐</div>
+            </div>
+          </div>
+          <button class="hub-chip-btn" id="profResetTasteBtn" type="button">重置</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  $('#profOpenSettingsBtn', main)?.addEventListener('click', () => openSettingsPage('appearance'));
+  $('#profResetTasteBtn', main)?.addEventListener('click', () => resetTasteProfile());
+
+  $$('[data-hub-policy]', main).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const res = await apiPost('/api/hub/policy', { priority_policy: btn.dataset.hubPolicy });
+      if (res.ok && res.hub) {
+        hubCache = res.hub;
+        showToast(`已切换为「${btn.textContent}」`);
+        renderProfilePage(ctx);
+      }
+    });
+  });
+
+  $$('[data-open-sheet]', main).forEach((btn) => {
+    btn.addEventListener('click', () => openHubSheet(btn.dataset.openSheet, ctx));
+  });
+}
+
+// ==========================================================================
+// 2. Native Apple Push Sub-Page View (ZERO Ugly Bottom Drawers / Modal Sheets!)
+// ==========================================================================
+
+export function isHubSubpageOpen() {
+  return Boolean(activeSheetKind);
+}
+
+export function closeHubSheet({ rerender = true } = {}) {
+  if (!activeSheetKind) return;
+  activeSheetKind = null;
+  if (rerender && lastProfileCtx && lastProfileCtx.state.view === 'profile') {
+    renderProfilePage(lastProfileCtx);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }
+}
+
+function openHubSheet(kind, ctx) {
+  lastProfileCtx = ctx;
+  activeSheetKind = kind;
+  renderHubSubpage(kind, ctx);
+  window.scrollTo({ top: 0, behavior: 'auto' });
+}
+
+function renderHubSubpage(kind, ctx) {
+  const { main } = ctx;
+  if (!main) return;
+  const backLbl = ctx.getSubpageBackLabel?.() || '我的';
+  main.innerHTML = `
+    <div class="profile-page-shell hub-subpage-shell view-enter" id="hubSubpageShell">
+      <div class="hub-subpage-header">
+        <button class="hub-back-pill" id="hubSheetCloseBtn" type="button" aria-label="返回${esc(backLbl)}">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"></path></svg>
+          <span>${esc(backLbl)}</span>
+        </button>
+        <h2 class="hub-subpage-title" id="hubSheetTitle">管理</h2>
+      </div>
+      <div class="hub-subpage-body" id="hubSheetBody"></div>
+    </div>
+  `;
+  $('#hubSheetCloseBtn', main)?.addEventListener('click', () => {
+    if (ctx.handleSubpageBack?.()) return;
+    closeHubSheet();
+  });
+  renderHubSheetBody(kind, ctx);
+}
+
+function renderHubSheetBody(kind, ctx) {
+  const shell = $('#hubSubpageShell');
+  if (!shell) return;
+  const titleEl = $('#hubSheetTitle', shell);
+  const body = $('#hubSheetBody', shell);
+  const {
+    state,
+    apiGet,
+    apiPost,
+    showToast,
+    setTopLoading,
+    isWindowsDesktop,
+    isMobileDevice,
+    desktopIpc,
+    fetchLibraryData,
+    fetchPacksStatus,
+    renderResourcePacksInnerHtml,
+    bindResourcePackEvents,
+    updatePacksSectionDom,
+  } = ctx;
+
+  const hub = getHubSnapshot();
+  const refreshAll = () => {
+    if (state.view === 'profile') renderProfilePage(ctx);
+    else renderHubSheetBody(kind, ctx);
+  };
+
+  if (kind === 'vod') {
+    const vods = state.vodSources || [];
+    const hasDemoted = (hub.watermark_demoted_vods || []).length > 0;
+    titleEl.textContent = `在线影视源 (${vods.filter((v) => v.enabled).length}/${vods.length})`;
+    body.innerHTML = `
+      <div class="biro-list-group">
+        <div class="biro-list-row">
+          <div>
+            <div class="biro-row-title">降权带水印采集站</div>
+            <div class="biro-row-sub">自动将易插赌博水印的站点排到后面</div>
+          </div>
+          <label class="ios-switch sm"><input type="checkbox" id="hubDemoteWatermarkVod" ${hasDemoted ? 'checked' : ''} /><i></i></label>
+        </div>
+        <div class="biro-list-row">
+          <div>
+            <div class="biro-row-title">同步全网健康源</div>
+            <div class="biro-row-sub">自动补充最新可用高速高清站点</div>
+          </div>
+          <button class="hub-chip-btn primary" id="hubSyncZyzBtn" type="button">一键同步</button>
+        </div>
+      </div>
+
+      <div class="hub-sheet-section">
+        <div class="hub-sheet-caption">导入 JSON 订阅（MoonTV / LibreTV / TVBox）</div>
+        <div class="form-row">
+          <input class="cinema-input" id="hubVodSubUrl" placeholder="粘贴订阅 JSON 链接" />
+          <button class="action-btn" id="hubImportVodSubBtn" type="button">导入</button>
+        </div>
+        <details class="hub-card-fold">
+          <summary>粘贴原始 JSON 或添加单个接口</summary>
+          <div class="hub-card-fold-body">
+            <textarea class="hub-textarea" id="hubVodSubRaw" placeholder='支持 {"api_site":{...}} 或 {"sites":[...]}'></textarea>
+            <div style="display:flex;justify-content:flex-end">
+              <button class="action-btn outline" id="hubImportVodRawBtn" type="button">解析导入</button>
+            </div>
+            <div class="form-row">
+              <input class="cinema-input" id="hubCustomVodName" style="flex:0 0 116px;min-width:100px" placeholder="站点名称" />
+              <input class="cinema-input" id="hubCustomVodUrl" placeholder="https://.../api.php/provide/vod/" />
+              <button class="action-btn outline" id="hubAddCustomVodBtn" type="button">添加</button>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="hub-sheet-section">
+        <div class="hub-sheet-caption">站点开关</div>
+        <div class="hub-mini-list">
+          ${vods
+            .map(
+              (v) => `
+            <div class="hub-mini-item">
+              <div class="hub-mini-item-main">
+                <div class="hub-mini-item-title">
+                  <span>${esc(v.name)}</span>
+                  ${v.last_latency_ms ? `<span class="meta-pill">${v.last_latency_ms}ms</span>` : ''}
+                  ${v.ad_free ? `<span class="meta-pill ok">无广</span>` : ''}
+                </div>
+                <div class="hub-mini-item-sub">${esc(v.status || v.api_url)}</div>
+              </div>
+              <label class="ios-switch sm"><input type="checkbox" data-hub-toggle-vod="${esc(v.id)}" ${v.enabled ? 'checked' : ''} /><i></i></label>
+            </div>`
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+
+    $('#hubDemoteWatermarkVod', body)?.addEventListener('change', async (e) => {
+      const res = await apiPost('/api/hub/vod/demote', { demote_watermarked_vod: e.target.checked });
+      if (res.ok) {
+        if (res.hub) hubCache = res.hub;
+        if (res.sources) state.vodSources = res.sources;
+        showToast(e.target.checked ? '已自动降权水印站点' : '已恢复默认排序');
+        refreshAll();
+      }
+    });
+
+    $('#hubSyncZyzBtn', body)?.addEventListener('click', async () => {
+      setTopLoading(true);
+      try {
+        const res = await apiPost('/api/vod/sources/sync-ziyuanzhan', {});
+        if (res.ok) {
+          if (res.sources) state.vodSources = res.sources;
+          showToast(res.added_count > 0 ? `新增 ${res.added_count} 个健康源` : '已是最新健康源列表');
+          refreshAll();
+        } else showToast(res.error || '同步失败');
+      } finally {
+        setTopLoading(false);
+      }
+    });
+
+    $('#hubImportVodSubBtn', body)?.addEventListener('click', async () => {
+      const url = ($('#hubVodSubUrl', body)?.value || '').trim();
+      if (!url) return showToast('请输入订阅链接');
+      setTopLoading(true);
+      try {
+        const res = await apiPost('/api/hub/vod/import-sub', { url });
+        if (res.ok) {
+          if (res.sources) state.vodSources = res.sources;
+          showToast(`已新增 ${res.added_count} 个片源`);
+          refreshAll();
+        } else showToast(res.error || '导入失败');
+      } finally {
+        setTopLoading(false);
+      }
+    });
+
+    $('#hubImportVodRawBtn', body)?.addEventListener('click', async () => {
+      const raw_json = ($('#hubVodSubRaw', body)?.value || '').trim();
+      if (!raw_json) return showToast('请粘贴 JSON 内容');
+      const res = await apiPost('/api/hub/vod/import-sub', { raw_json });
+      if (res.ok) {
+        if (res.sources) state.vodSources = res.sources;
+        showToast(`已解析并新增 ${res.added_count} 个片源`);
+        refreshAll();
+      } else showToast(res.error || 'JSON 解析失败');
+    });
+
+    $('#hubAddCustomVodBtn', body)?.addEventListener('click', async () => {
+      const name = ($('#hubCustomVodName', body)?.value || '').trim();
+      const api_url = ($('#hubCustomVodUrl', body)?.value || '').trim();
+      if (!name || !api_url) return showToast('请填写站点名称和地址');
+      const res = await apiPost('/api/vod/sources/add', { name, api_url, ad_free: false });
+      if (res.ok) {
+        if (res.sources) state.vodSources = res.sources;
+        showToast(`已添加「${name}」`);
+        refreshAll();
+      } else showToast(res.error || '添加失败');
+    });
+
+    $$('[data-hub-toggle-vod]', body).forEach((chk) => {
+      chk.addEventListener('change', async () => {
+        const res = await apiPost('/api/vod/sources/toggle', { id: chk.dataset.hubToggleVod, enabled: chk.checked });
+        if (res.ok && res.sources) {
+          state.vodSources = res.sources;
+          refreshAll();
+        }
+      });
+    });
+    return;
+  }
+
+  if (kind === 'pansou') {
+    const drives = hub.pansou?.drives || [];
+    titleEl.textContent = '网盘 4K 直链';
+    body.innerHTML = `
+      <div class="biro-list-group">
+        <div class="biro-list-row">
+          <div>
+            <div class="biro-row-title">启用 PanSou 盘搜</div>
+            <div class="biro-row-sub">免囤片临时转存直连，播完自动删除</div>
+          </div>
+          <label class="ios-switch sm"><input type="checkbox" id="hubPanSouEnabled" ${hub.pansou?.enabled ? 'checked' : ''} /><i></i></label>
+        </div>
+        <div class="biro-list-row">
+          <div>
+            <div class="biro-row-title">停播自动清理临时文件</div>
+            <div class="biro-row-sub">待清理 ${hub.pansou?.active_temp_count || 0} 项</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <button class="hub-chip-btn" id="hubCleanTempBtn" type="button">立即清理</button>
+            <label class="ios-switch sm"><input type="checkbox" id="hubPanSouAutoClean" ${hub.pansou?.auto_clean_temp !== false ? 'checked' : ''} /><i></i></label>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <input class="cinema-input" id="hubPanSouUrl" value="${esc(hub.pansou?.api_url || '')}" placeholder="PanSou 地址，如 http://127.0.0.1:8888" />
+        <button class="action-btn" id="hubSavePanSouBtn" type="button">保存</button>
+      </div>
+
+      ${
+        drives.length
+          ? `<div class="hub-sheet-section">
+              <div class="hub-sheet-caption">已绑定网盘</div>
+              <div class="hub-mini-list">
+                ${drives
+                  .map(
+                    (d) => `
+                  <div class="hub-mini-item">
+                    <div class="hub-mini-item-main">
+                      <div class="hub-mini-item-title">
+                        <span>${esc(d.label)}</span>
+                        <span class="meta-pill">${esc(PROVIDER_LABELS[d.provider] || d.provider)}</span>
+                      </div>
+                      <div class="hub-mini-item-sub">${esc(d.credential_masked || d.endpoint_url || '已授权')}</div>
+                    </div>
+                    <button class="hub-chip-btn danger" data-rm-drive="${esc(d.id)}" type="button">移除</button>
+                  </div>`
+                  )
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
+
+      <details class="hub-card-fold" ${drives.length === 0 ? 'open' : ''}>
+        <summary>绑定空网盘账号</summary>
+        <div class="hub-card-fold-body">
+          <div class="hub-drive-bar">
+            <select class="cinema-select" id="hubDriveProvider" style="min-width:136px">
+              <option value="quark">夸克网盘（原生直连）</option>
+              <option value="uc">UC 网盘（原生直连）</option>
+              <option value="baidu">百度网盘（原生直连）</option>
+              <option value="aliyun">阿里云盘（原生直连）</option>
+              <option value="123">123 云盘（免绑直连）</option>
+              <option value="115">115 网盘</option>
+              <option value="tianyi">天翼云盘</option>
+              <option value="xunlei">迅雷云盘</option>
+              <option value="mobile">移动云盘</option>
+              <option value="pikpak">PikPak</option>
+              <option value="openlist">OpenList / AList</option>
+            </select>
+            <div class="hub-drive-links">
+              <a class="hub-chip-btn" id="hubDriveGetLink" href="${DRIVE_HELP.quark.url}" target="_blank" rel="noopener noreferrer">${DRIVE_HELP.quark.btn}</a>
+              <button class="hub-chip-btn hidden" id="hubDriveCopyCmd" type="button">复制提取命令</button>
+            </div>
+          </div>
+          <div class="hub-drive-hint" id="hubDriveHint">${esc(DRIVE_HELP.quark.hint)}</div>
+          <input class="cinema-input hidden" id="hubDriveEndpoint" placeholder="OpenList 地址，如 http://127.0.0.1:5244" />
+          <div class="form-row">
+            <input class="cinema-input" id="hubDriveCred" type="password" placeholder="${esc(DRIVE_HELP.quark.placeholder)}" />
+            <button class="action-btn" id="hubAddDriveBtn" type="button">绑定</button>
+          </div>
+        </div>
+      </details>
+
+      <details class="hub-card-fold" ${pansouTestHits.length ? 'open' : ''}>
+        <summary>测试盘搜 4K 直链</summary>
+        <div class="hub-card-fold-body">
+          <div class="form-row">
+            <input class="cinema-input" id="hubPanSouQuery" placeholder="输入片名测试，如：沙丘2" />
+            <button class="action-btn outline" id="hubPanSouTestBtn" type="button">搜索</button>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:var(--text-secondary)">
+            <span id="hubPanSouFilterSummary">${
+              pansouFilterStats
+                ? `有效 ${pansouTestHits.length} 条${pansouFilterStats.filtered_dead_count > 0 ? ` · 已自动剔除 ${pansouFilterStats.filtered_dead_count} 条失效分享` : ''}`
+                : '自动验活并剔除已取消/失效分享链接'
+            }</span>
+            <label style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;cursor:pointer">
+              <span>自动筛选</span>
+              <span class="ios-switch sm"><input type="checkbox" id="hubPanSouFilterDeadChk" ${pansouFilterDead ? 'checked' : ''} /><i></i></span>
+            </label>
+          </div>
+          <div id="hubPanSouTestResults">${renderPanSouHitsHtml(pansouTestHits)}</div>
+        </div>
+      </details>
+    `;
+
+    const savePanSou = async () => {
+      const res = await apiPost('/api/hub/pansou/config', {
+        enabled: Boolean($('#hubPanSouEnabled', body)?.checked),
+        api_url: ($('#hubPanSouUrl', body)?.value || '').trim(),
+        auto_clean_temp: Boolean($('#hubPanSouAutoClean', body)?.checked),
+      });
+      if (res.ok && res.hub) {
+        hubCache = res.hub;
+        showToast('已保存');
+        refreshAll();
+      } else showToast(res.error || '保存失败');
+    };
+    $('#hubSavePanSouBtn', body)?.addEventListener('click', savePanSou);
+    $('#hubPanSouEnabled', body)?.addEventListener('change', savePanSou);
+    $('#hubPanSouAutoClean', body)?.addEventListener('change', savePanSou);
+
+    $('#hubCleanTempBtn', body)?.addEventListener('click', async () => {
+      const res = await apiPost('/api/hub/pansou/cleanup', {});
+      if (res.hub) hubCache = res.hub;
+      showToast(`已清理 ${res.cleaned || 0} 个临时文件`);
+      refreshAll();
+    });
+
+    const syncDriveHelpUi = () => {
+      const prov = $('#hubDriveProvider', body)?.value || 'quark';
+      lastDriveProvider = prov;
+      try { localStorage.setItem('biro_drive_provider_v1', prov); } catch {}
+      const meta = DRIVE_HELP[prov] || DRIVE_HELP.quark;
+      const link = $('#hubDriveGetLink', body);
+      const hint = $('#hubDriveHint', body);
+      const cred = $('#hubDriveCred', body);
+      const ep = $('#hubDriveEndpoint', body);
+      const copyBtn = $('#hubDriveCopyCmd', body);
+      if (link) {
+        link.href = meta.url;
+        link.textContent = meta.btn;
+      }
+      if (hint) hint.textContent = meta.hint;
+      if (cred) cred.placeholder = meta.placeholder;
+      if (ep) ep.classList.toggle('hidden', prov !== 'openlist');
+      if (copyBtn) copyBtn.classList.toggle('hidden', !meta.snippet);
+    };
+    $('#hubDriveProvider', body)?.addEventListener('change', syncDriveHelpUi);
+    const driveSel = $('#hubDriveProvider', body);
+    if (driveSel && DRIVE_HELP[lastDriveProvider]) {
+      driveSel.value = lastDriveProvider;
+    }
+    syncDriveHelpUi();
+
+    $('#hubDriveCopyCmd', body)?.addEventListener('click', async () => {
+      const prov = $('#hubDriveProvider', body)?.value || 'quark';
+      const snippet = DRIVE_HELP[prov]?.snippet;
+      if (!snippet) return;
+      try {
+        await navigator.clipboard.writeText(snippet);
+        showToast('已复制提取命令，去网盘按 F12 控制台粘贴回车即可');
+      } catch {
+        showToast('复制失败，请手动打开 F12 控制台查看 localStorage.token');
+      }
+    });
+
+    const submitAddDrive = async () => {
+      const provider = $('#hubDriveProvider', body)?.value || 'quark';
+      const credential = ($('#hubDriveCred', body)?.value || '').trim();
+      const endpoint_url = provider === 'openlist' ? ($('#hubDriveEndpoint', body)?.value || '').trim() : '';
+      if (provider === 'openlist' && !endpoint_url) return showToast('请填写 OpenList 地址');
+      if (!credential && provider !== 'openlist' && provider !== '123') return showToast('请先粘贴 Cookie 或 Token');
+      const res = await apiPost('/api/hub/pansou/drive', {
+        provider,
+        label: PROVIDER_LABELS[provider] || provider,
+        credential,
+        endpoint_url,
+        enabled: true,
+      });
+      if (res.ok && res.hub) {
+        hubCache = res.hub;
+        showToast(`已绑定 ${PROVIDER_LABELS[provider] || provider}`);
+        refreshAll();
+      } else showToast(res.error || '保存失败');
+    };
+    $('#hubAddDriveBtn', body)?.addEventListener('click', submitAddDrive);
+    $('#hubDriveCred', body)?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') submitAddDrive();
+    });
+
+    $$('[data-rm-drive]', body).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const res = await apiPost('/api/hub/pansou/drive/remove', { id: btn.dataset.rmDrive });
+        if (res.ok && res.hub) {
+          hubCache = res.hub;
+          showToast('已移除');
+          refreshAll();
+        }
+      });
+    });
+
+    const runPanSouSearch = async () => {
+      const q = ($('#hubPanSouQuery', body)?.value || '').trim();
+      if (!q) return showToast('请输入片名');
+      pansouFilterDead = Boolean($('#hubPanSouFilterDeadChk', body)?.checked ?? true);
+      setTopLoading(true);
+      try {
+        const res = await apiGet(
+          `/api/hub/pansou/search?q=${encodeURIComponent(q)}&filter_dead=${pansouFilterDead ? 'true' : 'false'}`
+        );
+        pansouTestHits = res.hits || [];
+        pansouFilterStats = res.ok
+          ? {
+              total_before_filter: res.total_before_filter || pansouTestHits.length,
+              filtered_dead_count: res.filtered_dead_count || 0,
+            }
+          : null;
+        const sum = $('#hubPanSouFilterSummary', body);
+        if (sum && pansouFilterStats) {
+          sum.textContent = `有效 ${pansouTestHits.length} 条${
+            pansouFilterStats.filtered_dead_count > 0
+              ? ` · 已自动剔除 ${pansouFilterStats.filtered_dead_count} 条失效分享`
+              : ''
+          }`;
+        }
+        const box = $('#hubPanSouTestResults', body);
+        if (box) {
+          box.innerHTML = renderPanSouHitsHtml(pansouTestHits);
+          bindPanSouHitActions(box, ctx);
+        }
+        if (res.ok) {
+          const msg =
+            pansouFilterStats?.filtered_dead_count > 0
+              ? `找到 ${pansouTestHits.length} 条有效资源（已自动过滤 ${pansouFilterStats.filtered_dead_count} 条失效链接）`
+              : `找到 ${pansouTestHits.length} 条结果`;
+          showToast(msg, 2800);
+        } else {
+          showToast(res.error || '检索失败');
+        }
+      } finally {
+        setTopLoading(false);
+      }
+    };
+    $('#hubPanSouTestBtn', body)?.addEventListener('click', runPanSouSearch);
+    $('#hubPanSouQuery', body)?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') runPanSouSearch();
+    });
+    $('#hubPanSouFilterDeadChk', body)?.addEventListener('change', (e) => {
+      pansouFilterDead = Boolean(e.target.checked);
+      try { localStorage.setItem('biro_pansou_filter_dead_v1', pansouFilterDead ? '1' : '0'); } catch {}
+    });
+    bindPanSouHitActions($('#hubPanSouTestResults', body), ctx);
+    return;
+  }
+
+  if (kind === 'servers') {
+    const servers = hub.emby_servers || [];
+    titleEl.textContent = '媒体服务器与本地库';
+    body.innerHTML = `
+      ${
+        servers.length
+          ? `<div class="hub-sheet-section">
+              <div class="hub-sheet-caption">已添加 Emby / Jellyfin</div>
+              <div class="hub-mini-list">
+                ${servers
+                  .map(
+                    (srv) => `
+                  <div class="hub-mini-item">
+                    <div class="hub-mini-item-main">
+                      <div class="hub-mini-item-title">
+                        <span>${esc(srv.name)}</span>
+                        <span class="meta-pill">${esc((srv.flavor || 'emby').toUpperCase())}</span>
+                        ${srv.last_latency_ms ? `<span class="meta-pill ok">${srv.last_latency_ms}ms</span>` : ''}
+                      </div>
+                      <div class="hub-mini-item-sub">${esc(srv.base_url)}</div>
+                    </div>
+                    <div class="hub-mini-actions">
+                      <button class="hub-chip-btn" data-probe-emby="${esc(srv.base_url)}" type="button">测速</button>
+                      <button class="hub-chip-btn danger" data-rm-emby="${esc(srv.id)}" type="button">移除</button>
+                    </div>
+                  </div>`
+                  )
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
+
+      <div class="hub-sheet-section">
+        <div class="hub-sheet-caption">连接 Emby / Jellyfin</div>
+        <div class="form-row">
+          <select class="cinema-input" id="hubEmbyFlavor" style="flex:0 0 108px;min-width:100px">
+            <option value="emby">Emby</option>
+            <option value="jellyfin">Jellyfin</option>
+          </select>
+          <input class="cinema-input" id="hubEmbyName" placeholder="名称" />
+        </div>
+        <input class="cinema-input" id="hubEmbyUrl" placeholder="服务器地址，如 https://emby.example.com:8920" />
+        <div class="form-row">
+          <input class="cinema-input" id="hubEmbyUserId" placeholder="User ID（可选）" />
+          <input class="cinema-input" id="hubEmbyToken" type="password" placeholder="API Key / Token" />
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <button class="action-btn outline" id="hubProbeEmbyBtn" type="button">测试</button>
+          <button class="action-btn" id="hubSaveEmbyBtn" type="button">添加服务器</button>
+        </div>
+      </div>
+
+      <details class="hub-card-fold">
+        <summary>本地文件夹 / NAS SMB / WebDAV / AList</summary>
+        <div class="hub-card-fold-body">
+          <div class="form-row">
+            <input class="cinema-input" id="srcLocalPath" placeholder="D:\\Movies 或 \\\\NAS\\Video" />
+            ${isWindowsDesktop() ? '<button class="action-btn outline" id="btnPickLocalFolder" type="button">浏览</button>' : ''}
+            <button class="action-btn" id="hubScanLocalBtn" type="button">扫描</button>
+          </div>
+          <div class="form-row">
+            <select class="cinema-input" id="srcRemoteKind" style="flex:0 0 104px;min-width:96px">
+              <option value="webdav">WebDAV</option>
+              <option value="alist">AList</option>
+              <option value="jellyfin">Jellyfin</option>
+              <option value="emby">Emby</option>
+            </select>
+            <input class="cinema-input" id="srcRemoteUrl" placeholder="http://192.168.1.10:5244/dav" />
+          </div>
+          <div class="form-row">
+            <input class="cinema-input" id="srcRemoteUser" placeholder="账号" />
+            <input class="cinema-input" id="srcRemotePass" type="password" placeholder="密码 / Token" />
+            <button class="action-btn outline" id="hubScanRemoteBtn" type="button">挂载</button>
+          </div>
+        </div>
+      </details>
+    `;
+
+    $('#hubProbeEmbyBtn', body)?.addEventListener('click', async () => {
+      const url = ($('#hubEmbyUrl', body)?.value || '').trim();
+      if (!url) return showToast('请输入地址');
+      const res = await apiPost('/api/hub/emby/probe', { url });
+      showToast(res.ok ? `在线 · v${res.version} (${res.latency_ms}ms)` : res.error || '连接失败');
+    });
+
+    $('#hubSaveEmbyBtn', body)?.addEventListener('click', async () => {
+      const url = ($('#hubEmbyUrl', body)?.value || '').trim();
+      if (!url) return showToast('请输入服务器地址');
+      const res = await apiPost('/api/hub/emby/save', {
+        flavor: $('#hubEmbyFlavor', body)?.value || 'emby',
+        name: ($('#hubEmbyName', body)?.value || '').trim(),
+        url,
+        user_id: ($('#hubEmbyUserId', body)?.value || '').trim(),
+        api_key: ($('#hubEmbyToken', body)?.value || '').trim(),
+        enabled: true,
+      });
+      if (res.ok && res.hub) {
+        hubCache = res.hub;
+        showToast('已添加媒体服');
+        refreshAll();
+      } else showToast(res.error || '保存失败');
+    });
+
+    $$('[data-probe-emby]', body).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const res = await apiPost('/api/hub/emby/probe', { url: btn.dataset.probeEmby });
+        showToast(res.ok ? `在线 · ${res.latency_ms}ms` : res.error || '不可达');
+      });
+    });
+
+    $$('[data-rm-emby]', body).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const res = await apiPost('/api/hub/emby/remove', { id: btn.dataset.rmEmby });
+        if (res.ok && res.hub) {
+          hubCache = res.hub;
+          showToast('已移除');
+          refreshAll();
+        }
+      });
+    });
+
+    $('#btnPickLocalFolder', body)?.addEventListener('click', () => {
+      window.__setDesktopFolderTarget?.('local');
+      desktopIpc('pick_folder');
+    });
+
+    $('#hubScanLocalBtn', body)?.addEventListener('click', async () => {
+      const path = ($('#srcLocalPath', body)?.value || '').trim();
+      if (!path) return showToast('请输入目录路径');
+      const res = await apiPost('/api/sources/scan-local', { path, is_smb: path.startsWith('\\\\') });
+      showToast(res.ok ? `已入库 ${res.count} 部作品` : res.error || '扫描失败');
+      if (res.ok) await fetchLibraryData();
+    });
+
+    $('#hubScanRemoteBtn', body)?.addEventListener('click', async () => {
+      const kind = $('#srcRemoteKind', body)?.value;
+      const base_url = ($('#srcRemoteUrl', body)?.value || '').trim();
+      if (!base_url) return showToast('请输入远程地址');
+      const user = ($('#srcRemoteUser', body)?.value || '').trim() || null;
+      const pass = ($('#srcRemotePass', body)?.value || '').trim() || null;
+      const payload =
+        kind === 'jellyfin' || kind === 'emby'
+          ? { kind, base_url, user_id: user, token: pass }
+          : kind === 'alist'
+            ? { kind, base_url, token: pass, root_path: '/' }
+            : { kind, base_url, username: user, password: pass };
+      const res = await apiPost('/api/sources/scan-remote', payload);
+      showToast(res.ok ? `已挂载 ${res.count} 部作品` : res.error || '连接失败');
+      if (res.ok) await fetchLibraryData();
+    });
+    return;
+  }
+
+  if (kind === 'stremio') {
+    const addons = hub.stremio_magnet?.addons || [];
+    const mobile = isMobileDevice();
+    titleEl.textContent = '扩展源与磁力';
+    body.innerHTML = `
+      <div class="hub-sheet-section">
+        <div class="hub-sheet-caption">安装 Stremio 插件（支持 Torrentio / Comet / MediaFusion）</div>
+        <div class="form-row">
+          <input class="cinema-input" id="hubStremioManifest" placeholder="粘贴 manifest.json 链接" />
+          <button class="action-btn" id="hubInstallStremioBtn" type="button">安装</button>
+        </div>
+        ${
+          addons.length
+            ? `<div class="hub-mini-list">
+                ${addons
+                  .map(
+                    (a) => `
+                  <div class="hub-mini-item">
+                    <div class="hub-mini-item-main">
+                      <div class="hub-mini-item-title">
+                        <span>${esc(a.name)}</span>
+                        ${a.has_debrid_hint ? '<span class="meta-pill ok">Debrid</span>' : ''}
+                      </div>
+                      <div class="hub-mini-item-sub">${esc(a.manifest_url)}</div>
+                    </div>
+                    <button class="hub-chip-btn danger" data-rm-stremio="${esc(a.id)}" type="button">移除</button>
+                  </div>`
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+      </div>
+
+      <div class="hub-sheet-section">
+        <div class="hub-sheet-caption">PC 本地磁力边下边播（rqbit）</div>
+        <div class="biro-list-group">
+          <div class="biro-list-row">
+            <div>
+              <div class="biro-row-title">启用本地 rqbit 桥接</div>
+              <div class="biro-row-sub">${mobile ? '移动端默认关闭 P2P' : '需本机运行 rqbit HTTP 服务'}</div>
+            </div>
+            <label class="ios-switch sm"><input type="checkbox" id="hubRqbitEnabled" ${hub.stremio_magnet?.rqbit_enabled ? 'checked' : ''} /><i></i></label>
+          </div>
+          <div class="biro-list-row">
+            <div>
+              <div class="biro-row-title">停播自动删种</div>
+              <div class="biro-row-sub">活跃 ${hub.stremio_magnet?.active_torrent_count || 0} 个</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <button class="hub-chip-btn" id="hubCleanRqbitBtn" type="button">清理</button>
+              <label class="ios-switch sm"><input type="checkbox" id="hubRqbitAutoDel" ${hub.stremio_magnet?.auto_delete_on_stop !== false ? 'checked' : ''} /><i></i></label>
+            </div>
+          </div>
+        </div>
+        <div class="form-row">
+          <input class="cinema-input" id="hubRqbitUrl" value="${esc(hub.stremio_magnet?.rqbit_url || 'http://127.0.0.1:3030')}" />
+          <button class="action-btn outline" id="hubProbeRqbitBtn" type="button">探测</button>
+          <button class="action-btn" id="hubSaveRqbitBtn" type="button">保存</button>
+        </div>
+      </div>
+    `;
+
+    $('#hubInstallStremioBtn', body)?.addEventListener('click', async () => {
+      const manifest_url = ($('#hubStremioManifest', body)?.value || '').trim();
+      if (!manifest_url) return showToast('请粘贴 manifest.json 链接');
+      setTopLoading(true);
+      try {
+        const res = await apiPost('/api/hub/stremio/install', { manifest_url });
+        if (res.ok && res.hub) {
+          hubCache = res.hub;
+          showToast(`已安装 ${res.addon?.name || '插件'}`);
+          refreshAll();
+        } else showToast(res.error || '安装失败');
+      } finally {
+        setTopLoading(false);
+      }
+    });
+
+    $$('[data-rm-stremio]', body).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const res = await apiPost('/api/hub/stremio/remove', { id: btn.dataset.rmStremio });
+        if (res.ok && res.hub) {
+          hubCache = res.hub;
+          showToast('已移除');
+          refreshAll();
+        }
+      });
+    });
+
+    $('#hubProbeRqbitBtn', body)?.addEventListener('click', async () => {
+      const u = ($('#hubRqbitUrl', body)?.value || '').trim();
+      const res = await apiGet(`/api/hub/rqbit/probe?url=${encodeURIComponent(u)}`);
+      showToast(res.online ? `本地 rqbit 在线 (${res.latency_ms}ms)` : res.hint || '未检测到本地 rqbit');
+    });
+
+    const saveRq = async () => {
+      const res = await apiPost('/api/hub/rqbit/config', {
+        rqbit_enabled: Boolean($('#hubRqbitEnabled', body)?.checked),
+        rqbit_url: ($('#hubRqbitUrl', body)?.value || 'http://127.0.0.1:3030').trim(),
+        allow_mobile_p2p: false,
+        auto_delete_on_stop: Boolean($('#hubRqbitAutoDel', body)?.checked),
+      });
+      if (res.ok && res.hub) {
+        hubCache = res.hub;
+        showToast('已保存');
+        refreshAll();
+      }
+    };
+    $('#hubSaveRqbitBtn', body)?.addEventListener('click', saveRq);
+    $('#hubRqbitEnabled', body)?.addEventListener('change', saveRq);
+    $('#hubRqbitAutoDel', body)?.addEventListener('change', saveRq);
+
+    $('#hubCleanRqbitBtn', body)?.addEventListener('click', async () => {
+      const res = await apiPost('/api/hub/rqbit/cleanup', {});
+      if (res.hub) hubCache = res.hub;
+      showToast(`已清理 ${res.cleaned || 0} 个临时任务`);
+      refreshAll();
+    });
+    return;
+  }
+
+  if (kind === 'packs') {
+    titleEl.textContent = 'AI 画质扩展包';
+    body.innerHTML = `<div id="resourcePacksHost">${renderResourcePacksInnerHtml()}</div>`;
+    const host = $('#resourcePacksHost', body);
+    bindResourcePackEvents(host);
+    if (!state.packsData.packs.length && !state.packsData.loading) {
+      fetchPacksStatus({ silent: true }).then(() => updatePacksSectionDom());
+    }
+  }
+}
+
+function renderPanSouHitsHtml(hits) {
+  if (!hits || !hits.length) {
+    return `<div style="font-size:12px;color:var(--text-tertiary)">暂无有效结果（失效链接已自动过滤）</div>`;
+  }
+  return `
+    <div class="hub-mini-list">
+      ${hits
+        .slice(0, 12)
+        .map(
+          (h, i) => `
+        <div class="hub-mini-item">
+          <div class="hub-mini-item-main">
+            <div class="hub-mini-item-title">
+              <span>${esc(h.display_title || h.title)}</span>
+              ${h.rating ? `<span class="meta-pill gold">★ ${Number(h.rating).toFixed(1)}</span>` : ''}
+              ${h.verified_alive ? '<span class="meta-pill ok">已验活</span>' : ''}
+              <span class="meta-pill">${esc(h.quality_tag || '4K')}</span>
+              ${h.resource_badge ? `<span class="meta-pill">${esc(h.resource_badge)}</span>` : ''}
+              <span class="meta-pill">${esc(PROVIDER_LABELS[h.provider] || h.provider)}</span>
+            </div>
+            <div class="hub-mini-item-sub">${h.passcode ? `码 ${esc(h.passcode)} · ` : ''}${esc(h.overview || h.share_url)}</div>
+          </div>
+          <div class="hub-mini-actions">
+            ${h.can_direct_play ? `<button class="hub-chip-btn primary" data-pansou-play="${i}" type="button">播放</button>` : ''}
+            <button class="hub-chip-btn" data-pansou-copy="${i}" type="button">复制</button>
+          </div>
+        </div>`
+        )
+        .join('')}
+    </div>`;
+}
+
+function bindPanSouHitActions(container, ctx, hitsOverride = null, mediaItem = null) {
+  if (!container) return;
+  const list = hitsOverride || pansouTestHits;
+  $$('[data-pansou-copy]', container).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const h = list[Number(btn.dataset.pansouCopy)];
+      if (!h) return;
+      const text = h.passcode ? `${h.share_url} 提取码: ${h.passcode}` : h.share_url;
+      navigator.clipboard?.writeText(text).catch(() => {});
+      ctx.showToast('已复制分享链接');
+    });
+  });
+  $$('[data-pansou-play]', container).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const h = list[Number(btn.dataset.pansouPlay)];
+      if (!h) return;
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '解析中…';
+      ctx.showToast('正在临时转存并获取播放直链…', 3500);
+      try {
+        const res = await ctx.apiPost('/api/hub/pansou/resolve', {
+          provider: h.provider,
+          share_url: h.share_url,
+          passcode: h.passcode || '',
+          title: h.title || mediaItem?.title || '',
+        });
+        if (res.ok && (res.proxy_url || res.stream_url)) {
+          closeHubSheet();
+          await fetchHubState(ctx.apiGet);
+          const rm = res.resolved_meta || null;
+          const provName = PROVIDER_LABELS[h.provider] || h.provider;
+          const baseItem = mediaItem ? { ...mediaItem } : {
+            id: rm?.matched_card_id || `pansou:${h.share_url}`,
+            kind: rm?.kind || 'movie',
+            title: rm?.title || h.display_title || res.file_name || h.title || '网盘直连',
+            poster_url: rm?.poster_url || null,
+            backdrop_url: rm?.backdrop_url || rm?.poster_url || null,
+            rating: rm?.rating ?? null,
+            year: rm?.year || null,
+            genres: rm?.genres || [],
+            overview: rm?.overview || '',
+          };
+          baseItem.rawName = res.file_name || h.title || baseItem.rawName || '';
+          baseItem.episodeLabel = rm?.episode_label || baseItem.episodeLabel || '';
+          baseItem.sourceLabel = rm?.source_label || provName;
+          baseItem.qualityTag = rm?.quality_tag || (res.hls_resolution ? res.hls_resolution.toUpperCase() : h.quality_tag) || '4K';
+          baseItem.specBadges = Array.isArray(rm?.spec_badges) && rm.spec_badges.length ? rm.spec_badges : [provName, baseItem.qualityTag].filter(Boolean);
+          baseItem.matchedCardId = rm?.matched_card_id || baseItem.matchedCardId || (mediaItem?.id || null);
+          baseItem.hubReplay = {
+            kind: 'pansou',
+            provider: h.provider,
+            share_url: h.share_url,
+            passcode: h.passcode || '',
+            title: h.title || res.file_name || baseItem.title || '',
+          };
+          ctx.launchDirectStream({
+            item: baseItem,
+            resolvedMeta: rm,
+            streamUrl: res.proxy_url || res.stream_url,
+            rawProxyUrl: res.raw_proxy_url || res.proxy_url || res.stream_url,
+            isHls: Boolean(res.is_hls),
+            sourceKind: 'pansou',
+            label: `${provName} · ${baseItem.qualityTag}`,
+            quality: baseItem.qualityTag,
+          });
+        } else {
+          ctx.showToast(res.error || '直链解析失败', 3800);
+        }
+      } catch (e) {
+        ctx.showToast(`直链解析失败：${e.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+  });
+}
+
+// ==========================================================================
+// 3. Detail Page 4K Direct-Play Strip
+// ==========================================================================
+
+export function renderDetailHubPanel(ctx) {
+  const { container, detail, pansouHits = [], magnetHits = [], isMobileDevice, apiPost, showToast, launchDirectStream, openProfilePage } = ctx;
+  if (!container) return;
+  if (!pansouHits.length && !magnetHits.length) {
+    container.innerHTML = '';
+    return;
+  }
+
+  const mobile = isMobileDevice();
+  container.innerHTML = `
+    <section class="detail-hub-panel">
+      <div class="detail-hub-head">
+        <span class="search-section-title">高画质直连</span>
+        <button class="hub-chip-btn" id="detailManageHubBtn" type="button">管理片源</button>
+      </div>
+      <div class="detail-hub-list" id="detailHubHitList">
+        ${pansouHits
+          .slice(0, 6)
+          .map(
+            (h, i) => `
+          <div class="detail-hub-hit">
+            <div class="hub-mini-item-main">
+              <div class="hub-mini-item-title">
+                <span>${esc(h.display_title || h.title)}</span>
+                <span class="meta-pill ok">${esc(h.quality_tag)}</span>
+                ${h.resource_badge ? `<span class="meta-pill">${esc(h.resource_badge)}</span>` : ''}
+              </div>
+              <div class="hub-mini-item-sub">${esc(PROVIDER_LABELS[h.provider] || h.provider)}${h.passcode ? ` · 码 ${esc(h.passcode)}` : ''}</div>
+            </div>
+            <div class="hub-mini-actions">
+              ${h.can_direct_play ? `<button class="hub-chip-btn primary" data-pansou-play="${i}" type="button">直连</button>` : ''}
+              <button class="hub-chip-btn" data-pansou-copy="${i}" type="button">复制</button>
+            </div>
+          </div>`
+          )
+          .join('')}
+        ${magnetHits
+          .slice(0, 4)
+          .map(
+            (m, i) => `
+          <div class="detail-hub-hit">
+            <div class="hub-mini-item-main">
+              <div class="hub-mini-item-title">
+                <span>${esc(m.label)}</span>
+                <span class="meta-pill ok">${esc(m.quality)}</span>
+              </div>
+              <div class="hub-mini-item-sub">${mobile ? '移动端已关闭 P2P' : 'PC 本地边下边播'}</div>
+            </div>
+            <button class="hub-chip-btn ${mobile ? '' : 'primary'}" data-magnet-play="${i}" ${mobile ? 'disabled style="opacity:0.45"' : ''} type="button">播放</button>
+          </div>`
+          )
+          .join('')}
+      </div>
+    </section>
+  `;
+
+  $('#detailManageHubBtn', container)?.addEventListener('click', () => openProfilePage());
+  bindPanSouHitActions($('#detailHubHitList', container), ctx, pansouHits, detail?.item);
+
+  $$('[data-magnet-play]', container).forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const m = magnetHits[Number(btn.dataset.magnetPlay)];
+      if (!m?.magnet) return;
+      showToast('正在缓冲磁力首片…', 3200);
+      const res = await apiPost('/api/hub/rqbit/stream', { magnet: m.magnet });
+      if (res.ok && (res.proxy_url || res.stream_url)) {
+        await fetchHubState(ctx.apiGet);
+        const rm = res.resolved_meta || null;
+        const baseItem = detail?.item ? { ...detail.item } : {
+          id: rm?.matched_card_id || `magnet:${m.magnet}`,
+          kind: rm?.kind || 'movie',
+          title: rm?.title || m.label || '磁力 4K',
+          poster_url: rm?.poster_url || null,
+          backdrop_url: rm?.backdrop_url || rm?.poster_url || null,
+          rating: rm?.rating ?? null,
+          year: rm?.year || null,
+          genres: rm?.genres || [],
+          overview: rm?.overview || '',
+        };
+        baseItem.rawName = res.file_name || m.label || baseItem.rawName || '';
+        baseItem.episodeLabel = rm?.episode_label || baseItem.episodeLabel || '';
+        baseItem.sourceLabel = rm?.source_label || '磁力';
+        baseItem.qualityTag = rm?.quality_tag || m.quality || '4K';
+        baseItem.specBadges = Array.isArray(rm?.spec_badges) && rm.spec_badges.length ? rm.spec_badges : ['磁力', baseItem.qualityTag].filter(Boolean);
+        baseItem.matchedCardId = rm?.matched_card_id || baseItem.matchedCardId || (detail?.item?.id || null);
+        baseItem.hubReplay = {
+          kind: 'magnet',
+          magnet: m.magnet,
+          label: m.label || '',
+          quality: baseItem.qualityTag,
+        };
+        launchDirectStream({
+          item: baseItem,
+          resolvedMeta: rm,
+          streamUrl: res.proxy_url || res.stream_url,
+          sourceKind: 'magnet',
+          label: m.label,
+          quality: baseItem.qualityTag,
+        });
+      } else showToast(res.error || '请先启动本地 rqbit 服务');
+    });
+  });
+}
+
+// ==========================================================================
+// 4. Clean Apple / Infuse Settings Page ("设置")
+// ==========================================================================
+
+export function renderRevampedSettingsPage(ctx) {
+  const {
+    main,
+    state,
+    SR_LABELS,
+    INTERP_LABELS,
+    LUT_LABELS,
+    updateSettings,
+    syncAllGliders,
+    syncSlidingGlider,
+    apiGet,
+    apiPost,
+    showToast,
+    formatMb,
+    isWindowsDesktop,
+    desktopIpc,
+    danmaku,
+    refreshDiscoverCatalog,
+    fetchLibraryData,
+    openProfilePage,
+  } = ctx;
+
+  const tabMap = {
+    general: 'appearance',
+    appearance: 'appearance',
+    playback: 'playback',
+    danmaku: 'playback',
+    sources: 'playback',
+    purify: 'playback',
+    sync: 'system',
+    storage: 'system',
+    system: 'system',
+  };
+  const activeTab = tabMap[state.settingsTab] || 'appearance';
+  state.settingsTab = activeTab;
+  const activeMeta = REVAMPED_SETTINGS_TABS.find((t) => t.id === activeTab) || REVAMPED_SETTINGS_TABS[0];
+  const isTouchUi = document.body.classList.contains('biro-mobile') || document.body.classList.contains('biro-ipad');
+
+  const renderPanelHtml = (tab) => {
+    const s = state.settings;
+
+    if (tab === 'appearance') {
+      return `
+        <div class="settings-group">
+          <div class="setting-row">
+            <div class="setting-row-label">外观主题</div>
+            <div class="seg-row" data-glider-group style="width:176px">
+              <button class="seg-btn ${s.theme === 'dark' ? 'active' : ''}" data-set-theme="dark">深色</button>
+              <button class="seg-btn ${s.theme === 'light' ? 'active' : ''}" data-set-theme="light">浅色</button>
+            </div>
+          </div>
+          <div class="setting-row col">
+            <div class="setting-row-label">本机名称</div>
+            <div class="form-row">
+              <input class="cinema-input" id="setDeviceName" value="${esc(s.deviceName || 'Biro 影院')}" placeholder="例如：客厅影院" />
+              <button class="action-btn" id="saveDeviceNameBtn" type="button">保存</button>
+            </div>
+          </div>
+          <details class="settings-fold">
+            <summary>视觉与动态效果</summary>
+            <div class="settings-fold-body">
+              ${
+                !isTouchUi
+                  ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+                      <div>
+                        <div class="setting-row-label">卡片高光动效</div>
+                        <div class="setting-row-desc">悬停海报时呈现细腻光泽</div>
+                      </div>
+                      <label class="ios-switch sm"><input type="checkbox" data-set-bool="hoverSheen" ${s.hoverSheen ? 'checked' : ''} /><i></i></label>
+                    </div>`
+                  : ''
+              }
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+                <div>
+                  <div class="setting-row-label">减弱动态效果</div>
+                  <div class="setting-row-desc">降低动画幅度与轮播耗电</div>
+                </div>
+                <label class="ios-switch sm"><input type="checkbox" data-set-bool="reducedMotion" ${s.reducedMotion ? 'checked' : ''} /><i></i></label>
+              </div>
+            </div>
+          </details>
+        </div>
+      `;
+    }
+
+    if (tab === 'playback') {
+      const dmPct = Math.round((s.danmakuOpacity ?? 0.8) * 100);
+      const mobileLutMap = {
+        none: '原色',
+        cinema_vivid: '臻彩',
+        anime_clear: '动漫',
+        night_warm: '暖光',
+      };
+      const curMobileSr =
+        s.defaultSuperRes === 'anime4k_small'
+          ? 'anime4k_small'
+          : s.defaultSuperRes && s.defaultSuperRes !== 'off'
+            ? 'cas_light'
+            : 'off';
+      return `
+        <div class="settings-group">
+          ${
+            isTouchUi
+              ? `
+          <div class="setting-row col">
+            <div>
+              <div class="setting-row-label">默认画质增强</div>
+              <div class="setting-row-desc">零模型下载 · L2 限 720p/900p 并自动掉帧回落 L1</div>
+            </div>
+            <div class="seg-row wrap">
+              <button class="seg-btn ${curMobileSr === 'off' ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="off">原画省电</button>
+              <button class="seg-btn ${curMobileSr === 'cas_light' ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="cas_light">L1 锐化</button>
+              <button class="seg-btn ${curMobileSr === 'anime4k_small' ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="anime4k_small">L2 轻超分</button>
+            </div>
+          </div>
+          <div class="setting-row col">
+            <div class="setting-row-label">默认色彩风格</div>
+            <div class="seg-row wrap">
+              ${Object.entries(mobileLutMap)
+                .map(([val, lbl]) => `<button class="seg-btn ${s.defaultLut === val ? 'active' : ''}" data-set-field="defaultLut" data-val="${val}">${lbl}</button>`)
+                .join('')}
+            </div>
+          </div>`
+              : `
+          <div class="setting-row col">
+            <div class="setting-row-label">默认 AI 超分</div>
+            <div class="seg-row wrap">
+              ${Object.entries(SR_LABELS)
+                .map(([val, lbl]) => `<button class="seg-btn ${s.defaultSuperRes === val ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="${val}">${lbl}</button>`)
+                .join('')}
+            </div>
+          </div>
+          <div class="setting-row col">
+            <div class="setting-row-label">默认运动补帧</div>
+            <div class="seg-row wrap">
+              ${Object.entries(INTERP_LABELS)
+                .map(([val, lbl]) => `<button class="seg-btn ${s.defaultInterp === val ? 'active' : ''}" data-set-field="defaultInterp" data-val="${val}">${lbl}</button>`)
+                .join('')}
+            </div>
+          </div>
+          <div class="setting-row col">
+            <div class="setting-row-label">默认色彩风格</div>
+            <div class="seg-row wrap">
+              ${Object.entries(LUT_LABELS)
+                .map(([val, lbl]) => `<button class="seg-btn ${s.defaultLut === val ? 'active' : ''}" data-set-field="defaultLut" data-val="${val}">${lbl}</button>`)
+                .join('')}
+            </div>
+          </div>`
+          }
+        </div>
+
+        <div class="settings-group" style="margin-top:12px">
+          <div class="setting-row">
+            <div class="setting-row-label">自动跳过片头</div>
+            <label class="ios-switch"><input type="checkbox" data-set-bool="autoSkipIntro" ${s.autoSkipIntro ? 'checked' : ''} /><i></i></label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-row-label">自动连播下一集</div>
+            <label class="ios-switch"><input type="checkbox" data-set-bool="autoPlayNext" ${s.autoPlayNext ? 'checked' : ''} /><i></i></label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-row-label">记住观看进度</div>
+            <label class="ios-switch"><input type="checkbox" data-set-bool="rememberProgress" ${s.rememberProgress ? 'checked' : ''} /><i></i></label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-row-label">默认开启弹幕</div>
+            <label class="ios-switch"><input type="checkbox" data-set-bool="danmakuEnabled" ${s.danmakuEnabled ? 'checked' : ''} /><i></i></label>
+          </div>
+        </div>
+
+        <div class="settings-group" style="margin-top:12px">
+          <div class="setting-row">
+            <div>
+              <div class="setting-row-label">过滤枪版与低清源</div>
+              <div class="setting-row-desc">自动跳过 TC、TS、预告与解说</div>
+            </div>
+            <label class="ios-switch"><input type="checkbox" data-set-bool="filterLowQuality" ${s.filterLowQuality ? 'checked' : ''} /><i></i></label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-row-label">剔除插播广告切片</div>
+              <div class="setting-row-desc">播放 M3U8 时无感跳过插播广告</div>
+            </div>
+            <label class="ios-switch"><input type="checkbox" data-set-bool="scrubM3u8Ads" ${s.scrubM3u8Ads ? 'checked' : ''} /><i></i></label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-row-label">宽银幕黑边硬字净化</div>
+              <div class="setting-row-desc">净化黑边跑马灯并保护底部对白字幕</div>
+            </div>
+            <label class="ios-switch"><input type="checkbox" data-set-bool="cleanLetterboxAds" ${s.cleanLetterboxAds !== false ? 'checked' : ''} /><i></i></label>
+          </div>
+          <details class="settings-fold">
+            <summary>更多弹幕样式${isTouchUi ? '' : '与桌面进阶渲染'}</summary>
+            <div class="settings-fold-body">
+              <div style="display:flex;justify-content:space-between;font-size:13px">
+                <span>弹幕透明度</span>
+                <span id="setDmOpacityLbl" style="color:var(--text-secondary)">${dmPct}%</span>
+              </div>
+              <input class="cinema-range" id="setDmOpacityRange" type="range" min="0.2" max="1" step="0.05" value="${s.danmakuOpacity ?? 0.8}" />
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+                <span style="font-size:13px">字号</span>
+                <div class="seg-row" style="width:162px">
+                  ${[[15, '小'], [18, '中'], [22, '大']]
+                    .map(([sz, lbl]) => `<button class="seg-btn ${(s.danmakuFontSize || 18) === sz ? 'active' : ''}" data-set-dm-size="${sz}">${lbl}</button>`)
+                    .join('')}
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+                <span style="font-size:13px">区域</span>
+                <div class="seg-row" style="width:196px">
+                  ${[[0.25, '顶部'], [0.4, '半屏'], [0.78, '全屏']]
+                    .map(([ar, lbl]) => `<button class="seg-btn ${Math.abs((s.danmakuArea || 0.4) - ar) < 0.05 ? 'active' : ''}" data-set-dm-area="${ar}">${lbl}</button>`)
+                    .join('')}
+                </div>
+              </div>
+              ${
+                !isTouchUi
+                  ? `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+                <span style="font-size:13px">实时性能面板 (OSD)</span>
+                <label class="ios-switch sm"><input type="checkbox" data-set-bool="showGeekOsd" ${s.showGeekOsd ? 'checked' : ''} /><i></i></label>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+                <span style="font-size:13px">桌面原生 libplacebo 管线</span>
+                <label class="ios-switch sm"><input type="checkbox" id="setStage2Chk" ${s.stage2Libplacebo ? 'checked' : ''} /><i></i></label>
+              </div>
+              <div class="form-row">
+                <input class="cinema-input" id="setAiPackDir" value="${esc(s.aiPackDir || '')}" placeholder="自定义 AI 模型目录（可选）" />
+                ${isWindowsDesktop() ? '<button class="action-btn outline" id="btnPickAiPackFolder" type="button">浏览</button>' : ''}
+                <button class="action-btn outline" id="saveStage2Btn" type="button">应用</button>
+              </div>`
+                  : ''
+              }
+            </div>
+          </details>
+        </div>
+      `;
+    }
+
+    const c = state.libraryData.cache;
+    const used = c?.total_bytes || 0;
+    const quota = c?.quota_bytes || 500 * 1024 * 1024;
+    const pct = Math.min(100, quota > 0 ? (used / quota) * 100 : 0);
+    const hw = state.hardware;
+
+    return `
+      <div class="settings-group">
+        <div class="setting-row col">
+          <div style="display:flex;justify-content:space-between;align-items:baseline">
+            <div class="setting-row-label">海报缓存 · ${formatMb(used)} / ${formatMb(quota)}</div>
+            <span style="font-size:12px;color:var(--text-tertiary)">${c?.entry_count ?? 0} 张</span>
+          </div>
+          <div class="cache-bar"><span style="width:${pct.toFixed(1)}%"></span></div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div class="seg-row" style="max-width:240px">
+              ${[256, 500, 1024]
+                .map((mb) => `<button class="seg-btn ${Math.round(quota / (1024 * 1024)) === mb ? 'active' : ''}" data-cache-quota="${mb}">${mb} MB</button>`)
+                .join('')}
+            </div>
+            <button class="action-btn outline" id="btnClearCache" type="button">清空缓存</button>
+          </div>
+        </div>
+        <details class="settings-fold">
+          <summary>WebDAV 多端进度同步与局域网发现</summary>
+          <div class="settings-fold-body">
+            <input class="cinema-input" id="syncWebdavUrl" placeholder="WebDAV 目录地址" />
+            <div class="form-row">
+              <input class="cinema-input" id="syncUser" placeholder="账号" />
+              <input class="cinema-input" id="syncPass" type="password" placeholder="密码" />
+            </div>
+            <div class="form-row">
+              <input class="cinema-input" id="syncCompanionUrl" placeholder="伴侣服务地址（可选）" />
+              <button class="action-btn" id="btnRunSync" type="button">同步</button>
+              <button class="action-btn outline" id="btnScanCastSettings" type="button">扫描电视</button>
+            </div>
+            ${state.settingsStatusMsg ? `<div style="font-size:12px;color:var(--text-secondary)">${esc(state.settingsStatusMsg)}</div>` : ''}
+          </div>
+        </details>
+      </div>
+
+      <div class="settings-group" style="margin-top:14px">
+        <div class="setting-row">
+          <div class="setting-row-label">图形处理器</div>
+          <span style="font-size:12.5px;color:var(--text-secondary)">${esc(hw?.gpu_name || '自动适配')}</span>
+        </div>
+        <div class="setting-row">
+          <div class="setting-row-label">版本</div>
+          <span class="meta-pill">Biro v1.0.6</span>
+        </div>
+      </div>
+    `;
+  };
+
+  const bindPanelEvents = (root) => {
+    $$('[data-set-theme]', root).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const row = btn.closest('.seg-row');
+        if (row) {
+          $$('[data-set-theme]', row).forEach((b) => b.classList.toggle('active', b === btn));
+          syncSlidingGlider(row);
+        }
+        await updateSettings({ theme: btn.dataset.setTheme });
+        if (row) requestAnimationFrame(() => syncSlidingGlider(row));
+      });
+    });
+
+    $$('[data-set-bool]', root).forEach((input) => {
+      input.addEventListener('change', async () => {
+        const key = input.dataset.setBool;
+        await updateSettings({ [key]: input.checked });
+        if (key === 'filterLowQuality') refreshDiscoverCatalog(true);
+      });
+    });
+
+    $$('[data-set-field]', root).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const field = btn.dataset.setField;
+        const row = btn.closest('.seg-row');
+        await updateSettings({ [field]: btn.dataset.val });
+        if (row) {
+          $$(`[data-set-field="${field}"]`, row).forEach((b) => b.classList.toggle('active', b === btn));
+          if (row.hasAttribute('data-glider-group')) syncSlidingGlider(row);
+        }
+      });
+    });
+
+    $('#saveDeviceNameBtn', root)?.addEventListener('click', async () => {
+      await updateSettings({ deviceName: $('#setDeviceName', root)?.value.trim() || 'Biro 影院' });
+    });
+
+    const dmRange = $('#setDmOpacityRange', root);
+    if (dmRange) {
+      dmRange.addEventListener('input', () => {
+        const val = Number(dmRange.value);
+        const lbl = $('#setDmOpacityLbl', root);
+        if (lbl) lbl.textContent = `${Math.round(val * 100)}%`;
+        danmaku?.configure({ opacity: val });
+      });
+      dmRange.addEventListener('change', () => updateSettings({ danmakuOpacity: Number(dmRange.value) }, true));
+    }
+
+    $$('[data-set-dm-size]', root).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await updateSettings({ danmakuFontSize: Number(btn.dataset.setDmSize) });
+        renderRevampedSettingsPage(ctx);
+      });
+    });
+
+    $$('[data-set-dm-area]', root).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        await updateSettings({ danmakuArea: Number(btn.dataset.setDmArea) });
+        renderRevampedSettingsPage(ctx);
+      });
+    });
+
+    $('#btnPickAiPackFolder', root)?.addEventListener('click', () => {
+      window.__setDesktopFolderTarget?.('ai_pack');
+      desktopIpc('pick_folder');
+    });
+
+    $('#saveStage2Btn', root)?.addEventListener('click', async () => {
+      const stage2 = Boolean($('#setStage2Chk', root)?.checked);
+      const packDir = ($('#setAiPackDir', root)?.value || '').trim();
+      await updateSettings({ stage2Libplacebo: stage2, aiPackDir: packDir }, true);
+      const res = await apiPost('/api/player/stage', { stage2, pack_dir: packDir || null }).catch(() => ({ ok: true }));
+      showToast(res.ok ? '已生效' : res.error || '保存失败');
+    });
+
+    $('#btnRunSync', root)?.addEventListener('click', async () => {
+      const webdav_url = ($('#syncWebdavUrl', root)?.value || '').trim();
+      if (!webdav_url) return showToast('请输入 WebDAV 地址');
+      const res = await apiPost('/api/sync/run', {
+        webdav_url,
+        username: ($('#syncUser', root)?.value || '').trim() || null,
+        password: ($('#syncPass', root)?.value || '').trim() || null,
+        companion_url: ($('#syncCompanionUrl', root)?.value || '').trim() || null,
+      });
+      state.settingsStatusMsg = res.ok ? '同步完成' : res.error || '同步失败';
+      showToast(state.settingsStatusMsg);
+      renderRevampedSettingsPage(ctx);
+    });
+
+    $('#btnScanCastSettings', root)?.addEventListener('click', async () => {
+      const res = await apiGet('/api/cast/dlna');
+      const dlna = res.dlna || [];
+      const peers = res.lan_peers || [];
+      state.settingsStatusMsg = dlna.length || peers.length
+        ? `发现 ${dlna.length} 台 DLNA 电视、${peers.length} 台接力设备（本机 ${res.lan_ip || ''}）`
+        : `未发现电视设备（本机局域网 IP：${res.lan_ip || '未知'}）`;
+      showToast(state.settingsStatusMsg);
+      renderRevampedSettingsPage(ctx);
+    });
+
+    $$('[data-cache-quota]', root).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const mb = Number(btn.dataset.cacheQuota);
+        const res = await apiPost('/api/cache/quota', { quota_mb: mb });
+        if (res.ok) {
+          await fetchLibraryData();
+          showToast(`缓存上限已设为 ${mb} MB`);
+          renderRevampedSettingsPage(ctx);
+        }
+      });
+    });
+
+    $('#btnClearCache', root)?.addEventListener('click', async () => {
+      const res = await apiPost('/api/cache/clear', {});
+      if (res.ok) {
+        await fetchLibraryData();
+        showToast('缓存已清空');
+        renderRevampedSettingsPage(ctx);
+      }
+    });
+  };
+
+  const existing = $('#settingsShell', main);
+  if (existing) {
+    $$('[data-set-tab]', existing).forEach((b) => b.classList.toggle('active', b.dataset.setTab === activeTab));
+    const h1 = $('#settingsHeadTitle', existing);
+    const desc = $('#settingsHeadDesc', existing);
+    if (h1) h1.textContent = activeMeta.label;
+    if (desc) desc.textContent = activeMeta.desc;
+    const panel = $('#settingsTabPanel', existing);
+    if (panel) {
+      panel.innerHTML = renderPanelHtml(activeTab);
+      bindPanelEvents(panel);
+      requestAnimationFrame(() => syncAllGliders(panel, { immediate: true }));
+    }
+    return;
+  }
+
+  const settingsBackLbl = ctx.getSettingsBackLabel?.() || '我的';
+  main.innerHTML = `
+    <div class="settings-page-shell view-enter" id="settingsShell">
+      <div class="hub-subpage-header settings-top-back">
+        <button class="hub-back-pill" id="settingsBackProfileBtn" type="button" aria-label="返回${esc(settingsBackLbl)}">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"></path></svg>
+          <span>${esc(settingsBackLbl)}</span>
+        </button>
+        <h2 class="hub-subpage-title">设置</h2>
+      </div>
+      <div class="settings-workspace">
+        <aside class="settings-sidebar">
+          <div class="settings-brand">设置</div>
+          ${REVAMPED_SETTINGS_TABS.map(
+            (t) =>
+              `<button class="settings-nav-btn settings-nav-btn-v2 ${t.id === activeTab ? 'active' : ''}" data-set-tab="${t.id}">${t.icon}<span>${esc(t.label)}</span></button>`
+          ).join('')}
+        </aside>
+
+        <section class="settings-main">
+          <div class="settings-head">
+            <div>
+              <h1 id="settingsHeadTitle">${esc(activeMeta.label)}</h1>
+              <p id="settingsHeadDesc">${esc(activeMeta.desc)}</p>
+            </div>
+          </div>
+          <div id="settingsTabPanel">${renderPanelHtml(activeTab)}</div>
+        </section>
+      </div>
+    </div>
+  `;
+
+  $('#settingsBackProfileBtn', main)?.addEventListener('click', () => {
+    if (ctx.navigateBack?.()) return;
+    openProfilePage();
+  });
+  $$('[data-set-tab]', main).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.settingsTab = btn.dataset.setTab;
+      ctx.saveUiPrefs?.({ settingsTab: state.settingsTab });
+      state.settingsStatusMsg = '';
+      renderRevampedSettingsPage(ctx);
+    });
+  });
+
+  const panel = $('#settingsTabPanel', main);
+  if (panel) {
+    bindPanelEvents(panel);
+    requestAnimationFrame(() => syncAllGliders(panel, { immediate: true }));
+  }
+}

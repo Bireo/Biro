@@ -3,14 +3,17 @@
 //! + WebP 500MB LRU image proxy + CORS-clean HTTP 206 Range & HLS streaming proxy
 //! + real Rust core-hw DXGI 1.6 probe, SQLite watch progress, Local/SMB/WebDAV/Alist/Jellyfin/Stremio, and DLNA/Handoff.
 
+mod ai_engine;
 mod catalog;
+mod native_mpv;
 mod ocr_purify;
 mod packs;
+mod premium_sources;
 mod vod;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -52,6 +55,9 @@ struct AppState {
     http: Client,
     img_http: Client,
     stream_http: Client,
+    /// Long-lived streaming client (idle read_timeout only, NO hard wall-clock timeout!)
+    /// so 4K MP4 / PanSou / Emby / rqbit / peak-hour HLS segments never get aborted at 12-16s.
+    media_http: Client,
     web_root: PathBuf,
     /// Registered remote Stremio addon manifests persisted in memory/SQLite.
     addons: Arc<RwLock<Vec<Value>>>,
@@ -73,6 +79,14 @@ struct AppState {
     hls_manifest_cache: Arc<RwLock<HashMap<(String, bool), CachedManifest>>>,
     /// Pre-fetched first-2 `.ts` segment RAM cache (segment_url -> (content_type, bytes, inserted_at)).
     hls_seg_cache: Arc<RwLock<HashMap<String, (String, Vec<u8>, Instant)>>>,
+    /// Unified 4K zero-watermark multi-channel hub (PanSou + Cloud Temp Transfer, Stremio + rqbit, Emby/Jellyfin).
+    hub: Arc<premium_sources::PremiumHubManager>,
+    /// Real DirectML GPU ONNX neural inpainting engine (LaMa FFC).
+    ai_gpu: ai_engine::AiGpuEngine,
+    /// Real Native mpv GPU-Next (libplacebo / Vulkan / RTX VSR / VapourSynth RIFE) launcher & IPC controller.
+    native_mpv: native_mpv::NativeMpvController,
+    /// Bound HTTP port of this embedded server (for passing local proxied streams to native mpv).
+    server_port: u16,
 }
 
 #[derive(Clone)]
@@ -129,11 +143,38 @@ pub async fn start_embedded_server(
         .build()
         .expect("stream http client");
 
+    let media_http = Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+        .connect_timeout(Duration::from_secs(6))
+        .read_timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(64)
+        .build()
+        .expect("media streaming http client");
+
     let saved_vod: Option<Vec<vod::VodSourceConfig>> = core
         .get_setting("vod_sources_v2")
         .ok()
         .flatten()
-        .and_then(|v| serde_json::from_value(v).ok());
+        .and_then(|v| serde_json::from_value::<Vec<vod::VodSourceConfig>>(v).ok())
+        .map(|mut list| {
+            // Auto-merge newly curated verified default sources without disturbing user toggles/custom sites
+            let existing: std::collections::HashSet<String> = list
+                .iter()
+                .map(|s| s.api_url.trim().to_ascii_lowercase())
+                .collect();
+            let mut added = false;
+            for def in vod::default_vod_sources() {
+                if !existing.contains(&def.api_url.trim().to_ascii_lowercase()) {
+                    list.push(def);
+                    added = true;
+                }
+            }
+            if added {
+                let _ = core.set_setting("vod_sources_v2", &json!(list));
+            }
+            list
+        });
 
     let saved_packs_cfg: Option<packs::PackDownloadConfig> = core
         .get_setting("packs_config_v1")
@@ -142,6 +183,45 @@ pub async fn start_embedded_server(
         .and_then(|v| serde_json::from_value(v).ok());
     let packs_mgr = packs::PackManager::new(data_dir.clone(), saved_packs_cfg);
 
+    // Restore persisted Stage 1 / Stage 2 player backend selection (or auto-enable Stage 2 if mpv is installed)
+    let enhancer_has_assets = packs_mgr.has_vapoursynth_runtime()
+        || packs_mgr.find_rife_script().is_some()
+        || packs_mgr.find_l4_span_model().is_some()
+        || packs_mgr.find_l4_animejanai_model().is_some();
+    if let Some(saved_stage) = core.get_setting("player_stage_v1").ok().flatten() {
+        let stage2 = saved_stage
+            .get("stage2")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let stage = if stage2 {
+            MpvBackendStage::Stage2CustomLibplacebo
+        } else {
+            MpvBackendStage::Stage1MediaKit
+        };
+        let pack_dir = saved_stage
+            .get("pack_dir")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                if stage2 && enhancer_has_assets {
+                    Some(packs_mgr.enhancer_dir())
+                } else {
+                    None
+                }
+            });
+        let _ = core.configure_player_stage(stage, pack_dir);
+    } else if packs_mgr.find_mpv_exe().is_some() {
+        let pack_dir = if enhancer_has_assets {
+            Some(packs_mgr.enhancer_dir())
+        } else {
+            None
+        };
+        let _ = core.configure_player_stage(MpvBackendStage::Stage2CustomLibplacebo, pack_dir);
+    }
+
+    let hub_mgr = premium_sources::PremiumHubManager::new(&data_dir);
+
     let state = AppState {
         core,
         img_cache,
@@ -149,6 +229,7 @@ pub async fn start_embedded_server(
         http,
         img_http,
         stream_http,
+        media_http,
         web_root,
         addons: Arc::new(RwLock::new(vec![json!({
             "id": "com.linvo.cinemeta",
@@ -169,6 +250,10 @@ pub async fn start_embedded_server(
         img_host_failures: Arc::new(RwLock::new(HashMap::new())),
         hls_manifest_cache: Arc::new(RwLock::new(HashMap::new())),
         hls_seg_cache: Arc::new(RwLock::new(HashMap::new())),
+        hub: hub_mgr,
+        ai_gpu: ai_engine::AiGpuEngine::new(),
+        native_mpv: native_mpv::NativeMpvController::new(),
+        server_port: port,
     };
 
     // Start LAN Handoff HTTP receiver automatically.
@@ -222,6 +307,29 @@ pub async fn start_embedded_server(
         .route("/api/vod/sources/toggle", post(api_toggle_vod_source))
         .route("/api/vod/sources/add", post(api_add_vod_source))
         .route("/api/vod/sources/sync-ziyuanzhan", post(api_sync_ziyuanzhan))
+        // Unified 4K Zero-Watermark Multi-Channel Hub (Route A PanSou, Route B Stremio+rqbit, Route C Emby, Route 4 JSON Subs)
+        .route("/api/hub/state", get(api_hub_state))
+        .route("/api/hub/policy", post(api_hub_policy))
+        .route("/api/hub/pansou/config", post(api_hub_pansou_config))
+        .route("/api/hub/pansou/drive", post(api_hub_pansou_drive))
+        .route("/api/hub/pansou/drive/remove", post(api_hub_pansou_drive_remove))
+        .route("/api/hub/pansou/search", get(api_hub_pansou_search))
+        .route("/api/hub/pansou/files", post(api_hub_pansou_files))
+        .route("/api/hub/pansou/resolve", post(api_hub_pansou_resolve))
+        .route("/api/hub/pansou/cleanup", post(api_hub_pansou_cleanup))
+        .route("/api/hub/emby/save", post(api_hub_emby_save))
+        .route("/api/hub/emby/remove", post(api_hub_emby_remove))
+        .route("/api/hub/emby/probe", post(api_hub_emby_probe))
+        .route("/api/hub/stremio/install", post(api_hub_stremio_install))
+        .route("/api/hub/stremio/remove", post(api_hub_stremio_remove))
+        .route("/api/hub/rqbit/config", post(api_hub_rqbit_config))
+        .route("/api/hub/rqbit/probe", get(api_hub_rqbit_probe))
+        .route("/api/hub/rqbit/stream", post(api_hub_rqbit_stream))
+        .route("/api/hub/rqbit/cleanup", post(api_hub_rqbit_cleanup))
+        .route("/api/hub/vod/import-sub", post(api_hub_vod_import_sub))
+        .route("/api/hub/vod/demote", post(api_hub_vod_demote))
+        // Universal Media Metadata Parser & Cross-Language Auto-Scraper (Any Source/Filename/URL)
+        .route("/api/media/resolve-meta", post(api_media_resolve_meta))
         // Ultra-fast RAM + WebP 500MB LRU Image Proxy with auto multi-source fallback!
         .route("/api/img", get(api_image_proxy))
         // Same-origin CORS-safe Video/HLS 206 Range Proxy + Multi-line Fastest Racer + Segment Prefetch
@@ -259,6 +367,17 @@ pub async fn start_embedded_server(
         .route("/api/packs/cancel", post(api_packs_cancel))
         .route("/api/packs/uninstall", post(api_packs_uninstall))
         .route("/api/packs/verify", post(api_packs_verify))
+        // Real DirectML GPU AI Inpainting (LaMa ONNX) & Native mpv GPU-Next (ArtCNN / Anime4K L / RTX VSR / RIFE)
+        .route("/api/ai/status", get(api_ai_status))
+        .route(
+            "/api/ai/lama-inpaint",
+            post(api_ai_lama_inpaint)
+                .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
+        .route("/api/native-player/status", get(api_native_player_status))
+        .route("/api/native-player/launch", post(api_native_player_launch))
+        .route("/api/native-player/command", post(api_native_player_command))
+        .route("/api/native-player/stop", post(api_native_player_stop))
         // Persisted User Settings
         .route("/api/settings", get(api_get_settings).post(api_save_settings))
         // Library, Sources, Stremio Addons, Sync, Casting & Cache
@@ -268,6 +387,8 @@ pub async fn start_embedded_server(
         .route("/api/sources/stremio", post(api_install_stremio))
         .route("/api/sync/run", post(api_run_sync))
         .route("/api/cast/dlna", get(api_discover_dlna))
+        .route("/api/cast/push", post(api_cast_push))
+        .route("/api/cast/control", post(api_cast_control))
         .route("/api/cache", get(api_cache_usage))
         .route("/api/cache/quota", post(api_cache_quota))
         .route("/api/cache/clear", post(api_cache_clear))
@@ -393,7 +514,11 @@ async fn api_search(State(state): State<AppState>, Query(q): Query<SearchQuery>)
     let filter_lq = q
         .filter_low_quality
         .unwrap_or_else(|| pref_bool(&state, "filterLowQuality", true));
-    let (mut results, stats) = state.catalog.search_all(&query, filter_lq).await;
+    let (catalog_res, mut hub_res) = tokio::join!(
+        state.catalog.search_all(&query, filter_lq),
+        state.hub.search_all_channels(&query),
+    );
+    let (mut results, stats) = catalog_res;
     let q_lower = query.to_ascii_lowercase();
     if !q_lower.is_empty() {
         let local_matches: Vec<WebMediaCard> = state
@@ -407,12 +532,17 @@ async fn api_search(State(state): State<AppState>, Query(q): Query<SearchQuery>)
         for m in local_matches {
             results.insert(0, m);
         }
+        state
+            .hub
+            .enrich_hub_search_with_metadata(&query, &mut results, &mut hub_res)
+            .await;
     }
     Json(json!({
         "ok": true,
         "query": query,
         "results": results,
         "stats": stats,
+        "hub": hub_res,
     }))
 }
 
@@ -450,7 +580,36 @@ async fn api_detail(
     }
 
     match state.catalog.get_detail(&kind, &id).await {
-        Some(detail) => Json(json!({ "ok": true, "detail": detail })).into_response(),
+        Some(mut detail) => {
+            let imdb_hint = if id.starts_with("tt") {
+                Some(id.as_str())
+            } else {
+                None
+            };
+            let (premium_streams, pansou_hits, magnet_hits) = state
+                .hub
+                .resolve_premium_for_detail(&detail.item.title, &detail.item.kind, imdb_hint)
+                .await;
+            let policy = state.hub.snapshot().priority_policy;
+            if !premium_streams.is_empty() {
+                if policy == "free_fast" {
+                    detail.streams.extend(premium_streams.clone());
+                } else {
+                    let mut merged = premium_streams.clone();
+                    merged.extend(detail.streams);
+                    detail.streams = merged;
+                }
+            }
+            Json(json!({
+                "ok": true,
+                "detail": detail,
+                "hub_streams": premium_streams,
+                "priority_policy": policy,
+                "pansou_hits": pansou_hits,
+                "magnet_hits": magnet_hits,
+            }))
+            .into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "Media not found" })),
@@ -534,6 +693,680 @@ async fn api_sync_ziyuanzhan(State(state): State<AppState>) -> Json<Value> {
         }
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
+}
+
+// ======================== Unified 4K Multi-Channel Hub (A + B + C + JSON Subs) ========================
+
+async fn api_hub_state(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() }))
+}
+
+#[derive(Deserialize)]
+struct HubPolicyReq {
+    priority_policy: String,
+}
+
+async fn api_hub_policy(
+    State(state): State<AppState>,
+    Json(req): Json<HubPolicyReq>,
+) -> Json<Value> {
+    match state.hub.update_policy(&req.priority_policy) {
+        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct HubPanSouConfigReq {
+    enabled: bool,
+    api_url: String,
+    #[serde(default = "hub_default_true")]
+    auto_clean_temp: bool,
+    #[serde(default)]
+    temp_folder_name: Option<String>,
+}
+
+fn hub_default_true() -> bool {
+    true
+}
+
+async fn api_hub_pansou_config(
+    State(state): State<AppState>,
+    Json(req): Json<HubPanSouConfigReq>,
+) -> Json<Value> {
+    match state.hub.save_pansou_settings(
+        req.enabled,
+        req.api_url,
+        req.auto_clean_temp,
+        req.temp_folder_name,
+    ) {
+        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct HubDriveUpsertReq {
+    #[serde(default)]
+    id: String,
+    provider: String,
+    label: String,
+    #[serde(default = "hub_default_true")]
+    enabled: bool,
+    #[serde(default)]
+    credential: String,
+    #[serde(default)]
+    endpoint_url: String,
+}
+
+async fn api_hub_pansou_drive(
+    State(state): State<AppState>,
+    Json(req): Json<HubDriveUpsertReq>,
+) -> Json<Value> {
+    let id = if req.id.trim().is_empty() {
+        format!(
+            "drive:{}:{}",
+            req.provider.trim().to_ascii_lowercase(),
+            uuid::Uuid::new_v4().simple()
+        )
+    } else {
+        req.id.trim().to_string()
+    };
+    let existing_cred = state
+        .hub
+        .snapshot()
+        .pansou
+        .drives
+        .into_iter()
+        .find(|d| d.id == id)
+        .map(|d| d.credential)
+        .unwrap_or_default();
+    let final_cred = if req.credential.trim().is_empty() {
+        existing_cred
+    } else {
+        req.credential.trim().to_string()
+    };
+    let status = if final_cred.is_empty() && req.provider.trim().to_ascii_lowercase() != "openlist" {
+        "待填写 Cookie / Token".to_string()
+    } else {
+        "已授权 · 支持临时转存直连".to_string()
+    };
+    let account = premium_sources::CloudDriveAccount {
+        id,
+        provider: req.provider.trim().to_ascii_lowercase(),
+        label: if req.label.trim().is_empty() {
+            format!("{} 空盘账号", req.provider.to_uppercase())
+        } else {
+            req.label.trim().to_string()
+        },
+        enabled: req.enabled,
+        credential: final_cred,
+        endpoint_url: req.endpoint_url.trim().to_string(),
+        status,
+        last_checked_ms: Some(chrono::Utc::now().timestamp_millis() as u64),
+    };
+    match state.hub.upsert_cloud_drive(account) {
+        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct HubIdReq {
+    id: String,
+}
+
+async fn api_hub_pansou_drive_remove(
+    State(state): State<AppState>,
+    Json(req): Json<HubIdReq>,
+) -> Json<Value> {
+    match state.hub.remove_cloud_drive(&req.id) {
+        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct HubSearchQuery {
+    q: String,
+    #[serde(default)]
+    filter_dead: Option<bool>,
+}
+
+async fn api_hub_pansou_search(
+    State(state): State<AppState>,
+    Query(q): Query<HubSearchQuery>,
+) -> Json<Value> {
+    let auto_filter = q.filter_dead.unwrap_or(true);
+    match state.hub.search_pansou_with_stats(&q.q, auto_filter).await {
+        Ok(res) => Json(json!({
+            "ok": true,
+            "hits": res.hits,
+            "total_before_filter": res.total_before_filter,
+            "filtered_dead_count": res.filtered_dead_count,
+            "auto_filtered": res.auto_filtered,
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e, "hits": [] })),
+    }
+}
+
+#[derive(Deserialize)]
+struct HubPanSouFilesReq {
+    provider: String,
+    share_url: String,
+    #[serde(default)]
+    passcode: String,
+}
+
+async fn api_hub_pansou_files(
+    State(state): State<AppState>,
+    Json(req): Json<HubPanSouFilesReq>,
+) -> Json<Value> {
+    match state
+        .hub
+        .list_cloud_share_files(&req.provider, &req.share_url, &req.passcode)
+        .await
+    {
+        Ok(res) => Json(res),
+        Err(e) => Json(json!({ "ok": false, "error": e, "files": [] })),
+    }
+}
+
+#[derive(Deserialize)]
+struct HubPanSouResolveReq {
+    provider: String,
+    share_url: String,
+    #[serde(default)]
+    passcode: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    episode: Option<u32>,
+    #[serde(default)]
+    file_id: Option<String>,
+    #[serde(default)]
+    file_token: Option<String>,
+    #[serde(default)]
+    parent_dir_fid: Option<String>,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    client_mode: Option<String>,
+}
+
+async fn api_hub_pansou_resolve(
+    State(state): State<AppState>,
+    Json(req): Json<HubPanSouResolveReq>,
+) -> Json<Value> {
+    let file_override = premium_sources::CloudFileOverride {
+        file_id: req.file_id.clone(),
+        file_token: req.file_token.clone(),
+        parent_dir_fid: req.parent_dir_fid.clone(),
+        file_name: req.file_name.clone(),
+        client_mode: req.client_mode.clone(),
+    };
+    match state
+        .hub
+        .resolve_cloud_share_direct(
+            &req.provider,
+            &req.share_url,
+            &req.passcode,
+            &req.title,
+            req.episode,
+            Some(file_override),
+        )
+        .await
+    {
+        Ok(mut res) => {
+            // Auto-register stream URL + raw_download_url + hls_url into same-origin /api/media/{token} proxy!
+            if let Some(stream_url) = res.get("stream_url").and_then(|v| v.as_str()).map(ToString::to_string) {
+                let mut hdrs = HashMap::new();
+                if let Some(obj) = res.get("headers").and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            hdrs.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                let token = format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                );
+                let stream_url_is_hls = stream_url.to_ascii_lowercase().contains(".m3u8");
+                if let Ok(mut map) = state.media_tokens.write() {
+                    if map.len() > 64 {
+                        map.clear();
+                    }
+                    map.insert(
+                        token.clone(),
+                        ProxiedTarget {
+                            url_or_path: stream_url,
+                            headers: hdrs.clone(),
+                        },
+                    );
+                }
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("proxy_url".into(), json!(format!("/api/media/{token}")));
+                    if !obj.contains_key("is_hls") {
+                        obj.insert("is_hls".into(), json!(stream_url_is_hls));
+                    }
+                }
+                if let Some(raw_url) = res
+                    .get("raw_download_url")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+                {
+                    let raw_tok = format!(
+                        "{}{}",
+                        uuid::Uuid::new_v4().simple(),
+                        uuid::Uuid::new_v4().simple()
+                    );
+                    if let Ok(mut map) = state.media_tokens.write() {
+                        map.insert(
+                            raw_tok.clone(),
+                            ProxiedTarget {
+                                url_or_path: raw_url,
+                                headers: hdrs.clone(),
+                            },
+                        );
+                    }
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.insert("raw_proxy_url".into(), json!(format!("/api/media/{raw_tok}")));
+                    }
+                }
+                if let Some(hls_u) = res
+                    .get("hls_url")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+                {
+                    let hls_tok = format!(
+                        "{}{}",
+                        uuid::Uuid::new_v4().simple(),
+                        uuid::Uuid::new_v4().simple()
+                    );
+                    if let Ok(mut map) = state.media_tokens.write() {
+                        map.insert(
+                            hls_tok.clone(),
+                            ProxiedTarget {
+                                url_or_path: hls_u,
+                                headers: hdrs,
+                            },
+                        );
+                    }
+                    if let Some(obj) = res.as_object_mut() {
+                        obj.insert("hls_proxy_url".into(), json!(format!("/api/media/{hls_tok}")));
+                    }
+                }
+            }
+            // Auto-scrape canonical title, poster/backdrop, episode & preserved source/spec badges
+            let file_name = res
+                .get("file_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let q_hint = res
+                .get("hls_resolution")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let resolved = resolve_universal_with_catalog(
+                &state,
+                premium_sources::ResolveMediaInput {
+                    id: format!("pansou:{}", req.share_url),
+                    raw_title: req.title.clone(),
+                    file_name,
+                    share_title: req.title.clone(),
+                    source_kind: "pansou".into(),
+                    provider: req.provider.clone(),
+                    quality_hint: q_hint,
+                    url: req.share_url.clone(),
+                },
+            )
+            .await;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("resolved_meta".into(), json!(resolved));
+            }
+            Json(res)
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_hub_pansou_cleanup(State(state): State<AppState>) -> Json<Value> {
+    let mut res = state.hub.cleanup_temp_transfers().await;
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("hub".into(), state.hub.ui_summary_json());
+    }
+    Json(res)
+}
+
+#[derive(Deserialize)]
+struct HubEmbySaveReq {
+    #[serde(default)]
+    id: String,
+    name: String,
+    #[serde(default = "default_emby_flavor")]
+    flavor: String,
+    #[serde(alias = "base_url")]
+    url: String,
+    #[serde(default)]
+    user_id: String,
+    #[serde(default, alias = "api_token")]
+    api_key: String,
+    #[serde(default = "hub_default_true")]
+    enabled: bool,
+}
+
+fn default_emby_flavor() -> String {
+    "emby".to_string()
+}
+
+async fn api_hub_emby_save(
+    State(state): State<AppState>,
+    Json(req): Json<HubEmbySaveReq>,
+) -> Json<Value> {
+    let profile = premium_sources::EmbyServerProfile {
+        id: req.id.trim().to_string(),
+        name: req.name.trim().to_string(),
+        flavor: req.flavor.trim().to_ascii_lowercase(),
+        base_url: req.url.trim().trim_end_matches('/').to_string(),
+        user_id: req.user_id.trim().to_string(),
+        api_token: req.api_key.trim().to_string(),
+        enabled: req.enabled,
+        status: String::new(),
+        server_version: String::new(),
+        last_latency_ms: None,
+    };
+    match state.hub.upsert_emby_server(profile).await {
+        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_hub_emby_remove(
+    State(state): State<AppState>,
+    Json(req): Json<HubIdReq>,
+) -> Json<Value> {
+    match state.hub.remove_emby_server(&req.id) {
+        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct HubProbeUrlReq {
+    url: String,
+}
+
+async fn api_hub_emby_probe(
+    State(state): State<AppState>,
+    Json(req): Json<HubProbeUrlReq>,
+) -> Json<Value> {
+    match state.hub.probe_emby_endpoint(&req.url).await {
+        Ok((version, latency_ms)) => Json(json!({
+            "ok": true,
+            "latency_ms": latency_ms,
+            "version": version,
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct HubStremioInstallReq {
+    manifest_url: String,
+}
+
+async fn api_hub_stremio_install(
+    State(state): State<AppState>,
+    Json(req): Json<HubStremioInstallReq>,
+) -> Json<Value> {
+    match state.hub.install_stremio_addon(&req.manifest_url).await {
+        Ok(addon) => Json(json!({
+            "ok": true,
+            "addon": addon,
+            "hub": state.hub.ui_summary_json(),
+        })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_hub_stremio_remove(
+    State(state): State<AppState>,
+    Json(req): Json<HubIdReq>,
+) -> Json<Value> {
+    match state.hub.remove_stremio_addon(&req.id) {
+        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct HubRqbitConfigReq {
+    rqbit_url: String,
+    rqbit_enabled: bool,
+    #[serde(default)]
+    allow_mobile_p2p: bool,
+    #[serde(default = "hub_default_true")]
+    auto_delete_on_stop: bool,
+}
+
+async fn api_hub_rqbit_config(
+    State(state): State<AppState>,
+    Json(req): Json<HubRqbitConfigReq>,
+) -> Json<Value> {
+    match state.hub.save_rqbit_settings(
+        req.rqbit_enabled,
+        req.rqbit_url,
+        req.allow_mobile_p2p,
+        req.auto_delete_on_stop,
+    ) {
+        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct HubRqbitProbeQuery {
+    #[serde(default)]
+    url: Option<String>,
+}
+
+async fn api_hub_rqbit_probe(
+    State(state): State<AppState>,
+    Query(q): Query<HubRqbitProbeQuery>,
+) -> Json<Value> {
+    Json(state.hub.probe_rqbit(q.url.as_deref()).await)
+}
+
+#[derive(Deserialize)]
+struct HubRqbitStreamReq {
+    magnet: String,
+}
+
+async fn api_hub_rqbit_stream(
+    State(state): State<AppState>,
+    Json(req): Json<HubRqbitStreamReq>,
+) -> Json<Value> {
+    match state.hub.start_rqbit_magnet_stream(&req.magnet).await {
+        Ok(mut res) => {
+            if let Some(stream_url) = res.get("stream_url").and_then(|v| v.as_str()) {
+                let token = format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                );
+                if let Ok(mut map) = state.media_tokens.write() {
+                    if map.len() > 64 {
+                        map.clear();
+                    }
+                    map.insert(
+                        token.clone(),
+                        ProxiedTarget {
+                            url_or_path: stream_url.to_string(),
+                            headers: HashMap::new(),
+                        },
+                    );
+                }
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("proxy_url".into(), json!(format!("/api/media/{token}")));
+                }
+            }
+            let file_name = res
+                .get("file_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let dn_hint = url::Url::parse(&req.magnet)
+                .ok()
+                .and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "dn")
+                        .map(|(_, v)| v.into_owned())
+                })
+                .unwrap_or_default();
+            let resolved = resolve_universal_with_catalog(
+                &state,
+                premium_sources::ResolveMediaInput {
+                    id: format!("magnet:{}", req.magnet),
+                    raw_title: dn_hint.clone(),
+                    file_name,
+                    share_title: dn_hint,
+                    source_kind: "magnet".into(),
+                    provider: "magnet".into(),
+                    quality_hint: String::new(),
+                    url: req.magnet.clone(),
+                },
+            )
+            .await;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("resolved_meta".into(), json!(resolved));
+            }
+            Json(res)
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_hub_rqbit_cleanup(State(state): State<AppState>) -> Json<Value> {
+    let mut res = state.hub.cleanup_rqbit_torrents().await;
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("hub".into(), state.hub.ui_summary_json());
+    }
+    Json(res)
+}
+
+#[derive(Deserialize)]
+struct HubImportVodSubReq {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    raw_json: String,
+}
+
+async fn api_hub_vod_import_sub(
+    State(state): State<AppState>,
+    Json(req): Json<HubImportVodSubReq>,
+) -> Json<Value> {
+    let payload = if !req.raw_json.trim().is_empty() {
+        req.raw_json
+    } else if req.url.trim().starts_with("http://") || req.url.trim().starts_with("https://") {
+        match state.http.get(req.url.trim()).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.text().await {
+                Ok(t) => t,
+                Err(e) => return Json(json!({ "ok": false, "error": format!("读取订阅失败: {e}") })),
+            },
+            Ok(resp) => {
+                return Json(json!({ "ok": false, "error": format!("订阅链接返回 HTTP {}", resp.status()) }))
+            }
+            Err(e) => return Json(json!({ "ok": false, "error": format!("拉取订阅失败: {e}") })),
+        }
+    } else {
+        return Json(json!({ "ok": false, "error": "请输入订阅 JSON 链接或直接粘贴 MoonTV / TVBox JSON 内容" }));
+    };
+
+    let parsed = match premium_sources::parse_vod_subscription_json(&payload) {
+        Ok(list) => list,
+        Err(e) => return Json(json!({ "ok": false, "error": e })),
+    };
+
+    let mut sources = state.catalog.list_vod_sources().await;
+    let existing_urls: std::collections::HashSet<String> = sources
+        .iter()
+        .map(|s| s.api_url.trim().to_ascii_lowercase())
+        .collect();
+    let mut added = 0usize;
+    for mut item in parsed {
+        if !existing_urls.contains(&item.api_url.trim().to_ascii_lowercase()) {
+            item.priority = (sources.len() as u8).saturating_add(1);
+            sources.push(item);
+            added += 1;
+        }
+    }
+    state.catalog.set_vod_sources(sources.clone()).await;
+    let _ = state.core.set_setting("vod_sources_v2", &json!(sources));
+    Json(json!({
+        "ok": true,
+        "added_count": added,
+        "total_count": sources.len(),
+        "sources": sources,
+    }))
+}
+
+#[derive(Deserialize)]
+struct HubVodDemoteReq {
+    #[serde(default)]
+    vod_id: Option<String>,
+    demote_watermarked_vod: bool,
+}
+
+async fn api_hub_vod_demote(
+    State(state): State<AppState>,
+    Json(req): Json<HubVodDemoteReq>,
+) -> Json<Value> {
+    let mut sources = state.catalog.list_vod_sources().await;
+    if let Some(target_id) = req.vod_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Err(e) = state
+            .hub
+            .toggle_watermark_demote(target_id, req.demote_watermarked_vod)
+        {
+            return Json(json!({ "ok": false, "error": e }));
+        }
+        for s in sources.iter_mut() {
+            if s.id == target_id {
+                s.priority = if req.demote_watermarked_vod { 28 } else { 5 };
+            }
+        }
+    } else {
+        for s in sources.iter_mut() {
+            let lower = format!("{} {}", s.name, s.api_url).to_ascii_lowercase();
+            let noisy = !s.ad_free
+                || lower.contains("ffzy")
+                || lower.contains("lzi")
+                || lower.contains("lzzy")
+                || lower.contains("非凡")
+                || lower.contains("量子");
+            if noisy {
+                let _ = state
+                    .hub
+                    .toggle_watermark_demote(&s.id, req.demote_watermarked_vod);
+                if req.demote_watermarked_vod {
+                    s.priority = s.priority.max(25);
+                } else if s.priority >= 25 {
+                    s.priority = 6;
+                }
+            }
+        }
+    }
+    sources.sort_by_key(|s| s.priority);
+    state.catalog.set_vod_sources(sources.clone()).await;
+    let _ = state.core.set_setting("vod_sources_v2", &json!(sources));
+    Json(json!({
+        "ok": true,
+        "hub": state.hub.ui_summary_json(),
+        "sources": sources,
+    }))
 }
 
 // ======================== Image Proxy + WebP 500MB LRU Cache ========================
@@ -899,11 +1732,58 @@ async fn api_register_stream(
     }))
 }
 
-/// Proxies local/NAS files or upstream MP4s with full HTTP 206 Range and same-origin headers
-/// so WebGL 2.0 real-time Super-Res / Zhencai shaders work with zero CORS taint.
+#[derive(Deserialize)]
+struct MediaProxyQuery {
+    #[serde(default)]
+    sub: Option<String>,
+}
+
+fn rewrite_auth_m3u8_for_media_token(token: &str, base: &Url, playlist: &str) -> String {
+    let mut out = String::with_capacity(playlist.len() + 512);
+    for line in playlist.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if let Some(pos) = trimmed.find("URI=\"") {
+                let start = pos + 5;
+                if let Some(end_rel) = trimmed[start..].find('"') {
+                    let raw_uri = &trimmed[start..start + end_rel];
+                    if let Ok(abs) = base.join(raw_uri) {
+                        let enc: String =
+                            url::form_urlencoded::byte_serialize(abs.as_str().as_bytes()).collect();
+                        let proxied = format!("/api/media/{token}?sub={enc}");
+                        out.push_str(&trimmed[..start]);
+                        out.push_str(&proxied);
+                        out.push_str(&trimmed[start + end_rel..]);
+                        out.push('\n');
+                        continue;
+                    }
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        } else if let Ok(abs) = base.join(trimmed) {
+            let enc: String =
+                url::form_urlencoded::byte_serialize(abs.as_str().as_bytes()).collect();
+            out.push_str(&format!("/api/media/{token}?sub={enc}\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Proxies local/NAS files, upstream MP4s, OR authenticated HLS playlists (e.g. Quark/UC v2/play)
+/// with full HTTP 206 Range + preserved auth headers and same-origin CORS headers for WebGL2.
 async fn api_media_proxy(
     State(state): State<AppState>,
+    method: Method,
     Path(token): Path<String>,
+    Query(q): Query<MediaProxyQuery>,
     req_headers: HeaderMap,
 ) -> Response {
     let target = state
@@ -915,8 +1795,49 @@ async fn api_media_proxy(
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    if target.url_or_path.starts_with("http://") || target.url_or_path.starts_with("https://") {
-        proxy_http_stream(&state.http, &target.url_or_path, &target.headers, &req_headers).await
+    let fetch_url = q
+        .sub
+        .as_deref()
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .unwrap_or(target.url_or_path.as_str());
+
+    if fetch_url.starts_with("http://") || fetch_url.starts_with("https://") {
+        let lower = fetch_url.to_ascii_lowercase();
+        let looks_m3u8 = method == Method::GET && lower.contains(".m3u8");
+        if looks_m3u8 {
+            let mut req = state.media_http.get(fetch_url);
+            for (k, v) in &target.headers {
+                req = req.header(k, v);
+            }
+            let Ok(resp) = req.send().await else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+            let final_url = resp.url().clone();
+            if !status.is_success() {
+                return status.into_response();
+            }
+            let Ok(body_text) = resp.text().await else {
+                return StatusCode::BAD_GATEWAY.into_response();
+            };
+            let rewritten = rewrite_auth_m3u8_for_media_token(&token, &final_url, &body_text);
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl; charset=utf-8")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_CINEMA_HEADERS)
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::from(rewritten))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        proxy_http_stream(
+            &state.media_http,
+            &method,
+            fetch_url,
+            &target.headers,
+            &req_headers,
+        )
+        .await
     } else {
         proxy_local_file(&target.url_or_path, &req_headers).await
     }
@@ -1220,7 +2141,7 @@ async fn api_hls_proxy(
                 }
             }
         }
-        return proxy_http_stream(&state.stream_http, &q.url, &HashMap::new(), &req_headers).await;
+        return proxy_http_stream(&state.media_http, &Method::GET, &q.url, &HashMap::new(), &req_headers).await;
     }
 
     let raw_bypass = q.raw == Some(1);
@@ -1325,11 +2246,16 @@ fn rewrite_m3u8_urls(base: &Url, playlist: &str, raw_bypass: bool) -> String {
 
 async fn proxy_http_stream(
     client: &Client,
+    method: &Method,
     url: &str,
     extra_headers: &HashMap<String, String>,
     req_headers: &HeaderMap,
 ) -> Response {
-    let mut req = client.get(url);
+    let mut req = if *method == Method::HEAD {
+        client.head(url)
+    } else {
+        client.get(url)
+    };
     for (k, v) in extra_headers {
         req = req.header(k, v);
     }
@@ -1353,9 +2279,15 @@ async fn proxy_http_stream(
             }
         }
     }
-    builder
-        .body(Body::from_stream(resp.bytes_stream()))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    if *method == Method::HEAD {
+        builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else {
+        builder
+            .body(Body::from_stream(resp.bytes_stream()))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
 }
 
 async fn proxy_local_file(path_str: &str, req_headers: &HeaderMap) -> Response {
@@ -1490,6 +2422,7 @@ async fn api_watchdog(State(state): State<AppState>, Json(req): Json<WatchdogReq
 #[derive(Deserialize)]
 struct StageReq {
     stage2: bool,
+    #[serde(default)]
     pack_dir: Option<String>,
 }
 
@@ -1505,9 +2438,35 @@ async fn api_configure_stage(
     let pack = req
         .pack_dir
         .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
+        .map(PathBuf::from)
+        .or_else(|| {
+            let has_enhancer = state.packs.has_vapoursynth_runtime()
+                || state.packs.find_rife_script().is_some()
+                || state.packs.find_l4_span_model().is_some()
+                || state.packs.find_l4_animejanai_model().is_some();
+            if req.stage2 && has_enhancer {
+                Some(state.packs.enhancer_dir())
+            } else {
+                None
+            }
+        });
+    let pack_str = pack.as_ref().map(|p| p.to_string_lossy().to_string());
     match state.core.configure_player_stage(stage, pack) {
-        Ok(()) => Json(json!({ "ok": true })),
+        Ok(()) => {
+            let _ = state.core.set_setting(
+                "player_stage_v1",
+                &json!({
+                    "stage2": req.stage2,
+                    "pack_dir": pack_str,
+                }),
+            );
+            Json(json!({
+                "ok": true,
+                "stage2": req.stage2,
+                "stage": stage,
+                "pack_dir": pack_str,
+            }))
+        }
         Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
     }
 }
@@ -1570,14 +2529,158 @@ async fn api_save_settings(
     }
 }
 
+async fn resolve_universal_with_catalog(
+    state: &AppState,
+    input: premium_sources::ResolveMediaInput,
+) -> premium_sources::ResolvedMediaMeta {
+    // 1. Instant 0ms local catalog lookup on cleaned input
+    let pre_clean = premium_sources::extract_clean_media_title(
+        if !input.share_title.trim().is_empty() {
+            &input.share_title
+        } else if !input.raw_title.trim().is_empty() {
+            &input.raw_title
+        } else {
+            &input.file_name
+        },
+    );
+    let pre_card = if !pre_clean.is_empty() {
+        state.catalog.find_best_card_by_title(&pre_clean).await
+    } else {
+        None
+    };
+
+    let mut meta = state
+        .hub
+        .resolve_universal_media(&input, pre_card.as_ref())
+        .await;
+
+    // 2. If cross-language scraper resolved a canonical Chinese title (e.g. Renegade Immortal -> 仙逆),
+    //    fuse against Biro's local catalog card to inherit exact canonical ID, widescreen backdrop & rating!
+    if meta.matched_card_id.is_none() && !meta.title.trim().is_empty() {
+        if let Some(card) = state.catalog.find_best_card_by_title(&meta.title).await {
+            meta.matched_card_id = Some(card.id.clone());
+            if !card.title.trim().is_empty() {
+                meta.title = card.title;
+            }
+            let has_distinct_meta_bg = meta.backdrop_url.is_some() && meta.backdrop_url != meta.poster_url;
+            let card_has_distinct_bg = card.backdrop_url.is_some() && card.backdrop_url != card.poster_url;
+            if let Some(bg) = card.backdrop_url {
+                if !has_distinct_meta_bg || card_has_distinct_bg {
+                    meta.backdrop_url = Some(bg);
+                }
+            }
+            if let Some(p) = card.poster_url {
+                meta.poster_url = Some(p);
+            }
+            if meta.rating.is_none() {
+                meta.rating = card.rating;
+            }
+            if meta.genres.is_empty() {
+                meta.genres = card.genres;
+            }
+            if meta.overview.is_empty() {
+                meta.overview = card.overview;
+            }
+            meta.kind = card.kind;
+        }
+    }
+    meta
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ResolveMediaMetaReq {
+    Batch {
+        items: Vec<premium_sources::ResolveMediaInput>,
+    },
+    Single(premium_sources::ResolveMediaInput),
+}
+
+async fn api_media_resolve_meta(
+    State(state): State<AppState>,
+    Json(req): Json<ResolveMediaMetaReq>,
+) -> Json<Value> {
+    match req {
+        ResolveMediaMetaReq::Single(item) => {
+            let resolved = resolve_universal_with_catalog(&state, item).await;
+            Json(json!({ "ok": true, "meta": resolved }))
+        }
+        ResolveMediaMetaReq::Batch { items } => {
+            let futs = items.into_iter().take(20).map(|item| {
+                let st = state.clone();
+                let req_id = item.id.clone();
+                async move {
+                    let meta = resolve_universal_with_catalog(&st, item).await;
+                    json!({ "id": req_id, "meta": meta })
+                }
+            });
+            let results = futures_util::future::join_all(futs).await;
+            Json(json!({ "ok": true, "results": results }))
+        }
+    }
+}
+
 async fn api_library(State(state): State<AppState>) -> Json<Value> {
-    let items: Vec<WebMediaCard> = state
+    let mut items: Vec<WebMediaCard> = state
         .core
         .list_library(None, 200)
         .unwrap_or_default()
         .into_iter()
         .map(media_item_to_card)
         .collect();
+    // Auto-scrape up to 8 local/WebDAV/AList library items missing posters so they match flagship UI
+    let need_idxs: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.poster_url.is_none())
+        .map(|(i, _)| i)
+        .take(8)
+        .collect();
+    if !need_idxs.is_empty() {
+        let futs = need_idxs.into_iter().map(|idx| {
+            let st = state.clone();
+            let card = items[idx].clone();
+            async move {
+                let meta = resolve_universal_with_catalog(
+                    &st,
+                    premium_sources::ResolveMediaInput {
+                        id: card.id.clone(),
+                        raw_title: card.title.clone(),
+                        file_name: card.title.clone(),
+                        source_kind: card.source_label.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                (idx, meta)
+            }
+        });
+        for (idx, meta) in futures_util::future::join_all(futs).await {
+            if let Some(slot) = items.get_mut(idx) {
+                if !meta.title.trim().is_empty() {
+                    slot.title = meta.title;
+                }
+                if slot.poster_url.is_none() {
+                    slot.poster_url = meta.poster_url;
+                }
+                if slot.backdrop_url.is_none() {
+                    slot.backdrop_url = meta.backdrop_url;
+                }
+                if slot.rating.is_none() {
+                    slot.rating = meta.rating;
+                }
+                if slot.year.is_none() {
+                    slot.year = meta.year;
+                }
+                if slot.genres.is_empty() {
+                    slot.genres = meta.genres;
+                }
+                if !meta.spec_badges.is_empty() {
+                    slot.source_label = meta.spec_badges.join(" · ");
+                }
+            }
+        }
+    }
     let addons = state.addons.read().map(|g| g.clone()).unwrap_or_default();
     let sources = state
         .mounted_sources
@@ -1752,14 +2855,351 @@ async fn api_run_sync(State(state): State<AppState>, Json(req): Json<SyncReq>) -
     }
 }
 
+fn is_rfc1918_lan_v4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    // Strictly exclude loopback, APIPA, and Clash/Mihomo Fake-IP benchmark range 198.18.0.0/15
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) {
+        return false;
+    }
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
+fn parse_ipconfig_preferred_lan_v4(output: &str) -> Option<String> {
+    let mut best: Option<(i32, String)> = None;
+    let mut current_score: i32 = 0;
+    let mut skip_adapter = false;
+
+    for raw_line in output.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // New adapter header starts at column 0 and ends with ':'
+        if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') && trimmed.ends_with(':') {
+            let low = trimmed.to_ascii_lowercase();
+            skip_adapter = [
+                "vethernet", "wsl", "hyper-v", "mihomo", "clash", "wireguard", "tailscale",
+                "zerotier", "vmware", "virtualbox", "bluetooth", "loopback", "tunnel", "tun", "tap",
+            ]
+            .iter()
+            .any(|k| low.contains(k));
+            current_score = if skip_adapter {
+                -100
+            } else if low.contains("wlan") || low.contains("wi-fi") || trimmed.contains("无线") {
+                100
+            } else if low.contains("ethernet") || trimmed.contains("以太网") {
+                90
+            } else {
+                50
+            };
+            continue;
+        }
+        if skip_adapter {
+            continue;
+        }
+        if raw_line.contains("IPv4") {
+            if let Some((_, rhs)) = trimmed.split_once(':') {
+                let candidate = rhs.trim().split('(').next().unwrap_or("").trim();
+                if let Ok(ip) = candidate.parse::<std::net::Ipv4Addr>() {
+                    if is_rfc1918_lan_v4(ip) {
+                        let bonus = if ip.octets()[0] == 192 && ip.octets()[1] == 168 { 10 } else { 0 };
+                        let score = current_score + bonus;
+                        if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                            best = Some((score, ip.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, ip)| ip)
+}
+
+fn detect_lan_ipv4() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new("ipconfig")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(ip) = parse_ipconfig_preferred_lan_v4(&text) {
+                return ip;
+            }
+        }
+    }
+
+    for probe in ["192.168.1.1:80", "172.16.0.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(probe).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    if let std::net::IpAddr::V4(v4) = local.ip() {
+                        if is_rfc1918_lan_v4(v4) {
+                            return v4.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    let val = xml[start..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn parse_dlna_device_xml(location: &str, xml: &str) -> (String, Option<String>) {
+    let friendly_name = extract_xml_tag_value(xml, "friendlyName")
+        .or_else(|| extract_xml_tag_value(xml, "modelName"))
+        .unwrap_or_else(|| "DLNA 智能电视".to_string());
+
+    let mut control_url = None;
+    for chunk in xml.split("<service>").skip(1) {
+        let block = chunk.split("</service>").next().unwrap_or(chunk);
+        if block.contains("AVTransport") {
+            if let Some(raw_ctrl) = extract_xml_tag_value(block, "controlURL") {
+                if let Ok(base) = Url::parse(location) {
+                    if let Ok(joined) = base.join(&raw_ctrl) {
+                        control_url = Some(joined.to_string());
+                        break;
+                    }
+                }
+                control_url = Some(raw_ctrl);
+                break;
+            }
+        }
+    }
+    (friendly_name, control_url)
+}
+
 async fn api_discover_dlna(State(state): State<AppState>) -> Json<Value> {
-    let dlna = state.core.discover_dlna(1200).await.unwrap_or_default();
+    let lan_ip = detect_lan_ipv4();
+    let raw_dlna = state.core.discover_dlna(1400).await.unwrap_or_default();
+    let mut dlna_futs = Vec::new();
+    for (location, server) in raw_dlna {
+        let http = state.http.clone();
+        dlna_futs.push(async move {
+            let mut friendly = "DLNA 智能电视".to_string();
+            let mut control_url: Option<String> = None;
+            if let Ok(resp) = http
+                .get(&location)
+                .timeout(Duration::from_millis(2200))
+                .send()
+                .await
+            {
+                if let Ok(xml) = resp.text().await {
+                    let (f, c) = parse_dlna_device_xml(&location, &xml);
+                    friendly = f;
+                    control_url = c;
+                }
+            }
+            json!({
+                "friendly_name": friendly,
+                "location": location,
+                "control_url": control_url,
+                "server": server,
+            })
+        });
+    }
+    let dlna: Vec<Value> = futures_util::future::join_all(dlna_futs).await;
     let peers = state
         .core
         .discover_lan_handoff_peers(800)
         .await
         .unwrap_or_default();
-    Json(json!({ "ok": true, "dlna": dlna, "lan_peers": peers }))
+    Json(json!({
+        "ok": true,
+        "lan_ip": lan_ip,
+        "dlna": dlna,
+        "lan_peers": peers,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CastPushReq {
+    /// `"dlna"` | `"handoff"` | `"lan_url"`
+    kind: String,
+    #[serde(default)]
+    control_url: String,
+    #[serde(default)]
+    endpoint: String,
+    stream_url: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    media_id: String,
+    #[serde(default)]
+    position_sec: u64,
+    #[serde(default)]
+    use_proxy: bool,
+}
+
+async fn api_cast_push(
+    State(state): State<AppState>,
+    Json(req): Json<CastPushReq>,
+) -> Json<Value> {
+    let lan_ip = detect_lan_ipv4();
+    let title = if req.title.trim().is_empty() {
+        "Biro 影院投屏".to_string()
+    } else {
+        req.title.trim().to_string()
+    };
+
+    // Unwrap internal `/api/media/{token}` or `/api/hls-proxy?url=...` back to original source + headers
+    let mut raw_url = req.stream_url.trim().to_string();
+    let mut headers: HashMap<String, String> = HashMap::new();
+    if let Some(tok) = raw_url.strip_prefix("/api/media/") {
+        if let Some(target) = state.media_tokens.read().ok().and_then(|m| m.get(tok).cloned()) {
+            raw_url = target.url_or_path;
+            headers = target.headers;
+        }
+    } else if raw_url.starts_with("/api/hls-proxy?") {
+        if let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{raw_url}")) {
+            if let Some((_, u)) = parsed.query_pairs().find(|(k, _)| k == "url") {
+                raw_url = u.into_owned();
+            }
+        }
+    }
+
+    if raw_url.is_empty() {
+        return Json(json!({ "ok": false, "error": "缺少可投屏的视频流地址" }));
+    }
+
+    let is_remote_http = raw_url.starts_with("http://") || raw_url.starts_with("https://");
+    let needs_lan_proxy = req.use_proxy
+        || !is_remote_http
+        || !headers.is_empty()
+        || raw_url.contains("127.0.0.1")
+        || raw_url.contains("localhost");
+
+    let make_candidate = |url_str: String, hdrs: &HashMap<String, String>| core_domain::StreamCandidate {
+        id: format!("cast:{}", uuid::Uuid::new_v4().simple()),
+        source_id: "cast".into(),
+        source_kind: if url_str.starts_with("http://") || url_str.starts_with("https://") {
+            core_domain::SourceKind::StremioAddon
+        } else {
+            core_domain::SourceKind::Local
+        },
+        label: title.clone(),
+        url: url_str,
+        headers: hdrs.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        specs: MediaSpecs::default(),
+        subtitles: vec![],
+        danmaku: None,
+        skip_segments: vec![],
+        measured_ttfb_ms: None,
+    };
+
+    let target_url = if needs_lan_proxy {
+        let candidate = make_candidate(raw_url.clone(), &headers);
+        match state
+            .core
+            .ensure_cast_proxy(SocketAddr::from(([0, 0, 0, 0], 0)), &lan_ip, candidate)
+            .await
+        {
+            Ok((_tok, proxy_url)) => proxy_url,
+            Err(e) => return Json(json!({ "ok": false, "error": format!("启动局域网投屏代理失败: {e}") })),
+        }
+    } else {
+        raw_url.clone()
+    };
+
+    match req.kind.as_str() {
+        "dlna" => {
+            if req.control_url.trim().is_empty() {
+                return Json(json!({ "ok": false, "error": "该设备缺少 DLNA AVTransport 控制地址" }));
+            }
+            match state
+                .core
+                .cast_to_dlna(req.control_url.trim(), &target_url, &title)
+                .await
+            {
+                Ok(()) => {
+                    if req.position_sec > 5 {
+                        if let Ok(ctrl) = core_casting::dlna::DlnaController::new() {
+                            let _ = ctrl.seek(req.control_url.trim(), req.position_sec).await;
+                        }
+                    }
+                    Json(json!({
+                        "ok": true,
+                        "mode": "dlna",
+                        "lan_play_url": target_url,
+                        "proxied": needs_lan_proxy,
+                    }))
+                }
+                Err(e) => Json(json!({ "ok": false, "error": format!("DLNA 推送失败: {e}") })),
+            }
+        }
+        "handoff" => {
+            if req.endpoint.trim().is_empty() {
+                return Json(json!({ "ok": false, "error": "缺少目标接力设备地址" }));
+            }
+            let payload = core_casting::handoff::HandoffPayload {
+                protocol_version: 1,
+                sender_device_id: "biro-host".into(),
+                media_id: if req.media_id.is_empty() { "handoff".into() } else { req.media_id },
+                title: title.clone(),
+                candidate: make_candidate(target_url.clone(), &HashMap::new()),
+                position_ms: req.position_sec.saturating_mul(1000),
+                selected_audio_track: None,
+                selected_subtitle_track: None,
+            };
+            match state.core.send_handoff(req.endpoint.trim(), &payload).await {
+                Ok(()) => Json(json!({ "ok": true, "mode": "handoff", "lan_play_url": target_url })),
+                Err(e) => Json(json!({ "ok": false, "error": format!("局域网接力失败: {e}") })),
+            }
+        }
+        _ => Json(json!({
+            "ok": true,
+            "mode": "lan_url",
+            "lan_ip": lan_ip,
+            "lan_play_url": target_url,
+            "proxied": needs_lan_proxy,
+        })),
+    }
+}
+
+#[derive(Deserialize)]
+struct CastControlReq {
+    control_url: String,
+    action: String,
+    #[serde(default)]
+    position_sec: u64,
+}
+
+async fn api_cast_control(Json(req): Json<CastControlReq>) -> Json<Value> {
+    let Ok(ctrl) = core_casting::dlna::DlnaController::new() else {
+        return Json(json!({ "ok": false, "error": "DLNA 控制器初始化失败" }));
+    };
+    let res: Result<Value, String> = match req.action.as_str() {
+        "seek" => ctrl
+            .seek(req.control_url.trim(), req.position_sec)
+            .await
+            .map(|_| json!({}))
+            .map_err(|e| e.to_string()),
+        "position" => ctrl
+            .get_position(req.control_url.trim())
+            .await
+            .map(|p| json!(p))
+            .map_err(|e| e.to_string()),
+        _ => Err(format!("unsupported action: {}", req.action)),
+    };
+    match res {
+        Ok(data) => Json(json!({ "ok": true, "data": data })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
 }
 
 async fn api_packs_list(State(state): State<AppState>) -> Json<Value> {
@@ -1768,7 +3208,147 @@ async fn api_packs_list(State(state): State<AppState>) -> Json<Value> {
         "packs": state.packs.list_status(),
         "mirrors": state.packs.last_mirror_probes(),
         "config": state.packs.get_config(),
+        "ai_status": build_ai_status_value(&state),
     }))
+}
+
+fn build_ai_status_value(state: &AppState) -> Value {
+    let shaders_installed = state
+        .packs
+        .list_status()
+        .into_iter()
+        .find(|p| p.id == "shaders-pro")
+        .map(|p| p.installed)
+        .unwrap_or(false);
+    let hw = state.core.hardware_profile().unwrap_or_default();
+    state.ai_gpu.status_json(ai_engine::AiStatusInputs {
+        dll_path: state.packs.find_onnxruntime_dll(),
+        lama_path: state.packs.find_lama_model(),
+        mpv_path: state.packs.find_mpv_exe(),
+        rife_script: state.packs.find_rife_script(),
+        shaders_installed,
+        l4_span_script: state.packs.find_l4_span_script(),
+        l4_animejanai_script: state.packs.find_l4_animejanai_script(),
+        vapoursynth_ready: state.packs.has_vapoursynth_runtime(),
+        vram_mb: hw.vram_mb,
+        is_discrete_gpu: hw.is_discrete_gpu,
+        gpu_name: hw.gpu_name,
+    })
+}
+
+async fn api_ai_status(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "ai": build_ai_status_value(&state),
+        "native_player": state.native_mpv.status(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct LamaInpaintReq {
+    image_b64: String,
+    boxes: Vec<ai_engine::NormalizedMaskBox>,
+    #[serde(default = "default_lama_dilate")]
+    dilate_px: u32,
+}
+
+fn default_lama_dilate() -> u32 {
+    10
+}
+
+async fn api_ai_lama_inpaint(
+    State(state): State<AppState>,
+    Json(req): Json<LamaInpaintReq>,
+) -> Json<Value> {
+    let Some(dll) = state.packs.find_onnxruntime_dll() else {
+        return Json(json!({
+            "ok": false,
+            "need_pack": "lama-roi-onnx",
+            "error": "尚未安装「深度 AI 去水印引擎包（DirectML GPU 运行时 + LaMa 模型）」",
+        }));
+    };
+    let Some(model) = state.packs.find_lama_model() else {
+        return Json(json!({
+            "ok": false,
+            "need_pack": "lama-roi-onnx",
+            "error": "缺少 LaMa 模型文件，请在扩展包中下载「深度 AI 去水印引擎包」",
+        }));
+    };
+    let engine = state.ai_gpu.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        engine.inpaint_roi_blocking(&dll, &model, &req.image_b64, &req.boxes, req.dilate_px)
+    })
+    .await;
+    match res {
+        Ok(Ok(out)) => Json(json!(out)),
+        Ok(Err(e)) => Json(json!({ "ok": false, "error": e })),
+        Err(e) => Json(json!({ "ok": false, "error": format!("GPU 推理任务中断: {e}") })),
+    }
+}
+
+async fn api_native_player_status(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "status": state.native_mpv.status(),
+        "ai": build_ai_status_value(&state),
+    }))
+}
+
+async fn api_native_player_launch(
+    State(state): State<AppState>,
+    Json(mut req): Json<native_mpv::NativeLaunchReq>,
+) -> Json<Value> {
+    let Some(mpv_exe) = state.packs.find_mpv_exe() else {
+        return Json(json!({
+            "ok": false,
+            "need_pack": "native-mpv-gpu",
+            "error": "尚未安装「原生 GPU-Next 影院内核 (mpv + libplacebo)」，请先前往扩展包下载",
+        }));
+    };
+
+    // Convert relative same-origin `/api/...` paths into local loopback URLs for mpv.exe
+    if req.stream_url.starts_with('/') {
+        let port = if state.server_port > 0 { state.server_port } else { 8789 };
+        req.stream_url = format!("http://127.0.0.1:{port}{}", req.stream_url);
+    }
+
+    let shaders_dir = state.packs.shaders_dir();
+    let rife_vpy = state.packs.find_rife_script();
+    let l4_span_vpy = state.packs.find_l4_span_script();
+    let l4_animejanai_vpy = state.packs.find_l4_animejanai_script();
+    let hw = state.core.hardware_profile().unwrap_or_default();
+    let env = native_mpv::NativeLaunchEnv {
+        shaders_dir: &shaders_dir,
+        rife_vpy: rife_vpy.as_deref(),
+        l4_span_vpy: l4_span_vpy.as_deref(),
+        l4_animejanai_vpy: l4_animejanai_vpy.as_deref(),
+        vram_mb: hw.vram_mb,
+        is_discrete_gpu: hw.is_discrete_gpu,
+    };
+    match state.native_mpv.launch(&mpv_exe, &env, &req) {
+        Ok(info) => Json(json!({ "ok": true, "session": info })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
+struct NativeCmdReq {
+    command: Value,
+}
+
+async fn api_native_player_command(
+    State(state): State<AppState>,
+    Json(req): Json<NativeCmdReq>,
+) -> Json<Value> {
+    match state.native_mpv.send_command(req.command) {
+        Ok(res) => Json(json!({ "ok": true, "result": res })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_native_player_stop(State(state): State<AppState>) -> Json<Value> {
+    let stopped = state.native_mpv.stop();
+    Json(json!({ "ok": true, "stopped": stopped }))
 }
 
 async fn api_packs_save_config(
@@ -1783,6 +3363,13 @@ async fn api_packs_save_config(
         let _ = state.core.configure_player_stage(
             MpvBackendStage::Stage2CustomLibplacebo,
             Some(PathBuf::from(&saved.custom_pack_dir)),
+        );
+        let _ = state.core.set_setting(
+            "player_stage_v1",
+            &json!({
+                "stage2": true,
+                "pack_dir": saved.custom_pack_dir,
+            }),
         );
     }
     let manifest_sync = if !saved.custom_manifest_url.is_empty() {
@@ -2031,5 +3618,43 @@ mod tests {
                 if cache_hit { Some("HIT") } else { None }
             );
         }
+    }
+
+    #[test]
+    fn parses_dlna_device_xml_and_resolves_avtransport_control_url() {
+        let xml = r#"
+        <root><device>
+          <friendlyName>客厅 Sony 4K 电视</friendlyName>
+          <serviceList>
+            <service>
+              <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+              <controlURL>/upnp/control/AVTransport1</controlURL>
+            </service>
+          </serviceList>
+        </device></root>"#;
+        let (name, ctrl) = parse_dlna_device_xml("http://192.168.1.50:49152/description.xml", xml);
+        assert_eq!(name, "客厅 Sony 4K 电视");
+        assert_eq!(
+            ctrl.as_deref(),
+            Some("http://192.168.1.50:49152/upnp/control/AVTransport1")
+        );
+    }
+
+    #[test]
+    fn ipconfig_parser_skips_mihomo_tun_and_wsl_virtual_adapters() {
+        let sample = r#"
+Ethernet adapter vEthernet (WSL (Hyper-V firewall)):
+   IPv4 Address. . . . . . . . . . . : 172.28.192.1(Preferred)
+
+Unknown adapter Mihomo:
+   IPv4 Address. . . . . . . . . . . : 198.18.0.1(Preferred)
+
+Wireless LAN adapter WLAN:
+   IPv4 Address. . . . . . . . . . . : 172.31.2.205(Preferred)
+"#;
+        assert_eq!(
+            parse_ipconfig_preferred_lan_v4(sample).as_deref(),
+            Some("172.31.2.205")
+        );
     }
 }

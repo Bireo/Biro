@@ -89,6 +89,10 @@ struct StremioRawStream {
     description: Option<String>,
     url: Option<String>,
     #[serde(default)]
+    info_hash: Option<String>,
+    #[serde(default)]
+    sources: Vec<String>,
+    #[serde(default)]
     behavior_hints: Option<StremioBehaviorHints>,
     #[serde(default)]
     subtitles: Vec<StremioRawSubtitle>,
@@ -309,14 +313,41 @@ pub fn parse_streams_json(addon_id: &str, raw: &str) -> Result<Vec<StreamCandida
 
     let mut out = Vec::new();
     for (idx, s) in parsed.streams.into_iter().enumerate() {
-        let Some(url) = s.url.filter(|u| !u.trim().is_empty()) else {
-            continue;
+        let url = match s.url.filter(|u| !u.trim().is_empty()) {
+            Some(u) => u,
+            None => match s.info_hash.filter(|h| h.trim().len() >= 32) {
+                Some(hash) => {
+                    let mut mag = format!("magnet:?xt=urn:btih:{}", hash.trim());
+                    for src in s.sources.iter().take(6) {
+                        if let Some(tr) = src.strip_prefix("tracker:") {
+                            if !tr.trim().is_empty() {
+                                mag.push_str("&tr=");
+                                mag.push_str(tr.trim());
+                            }
+                        }
+                    }
+                    mag
+                }
+                None => continue,
+            },
         };
-        let label = s
-            .name
+        let clean_name = s.name.clone().unwrap_or_default().replace('\n', " ");
+        let clean_title = s
+            .title
             .clone()
-            .or_else(|| s.title.clone())
-            .unwrap_or_else(|| format!("Stream #{}", idx + 1));
+            .or_else(|| s.description.clone())
+            .unwrap_or_default()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let label = match (clean_name.trim().is_empty(), clean_title.is_empty()) {
+            (false, false) => format!("{} · {}", clean_name.trim(), clean_title),
+            (false, true) => clean_name.trim().to_string(),
+            (true, false) => clean_title.clone(),
+            (true, true) => format!("Stream #{}", idx + 1),
+        };
         let title_hint = s.title.or(s.description).unwrap_or_else(|| label.clone());
 
         // Start from heuristic filename specs, then overlay structured xCinema.mediaSpecs if provided.

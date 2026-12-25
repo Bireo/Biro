@@ -11,13 +11,11 @@ struct BiroLiquidGlassModifier<S: InsettableShape>: ViewModifier {
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
+            // Pure Apple iOS 26 / iOS 27+ native Liquid Glass: avoid heavy dark tint wash so
+            // optical refraction, specular caustics, and interactive touch deformation stay vivid.
             content
                 .glassEffect(
-                    isDark
-                        ? (interactive
-                            ? .regular.tint(Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.42)).interactive()
-                            : .regular.tint(Color(red: 0.08, green: 0.10, blue: 0.15).opacity(0.42)))
-                        : (interactive ? .regular.interactive() : .regular),
+                    interactive ? .regular.interactive() : .regular,
                     in: shape
                 )
         } else {
@@ -144,7 +142,7 @@ extension View {
     }
 }
 
-/// Native iOS 26+ Liquid Glass Circular Back Button (with Q-bounce press fallback on iOS 16–18).
+/// Native iOS 26 / iOS 27+ Liquid Glass Circular Back Button (with Q-bounce fallback on iOS 16–18).
 struct BiroGlassBackCircleButton: View {
     let isDark: Bool
     let action: () -> Void
@@ -161,6 +159,86 @@ struct BiroGlassBackCircleButton: View {
                 .biroLiquidGlass(in: Circle(), isDark: isDark, interactive: true)
         }
         .buttonStyle(BiroJellyButtonStyle())
+    }
+}
+
+/// Native iOS 26 / iOS 27+ Liquid Glass Circular Search Button (top-right on iPhone).
+struct BiroGlassSearchCircleButton: View {
+    let isDark: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            action()
+        } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(isDark ? Color.white : Color(red: 0.08, green: 0.09, blue: 0.12))
+                .frame(width: 38, height: 38)
+                .biroLiquidGlass(in: Circle(), isDark: isDark, interactive: true)
+        }
+        .buttonStyle(BiroJellyButtonStyle())
+    }
+}
+
+/// Native iPadOS 26 / 27+ Top Floating Liquid Glass Navigation Pill (PC-parity navigation with Apple Liquid Glass).
+struct BiroIpadLiquidGlassNavPill: View {
+    let activeView: String
+    let isDark: Bool
+    let onSelect: (String) -> Void
+
+    @Namespace private var ipadGlassNS
+
+    private let items: [(key: String, title: String)] = [
+        ("home", "发现"),
+        ("all", "全部"),
+        ("movie", "电影"),
+        ("series", "剧集"),
+        ("anime", "动漫"),
+        ("variety", "综艺"),
+        ("calendar", "新番"),
+        ("library", "片库")
+    ]
+
+    private var activeKey: String {
+        items.contains(where: { $0.key == activeView }) ? activeView : "home"
+    }
+
+    var body: some View {
+        BiroGlassContainer(spacing: 6) {
+            HStack(spacing: 2) {
+                ForEach(items, id: \.key) { item in
+                    let selected = activeKey == item.key
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        onSelect(item.key)
+                    } label: {
+                        Text(item.title)
+                            .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(
+                                selected
+                                    ? (isDark ? Color.white : Color(red: 0.06, green: 0.07, blue: 0.10))
+                                    : (isDark ? Color.white.opacity(0.68) : Color(red: 0.07, green: 0.08, blue: 0.10).opacity(0.60))
+                            )
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 7)
+                            .background {
+                                if selected {
+                                    Capsule()
+                                        .fill(isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.08))
+                                        .matchedGeometryEffect(id: "ipadNavLens", in: ipadGlassNS)
+                                }
+                            }
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(BiroJellyButtonStyle())
+                }
+            }
+            .padding(4)
+            .biroLiquidGlass(in: Capsule(), isDark: isDark, interactive: true)
+            .animation(.spring(response: 0.34, dampingFraction: 0.72), value: activeKey)
+        }
     }
 }
 
@@ -195,12 +273,13 @@ struct BiroLiquidGlassTabBar: View {
         ("all", "分类", "square.grid.2x2", "square.grid.2x2.fill"),
         ("calendar", "新番", "calendar", "calendar"),
         ("library", "片库", "film.stack", "film.stack.fill"),
-        ("settings", "设置", "gearshape", "gearshape.fill")
+        ("profile", "我的", "person", "person.fill")
     ]
 
     private var activeIndex: Int {
         if let d = dragIndex { return d }
-        return items.firstIndex(where: { $0.key == activeTab }) ?? 0
+        let normalized = activeTab == "settings" ? "profile" : activeTab
+        return items.firstIndex(where: { $0.key == normalized }) ?? 0
     }
 
     @ViewBuilder
@@ -208,8 +287,22 @@ struct BiroLiquidGlassTabBar: View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             Capsule()
-                .fill(isDark ? Color.white.opacity(0.14) : Color.white.opacity(0.55))
-                .glassEffect(.regular.interactive(), in: Capsule())
+                .fill(isDark ? Color.white.opacity(0.15) : Color.white.opacity(0.52))
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(isDark ? 0.42 : 0.92),
+                                    Color.white.opacity(isDark ? 0.10 : 0.34)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.85
+                        )
+                )
+                .glassEffect(.clear.interactive(), in: Capsule())
                 .glassEffectID("biroActiveTabLens", in: glassNS)
                 .frame(width: width, height: height)
         } else {
@@ -321,9 +414,10 @@ struct BiroLiquidGlassTabBar: View {
                         }
                 )
             }
-            .frame(height: 60)
+            .frame(maxWidth: 332, maxHeight: 54)
+            .frame(height: 54)
             .biroLiquidGlass(in: Capsule(), isDark: isDark, interactive: true)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 22)
         }
     }
 }

@@ -8,7 +8,17 @@ import {
   closeMobileSheet,
   resetMobilePlayerState,
   isMobilePlayerLocked,
+  isMobilePopoverOpen,
 } from '/assets/mobile-ui.js';
+import {
+  fetchHubState,
+  renderProfilePage,
+  renderRevampedSettingsPage,
+  renderDetailHubPanel,
+  cleanupHubOnPlayerClose,
+  closeHubSheet,
+  isHubSubpageOpen,
+} from '/assets/hub-ui.js';
 
 // ==================== Constants & Labels ====================
 
@@ -41,11 +51,14 @@ const DEFAULT_SETTINGS = {
 
 const SR_LABELS = {
   off: '关闭',
-  cas_light: '标准超分',
-  anime4k_medium: '动漫超分',
-  art_cnn_c4_f16: 'DLSS 细节',
-  art_cnn_c4_f32: '极致 4K',
-  rtx_vsr: 'RTX 超分',
+  cas_light: 'L1 清晰锐化',
+  anime4k_small: 'L2 轻超分',
+  anime4k_medium: 'L2 动漫超分',
+  art_cnn_c4_f16: 'L2/L3 细节超分',
+  art_cnn_c4_f32: 'L2/L3 旗舰 4K',
+  rtx_vsr: 'L3 RTX 超分',
+  span_onnx: 'L4 SPAN 超分',
+  animejanai_onnx: 'L4 动漫 ONNX',
 };
 
 const INTERP_LABELS = {
@@ -148,11 +161,48 @@ const SVG_INFO = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" st
 const SVG_CHEVRON_L = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"></path></svg>`;
 const SVG_CHEVRON_R = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"></path></svg>`;
 
+// ==================== Persistent UI Preferences (Remembers Every Toggle/Filter/Player Choice) ====================
+
+const UI_PREFS_KEY = 'cinema_ui_prefs_v1';
+const DEFAULT_UI_PREFS = {
+  homeHotTab: 'hot_all',
+  homeAnimeSub: 'cn',
+  detailEpReverse: false,
+  detailLineFilter: 'all',
+  playerEpReverse: false,
+  settingsTab: 'appearance',
+  volume: 0.85,
+  muted: false,
+  playbackRate: 1.0,
+  srStrength: 1.0,
+  watermarkMode: 'off',
+  manualPresenceGate: true,
+  catalogByKind: {},
+};
+const uiPrefs = { ...DEFAULT_UI_PREFS, ...loadLocalJson(UI_PREFS_KEY, {}) };
+function saveUiPrefs(patch = {}) {
+  Object.assign(uiPrefs, patch);
+  saveLocalJson(UI_PREFS_KEY, uiPrefs);
+}
+function persistCatalogPrefs() {
+  const k = state.catalog.kind || 'all';
+  const nextMap = { ...(uiPrefs.catalogByKind || {}) };
+  nextMap[k] = {
+    sub: state.catalog.sub,
+    region: state.catalog.region,
+    year: state.catalog.year,
+    sort: state.catalog.sort,
+    drawerOpen: Boolean(state.catalog.drawerOpen),
+  };
+  saveUiPrefs({ catalogByKind: nextMap });
+}
+
 // ==================== App State ====================
 
 const state = {
   view: 'home', // home | movie | series | anime | variety | calendar | library | search | settings | detail
   prevView: 'home',
+  navStack: [],
   discover: null,
   hardware: null,
   capabilities: null,
@@ -166,8 +216,8 @@ const state = {
 
   heroIdx: 0,
   heroTimer: null,
-  homeHotTab: 'hot_all',
-  homeAnimeSub: 'cn', // cn | jp | all
+  homeHotTab: uiPrefs.homeHotTab || 'hot_all',
+  homeAnimeSub: uiPrefs.homeAnimeSub || 'cn', // cn | jp | all
   calendarWeekday: (() => {
     const d = new Date().getDay();
     return d === 0 ? 7 : d;
@@ -221,7 +271,7 @@ const state = {
   searchReqSeq: 0,
 
   // Full-Page Settings state
-  settingsTab: 'general',
+  settingsTab: uiPrefs.settingsTab || 'appearance',
   settingsStatusMsg: '',
   packsData: {
     packs: [],
@@ -238,8 +288,9 @@ const state = {
   detailError: '',
   activeDetail: null,
   detailSelectedLine: 0,
+  detailLineFilter: uiPrefs.detailLineFilter || 'all',
   detailEpPage: 0,
-  detailEpReverse: false,
+  detailEpReverse: Boolean(uiPrefs.detailEpReverse),
   detailSynopsisOpen: false,
 
   // Active Player state
@@ -476,12 +527,13 @@ function syncBodyModalLock() {
   const searchExpanded = state.searchPhase === 'expanded';
   const anyOpen =
     searchExpanded ||
-    ['#playerOverlay', '#castOverlay'].some((id) => {
+    ['#playerOverlay', '#castOverlay', '#sourcesModal', '#aiPacksModal'].some((id) => {
       const el = $(id);
       return el && !el.classList.contains('hidden');
     });
   document.documentElement.classList.toggle('modal-open', anyOpen);
   document.body.classList.toggle('modal-open', anyOpen);
+  syncNativeShellState();
 }
 
 function hydrateImages(root = document) {
@@ -731,6 +783,8 @@ function exitDesktopMiniPip() {
 function applySettingsToDom() {
   const s = state.settings;
   const isLight = s.theme === 'light';
+  document.documentElement.classList.toggle('theme-light', isLight);
+  document.documentElement.style.background = isLight ? '#f5f5f7' : '';
   document.body.classList.toggle('theme-light', isLight);
   document.body.classList.toggle('reduced-motion', Boolean(s.reducedMotion));
   document.body.classList.toggle('no-sheen', !s.hoverSheen);
@@ -1183,24 +1237,230 @@ function getLastWatchedEpisode(mediaId) {
   return null;
 }
 
-function recordLocalContinueWatching(item, positionSec, durationSec, episodeIdx = 0, episodeLabel = '') {
+function isRawSceneTitle(title) {
+  const s = String(title || '').trim();
+  if (!s) return true;
+  if (/\.(mkv|mp4|m4v|mov|avi|ts|m2ts|webm|flv|strm)$/i.test(s)) return true;
+  if (/(?:^|[\s._\-\[])S\d{1,2}E\d{1,4}(?:[\s._\-\]]|$)/i.test(s)) return true;
+  if (/(?:2160p|1080p|720p|web-?dl|webrip|bluray|remux|h\.?265|x265|hevc|10bit|ddp\d|ma10p|panweb)/i.test(s)) return true;
+  const hasCjk = /[\u4E00-\u9FFF]/.test(s);
+  if (!hasCjk && (s.match(/[._]/g) || []).length >= 3) return true;
+  return false;
+}
+
+function applyResolvedMetaToItem(item, meta) {
+  if (!item || !meta) return item;
+  const rawTitle = isRawSceneTitle(item.title);
+  if (meta.title && (rawTitle || !item.title || item.title === '网盘直连' || item.title === '4K 直连正片')) {
+    item.title = meta.title;
+  }
+  if (!item.rawName && meta.raw_name) item.rawName = meta.raw_name;
+  if (meta.kind && (!item.kind || (item.kind === 'movie' && meta.kind !== 'movie'))) {
+    item.kind = meta.kind;
+  }
+  if (meta.year && !item.year) item.year = meta.year;
+  if (meta.rating && !item.rating) item.rating = meta.rating;
+  if (meta.poster_url && !item.poster_url) item.poster_url = meta.poster_url;
+  if (meta.backdrop_url && (!item.backdrop_url || item.backdrop_url === item.poster_url)) {
+    item.backdrop_url = meta.backdrop_url;
+  } else if (meta.poster_url && !item.backdrop_url) {
+    item.backdrop_url = meta.poster_url;
+  }
+  if (Array.isArray(meta.genres) && meta.genres.length && !(item.genres?.length)) {
+    item.genres = meta.genres;
+  }
+  if (meta.overview && !item.overview) item.overview = meta.overview;
+  if (meta.episode_label && !item.episodeLabel) item.episodeLabel = meta.episode_label;
+  if (meta.matched_card_id && !item.matchedCardId) item.matchedCardId = meta.matched_card_id;
+  if (meta.source_label && (!item.sourceLabel || item.sourceLabel === '在线')) {
+    item.sourceLabel = meta.source_label;
+  }
+  if (meta.quality_tag && (!item.qualityTag || item.qualityTag === '高清')) {
+    item.qualityTag = meta.quality_tag;
+  }
+  if (Array.isArray(meta.spec_badges) && meta.spec_badges.length) {
+    item.specBadges = meta.spec_badges.slice(0, 3);
+  }
+  return item;
+}
+
+function extractStreamSpecBadges(item, stream) {
+  if (Array.isArray(item?.specBadges) && item.specBadges.length) {
+    return item.specBadges.slice(0, 3);
+  }
+  const combined = [
+    item?.sourceLabel,
+    item?.source_label,
+    item?.qualityTag,
+    stream?.source_kind,
+    stream?.label,
+    stream?.quality,
+    ...(Array.isArray(stream?.specs) ? stream.specs : []),
+    item?.rawName,
+    item?.title,
+  ]
+    .filter(Boolean)
+    .join(' ');
+  const low = combined.toLowerCase();
+  const up = combined.toUpperCase();
+
+  let sourceLabel = item?.sourceLabel || '';
+  if (!sourceLabel) {
+    if (low.includes('quark') || combined.includes('夸克')) sourceLabel = '夸克';
+    else if (low.includes('drive.uc.cn') || /\buc\b/.test(low)) sourceLabel = 'UC';
+    else if (combined.includes('115')) sourceLabel = '115';
+    else if (low.includes('aliyun') || low.includes('alipan') || combined.includes('阿里')) sourceLabel = '阿里云盘';
+    else if (low.includes('emby')) sourceLabel = 'Emby';
+    else if (low.includes('jellyfin')) sourceLabel = 'Jellyfin';
+    else if (low.includes('webdav') || low.includes('alist') || low.includes('openlist')) sourceLabel = 'WebDAV';
+    else if (low.includes('magnet') || low.includes('stremio') || combined.includes('磁力')) sourceLabel = '磁力';
+    else if (String(item?.id || '').startsWith('local:') || combined.includes('本地')) sourceLabel = '本地';
+    else if (String(item?.id || '').startsWith('pansou:')) sourceLabel = '网盘';
+    else if (stream?.source_kind === 'vod' || combined.includes('在线') || stream?.label) sourceLabel = '在线';
+  }
+
+  let qualityTag = item?.qualityTag || '';
+  if (!qualityTag || qualityTag === '高清') {
+    const is4k = up.includes('2160P') || up.includes('4K') || up.includes('UHD');
+    const is1080 = up.includes('1080P') || up.includes('1080');
+    const is720 = up.includes('720P');
+    const hasDv = up.includes('DOVI') || combined.includes('杜比') || /\.DV\.|\bDV\b/.test(up);
+    const hasHdr = up.includes('HDR');
+    const hasRemux = up.includes('REMUX') || combined.includes('原盘');
+    if (is4k && hasDv) qualityTag = '4K DV';
+    else if (is4k && hasHdr) qualityTag = '4K HDR';
+    else if (is4k && hasRemux) qualityTag = '4K 原盘';
+    else if (is4k) qualityTag = '4K';
+    else if (is1080 && hasHdr) qualityTag = '1080P HDR';
+    else if (is1080 && hasRemux) qualityTag = '1080P 原盘';
+    else if (is1080) qualityTag = '1080P';
+    else if (is720) qualityTag = '720P';
+  }
+
+  const badges = [];
+  if (sourceLabel && sourceLabel !== '在线') badges.push(sourceLabel);
+  if (qualityTag && qualityTag !== '高清') badges.push(qualityTag);
+  if (badges.length < 3 && (up.includes('10BIT') || up.includes('MA10P'))) badges.push('10bit');
+  else if (badges.length < 3 && (up.includes('H265') || up.includes('X265') || up.includes('HEVC'))) badges.push('H265');
+  else if (badges.length < 3 && up.includes('AV1')) badges.push('AV1');
+  if (!badges.length && sourceLabel) badges.push(sourceLabel);
+  return badges.slice(0, 3);
+}
+
+async function enrichItemMetadataAsync(item, extra = {}) {
+  if (!item) return null;
+  const needsScrape =
+    isRawSceneTitle(item.title) ||
+    !item.poster_url ||
+    !item.backdrop_url ||
+    !(Array.isArray(item.specBadges) && item.specBadges.length);
+  if (!needsScrape) return null;
+  try {
+    const res = await apiPost('/api/media/resolve-meta', {
+      id: item.id || '',
+      raw_title: item.title || '',
+      file_name: item.rawName || extra.fileName || '',
+      source_kind: extra.sourceKind || item.hubReplay?.kind || '',
+      provider: extra.provider || item.hubReplay?.provider || '',
+      url: extra.url || item.hubReplay?.share_url || item.hubReplay?.magnet || '',
+      quality_hint: extra.qualityHint || item.qualityTag || '',
+    });
+    const meta = res?.meta || res?.resolved_meta;
+    if (!res?.ok || !meta) return null;
+    applyResolvedMetaToItem(item, meta);
+    if (state.player.open && state.player.detail?.item === item) {
+      updatePlayerHeader();
+    }
+    const cwIdx = state.continueWatching.findIndex((c) => c.id === item.id);
+    if (cwIdx >= 0) {
+      applyResolvedMetaToItem(state.continueWatching[cwIdx], meta);
+      saveLocalJson('cinema_cw_v2', state.continueWatching);
+      if (!state.player.open && state.view === 'home') renderHome();
+      else if (!state.player.open && state.view === 'library') renderLibrary();
+    }
+    return meta;
+  } catch {
+    return null;
+  }
+}
+
+let cwHydrateRunning = false;
+async function hydrateContinueWatchingMetadata() {
+  if (cwHydrateRunning || !state.continueWatching?.length) return;
+  const targets = state.continueWatching.filter(
+    (c) =>
+      isRawSceneTitle(c.title) ||
+      (!c.backdrop_url && !c.poster_url) ||
+      !(Array.isArray(c.specBadges) && c.specBadges.length)
+  );
+  if (!targets.length) return;
+  cwHydrateRunning = true;
+  try {
+    const res = await apiPost('/api/media/resolve-meta', {
+      items: targets.slice(0, 16).map((c) => ({
+        id: c.id || '',
+        raw_title: c.title || '',
+        file_name: c.rawName || c.title || '',
+        source_kind: c.hubReplay?.kind || '',
+        provider: c.hubReplay?.provider || '',
+        url: c.hubReplay?.share_url || c.hubReplay?.magnet || '',
+        quality_hint: c.qualityTag || '',
+      })),
+    });
+    const rows = Array.isArray(res?.results) ? res.results : [];
+    if (!res?.ok || !rows.length) return;
+    let changed = false;
+    rows.forEach((row, idx) => {
+      const target = targets[idx];
+      const meta = row?.meta || row;
+      const entryId = row?.id || target?.id;
+      if (!entryId || !meta) return;
+      const entry = state.continueWatching.find((x) => x.id === entryId);
+      if (!entry) return;
+      const before = JSON.stringify([entry.title, entry.poster_url, entry.backdrop_url, entry.episodeLabel, entry.specBadges]);
+      applyResolvedMetaToItem(entry, meta);
+      const after = JSON.stringify([entry.title, entry.poster_url, entry.backdrop_url, entry.episodeLabel, entry.specBadges]);
+      if (before !== after) changed = true;
+    });
+    if (changed) {
+      saveLocalJson('cinema_cw_v2', state.continueWatching);
+      if (!state.player.open && state.view === 'home') renderHome();
+      else if (!state.player.open && state.view === 'library') renderLibrary();
+    }
+  } catch {
+    // non-fatal
+  } finally {
+    cwHydrateRunning = false;
+  }
+}
+
+function recordLocalContinueWatching(item, positionSec, durationSec, episodeIdx = 0, episodeLabel = '', stream = null) {
   if (!state.settings.rememberProgress || !item?.id || !Number.isFinite(positionSec) || positionSec < 2) {
     return;
   }
+  const prev = state.continueWatching.find((x) => x.id === item.id);
   const dur = Number.isFinite(durationSec) && durationSec > 10 ? durationSec : 600;
   const pct = Math.max(2, Math.min(100, (positionSec / dur) * 100));
+  const specBadges = extractStreamSpecBadges(item, stream);
+  const finalBadges = specBadges.length ? specBadges : (prev?.specBadges || []);
   const entry = {
     id: item.id,
-    kind: item.kind || 'movie',
-    title: item.title,
-    year: item.year || null,
-    rating: item.rating ?? null,
-    poster_url: item.poster_url || null,
-    backdrop_url: item.backdrop_url || null,
-    genres: item.genres || [],
-    overview: item.overview || '',
+    kind: item.kind || prev?.kind || 'movie',
+    title: (!isRawSceneTitle(item.title) || !prev?.title) ? item.title : prev.title,
+    rawName: item.rawName || prev?.rawName || '',
+    year: item.year || prev?.year || null,
+    rating: item.rating ?? prev?.rating ?? null,
+    poster_url: item.poster_url || prev?.poster_url || null,
+    backdrop_url: item.backdrop_url || prev?.backdrop_url || item.poster_url || prev?.poster_url || null,
+    genres: item.genres?.length ? item.genres : (prev?.genres || []),
+    overview: item.overview || prev?.overview || '',
+    sourceLabel: item.sourceLabel || prev?.sourceLabel || '',
+    qualityTag: item.qualityTag || prev?.qualityTag || '',
+    specBadges: finalBadges,
+    matchedCardId: item.matchedCardId || prev?.matchedCardId || null,
+    hubReplay: item.hubReplay || prev?.hubReplay || null,
     episodeIdx: Math.max(0, Math.floor(Number(episodeIdx) || 0)),
-    episodeLabel: String(episodeLabel || ''),
+    episodeLabel: String(episodeLabel || item.episodeLabel || prev?.episodeLabel || ''),
     positionSec: Math.floor(positionSec),
     durationSec: Math.floor(dur),
     pct: Number(pct.toFixed(1)),
@@ -1270,9 +1530,6 @@ function renderPosterCard(card) {
           <div>${ratingBadge}</div>
           <div>${rightBadge}</div>
         </div>
-        <div class="poster-hover-play" data-quick-play="${esc(card.id)}" data-kind="${esc(card.kind || 'movie')}" title="立即播放">
-          ${SVG_PLAY}
-        </div>
       </div>
       <div class="poster-meta">
         <div class="poster-title">${esc(card.title)}</div>
@@ -1307,12 +1564,24 @@ function renderContinueWatchingRail(items, { showClear = false } = {}) {
             .map((c) => {
               const bgSrc = imgProxy(c.backdrop_url || c.poster_url || '');
               const pct = Math.max(3, Math.min(100, c.pct || 5));
+              const badges = Array.isArray(c.specBadges) && c.specBadges.length
+                ? c.specBadges.slice(0, 3)
+                : extractStreamSpecBadges(c, null);
+              const badgesHtml = badges.length
+                ? `<div class="cw-badges">${badges
+                    .map((b) => {
+                      const isAccent = /4K|DV|HDR|原盘/i.test(b);
+                      return `<span class="cw-badge${isAccent ? ' accent' : ''}">${esc(b)}</span>`;
+                    })
+                    .join('')}</div>`
+                : '';
               return `
                 <article class="cw-card" data-quick-play="${esc(c.id)}" data-kind="${esc(c.kind || 'movie')}" title="继续观看 ${esc(c.title)}">
                   <div class="cw-frame">
                     <div class="poster-fallback-art"><div class="poster-fallback-title" style="font-size:12px">${esc(c.title)}</div></div>
                     ${bgSrc ? `<img class="poster-img" src="${esc(bgSrc)}" alt="${esc(c.title)}" loading="lazy" />` : ''}
                     <div class="cw-scrim"></div>
+                    ${badgesHtml}
                     <button class="cw-remove-btn" data-remove-cw="${esc(c.id)}" title="移除记录" aria-label="移除">✕</button>
                     <div class="cw-info-overlay">
                       <div class="cw-title">${esc(c.title)}</div>
@@ -2045,7 +2314,10 @@ function renderHome() {
 
 // ==================== Full Paginated Multi-Source Faceted Catalog (`全部 / 电影 / 剧集 / 动漫 / 综艺`) ====================
 
-function openCatalogView(kind, initialSub = '全部', { region = '全部', year = '全部', sort = 'hot' } = {}) {
+function openCatalogView(kind, initialSub = '全部', { region = '全部', year = '全部', sort = 'hot', pushNav = true } = {}) {
+  if (pushNav && state.view !== kind) {
+    pushNavSnapshot();
+  }
   const validKind = CATALOG_CONFIGS[kind] ? kind : 'all';
   const cfg = CATALOG_CONFIGS[validKind];
   state.catalog.kind = validKind;
@@ -2057,7 +2329,8 @@ function openCatalogView(kind, initialSub = '全部', { region = '全部', year 
   state.catalog.items = [];
   state.catalog.hasMore = false;
   state.catalog.drawerOpen = false;
-  setView(validKind, { preserveCatalog: true });
+  persistCatalogPrefs();
+  setView(validKind, { preserveCatalog: true, keepNavStack: pushNav });
 }
 
 async function fetchCatalogPage(append = false) {
@@ -2462,8 +2735,8 @@ function renderLibrary() {
   `;
   hydrateImages(main);
 
-  $('#libManageSourcesBtn')?.addEventListener('click', () => openSettingsPage('sources'));
-  $('#libAddSourceBtn')?.addEventListener('click', () => openSettingsPage('sources'));
+  $('#libManageSourcesBtn')?.addEventListener('click', () => openProfilePage('servers'));
+  $('#libAddSourceBtn')?.addEventListener('click', () => openProfilePage('servers'));
   $('#libRefreshBtn')?.addEventListener('click', async () => {
     await fetchLibraryData();
     renderLibrary();
@@ -2502,22 +2775,29 @@ function computeCompactIslandRect() {
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
   const origin = getSearchOriginRect();
-  const isMobile = vw <= 640;
-  const width = isMobile ? vw - 20 : Math.min(404, vw - 24);
-  const settingsRect = !document.body.classList.contains('view-detail')
-    ? $('#openSettingsBtn')?.getBoundingClientRect()
+  const isPhone = document.body.classList.contains('biro-mobile') || vw <= 640;
+  const isIpad = document.body.classList.contains('biro-ipad');
+  if (isPhone) {
+    const width = Math.min(vw - 24, 460);
+    const right = vw > 484 ? Math.round((vw - width) / 2) : 12;
+    const top = Math.max(10, Math.min(origin.top, 16));
+    const height = Math.min(440, Math.max(300, Math.round(vh * 0.62)));
+    return { top, right, width, height, borderRadius: 24, opacity: 1 };
+  }
+  const width = Math.min(isIpad ? 432 : 404, vw - 24);
+  const navActionRect = !document.body.classList.contains('view-detail')
+    ? $('#openProfileBtn')?.getBoundingClientRect()
     : null;
   const navRightEdge =
-    settingsRect && settingsRect.right > 0 && settingsRect.bottom > 0
-      ? settingsRect.right
+    navActionRect && navActionRect.right > 0 && navActionRect.bottom > 0
+      ? navActionRect.right
       : origin.right;
-  const right = isMobile ? 10 : Math.max(16, Math.min(vw - width - 12, vw - navRightEdge));
+  const right = Math.max(16, Math.min(vw - width - 12, vw - navRightEdge));
   const navPillRect = !document.body.classList.contains('view-detail')
     ? $('#navPill')?.getBoundingClientRect()
     : null;
   const islandLeft = vw - right - width;
   const overlapsNav =
-    !isMobile &&
     navPillRect &&
     navPillRect.width > 0 &&
     navPillRect.bottom > 0 &&
@@ -2525,11 +2805,9 @@ function computeCompactIslandRect() {
     navPillRect.top < 120 &&
     islandLeft < navPillRect.right + 16;
   const originBottom = Number.isFinite(origin.bottom) ? origin.bottom : origin.top + (origin.height || 32);
-  const top = isMobile
-    ? Math.max(12, Math.min(origin.top, 20))
-    : overlapsNav
-      ? Math.max(originBottom + 10, (navPillRect?.bottom || 56) + 12, 66)
-      : Math.max(12, Math.min(origin.top, 22));
+  const top = overlapsNav
+    ? Math.max(originBottom + 10, (navPillRect?.bottom || 56) + 12, 66)
+    : Math.max(12, Math.min(origin.top, 22));
   const height = Math.min(520, Math.max(360, vh - top - 24));
   return { top, right, width, height, borderRadius: 26, opacity: 1 };
 }
@@ -2537,14 +2815,29 @@ function computeCompactIslandRect() {
 function computeExpandedIslandRect() {
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
-  const padX = vw <= 640 ? 10 : 20;
-  const padY = vw <= 640 ? 12 : 16;
+  const isPhone = document.body.classList.contains('biro-mobile') || vw <= 640;
+  if (isPhone) {
+    const padX = 10;
+    const padY = 12;
+    const width = Math.min(vw - padX * 2, 680);
+    const right = Math.round((vw - width) / 2);
+    return {
+      top: padY,
+      right,
+      width,
+      height: vh - padY * 2,
+      borderRadius: 22,
+      opacity: 1,
+    };
+  }
+  const padX = 20;
+  const padY = 16;
   return {
     top: padY,
     right: padX,
     width: vw - padX * 2,
     height: vh - padY * 2,
-    borderRadius: vw <= 640 ? 18 : 22,
+    borderRadius: 22,
     opacity: 1,
   };
 }
@@ -2700,7 +2993,6 @@ function closeSearchIsland() {
   state.searchReqSeq += 1;
   state.searchPhase = 'closing';
 
-  const isMobileSheet = document.body.classList.contains('platform-phone') || window.innerWidth <= 739;
   const origin = getSearchOriginRect();
   const originRight = Math.max(12, window.innerWidth - origin.right);
 
@@ -2709,24 +3001,22 @@ function closeSearchIsland() {
   backdrop.classList.add('is-closing');
   backdrop.classList.remove('is-expanded');
 
-  if (!isMobileSheet) {
-    // Exact reverse Dynamic Island morph smoothly back into the top-right Search pill!
-    applyIslandRect(island, {
-      top: origin.top,
-      right: originRight,
-      width: origin.width,
-      height: origin.height,
-      borderRadius: 999,
-      opacity: 0.55,
-    });
-  }
+  // Exact reverse Dynamic Island morph smoothly back into the top-right Search button on PC, iPad & Phone!
+  applyIslandRect(island, {
+    top: origin.top,
+    right: originRight,
+    width: origin.width,
+    height: origin.height,
+    borderRadius: 999,
+    opacity: 0.55,
+  });
 
   syncBodyModalLock();
-  const exitDelay = state.settings.reducedMotion ? 30 : isMobileSheet ? 150 : 370;
+  const exitDelay = state.settings.reducedMotion ? 30 : 360;
   // Pill fades back in while the island is still shrinking into it => seamless crossfade, no empty gap
   setTimeout(() => {
     if (state.searchPhase === 'closing') trigger?.classList.remove('island-origin-hidden');
-  }, state.settings.reducedMotion || isMobileSheet ? 0 : 170);
+  }, state.settings.reducedMotion ? 0 : 160);
   state.searchCloseTimer = setTimeout(() => {
     island.classList.add('hidden');
     island.classList.remove('is-closing', 'is-expanded', 'is-morphing-origin');
@@ -2774,6 +3064,7 @@ async function executeSearch(query) {
     if (seq !== state.searchReqSeq) return;
     state.searchResults = data.results || [];
     state.searchStats = data.stats || null;
+    state.searchHub = data.hub || { pansou_hits: [], emby_items: [], magnet_hits: [], channels_active: [] };
     state.searchLoading = false;
     state.searchTab = 'all';
     registerCards(state.searchResults);
@@ -2783,12 +3074,52 @@ async function executeSearch(query) {
     if (seq !== state.searchReqSeq) return;
     state.searchLoading = false;
     state.searchResults = [];
+    state.searchHub = { pansou_hits: [], emby_items: [], magnet_hits: [], channels_active: [] };
     renderSearchTabs();
     renderSearchBody();
     showToast('搜索服务暂时不可用，请重试');
   } finally {
     setTopLoading(false);
   }
+}
+
+function normalizeSearchKey(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[\s·\-_:：（）()【】\[\]《》'".,!?！？]/g, '')
+    .replace(/(普通话版|国语版|粤语版|第[一二三四五1-5]季|hd|bd|4k|1080p)$/i, '');
+}
+
+function getExclusiveSearchHubGroups() {
+  const hub = state.searchHub || { pansou_hits: [], emby_items: [], magnet_hits: [] };
+  const matchedIds = new Set((state.searchResults || []).map((c) => c.id).filter(Boolean));
+  const matchedKeys = new Set((state.searchResults || []).map((c) => normalizeSearchKey(c.title)).filter(Boolean));
+  const groups = new Map();
+
+  const tryAdd = (channel, item, origIdx) => {
+    if (item.matched_card_id && matchedIds.has(item.matched_card_id)) return;
+    const title = item.display_title || item.title || item.label || '';
+    const key = normalizeSearchKey(title);
+    if (!key || matchedKeys.has(key)) return;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        channel,
+        origIdx,
+        item,
+        count: 1,
+        providers: new Set([item.provider || channel]),
+      });
+    } else {
+      const g = groups.get(key);
+      g.count += 1;
+      if (item.provider) g.providers.add(item.provider);
+    }
+  };
+
+  (hub.emby_items || []).forEach((it, i) => tryAdd('emby', it, i));
+  (hub.pansou_hits || []).forEach((it, i) => tryAdd('pansou', it, i));
+  (hub.magnet_hits || []).forEach((it, i) => tryAdd('magnet', it, i));
+  return Array.from(groups.values());
 }
 
 function renderSearchTabs() {
@@ -2799,22 +3130,33 @@ function renderSearchTabs() {
     return;
   }
   if (state.searchLoading) {
-    bar.innerHTML = `<div class="search-stats-pill"><span class="search-stats-dot"></span>正在多源并发检索并排重过滤「${esc(state.searchQuery)}」…</div>`;
+    bar.innerHTML = `<div class="search-stats-pill"><span class="search-stats-dot"></span>正在多源并发检索（在线源 + 4K 网盘/媒体服/磁力）并排重「${esc(state.searchQuery)}」…</div>`;
     bar.classList.remove('hidden');
     return;
   }
 
   const list = state.searchResults;
+  const hub = state.searchHub || { pansou_hits: [], emby_items: [], magnet_hits: [], channels_active: [] };
+  const pansouCnt = (hub.pansou_hits || []).length;
+  const embyCnt = (hub.emby_items || []).length;
+  const magnetCnt = (hub.magnet_hits || []).length;
+  const exclusiveCnt = getExclusiveSearchHubGroups().length;
   const counts = {
-    all: list.length,
+    all: list.length + exclusiveCnt,
     movie: list.filter((x) => x.kind === 'movie' && !x.local_path).length,
     series: list.filter((x) => x.kind === 'series' && !x.local_path).length,
     anime: list.filter((x) => x.kind === 'anime' && !x.local_path).length,
     variety: list.filter((x) => x.kind === 'variety' && !x.local_path).length,
+    pansou: pansouCnt,
+    emby: embyCnt,
+    magnet: magnetCnt,
     local: list.filter((x) => Boolean(x.local_path)).length,
   };
   const tabDefs = [
     ['all', '全部'],
+    ['pansou', '4K 网盘'],
+    ['emby', '媒体服'],
+    ['magnet', '4K 磁力'],
     ['movie', '电影'],
     ['series', '剧集'],
     ['anime', '动漫'],
@@ -2824,9 +3166,11 @@ function renderSearchTabs() {
 
   const st = state.searchStats;
   const dedupSaved = st ? Math.max(0, st.raw_count - st.filtered_low_quality - st.merged_count) : 0;
+  const chLabels = (hub.channels_active || []).map((c) => ({ pansou: '网盘4K', emby: '媒体服', stremio: '磁力4K' }[c] || c));
+  const chSuffix = chLabels.length ? ` + ${chLabels.join('/')}` : '';
   const statsText = st
-    ? `检索 ${st.sources_queried} 源 · 排重 ${dedupSaved} 项 · 拦截 ${st.filtered_low_quality} 条低清`
-    : `共 ${list.length} 部`;
+    ? `检索 ${st.sources_queried} 源${chSuffix} · 排重 ${dedupSaved} 项 · 拦截 ${st.filtered_low_quality} 条低清`
+    : `共 ${counts.all} 项`;
 
   bar.innerHTML = `
     <div class="filter-bar">
@@ -2860,9 +3204,6 @@ function renderIslandMiniRow(card) {
           ${card.year ? `<span>${esc(card.year)}</span>` : ''}
         </div>
       </div>
-      <button class="island-mini-play" data-search-play="${esc(card.id)}" data-kind="${esc(card.kind || 'movie')}" title="直接播放" aria-label="直接播放">
-        ${SVG_PLAY}
-      </button>
     </div>
   `;
 }
@@ -2944,25 +3285,210 @@ function renderSearchBody() {
     return;
   }
 
-  // Stage 2: Full-Screen Filtered Results
+  // Stage 2: Full-Screen Filtered Results (Unified VOD + PanSou 4K + Emby + Stremio/rqbit)
+  const hub = state.searchHub || { pansou_hits: [], emby_items: [], magnet_hits: [] };
+  const pansouHits = hub.pansou_hits || [];
+  const embyItems = hub.emby_items || [];
+  const magnetHits = hub.magnet_hits || [];
+
+  const renderHubSearchCards = (tabMode) => {
+    const blocks = [];
+    const provLabel = (p) =>
+      ({
+        quark: '夸克网盘',
+        uc: 'UC 网盘',
+        baidu: '百度网盘',
+        aliyun: '阿里云盘',
+        '123': '123 云盘',
+        '115': '115 网盘',
+        tianyi: '天翼云盘',
+        xunlei: '迅雷云盘',
+        mobile: '移动云盘',
+        pikpak: 'PikPak',
+        openlist: 'OpenList',
+      }[p] || p);
+    const renderPosterThumb = (title, posterUrl, rank) => {
+      const pSrc = posterUrl ? imgProxy(posterUrl) : '';
+      const rankBadge = Number.isFinite(rank) && rank > 0
+        ? `<span class="search-rank-badge ${rank <= 3 ? 'top3' : ''}">#${rank}</span>`
+        : '';
+      return `
+        <div class="search-thumb">
+          ${rankBadge}
+          <div class="poster-fallback-art" style="padding:8px"><div class="poster-fallback-title" style="font-size:10px">${esc(title)}</div></div>
+          ${pSrc ? `<img class="poster-img" src="${esc(pSrc)}" alt="${esc(title)}" loading="lazy" />` : ''}
+        </div>
+      `;
+    };
+    const buildMetaTail = (item) =>
+      [item.year, (item.genres || []).slice(0, 1).join('')].filter(Boolean).join(' · ');
+
+    // In "全部" tab: NEVER repeat works already shown in main results (they already include all 4K lines in Detail!).
+    // Only render exclusive Hub-only works, grouped 1 card per unique title.
+    if (tabMode === 'all') {
+      const exclusive = getExclusiveSearchHubGroups();
+      if (!exclusive.length) return '';
+      return `
+        <div class="search-section-head" style="margin:16px 0 10px">
+          <span class="search-section-title">更多 4K 独有片源（网盘 / 媒体服 / 磁力）</span>
+        </div>
+        <div class="search-result-list">
+          ${exclusive
+            .map((g, idx) => {
+              const it = g.item;
+              const title = it.display_title || it.title || it.label || state.searchQuery;
+              const tail = buildMetaTail(it);
+              const attr =
+                g.channel === 'emby'
+                  ? `data-search-hub-emby="${g.origIdx}"`
+                  : g.channel === 'magnet'
+                    ? `data-search-hub-magnet="${g.origIdx}"`
+                    : `data-search-hub-pansou="${g.origIdx}"`;
+              const chTag =
+                g.channel === 'emby'
+                  ? '媒体服原画'
+                  : g.channel === 'magnet'
+                    ? `4K 磁力${g.count > 1 ? ` · ${g.count}条` : ''}`
+                    : `${provLabel(it.provider)}${g.count > 1 ? ` · ${g.count}条` : ''}`;
+              return `
+            <div class="search-result-row" ${attr}>
+              ${renderPosterThumb(title, it.poster_url, idx + 1)}
+              <div class="search-row-info">
+                <div class="search-row-title">${esc(title)}</div>
+                <div class="search-row-meta">
+                  ${it.rating ? `<span class="meta-pill gold">★ ${Number(it.rating).toFixed(1)}</span>` : ''}
+                  <span class="meta-pill ok">${esc(it.quality_tag || it.quality || '4K HDR')}</span>
+                  <span class="meta-pill">${esc(chTag)}</span>
+                  ${tail ? `<span>${esc(tail)}</span>` : ''}
+                </div>
+                <div class="search-row-desc">${esc(it.overview || '零水印 4K 高清通道直连，点击即可播放。')}</div>
+              </div>
+            </div>`;
+            })
+            .join('')}
+        </div>`;
+    }
+
+    if (tabMode === 'emby' && embyItems.length) {
+      blocks.push(`
+        <div class="search-section-head" style="margin:6px 0 10px">
+          <span class="search-section-title">媒体服务器原画直连（Emby / Jellyfin）</span>
+        </div>
+        <div class="search-result-list">
+          ${embyItems
+            .map((m, i) => {
+              const title = m.display_title || m.label || state.searchQuery;
+              const tail = buildMetaTail(m);
+              return `
+            <div class="search-result-row" data-search-hub-emby="${i}">
+              ${renderPosterThumb(title, m.poster_url, m.rank || i + 1)}
+              <div class="search-row-info">
+                <div class="search-row-title">${esc(title)}</div>
+                <div class="search-row-meta">
+                  ${m.rating ? `<span class="meta-pill gold">★ ${Number(m.rating).toFixed(1)}</span>` : ''}
+                  <span class="meta-pill ok">${esc(m.quality || '4K 原画')}</span>
+                  <span class="meta-pill">媒体服零水印</span>
+                  ${tail ? `<span>${esc(tail)}</span>` : ''}
+                </div>
+                <div class="search-row-desc">${esc(m.overview || '私人 Emby / Jellyfin 媒体服原画直出，零压缩零水印。')}</div>
+              </div>
+            </div>`;
+            })
+            .join('')}
+        </div>`);
+    }
+    if (tabMode === 'pansou' && pansouHits.length) {
+      blocks.push(`
+        <div class="search-section-head" style="margin:6px 0 10px">
+          <span class="search-section-title">4K 网盘直链（共 ${pansouHits.length} 条 · 已验活 · 点选直连播放）</span>
+        </div>
+        <div class="search-result-list">
+          ${pansouHits
+            .slice(0, 12)
+            .map((h, i) => {
+              const baseTitle = h.display_title || h.title || state.searchQuery;
+              const variant = h.resource_badge ? `${baseTitle} · ${h.resource_badge}` : `${baseTitle} · ${provLabel(h.provider)} #${h.rank || i + 1}`;
+              const tail = buildMetaTail(h);
+              return `
+            <div class="search-result-row" data-search-hub-pansou="${i}">
+              ${renderPosterThumb(baseTitle, h.poster_url, h.rank || i + 1)}
+              <div class="search-row-info">
+                <div class="search-row-title">${esc(variant)}</div>
+                <div class="search-row-meta">
+                  ${h.rating ? `<span class="meta-pill gold">★ ${Number(h.rating).toFixed(1)}</span>` : ''}
+                  <span class="meta-pill ok">${esc(h.quality_tag || '4K HDR')}</span>
+                  <span class="meta-pill ${h.can_direct_play ? 'gold' : ''}">${h.can_direct_play ? provLabel(h.provider) : '待绑定'}</span>
+                  ${tail ? `<span>${esc(tail)}</span>` : ''}
+                </div>
+                <div class="search-row-desc">${esc(h.overview || '零水印 4K 网盘原画直链，停播自动清理临时文件。')}</div>
+              </div>
+            </div>`;
+            })
+            .join('')}
+        </div>`);
+    }
+    if (tabMode === 'magnet' && magnetHits.length) {
+      blocks.push(`
+        <div class="search-section-head" style="margin:6px 0 10px">
+          <span class="search-section-title">4K 磁力原盘流（Stremio + 本机 rqbit）</span>
+        </div>
+        <div class="search-result-list">
+          ${magnetHits
+            .slice(0, 8)
+            .map((m, i) => {
+              const baseTitle = m.display_title || state.searchQuery || m.label;
+              const addon = String(m.label || '').split('·')[0]?.trim() || 'Stremio';
+              const tail = buildMetaTail(m);
+              return `
+            <div class="search-result-row" data-search-hub-magnet="${i}">
+              ${renderPosterThumb(baseTitle, m.poster_url, m.rank || i + 1)}
+              <div class="search-row-info">
+                <div class="search-row-title">${esc(`${baseTitle} · ${addon} #${m.rank || i + 1}`)}</div>
+                <div class="search-row-meta">
+                  ${m.rating ? `<span class="meta-pill gold">★ ${Number(m.rating).toFixed(1)}</span>` : ''}
+                  <span class="meta-pill ok">${esc(m.quality || '4K 原盘')}</span>
+                  <span class="meta-pill">${m.playable_immediately ? '直链秒播' : 'rqbit 原盘'}</span>
+                  ${tail ? `<span>${esc(tail)}</span>` : ''}
+                </div>
+                <div class="search-row-desc">${esc(m.overview || 'Stremio 零水印原盘流，自动唤醒本机 rqbit 边下边播。')}</div>
+              </div>
+            </div>`;
+            })
+            .join('')}
+        </div>`);
+    }
+    return blocks.join('');
+  };
+
+  if (state.searchTab === 'pansou' || state.searchTab === 'emby' || state.searchTab === 'magnet') {
+    const html = renderHubSearchCards(state.searchTab);
+    body.innerHTML =
+      html ||
+      `<div class="empty-state-box"><h3>该通道暂无匹配资源</h3><p>可在「我的」中配置对应网盘、媒体服或插件源</p></div>`;
+    hydrateImages(body);
+    return;
+  }
+
   const filtered = state.searchResults.filter((item) => {
     if (state.searchTab === 'all') return true;
     if (state.searchTab === 'local') return Boolean(item.local_path);
     return item.kind === state.searchTab && !item.local_path;
   });
 
-  if (!filtered.length) {
+  const hubHtml = state.searchTab === 'all' ? renderHubSearchCards('all') : '';
+
+  if (!filtered.length && !hubHtml) {
     body.innerHTML = `
       <div class="empty-state-box">
         <h3>未找到「${esc(state.searchQuery)}」相关高清片源</h3>
-        <p>可尝试简化关键词，或在「设置 → 片源与质量」中同步更多资源站</p>
+        <p>可尝试简化关键词，或在「我的 → 在线影视源 / 网盘 4K 直链」中补充片源通道</p>
         <button class="action-btn outline" id="searchGoSourcesBtn">管理片源</button>
       </div>
     `;
     return;
   }
 
-  body.innerHTML = `<div class="search-result-list">${filtered.map(renderSearchResultRow).join('')}</div>`;
+  body.innerHTML = `${filtered.length ? `<div class="search-result-list">${filtered.map(renderSearchResultRow).join('')}</div>` : ''}${hubHtml}`;
   hydrateImages(body);
 }
 
@@ -2970,7 +3496,13 @@ function renderSearchResultRow(card) {
   registerCards([card]);
   const posterSrc = card.poster_url ? imgProxy(card.poster_url) : '';
   const kindLabel = card.local_path ? '本地片库' : KIND_LABELS[card.kind] || '影视';
-  const metaTail = [card.year, (card.genres || []).slice(0, 2).join(' · ')].filter(Boolean).join(' · ');
+  const metaTail = [card.year, (card.genres || []).slice(0, 1).join('')].filter(Boolean).join(' · ');
+  const hubBadges = (card.badges || []).filter((b) => /4K 网盘|4K 磁力|媒体服原画/.test(String(b)));
+  const primaryHubTag = hubBadges.length
+    ? hubBadges.length > 1
+      ? '✦ 4K 多通道'
+      : `✦ ${hubBadges[0]}`
+    : '';
 
   return `
     <div class="search-result-row" data-search-open="${esc(card.id)}" data-kind="${esc(card.kind || 'movie')}">
@@ -2987,14 +3519,11 @@ function renderSearchResultRow(card) {
         <div class="search-row-meta">
           <span class="meta-pill">${esc(kindLabel)}</span>
           ${card.rating ? `<span class="meta-pill gold">★ ${Number(card.rating).toFixed(1)}</span>` : ''}
-          ${card.source_label ? `<span class="meta-pill ok">${esc(card.source_label)}</span>` : ''}
+          ${primaryHubTag ? `<span class="meta-pill gold">${esc(primaryHubTag)}</span>` : card.source_label ? `<span class="meta-pill ok">${esc(card.source_label)}</span>` : ''}
           ${metaTail ? `<span>${esc(metaTail)}</span>` : ''}
         </div>
-        <div class="search-row-desc">${esc(card.overview || '高清多线正片直连，点击立即播放或查看详情与选集。')}</div>
+        <div class="search-row-desc">${esc(card.overview || '高清多线正片直连，点击查看详情与选集。')}</div>
       </div>
-      <button class="search-row-play" data-search-play="${esc(card.id)}" data-kind="${esc(card.kind || 'movie')}" title="直接播放" aria-label="直接播放">
-        ${SVG_PLAY}
-      </button>
     </div>
   `;
 }
@@ -3017,7 +3546,10 @@ function buildEpisodeChunks(total, chunkSize, reverse) {
   return chunks;
 }
 
-async function openDetail(kind, id) {
+async function openDetail(kind, id, { fromSearch = false, pushNav = true } = {}) {
+  if (pushNav) {
+    pushNavSnapshot({ fromSearch });
+  }
   closeSearchOverlay();
   if (state.view !== 'detail') {
     state.prevView = state.view;
@@ -3026,19 +3558,26 @@ async function openDetail(kind, id) {
   state.detailLoadingCard = cardCache.get(id) || null;
   state.detailError = '';
   state.activeDetail = null;
+  state.detailPansouHits = [];
+  state.detailMagnetHits = [];
   state.detailSelectedLine = 0;
+  state.detailLineFilter = uiPrefs.detailLineFilter || 'all';
   state.detailEpPage = 0;
-  state.detailEpReverse = false;
+  state.detailEpReverse = Boolean(uiPrefs.detailEpReverse);
   state.detailSynopsisOpen = false;
 
-  setView('detail');
+  setView('detail', { keepNavStack: true });
   setTopLoading(true);
 
   try {
     const res = await apiGet(`/api/detail/${encodeURIComponent(kind || 'movie')}/${encodeURIComponent(id)}`);
     const detail = res.detail || res;
     if (!detail?.item) throw new Error(res.error || '未找到影片详情');
+    detail._hubStreams = Array.isArray(res.hub_streams) ? res.hub_streams : [];
+    detail._priorityPolicy = res.priority_policy || '4k_first';
     state.activeDetail = detail;
+    state.detailPansouHits = Array.isArray(res.pansou_hits) ? res.pansou_hits : [];
+    state.detailMagnetHits = Array.isArray(res.magnet_hits) ? res.magnet_hits : [];
     state.detailLoading = false;
     recordTasteSignal(detail.item, 1.5);
     if (state.view === 'detail') renderDetailPage();
@@ -3139,7 +3678,7 @@ function renderDetailPage() {
       </div>
     `;
     adaptDetailArtwork($('#detailFullHero'), $('#detailBgImg'), preHasDistinctBg);
-    $('#detailBackBtn')?.addEventListener('click', () => setView(state.prevView || 'home'));
+    $('#detailBackBtn')?.addEventListener('click', () => navigateBack());
     return;
   }
 
@@ -3153,7 +3692,7 @@ function renderDetailPage() {
         </div>
       </div>
     `;
-    $('#detailErrBack')?.addEventListener('click', () => setView(state.prevView || 'home'));
+    $('#detailErrBack')?.addEventListener('click', () => navigateBack());
     return;
   }
 
@@ -3251,30 +3790,78 @@ function renderDetailPage() {
       </section>
 
       <div class="detail-full-body">
-        <!-- Compact Line Switcher Pills -->
-        ${
-          streams.length
-            ? `
-          <div class="search-section-head">
-            <span class="search-section-title">高清线路 (${streams.length} 条可随时切换)</span>
+        <!-- Unified Compact Line Switcher (VOD + 4K PanSou + 4K Magnet + Emby in ONE clean bar, zero duplicate panels!) -->
+        ${(() => {
+          if (!streams.length) {
+            return `<div class="empty-state-box" style="margin-bottom:24px">
+                 <h3>暂未匹配到该片可用高清正片线路</h3>
+                 <p>我们严格拒绝货不对版的替代影片，你可前往「我的 → 在线影视源 / 网盘 4K 直链」补充片源</p>
+                 <button class="action-btn outline" id="detailGoSourcesBtn">去管理片源</button>
+               </div>`;
+          }
+          const classifyLine = (st) => {
+            const sk = String(st.source_kind || '');
+            if (sk === 'pansou' || String(st.url || '').startsWith('biro-hub://pansou')) return 'pansou';
+            if (sk === 'magnet' || sk === 'stremio' || String(st.url || '').startsWith('biro-hub://magnet')) return 'magnet';
+            if (sk === 'emby') return 'emby';
+            return 'vod';
+          };
+          const bucketCounts = { all: streams.length, pansou: 0, emby: 0, magnet: 0, vod: 0 };
+          streams.forEach((st) => {
+            bucketCounts[classifyLine(st)] += 1;
+          });
+          if (state.detailLineFilter !== 'all' && !bucketCounts[state.detailLineFilter]) {
+            state.detailLineFilter = 'all';
+          }
+          const activeFilter = state.detailLineFilter || 'all';
+          const filterDefs = [
+            ['all', `全部 ${bucketCounts.all}`],
+            ['pansou', `4K 网盘 ${bucketCounts.pansou}`],
+            ['emby', `媒体服 ${bucketCounts.emby}`],
+            ['magnet', `4K 磁力 ${bucketCounts.magnet}`],
+            ['vod', `在线极速 ${bucketCounts.vod}`],
+          ].filter(([k]) => k === 'all' || bucketCounts[k] > 0);
+          const showFilterBar = filterDefs.length > 2;
+          const visibleLines = streams
+            .map((st, idx) => ({ st, idx, cat: classifyLine(st) }))
+            .filter(({ cat }) => activeFilter === 'all' || cat === activeFilter);
+          const selStream = streams[state.detailSelectedLine] || streams[0];
+          const selIsShare = selStream && (classifyLine(selStream) === 'pansou' || classifyLine(selStream) === 'magnet');
+
+          return `
+          <div class="detail-line-head">
+            <div class="detail-line-head-left">
+              <span class="search-section-title">高清线路 (${streams.length})</span>
+              ${
+                showFilterBar
+                  ? `<div class="detail-line-filters" id="detailLineFilterBar">
+                      ${filterDefs
+                        .map(
+                          ([k, lbl]) =>
+                            `<button class="detail-line-filter-btn ${activeFilter === k ? 'active' : ''}" data-line-filter="${k}" type="button">${esc(lbl)}</button>`
+                        )
+                        .join('')}
+                    </div>`
+                  : ''
+              }
+            </div>
+            <div class="detail-line-head-actions">
+              <button class="hub-chip-btn ${selIsShare ? '' : 'hidden'}" id="detailCopyLineBtn" type="button">复制链接</button>
+              <button class="hub-chip-btn" id="detailManageHubBtn" type="button">管理片源</button>
+            </div>
           </div>
           <div class="line-pill-bar" id="detailLineBar">
-            ${streams
+            ${visibleLines
               .map(
-                (st, idx) => `
-                <button class="line-pill ${idx === state.detailSelectedLine ? 'active' : ''}" data-select-line="${idx}">
-                  <span>${esc(st.label)}</span>
-                  <span style="font-size:11px;opacity:0.72">${esc(st.quality)}</span>
+                ({ st, idx }) => `
+                <button class="line-pill ${idx === state.detailSelectedLine ? 'active' : ''}" data-select-line="${idx}" title="${esc(st.label)}">
+                  <span class="line-pill-label">${esc(st.label)}</span>
+                  <span class="line-pill-qual">${esc(st.quality)}</span>
                 </button>`
               )
               .join('')}
-          </div>`
-            : `<div class="empty-state-box" style="margin-bottom:24px">
-                 <h3>暂未匹配到该片可用高清正片线路</h3>
-                 <p>我们严格拒绝货不对版的替代影片，你可前往「设置 → 片源与质量」同步更多资源站</p>
-                 <button class="action-btn outline" id="detailGoSourcesBtn">去管理片源</button>
-               </div>`
-        }
+          </div>`;
+        })()}
 
         <!-- Tencent Video-Style Grouped Paginated Episode Panel (ZERO-FLASH Surgical Updates!) -->
         ${
@@ -3332,8 +3919,40 @@ function renderDetailPage() {
   adaptDetailArtwork($('#detailFullHero'), $('#detailBgImg'), hasDistinctBackdrop);
   requestAnimationFrame(() => syncAllGliders(main, { immediate: true }));
 
-  $('#detailBackBtn')?.addEventListener('click', () => setView(state.prevView || 'home'));
-  $('#detailGoSourcesBtn')?.addEventListener('click', () => openSettingsPage('sources'));
+  const copySelectedHubLine = () => {
+    const st = streams[state.detailSelectedLine];
+    if (!st?.url) return;
+    let text = st.url;
+    if (String(st.url).startsWith('biro-hub://')) {
+      try {
+        const u = new URL(st.url);
+        if (u.hostname === 'pansou') {
+          const share = u.searchParams.get('share_url') || '';
+          const code = u.searchParams.get('passcode') || '';
+          text = code ? `${share} 提取码: ${code}` : share;
+        } else if (u.hostname === 'magnet') {
+          text = u.searchParams.get('magnet') || st.url;
+        }
+      } catch {
+        // fallback to raw url
+      }
+    }
+    navigator.clipboard?.writeText(text).catch(() => {});
+    showToast('已复制该线路分享/磁力链接');
+  };
+
+  $('#detailBackBtn')?.addEventListener('click', () => navigateBack());
+  $('#detailGoSourcesBtn')?.addEventListener('click', () => openProfilePage('vod', { pushNav: true }));
+  $('#detailManageHubBtn')?.addEventListener('click', () => openProfilePage(null, { pushNav: true }));
+  $('#detailCopyLineBtn')?.addEventListener('click', copySelectedHubLine);
+  $('#detailLineFilterBar')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-line-filter]');
+    if (!btn) return;
+    const nextFilter = btn.dataset.lineFilter || 'all';
+    state.detailLineFilter = nextFilter;
+    saveUiPrefs({ detailLineFilter: nextFilter });
+    renderDetailPage();
+  });
   $('#detailPlayPrimary')?.addEventListener('click', () => {
     if (!hasStreams) return;
     const targetEp = lastWatched && eps.length ? lastEpIdx : 0;
@@ -3360,6 +3979,9 @@ function renderDetailPage() {
     $$('[data-select-line]', $('#detailLineBar')).forEach((b) => {
       b.classList.toggle('active', Number(b.dataset.selectLine) === state.detailSelectedLine);
     });
+    const sel = streams[state.detailSelectedLine];
+    const isShare = Boolean(sel && String(sel.url || '').startsWith('biro-hub://'));
+    $('#detailCopyLineBtn')?.classList.toggle('hidden', !isShare);
     if (!eps.length) {
       launchPlayer(data, state.detailSelectedLine, 0, { manualLine: true });
     }
@@ -3368,6 +3990,7 @@ function renderDetailPage() {
   // Surgical in-place Episode Sort & Range Tabs with smooth linear glider!
   $('#detailEpSortBtn')?.addEventListener('click', (e) => {
     state.detailEpReverse = !state.detailEpReverse;
+    saveUiPrefs({ detailEpReverse: state.detailEpReverse });
     state.detailEpPage = 0;
     e.currentTarget.textContent = state.detailEpReverse ? '倒序 ↓' : '正序 ↑';
     const nextChunks = buildEpisodeChunks(eps.length, 20, state.detailEpReverse);
@@ -3404,16 +4027,95 @@ function renderDetailPage() {
 }
 
 async function quickPlay(kind, id) {
+  const seq = (state.player.quickPlaySeq = (state.player.quickPlaySeq || 0) + 1);
+  const cached = cardCache.get(id) || (state.continueWatching || []).find((c) => c.id === id);
+  const titleText = cached?.title || '正在加载影片';
+
+  // Jump straight into the Cinema Player screen immediately (0ms) instead of lingering on Home!
+  closeSearchIsland();
+  state.player.open = true;
+  state.player.detail = null;
+  resetHudTimeline();
+  closeAllPopovers();
+  resetMobilePlayerState();
+  $('#playerToolsFold')?.classList.remove('is-open');
+  $('#oneshotHint')?.classList.add('hidden');
+  $('#skipIntroWrap')?.classList.add('hidden');
+  $('#playerTitle').textContent = titleText;
+  $('#playerSub').textContent = '正在连接高清正片线路…';
+  $('#loaderText').textContent = '正在连接高清正片线路…';
+  $('#playerLoader')?.classList.remove('hidden');
+  const ov = $('#playerOverlay');
+  ov.classList.remove('hidden', 'is-closing');
+  document.body.classList.add('player-open');
+  syncBodyModalLock();
+  syncNativeShellState();
+  bumpHud();
+
   setTopLoading(true);
-  showToast('正在连接高清正片线路…', 1500);
+  const tryReplayHubItem = () => {
+    const hr = cached?.hubReplay;
+    if (!hr) return false;
+    let streamUrl = '';
+    let sourceKind = hr.kind || 'hub';
+    let label = cached.sourceLabel || '4K 直连';
+    if (hr.kind === 'pansou' && hr.share_url) {
+      streamUrl = `biro-hub://pansou?provider=${encodeURIComponent(hr.provider || 'quark')}&share_url=${encodeURIComponent(hr.share_url)}&passcode=${encodeURIComponent(hr.passcode || '')}&title=${encodeURIComponent(hr.title || cached.title || '')}`;
+      label = `${cached.sourceLabel || hr.provider || '网盘'} · ${cached.qualityTag || '4K'}`;
+    } else if (hr.kind === 'magnet' && hr.magnet) {
+      streamUrl = `biro-hub://magnet?magnet=${encodeURIComponent(hr.magnet)}`;
+      label = hr.label || `磁力 · ${cached.qualityTag || '4K'}`;
+    } else if (hr.kind === 'direct' && hr.url) {
+      streamUrl = hr.url;
+      sourceKind = hr.source_kind || 'emby';
+      label = hr.label || cached.sourceLabel || '原画直连';
+    }
+    if (!streamUrl) return false;
+    launchPlayer(
+      {
+        item: { ...cached },
+        episodes: [],
+        streams: [
+          {
+            id: `hub:replay:${Date.now()}`,
+            label,
+            quality: cached.qualityTag || '4K',
+            url: streamUrl,
+            format: streamUrl.toLowerCase().includes('.m3u8') ? 'hls' : 'mp4',
+            source_kind: sourceKind,
+            specs: cached.specBadges || [],
+          },
+        ],
+        danmaku_samples: [],
+      },
+      0,
+      0,
+      { manualLine: true }
+    );
+    return true;
+  };
+
   try {
-    const res = await apiGet(`/api/detail/${encodeURIComponent(kind || 'movie')}/${encodeURIComponent(id)}`);
+    const isDirectHubId = /^(pansou|magnet|hub|emby):/i.test(String(id || ''));
+    if (isDirectHubId && tryReplayHubItem()) {
+      return;
+    }
+    const lookupId = isDirectHubId && cached?.matchedCardId ? cached.matchedCardId : id;
+    const res = await apiGet(`/api/detail/${encodeURIComponent(kind || 'movie')}/${encodeURIComponent(lookupId)}`);
+    // User backed out or started another title while loading -> abort silently
+    if (!state.player.open || state.player.quickPlaySeq !== seq) return;
     const detail = res.detail || res;
     if (!detail?.item) throw new Error(res.error || '片源不可用');
+    detail._hubStreams = Array.isArray(res.hub_streams) ? res.hub_streams : [];
+    detail._priorityPolicy = res.priority_policy || '4k_first';
     const hasStreams =
-      (detail.streams?.length || 0) > 0 || detail.episodes?.some((e) => e.streams?.length > 0);
+      (detail.streams?.length || 0) > 0 ||
+      (detail._hubStreams?.length || 0) > 0 ||
+      detail.episodes?.some((e) => e.streams?.length > 0);
     if (!hasStreams) {
-      openDetail(kind, id);
+      if (tryReplayHubItem()) return;
+      await closePlayer();
+      openDetail(kind, lookupId);
       showToast('暂未匹配到该片高清正片线路');
       return;
     }
@@ -3421,7 +4123,11 @@ async function quickPlay(kind, id) {
     const startEp = last && detail.episodes?.length ? Math.max(0, Math.min(last.epIdx, detail.episodes.length - 1)) : 0;
     launchPlayer(detail, 0, startEp);
   } catch (e) {
-    showToast(`片源加载失败：${e.message}`);
+    if (state.player.open && state.player.quickPlaySeq === seq) {
+      if (tryReplayHubItem()) return;
+      await closePlayer();
+      showToast(`片源加载失败：${e.message}`);
+    }
   } finally {
     setTopLoading(false);
   }
@@ -3446,13 +4152,17 @@ async function fetchPacksStatus({ silent = false } = {}) {
       state.packsData.packs = res.packs || [];
       state.packsData.mirrors = res.mirrors || [];
       state.packsData.config = res.config || state.packsData.config;
+      if (res.ai_status) {
+        state.aiStatus = res.ai_status;
+        updateNativeGpuBadge();
+      }
       const anyBusy = state.packsData.packs.some(
         (p) => p.progress && (p.progress.status === 'downloading' || p.progress.status === 'verifying')
       );
-      if (anyBusy && state.view === 'settings' && state.settingsTab === 'playback') {
+      if (anyBusy && $('#resourcePacksHost')) {
         if (!state.packsData.pollTimer) {
           state.packsData.pollTimer = setInterval(async () => {
-            if (state.view !== 'settings' || state.settingsTab !== 'playback') {
+            if (!$('#resourcePacksHost')) {
               clearInterval(state.packsData.pollTimer);
               state.packsData.pollTimer = null;
               return;
@@ -3737,15 +4447,131 @@ function bindResourcePackEvents(host) {
   });
 }
 
-async function openSettingsPage(tab = 'general') {
-  state.settingsTab = tab;
+function buildHubUiContext() {
+  return {
+    main: $('#appMain'),
+    state,
+    SR_LABELS,
+    INTERP_LABELS,
+    LUT_LABELS,
+    apiGet,
+    apiPost,
+    showToast,
+    setTopLoading,
+    setView,
+    openSettingsPage,
+    openProfilePage,
+    openDetail,
+    launchDirectStream: ({ item, resolvedMeta = null, streamUrl, rawProxyUrl, isHls = false, sourceKind = 'hub', label, quality }) => {
+      const targetItem = { ...(item || { id: `hub:${Date.now()}`, kind: 'movie', title: label || '4K 直连正片' }) };
+      if (resolvedMeta) applyResolvedMetaToItem(targetItem, resolvedMeta);
+      const specs = extractStreamSpecBadges(targetItem, { source_kind: sourceKind, label, quality });
+      if (specs.length) targetItem.specBadges = specs;
+      const syntheticDetail = {
+        item: targetItem,
+        episodes: [],
+        streams: [
+          {
+            id: `hub:direct:${Date.now()}`,
+            label: label || '4K 直连通道',
+            quality: targetItem.qualityTag || quality || '4K 无水印',
+            url: streamUrl,
+            raw_proxy_url: rawProxyUrl || streamUrl,
+            format: isHls || String(streamUrl).toLowerCase().includes('.m3u8') ? 'hls' : 'mp4',
+            specs: specs.length ? specs : ['4K', '零水印'],
+            bitrate_label: '原画直出',
+            source_kind: sourceKind,
+            note: '免囤片临时直连',
+          },
+        ],
+        danmaku_samples: [],
+      };
+      launchPlayer(syntheticDetail, 0, 0, { manualLine: true });
+      enrichItemMetadataAsync(syntheticDetail.item, {
+        sourceKind,
+        qualityHint: quality,
+        url: streamUrl,
+      });
+    },
+    imgProxy,
+    formatMb,
+    isWindowsDesktop,
+    isMobileDevice: () => document.body.classList.contains('biro-mobile'),
+    desktopIpc,
+    danmaku,
+    updateSettings,
+    syncAllGliders,
+    syncSlidingGlider,
+    refreshDiscoverCatalog,
+    fetchVodSources,
+    fetchLibraryData,
+    fetchPacksStatus,
+    renderResourcePacksInnerHtml,
+    bindResourcePackEvents,
+    updatePacksSectionDom,
+    resetTasteProfile,
+    saveUiPrefs,
+    navigateBack,
+    getSettingsBackLabel: () => {
+      const top = state.navStack[state.navStack.length - 1];
+      if (!top) return '我的';
+      if (top.view === 'detail') return '详情';
+      if (top.view === 'home') return '发现';
+      if (top.view === 'profile') return '我的';
+      return '返回';
+    },
+    getSubpageBackLabel: () => {
+      const top = state.navStack[state.navStack.length - 1];
+      if (top && top.view !== 'profile') {
+        if (top.view === 'detail') return '详情';
+        if (top.searchRestore) return '搜索';
+        if (top.view === 'home') return '发现';
+        return '返回';
+      }
+      return '我的';
+    },
+    handleSubpageBack: () => {
+      const top = state.navStack[state.navStack.length - 1];
+      if (top && top.view !== 'profile') {
+        closeHubSheet({ rerender: false });
+        return navigateBack();
+      }
+      return false;
+    },
+  };
+}
+
+async function openProfilePage(subpage = null, { pushNav = false } = {}) {
+  if (pushNav) pushNavSnapshot();
+  if (!subpage) closeHubSheet({ rerender: false });
+  setView('profile', { keepNavStack: pushNav });
+  await Promise.allSettled([
+    fetchHubState(apiGet),
+    fetchVodSources(),
+    fetchLibraryData(),
+    fetchPacksStatus({ silent: true }),
+  ]);
+  if (state.view === 'profile') {
+    renderProfilePage(buildHubUiContext(), subpage);
+  }
+}
+
+async function openSettingsPage(tab = null, { pushNav = true } = {}) {
+  if (pushNav && state.view !== 'settings') pushNavSnapshot();
+  state.settingsTab = tab || uiPrefs.settingsTab || 'appearance';
+  saveUiPrefs({ settingsTab: state.settingsTab });
   state.settingsStatusMsg = '';
-  setView('settings');
-  await Promise.allSettled([fetchVodSources(), fetchLibraryData(), fetchHardware(), fetchPacksStatus({ silent: true })]);
+  setView('settings', { keepNavStack: pushNav });
+  await Promise.allSettled([fetchHubState(apiGet), fetchLibraryData(), fetchHardware()]);
   if (state.view === 'settings') renderSettingsPage();
 }
 
 function renderSettingsPage() {
+  stopHeroAutoRotate();
+  renderRevampedSettingsPage(buildHubUiContext());
+}
+
+function _legacyRenderSettingsPageUnused() {
   stopHeroAutoRotate();
   const main = $('#appMain');
   const activeMeta = SETTINGS_TABS.find((t) => t.id === state.settingsTab) || SETTINGS_TABS[0];
@@ -4265,7 +5091,10 @@ function bindSettingsTabContentEvents(root) {
         syncSlidingGlider(row);
       }
       await updateSettings({ theme: btn.dataset.setTheme });
-      if (row) requestAnimationFrame(() => syncSlidingGlider(row));
+      if (row) {
+        requestAnimationFrame(() => syncSlidingGlider(row));
+        setTimeout(() => syncSlidingGlider(row), 60);
+      }
     });
   });
 
@@ -4660,8 +5489,125 @@ function scheduleScrollChoreography() {
   scrollChoreoRaf = requestAnimationFrame(runScrollChoreography);
 }
 
-function setView(view, { preserveCatalog = false } = {}) {
+function pushNavSnapshot({ fromSearch = false } = {}) {
+  const entry = {
+    view: state.view,
+    scrollY: window.scrollY || 0,
+  };
+  if (state.view === 'detail' && state.activeDetail?.item?.id) {
+    entry.detailArgs = { kind: state.activeDetail.item.kind || 'movie', id: state.activeDetail.item.id };
+  }
+  if (fromSearch && state.searchPhase === 'expanded' && state.searchQuery) {
+    entry.searchRestore = {
+      query: state.searchQuery,
+      tab: state.searchTab || 'all',
+      results: state.searchResults || [],
+      stats: state.searchStats || null,
+      hub: state.searchHub || { pansou_hits: [], emby_items: [], magnet_hits: [], channels_active: [] },
+      scrollTop: $('#searchBody')?.scrollTop || 0,
+    };
+  }
+  const prev = state.navStack[state.navStack.length - 1];
+  if (
+    prev &&
+    prev.view === entry.view &&
+    !entry.searchRestore &&
+    !prev.searchRestore &&
+    prev.detailArgs?.id === entry.detailArgs?.id
+  ) {
+    prev.scrollY = entry.scrollY;
+    return;
+  }
+  state.navStack.push(entry);
+  if (state.navStack.length > 20) state.navStack.shift();
+}
+
+function restoreSearchFromSnapshot(snap) {
+  if (!snap?.query) return;
+  const island = $('#searchIsland');
+  const backdrop = $('#searchBackdrop');
+  const input = $('#searchInput');
+  if (!island || !backdrop) return;
+  clearTimeout(state.searchCloseTimer);
+  state.searchQuery = snap.query;
+  state.searchTab = snap.tab || 'all';
+  state.searchResults = snap.results || [];
+  state.searchStats = snap.stats || null;
+  state.searchHub = snap.hub || { pansou_hits: [], emby_items: [], magnet_hits: [], channels_active: [] };
+  state.searchLoading = false;
+  state.searchPhase = 'expanded';
+  if (input) input.value = snap.query;
+  island.classList.remove('hidden', 'is-closing', 'is-morphing-origin');
+  island.classList.add('is-expanded');
+  backdrop.classList.remove('hidden', 'is-closing');
+  backdrop.classList.add('is-expanded');
+  $('#collapseSearchBtn')?.classList.remove('hidden');
+  $('#clearSearchInputBtn')?.classList.remove('hidden');
+  applyIslandRect(island, computeExpandedIslandRect());
+  syncBodyModalLock();
+  renderSearchTabs();
+  renderSearchBody();
+  requestAnimationFrame(() => {
+    const body = $('#searchBody');
+    if (body && snap.scrollTop) body.scrollTop = snap.scrollTop;
+  });
+}
+
+function navigateBack() {
+  if (!$('#castOverlay')?.classList.contains('hidden')) {
+    closeCastModal();
+    return true;
+  }
+  if (state.player.open) {
+    if (state.player.roiDrawActive) {
+      exitRoiDrawMode();
+      return true;
+    }
+    if (state.player.activePopover) {
+      closeAllPopovers();
+      return true;
+    }
+    closePlayer();
+    return true;
+  }
+  if (isMobilePopoverOpen()) {
+    closeMobileSheet();
+    return true;
+  }
+  if (isHubSubpageOpen()) {
+    const top = state.navStack[state.navStack.length - 1];
+    closeHubSheet({ rerender: !(top && top.view !== 'profile') });
+    if (!(top && top.view !== 'profile')) return true;
+  }
+  if (state.searchPhase !== 'closed') {
+    closeSearchIsland();
+    return true;
+  }
+  const prev = state.navStack.pop();
+  if (prev) {
+    if (prev.view === 'detail' && prev.detailArgs) {
+      openDetail(prev.detailArgs.kind, prev.detailArgs.id, { pushNav: false });
+      return true;
+    }
+    setView(prev.view || 'home', { preserveCatalog: true, keepNavStack: true, scrollY: prev.scrollY || 0 });
+    if (prev.searchRestore) {
+      restoreSearchFromSnapshot(prev.searchRestore);
+    }
+    return true;
+  }
+  if (state.view !== 'home') {
+    setView('home');
+    return true;
+  }
+  return false;
+}
+
+function setView(view, { preserveCatalog = false, keepNavStack = false, scrollY = 0 } = {}) {
   closeSearchIsland();
+  if (view !== 'profile') closeHubSheet({ rerender: false });
+  if (!keepNavStack) {
+    state.navStack = [];
+  }
   state.view = view;
   document.body.classList.toggle('view-detail', view === 'detail');
   $$('#navPill .nav-item').forEach((btn) => {
@@ -4670,11 +5616,12 @@ function setView(view, { preserveCatalog = false } = {}) {
   updateNavGlider();
   syncMobileTabBar();
   syncNativeShellState();
-  $('#openSettingsBtn')?.classList.toggle('active', view === 'settings');
+  $('#openProfileBtn')?.classList.toggle('active', view === 'profile' || view === 'settings');
 
-  window.scrollTo({ top: 0, behavior: state.settings.reducedMotion ? 'auto' : 'smooth' });
+  window.scrollTo({ top: scrollY, behavior: scrollY > 0 || state.settings.reducedMotion ? 'auto' : 'smooth' });
   if (view === 'home') renderHome();
   else if (view === 'calendar') renderCalendar();
+  else if (view === 'profile') renderProfilePage(buildHubUiContext());
   else if (view === 'settings') renderSettingsPage();
   else if (view === 'detail') renderDetailPage();
   else if (view === 'library') {
@@ -4684,13 +5631,15 @@ function setView(view, { preserveCatalog = false } = {}) {
     });
   } else if (CATALOG_CONFIGS[view]) {
     if (!preserveCatalog) {
+      const savedCat = (uiPrefs.catalogByKind || {})[view] || {};
+      const cfg = CATALOG_CONFIGS[view];
       state.catalog.kind = view;
-      state.catalog.sub = '全部';
-      state.catalog.region = '全部';
-      state.catalog.year = '全部';
-      state.catalog.sort = 'hot';
+      state.catalog.sub = cfg.subs.includes(savedCat.sub) ? savedCat.sub : '全部';
+      state.catalog.region = CATALOG_REGIONS.includes(savedCat.region) ? savedCat.region : '全部';
+      state.catalog.year = CATALOG_YEARS.includes(savedCat.year) ? savedCat.year : '全部';
+      state.catalog.sort = CATALOG_SORTS.some(([k]) => k === savedCat.sort) ? savedCat.sort : 'hot';
       state.catalog.page = 1;
-      state.catalog.drawerOpen = false;
+      state.catalog.drawerOpen = Boolean(savedCat.drawerOpen);
     }
     fetchCatalogPage(false);
   }
@@ -4704,6 +5653,12 @@ const webglCanvas = $('#webglCanvas');
 const danmakuCanvas = $('#danmakuCanvas');
 const webgl = new WebGLCinemaPipeline(webglCanvas, videoEl);
 window.__cinemaWebgl = webgl;
+webgl.onThermalFallback = ({ to, avgMs, cap } = {}) => {
+  state.player.enhancement.super_res = to || 'cas_light';
+  syncEnhancementUi();
+  refreshMobilePlayerUi();
+  showGestureToast(`L2 超分帧耗时 ${avgMs}ms（${cap}），已自动回落 L1 清晰锐化防发烫`, 2800);
+};
 const audioDsp = new CinemaAudioDsp(videoEl);
 const danmaku = new DanmakuOverlay(danmakuCanvas, videoEl);
 
@@ -4711,8 +5666,34 @@ function getActiveEpisodeStreams() {
   const detail = state.player.detail;
   if (!detail) return [];
   const ep = detail.episodes?.[state.player.episodeIdx];
-  if (ep?.streams?.length) return ep.streams;
-  return detail.streams || [];
+  const base = ep?.streams?.length ? ep.streams : (detail.streams || []);
+  const hub = Array.isArray(detail._hubStreams) ? detail._hubStreams : [];
+  if (!hub.length) return base;
+  const seen = new Set();
+  const merged = [];
+  const pushUnique = (list) => {
+    for (const s of list) {
+      if (!s) continue;
+      const key = s.id || s.url;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(s);
+    }
+  };
+  // Always fuse Emby/Stremio/PanSou/Magnet 4K channels into EVERY episode & movie's Player line switcher!
+  const policy = detail._priorityPolicy || '4k_first';
+  if (policy === 'free_fast') {
+    pushUnique(base);
+    pushUnique(hub);
+  } else {
+    // Direct playable 4K Hub lines (Emby/Stremio HTTP) first, then fast VOD lines, then on-demand PanSou/Magnet 4K lines
+    const directHub = hub.filter((s) => !String(s.url || '').startsWith('biro-hub://'));
+    const lazyHub = hub.filter((s) => String(s.url || '').startsWith('biro-hub://'));
+    pushUnique(directHub);
+    pushUnique(base);
+    pushUnique(lazyHub);
+  }
+  return merged;
 }
 
 function resetHudTimeline() {
@@ -5092,23 +6073,29 @@ function resetPopoverIdleTimer() {
   }, 5800);
 }
 
+function isTouchPlayerShell() {
+  return document.body.classList.contains('biro-mobile') || document.body.classList.contains('biro-ipad');
+}
+
 function bumpHud() {
   const stage = $('#playerStage');
   if (!stage) return;
   stage.classList.remove('hud-hidden');
   clearTimeout(state.player.hudTimer);
+  const hideDelay = isTouchPlayerShell() ? 4200 : 2400;
   state.player.hudTimer = setTimeout(() => {
     if (
       state.player.open &&
       !videoEl.paused &&
       !state.player.activePopover &&
+      !isMobilePopoverOpen() &&
       !state.player.isDraggingSeek &&
       !state.player.isDraggingSplit
     ) {
       $('#playerToolsFold')?.classList.remove('is-open');
       stage.classList.add('hud-hidden');
     }
-  }, 2400);
+  }, hideDelay);
 }
 
 function closeAllPopovers() {
@@ -5226,6 +6213,7 @@ function adjustVolumeBy(delta, { expandControl = true, showOsd = true } = {}) {
   const next = Math.max(0, Math.min(1, Math.round((base + delta) * 100) / 100));
   videoEl.volume = next;
   videoEl.muted = next <= 0.001;
+  saveUiPrefs({ volume: next, muted: videoEl.muted });
   syncVolumeIcons({ expandControl, showOsd });
   bumpHud();
 }
@@ -5748,6 +6736,9 @@ function syncPurifyOcrAtCurrentTime(curSec, { allowLiveProbe = true } = {}) {
 
   if (activeBoxes.length > 0) {
     pushOcrBoxesToWebgl(activeBoxes, matchedText, activeCleanRef);
+    if (wmMode === 'auto_ai_inpaint') {
+      triggerLiveLamaGpuInpaint(activeBoxes);
+    }
     if (allowLiveProbe && !videoEl.paused && !state.player.isDraggingSeek) {
       reverifyActiveOcrBoxes(t);
     }
@@ -5763,6 +6754,278 @@ function syncPurifyOcrAtCurrentTime(curSec, { allowLiveProbe = true } = {}) {
     runLiveSafetyNetProbe(t);
   }
   return false;
+}
+
+let lamaCropCanvas = null;
+let lamaCropCtx = null;
+
+async function fetchAiStatus() {
+  try {
+    const res = await apiGet('/api/ai/status');
+    if (res?.ok && res.ai) {
+      state.aiStatus = res.ai;
+      updateNativeGpuBadge();
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+function isL4SuperRes(mode) {
+  return mode === 'span_onnx' || mode === 'animejanai_onnx';
+}
+
+function getL4HardwareState() {
+  const ai = state.aiStatus || {};
+  const hw = state.hardware || {};
+  const isDesktopNative = isWindowsDesktop();
+  const isWindowsHost =
+    !isTouchPlayerShell() &&
+    (isDesktopNative || String(hw.os || '').toLowerCase() === 'windows');
+  const vramMb = Number(ai.vram_mb || hw.vram_mb || 0);
+  const isDiscrete = Boolean(ai.is_discrete_gpu ?? hw.is_discrete_gpu);
+  const l4Eligible = Boolean(ai.l4_hw_eligible ?? (isDiscrete && vramMb >= 6000));
+  const l4RifeConcurrentOk = Boolean(ai.l4_rife_concurrent_ok);
+  const l4SrReady = Boolean(ai.l4_sr_ready || ai.l4_span_ready || ai.l4_animejanai_ready);
+  return {
+    isDesktopNative,
+    isWindowsHost,
+    vramMb,
+    isDiscrete,
+    l4Eligible,
+    l4RifeConcurrentOk,
+    l4SrReady,
+  };
+}
+
+function syncL4ChipStates() {
+  const ai = state.aiStatus || {};
+  const { isDesktopNative, isWindowsHost, l4Eligible } = getL4HardwareState();
+  const showL4Chips = isDesktopNative || isWindowsHost;
+  const chips = [
+    {
+      el: $('#chipL4Span'),
+      ready: Boolean(ai.l4_span_ready ?? ai.l4_sr_ready),
+      baseTitle: 'PC 6GB+ 独显发烧档：SPAN x2 ONNX DirectML（未装扩展包自动平滑回落 L2）',
+      readyTitle: '✦ 已解锁：SPAN x2 ONNX DirectML 发烧超分（点击下方切换原生 GPU 引擎运行）',
+    },
+    {
+      el: $('#chipL4Anime'),
+      ready: Boolean(ai.l4_animejanai_ready ?? ai.l4_sr_ready),
+      baseTitle: 'PC 6GB+ 独显发烧档：2x-AnimeJaNai ONNX DirectML（未装扩展包自动平滑回落 L2）',
+      readyTitle: '✦ 已解锁：2x-AnimeJaNai ONNX DirectML 动漫发烧超分（点击下方切换原生 GPU 引擎运行）',
+    },
+  ];
+  for (const { el, ready, baseTitle, readyTitle } of chips) {
+    if (!el) continue;
+    el.classList.toggle('hidden', !showL4Chips);
+    el.classList.toggle('is-locked', showL4Chips && !l4Eligible);
+    el.title = !l4Eligible
+      ? '需 6GB+ 独显解锁（点击自动回落 L2 神经超分）'
+      : ready
+        ? readyTitle
+        : baseTitle;
+  }
+}
+
+function updateNativeGpuBadge() {
+  const badge = $('#nativeGpuStatusBadge');
+  const hint = $('#nativeGpuHint');
+  const section = $('#nativeGpuSection');
+  const ai = state.aiStatus || {};
+  const { isDesktopNative, isWindowsHost } = getL4HardwareState();
+
+  if (section) {
+    section.classList.toggle('hidden', isTouchPlayerShell());
+  }
+  if (badge) {
+    if (ai.mpv_gpu_ready) {
+      const parts = ['已就绪'];
+      if (ai.shaders_pro_ready) parts.push('ArtCNN');
+      if (ai.l4_sr_ready || ai.l4_span_ready || ai.l4_animejanai_ready) parts.push('L4 ONNX');
+      if (ai.rife_gpu_ready) parts.push('RIFE');
+      if (ai.lama_model_ready && ai.directml_dll_ready) parts.push('LaMa');
+      badge.textContent = parts.join(' · ');
+    } else {
+      badge.textContent = isDesktopNative || isWindowsHost ? '未安装引擎包' : '桌面端解锁 L3/L4';
+    }
+  }
+  if (hint) {
+    hint.textContent =
+      isDesktopNative || ai.mpv_gpu_ready
+        ? '调用本地 mpv gpu-next 直接运行 L3 ArtCNN / RTX 硬件直通、L4 ONNX (SPAN/AnimeJaNai) 与 RIFE 60fps，彻底摆脱浏览器画布瓶颈。'
+        : '浏览器端默认运行 L1/L2 WebGL2 实时超分；使用 Windows 桌面端与原生引擎包可解锁 L3 ArtCNN/RTX 与 L4 ONNX 超分。';
+  }
+  syncL4ChipStates();
+}
+
+async function launchNativeGpuPlayback({ interpOverride = null } = {}) {
+  await fetchAiStatus();
+  const ai = state.aiStatus || {};
+  if (!ai.mpv_gpu_ready) {
+    showToast('请先在「我的 → AI 画质扩展包」下载「原生 GPU-Next 影院内核 (mpv)」', 3600);
+    return false;
+  }
+  const interp = interpOverride ?? state.player.enhancement.interp ?? 'off';
+  if (interp === 'rife_lite_half_scale' && !ai.rife_gpu_ready) {
+    showToast('启用真实 RIFE 60fps 补帧需先下载「真 AI 补帧引擎包 (RIFE + VapourSynth)」', 3800);
+    return false;
+  }
+  const streams = getActiveEpisodeStreams();
+  const active = streams[state.player.streamIdx] || streams[0];
+  if (!active?.url) {
+    showToast('当前无可切换的播放线路');
+    return false;
+  }
+  let sr = state.player.enhancement.super_res || 'art_cnn_c4_f32';
+  if (interp === 'rife_lite_half_scale' && isL4SuperRes(sr) && !ai.l4_rife_concurrent_ok) {
+    sr = 'art_cnn_c4_f32';
+    state.player.enhancement.super_res = sr;
+    syncEnhancementUi();
+    showGestureToast('为防 6-8GB 显存爆卡，已将 L4 超分切至 L3/L2 旗舰 4K 以配合 RIFE 补帧', 3000);
+  }
+  const rtxHdr = state.player.enhancement.hdr_mode === 'rtx_video_hdr';
+  const posSec = Math.max(0, Number(videoEl?.currentTime) || 0);
+  const title = state.player.detail?.item?.title || 'Biro 影院';
+
+  showGestureToast('正在启动原生 GPU-Next 影院引擎…', 2000);
+  try {
+    const res = await apiPost('/api/native-player/launch', {
+      stream_url: active.raw_proxy_url || active._resolvedRawProxyUrl || active._resolvedProxyUrl || active.url,
+      title,
+      start_sec: posSec,
+      super_res: sr === 'off' && ai.shaders_pro_ready ? 'art_cnn_c4_f32' : sr,
+      interp: interp === 'rife_lite_half_scale' ? 'rife_60fps' : interp === 'temporal_smooth' ? 'display_resample' : 'off',
+      rtx_hdr: rtxHdr,
+    });
+    if (res.ok && res.session) {
+      videoEl?.pause();
+      const tierTag = res.session.tier ? `[${res.session.tier}] ` : '';
+      const shInfo = res.session.active_shaders?.length ? ` · ${res.session.active_shaders.join('+')}` : '';
+      const warnings = Array.isArray(res.session.warnings) ? res.session.warnings.filter(Boolean) : [];
+      const warnSuffix = warnings.length ? ` · 提示：${warnings.join('；')}` : '';
+      showToast(`已启动 ${tierTag}${res.session.backend}${shInfo}${warnSuffix}`, warnings.length ? 4800 : 3600);
+      return true;
+    }
+    showToast(res.error || '启动原生引擎失败', 3600);
+    return false;
+  } catch (e) {
+    showToast(`启动原生引擎失败：${e.message}`, 3600);
+    return false;
+  }
+}
+
+async function triggerLiveLamaGpuInpaint(activeBoxes) {
+  if (!state.player.open || state.player.lamaBusy || state.player.isDraggingSeek) return;
+  const ai = state.aiStatus;
+  if (!ai?.lama_model_ready || !ai?.directml_dll_ready) return;
+  if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) return;
+  const now = performance.now();
+  if (now - (state.player.lamaLastAt || 0) < 220) return;
+
+  // Compute padded union box (+14% context on all sides so LaMa FFC sees surrounding texture)
+  let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+  for (const b of activeBoxes) {
+    const bx0 = Array.isArray(b) ? b[0] : b.x0;
+    const by0 = Array.isArray(b) ? b[1] : b.y0;
+    const bx1 = Array.isArray(b) ? b[2] : b.x1;
+    const by1 = Array.isArray(b) ? b[3] : b.y1;
+    if (bx1 > bx0 + 0.005 && by1 > by0 + 0.005) {
+      x0 = Math.min(x0, bx0);
+      y0 = Math.min(y0, by0);
+      x1 = Math.max(x1, bx1);
+      y1 = Math.max(y1, by1);
+    }
+  }
+  if (x1 <= x0 || y1 <= y0) return;
+
+  const bw = x1 - x0;
+  const bh = y1 - y0;
+  const padX = Math.max(0.08, bw * 0.45);
+  const padY = Math.max(0.08, bh * 0.85);
+  const px0 = Math.max(0, x0 - padX);
+  const py0 = Math.max(0, y0 - padY);
+  const px1 = Math.min(1, x1 + padX);
+  const py1 = Math.min(1, y1 + padY);
+  const pw = px1 - px0;
+  const ph = py1 - py0;
+  if (pw <= 0.02 || ph <= 0.02) return;
+
+  const vw = videoEl.videoWidth;
+  const vh = videoEl.videoHeight;
+  const sx = Math.floor(px0 * vw);
+  const sy = Math.floor(py0 * vh);
+  const sw = Math.max(32, Math.min(vw - sx, Math.ceil(pw * vw)));
+  const sh = Math.max(32, Math.min(vh - sy, Math.ceil(ph * vh)));
+
+  const outW = Math.min(512, sw);
+  const outH = Math.min(512, sh);
+  if (!lamaCropCanvas) {
+    lamaCropCanvas = document.createElement('canvas');
+    lamaCropCtx = lamaCropCanvas.getContext('2d');
+  }
+  if (!lamaCropCtx) return;
+  lamaCropCanvas.width = outW;
+  lamaCropCanvas.height = outH;
+
+  let imageB64 = '';
+  try {
+    lamaCropCtx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, outW, outH);
+    imageB64 = lamaCropCanvas.toDataURL('image/jpeg', 0.9);
+  } catch {
+    return;
+  }
+
+  const relBoxes = activeBoxes
+    .map((b) => {
+      const bx0 = Array.isArray(b) ? b[0] : b.x0;
+      const by0 = Array.isArray(b) ? b[1] : b.y0;
+      const bx1 = Array.isArray(b) ? b[2] : b.x1;
+      const by1 = Array.isArray(b) ? b[3] : b.y1;
+      return {
+        x0: Math.max(0, Math.min(1, (bx0 - px0) / pw)),
+        y0: Math.max(0, Math.min(1, (by0 - py0) / ph)),
+        x1: Math.max(0, Math.min(1, (bx1 - px0) / pw)),
+        y1: Math.max(0, Math.min(1, (by1 - py0) / ph)),
+      };
+    })
+    .filter((b) => b.x1 > b.x0 + 0.01 && b.y1 > b.y0 + 0.01);
+  if (!relBoxes.length) return;
+
+  state.player.lamaBusy = true;
+  state.player.lamaLastAt = now;
+  const runId = state.player.purifyScanRunId;
+  try {
+    const res = await apiPost('/api/ai/lama-inpaint', {
+      image_b64: imageB64,
+      boxes: relBoxes,
+      dilate_px: 12,
+    });
+    if (
+      res?.ok &&
+      res.image_b64 &&
+      runId === state.player.purifyScanRunId &&
+      state.player.open &&
+      state.player.enhancement.purify?.watermark_mode === 'auto_ai_inpaint'
+    ) {
+      const img = new Image();
+      img.onload = () => {
+        if (runId === state.player.purifyScanRunId && state.player.open) {
+          webgl.setOcrCleanRef(img, [px0, py0, px1, py1]);
+          const lbl = $('#purifyLookaheadStatus');
+          if (lbl) {
+            lbl.textContent = `✦ LaMa ${res.provider} 真神经网络修复中 · ${res.elapsed_ms}ms`;
+            lbl.className = 'purify-stat-badge skipped';
+          }
+        }
+      };
+      img.src = res.image_b64;
+    }
+  } catch {
+    // non-fatal
+  } finally {
+    state.player.lamaBusy = false;
+  }
 }
 
 // Fast native-crop active-box re-verifier (runs every ~1.1s while webgl.ocrBox0Live is active):
@@ -5913,7 +7176,7 @@ async function reverifyActiveOcrBoxes(curSec, { force = false } = {}) {
         shouldShutOff = true;
       } else {
         state.player.purifyReverifyMissCount = (state.player.purifyReverifyMissCount || 0) + 1;
-        const missThreshold = stillVisibleVisually ? 4 : 2;
+        const missThreshold = stillVisibleVisually ? 6 : 3;
         if (state.player.purifyReverifyMissCount >= missThreshold) {
           state.player.purifyReverifyMissCount = 0;
           shouldShutOff = true;
@@ -6708,6 +7971,7 @@ function syncEnhancementUi() {
       : 'NVIDIA RTX 独显硬件直通 HDR（当前未检测到 RTX 独显，选择后将自动启用感知 HDR）';
   }
 
+  updateNativeGpuBadge();
   syncPurifyUi();
   updatePlayerEnhancementButtons();
 }
@@ -6784,18 +8048,33 @@ function syncGeekOsdVisibility() {
   el.classList.toggle('hidden', !show);
 }
 
+function resolveSrTierBadge(enh, tel) {
+  if (!enh || enh.super_res === 'off') return '关闭';
+  if (tel.rtxDirectActive) return 'L3 RTX 硬件直通';
+  if (isL4SuperRes(enh.super_res)) return 'L4→L2 平滑回落';
+  if (tel.srTier === 'L1' || enh.super_res === 'cas_light') return 'L1 CAS';
+  if (tel.srTier === 'L3') return 'L3 RTX 硬件直通';
+  if (tel.srTier === 'L2' || tel.neuralActive) return 'L2 神经超分';
+  return 'L1 CAS';
+}
+
 function updateLiveTelemetryUi() {
   if (!state.player.open) return;
   const tel = webgl.getTelemetry();
   const enh = state.player.enhancement;
+  const tierLabel = resolveSrTierBadge(enh, tel);
 
-  // Live status subtitle inside AI Super-Res / Interp popover reflecting genuine CNN & RTX status
+  // Live status subtitle inside AI Super-Res / Interp popover reflecting tiered L1–L4 & RTX status
   const aiSub = $('#aiLiveSub');
   if (aiSub) {
     const dropText = `丢帧 ${tel.droppedVideoFrames}/${tel.totalVideoFrames}`;
     const interpPart = enh.interp !== 'off' ? ` · 补帧 ${tel.sourceFps}→${tel.fps}fps` : '';
+    const capPart = tel.mobileResCap ? ` · 上限 ${tel.mobileResCap}` : '';
     if (tel.rtxDirectActive) {
-      aiSub.textContent = '✦ NVIDIA RTX 硬件直通已激活（DXVA 原生视频平面 · 零画布损耗）';
+      aiSub.textContent = '✦ [L3 RTX 硬件直通] NVIDIA RTX 原生视频平面 · 零画布损耗';
+    } else if (isL4SuperRes(enh.super_res)) {
+      const modelLbl = tel.neuralActive ? tel.neuralModel : '双阶神经超分';
+      aiSub.textContent = `[L4→L2 平滑回落] ${modelLbl} · ${tel.videoW}×${tel.videoH}→${tel.renderW}×${tel.renderH} · ${tel.fps}fps${interpPart} · ${tel.renderMs}ms`;
     } else if (enh.super_res === 'rtx_vsr' && !tel.rtxDirectActive) {
       const reason = !tel.isNvidiaWebGL
         ? '核显/兼容'
@@ -6803,15 +8082,15 @@ function updateLiveTelemetryUi() {
           ? '原画对比'
           : '画布合成';
       const modelLbl = tel.neuralActive ? tel.neuralModel : '双阶神经 4K';
-      aiSub.textContent = `RTX 兼容模式 (${reason}) · ${modelLbl} · ${tel.renderW}×${tel.renderH}${interpPart} · ${tel.renderMs}ms`;
+      aiSub.textContent = `[L2 神经超分] RTX 兼容 (${reason}) · ${modelLbl} · ${tel.renderW}×${tel.renderH}${interpPart} · ${tel.renderMs}ms`;
     } else if (enh.super_res !== 'off' && tel.neuralActive) {
-      aiSub.textContent = `${tel.neuralModel} · ${tel.videoW}×${tel.videoH}→${tel.renderW}×${tel.renderH} · ${tel.fps}fps${interpPart} · ${tel.renderMs}ms`;
+      aiSub.textContent = `[L2 神经超分] ${tel.neuralModel} · ${tel.videoW}×${tel.videoH}→${tel.renderW}×${tel.renderH}${capPart} · ${tel.fps}fps${interpPart} · ${tel.renderMs}ms`;
     } else if (enh.interp !== 'off' && tel.webglActive) {
       aiSub.textContent = `平滑光流补帧 · ${tel.sourceFps}→${tel.fps}fps · GPU ${tel.renderMs}ms · ${dropText}`;
     } else if (enh.super_res !== 'off' && tel.webglActive) {
-      aiSub.textContent = `净噪超分 · ${tel.videoW}×${tel.videoH}→${tel.renderW}×${tel.renderH} · ${tel.fps}fps · ${tel.renderMs}ms · ${dropText}`;
+      aiSub.textContent = `[${tierLabel}] ${tel.videoW}×${tel.videoH}→${tel.renderW}×${tel.renderH}${capPart} · ${tel.fps}fps · ${tel.renderMs}ms · ${dropText}`;
     } else {
-      aiSub.textContent = 'WebGL 2.0 神经网络超分与平滑光流补帧';
+      aiSub.textContent = 'WebGL 2.0 分级超分（L1 CAS / L2 神经 / L3·L4 原生引擎）';
     }
   }
 
@@ -6864,13 +8143,15 @@ function updateLiveTelemetryUi() {
     : tel.neuralActive
       ? `${esc(tel.neuralModel)} (${tel.neuralW}×${tel.neuralH}, ${tel.neuralMs}ms)`
       : '关闭';
+  const capNote = tel.mobileResCap ? ` · Cap=${esc(tel.mobileResCap)}` : '';
+  const thermalNote = tel.thermalFallbackCount ? ` · ThermalFallback=${tel.thermalFallbackCount}` : '';
   el.innerHTML = [
     `<div>GPU: ${esc(state.hardware?.gpu_name || 'WebGL 2.0')}</div>`,
     `<div>WebGL GPU: ${esc(tel.webglRenderer || 'WebGL 2.0')}</div>`,
     `<div>Neural: ${neuralLine}</div>`,
     `<div>Video: ${tel.videoW}×${tel.videoH} → ${tel.renderW}×${tel.renderH} (${tel.sourceFps}→${tel.webglActive ? `${tel.fps}fps` : '原生'}) · 补帧 ${tel.interpFrames} · 丢帧 ${tel.droppedVideoFrames}/${tel.totalVideoFrames}</div>`,
     `<div>Shader: ${tel.webglActive ? `${tel.renderMs.toFixed(2)} ms/frame · MaxGap ${tel.maxRafGapMs}ms` : '原生直通 (0ms)'}</div>`,
-    `<div>AI: SR=${SR_LABELS[enh.super_res] || enh.super_res} · Interp=${INTERP_LABELS[enh.interp] || enh.interp}</div>`,
+    `<div>AI: [${esc(tierLabel)}] SR=${SR_LABELS[enh.super_res] || enh.super_res} · Interp=${INTERP_LABELS[enh.interp] || enh.interp}${capNote}${thermalNote}</div>`,
     `<div>Color/Audio: ${LUT_LABELS[enh.lut] || enh.lut} · ${HDR_LABELS[enh.hdr_mode] || enh.hdr_mode} · ${AUDIO_LABELS[enh.audio_dsp] || enh.audio_dsp} · vo=${esc(planVo)}</div>`,
   ].join('');
 }
@@ -6883,7 +8164,8 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
   state.player.detail = detail;
   state.player.episodeIdx = Math.max(0, Math.min(episodeIdx, Math.max(0, (detail.episodes?.length || 1) - 1)));
   state.player.epPage = Math.floor(state.player.episodeIdx / 16);
-  state.player.epReverse = false;
+  state.player.epReverse = Boolean(uiPrefs.playerEpReverse);
+  state.player.manualPresenceGate = uiPrefs.manualPresenceGate !== false;
   const activeStreams = getActiveEpisodeStreams();
   state.player.streamIdx = Math.max(0, Math.min(streamIdx, Math.max(0, activeStreams.length - 1)));
   state.player.open = true;
@@ -6902,21 +8184,43 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
   syncGeekOsdVisibility();
 
   const s = state.settings;
+  const isPhone = isTouchPlayerShell();
   state.player.adCleanStats = { removed: 0, skippedSec: 0, circuitBroken: false, rawMode: false, toastedUrl: '' };
   exitRoiDrawMode();
+  const savedSrStrength = Number.isFinite(Number(uiPrefs.srStrength))
+    ? Math.max(0.2, Math.min(1.5, Number(uiPrefs.srStrength)))
+    : 1.0;
+  const savedRate = Number.isFinite(Number(uiPrefs.playbackRate))
+    ? Math.max(0.5, Math.min(3.0, Number(uiPrefs.playbackRate)))
+    : 1.0;
+  videoEl.playbackRate = savedRate;
+  $$('#speedMenuList .pop-menu-item').forEach((x) => x.classList.toggle('active', Number(x.dataset.rate) === savedRate));
+  const speedBtn = $('#btnPopoverSpeed');
+  if (speedBtn) speedBtn.textContent = savedRate === 1 ? '倍速' : `${savedRate}×`;
+  const srRange = $('#srStrengthRange');
+  if (srRange) srRange.value = String(Math.round(savedSrStrength * 100));
+  const srVal = $('#srStrengthVal');
+  if (srVal) srVal.textContent = `${Math.round(savedSrStrength * 100)}%`;
+
   state.player.enhancement = {
-    super_res: s.defaultSuperRes || 'off',
-    sr_strength: 1.0,
-    hdr_mode: s.defaultHdr || 'auto_passthrough',
+    super_res: isPhone
+      ? (!s.defaultSuperRes || s.defaultSuperRes === 'off'
+          ? 'off'
+          : s.defaultSuperRes === 'anime4k_small'
+            ? 'anime4k_small'
+            : 'cas_light')
+      : (s.defaultSuperRes || 'off'),
+    sr_strength: savedSrStrength,
+    hdr_mode: isPhone ? 'auto_passthrough' : (s.defaultHdr || 'auto_passthrough'),
     lut: s.defaultLut || 'none',
-    deband: Boolean(s.defaultDeband),
-    interp: s.defaultInterp || 'off',
-    audio_dsp: s.defaultAudioDsp || 'native',
+    deband: isPhone ? false : Boolean(s.defaultDeband),
+    interp: 'off',
+    audio_dsp: isPhone ? 'native' : (s.defaultAudioDsp || 'native'),
     split_compare_ratio: null,
     purify: {
       clean_hls_ads: s.scrubM3u8Ads !== false,
       clean_letterbox_ads: s.cleanLetterboxAds !== false,
-      watermark_mode: 'off',
+      watermark_mode: isPhone ? 'off' : (uiPrefs.watermarkMode || 'off'),
       protect_bottom_subtitles: true,
       fallback_rois: [],
     },
@@ -6970,7 +8274,8 @@ function updatePlayerHeader() {
   const ep = detail.episodes?.[state.player.episodeIdx];
   const streams = getActiveEpisodeStreams();
   const st = streams[state.player.streamIdx];
-  $('#playerTitle').textContent = ep ? `${item.title} · ${ep.title || `第 ${ep.episode} 集`}` : item.title;
+  const epText = ep ? (ep.title || `第 ${ep.episode} 集`) : (item.episodeLabel || '');
+  $('#playerTitle').textContent = epText ? `${item.title} · ${epText}` : item.title;
   $('#playerSubtitle').textContent = [st?.label, st?.quality, item.year].filter(Boolean).join(' · ');
 }
 
@@ -7144,6 +8449,80 @@ async function loadActiveStream(
   let proxyUrl = stream.url;
   let isHls = stream.format === 'hls' || stream.url.toLowerCase().includes('.m3u8');
 
+  // Resolve on-demand 4K Hub lines (PanSou Cloud Drive temp transfer / local rqbit Magnet stream) right inside the Player!
+  const activeEpObj = state.player.detail?.episodes?.[state.player.episodeIdx];
+  const activeEpNum = activeEpObj ? Number(activeEpObj.episode || state.player.episodeIdx + 1) : null;
+  if (String(stream.url || '').startsWith('biro-hub://')) {
+    const cacheKey = `${state.player.episodeIdx}|${stream.url}`;
+    if (stream._resolvedCacheKey === cacheKey && stream._resolvedProxyUrl) {
+      proxyUrl = stream._resolvedProxyUrl;
+      isHls = Boolean(stream._resolvedIsHls);
+    } else {
+      try {
+        const parsed = new URL(stream.url);
+        const hubType = parsed.hostname;
+        if (hubType === 'pansou') {
+          $('#loaderText').textContent = '正在免囤片临时转存 4K 网盘直链（停播自动清理）…';
+          const r = await apiPost('/api/hub/pansou/resolve', {
+            provider: parsed.searchParams.get('provider') || 'quark',
+            share_url: parsed.searchParams.get('share_url') || '',
+            passcode: parsed.searchParams.get('passcode') || '',
+            title: parsed.searchParams.get('title') || state.player.detail?.item?.title || '',
+            episode: activeEpNum,
+          });
+          if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
+          if (!r.ok || !(r.proxy_url || r.stream_url)) {
+            throw new Error(r.error || '网盘 4K 直链解析失败');
+          }
+          proxyUrl = r.proxy_url || r.stream_url;
+          isHls = Boolean(r.is_hls) || String(proxyUrl).toLowerCase().includes('.m3u8');
+          stream._resolvedCacheKey = cacheKey;
+          stream._resolvedProxyUrl = proxyUrl;
+          stream._resolvedRawProxyUrl = r.raw_proxy_url || proxyUrl;
+          stream._resolvedIsHls = isHls;
+          if (r.resolved_meta && state.player.detail?.item) {
+            applyResolvedMetaToItem(state.player.detail.item, r.resolved_meta);
+            updatePlayerHeader();
+          }
+          const toastName = r.resolved_meta?.title
+            ? `${r.resolved_meta.title}${r.resolved_meta.episode_label ? ` ${r.resolved_meta.episode_label}` : ''}`
+            : (r.file_name || stream.label);
+          showGestureToast(`✦ 4K 网盘直链就绪：${toastName}`, 2000);
+        } else if (hubType === 'magnet') {
+          $('#loaderText').textContent = '正在连接本机 rqbit 引擎加载 4K 磁力流…';
+          const r = await apiPost('/api/hub/rqbit/stream', {
+            magnet: parsed.searchParams.get('magnet') || '',
+          });
+          if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
+          if (!r.ok || !(r.proxy_url || r.stream_url)) {
+            throw new Error(r.error || '本机 rqbit 磁力引擎未就绪');
+          }
+          proxyUrl = r.proxy_url || r.stream_url;
+          isHls = false;
+          stream._resolvedCacheKey = cacheKey;
+          stream._resolvedProxyUrl = proxyUrl;
+          stream._resolvedIsHls = false;
+          if (r.resolved_meta && state.player.detail?.item) {
+            applyResolvedMetaToItem(state.player.detail.item, r.resolved_meta);
+            updatePlayerHeader();
+          }
+          showGestureToast('✦ 本机 4K 磁力流已就绪', 1800);
+        }
+      } catch (err) {
+        if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
+        const msg = err?.message || '4K 通道解析失败';
+        if (state.player.failoverTried + 1 < streams.length) {
+          showToast(`${msg}，正在切换备用线路…`, 2400);
+          await tryFailoverStream();
+          return;
+        }
+        $('#playerLoader')?.classList.add('hidden');
+        showToast(msg, 4200);
+        return;
+      }
+    }
+  }
+
   const recordAdCleanStats = (removed, skippedSec, circuitBroken, keyUrl) => {
     if (!Number.isFinite(removed)) return;
     if (removed > state.player.adCleanStats.removed || circuitBroken) {
@@ -7159,18 +8538,30 @@ async function loadActiveStream(
     }
   };
 
-  // Parallel Multi-Line Fastest-Start Racer: when auto-starting across multiple lines,
-  // race top 4 HLS CDNs concurrently on Rust server + prefetch post-clean opening segments into RAM!
-  if (!manualLine && !wantRaw && state.player.failoverTried === 0 && streams.length > 1) {
-    $('#loaderText').textContent = `正在并发测速 ${Math.min(4, streams.length)} 条高清线路…`;
+  // Parallel Multi-Line Fastest-Start Racer: only race direct HTTP/HLS lines (never biro-hub:// lazy URLs!)
+  const directCandidates = streams
+    .map((s, origIdx) => ({ s, origIdx }))
+    .filter(({ s }) => !String(s.url || '').startsWith('biro-hub://'))
+    .slice(0, 4);
+  if (
+    !manualLine &&
+    !wantRaw &&
+    !String(stream.url || '').startsWith('biro-hub://') &&
+    state.player.failoverTried === 0 &&
+    directCandidates.length > 1
+  ) {
+    $('#loaderText').textContent = `正在并发测速 ${directCandidates.length} 条高清线路…`;
     try {
       const fast = await apiPost('/api/play/fastest', {
-        candidates: streams.slice(0, 4).map((s) => s.url),
+        candidates: directCandidates.map((c) => c.s.url),
         raw: wantRaw,
       });
       if (fast.ok && fast.proxy_url && typeof fast.best_index === 'number') {
-        state.player.streamIdx = fast.best_index;
-        stream = streams[fast.best_index] || stream;
+        const picked = directCandidates[fast.best_index];
+        if (picked) {
+          state.player.streamIdx = picked.origIdx;
+          stream = picked.s;
+        }
         proxyUrl = fast.proxy_url;
         isHls = Boolean(fast.is_hls);
         if (fast.clean_stats) {
@@ -7190,7 +8581,11 @@ async function loadActiveStream(
     }
   }
 
-  if (proxyUrl === stream.url) {
+  if (
+    proxyUrl === stream.url &&
+    !stream.url.startsWith('/api/media/') &&
+    !stream.url.startsWith('/api/hls-proxy')
+  ) {
     $('#loaderText').textContent = wantRaw ? `正在重载原流 ${stream.label}…` : `正在连接 ${stream.label}…`;
     try {
       const reg = await apiPost('/api/play/register', { url: stream.url, headers: {}, raw: wantRaw });
@@ -7325,6 +8720,9 @@ async function loadActiveStream(
 
   const startPlay = () => {
     if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
+    if (Number.isFinite(Number(uiPrefs.playbackRate))) {
+      videoEl.playbackRate = Number(uiPrefs.playbackRate);
+    }
     applyResumeIfNeeded();
     videoEl.play().catch(() => {
       syncPlayPauseIcons();
@@ -7337,11 +8735,13 @@ async function loadActiveStream(
       lowLatencyMode: false,
       startFragPrefetch: true,
       startPosition: safeSeekSec > 3 ? safeSeekSec : -1,
-      maxBufferLength: 20,
-      maxMaxBufferLength: 45,
-      backBufferLength: 25,
-      manifestLoadingTimeOut: 4800,
-      fragLoadingTimeOut: 7000,
+      maxBufferLength: 45,
+      maxMaxBufferLength: 90,
+      backBufferLength: 30,
+      manifestLoadingTimeOut: 10000,
+      levelLoadingTimeOut: 12000,
+      fragLoadingTimeOut: 22000,
+      fragLoadingMaxRetry: 4,
     });
     state.player.hls = hls;
     const inspectHeaders = (_, data) => {
@@ -7363,11 +8763,31 @@ async function loadActiveStream(
     }
     hls.loadSource(proxyUrl);
     hls.attachMedia(videoEl);
+    let hlsMediaRecoveries = 0;
+    let hlsNetRecoveries = 0;
     hls.on(window.Hls.Events.MANIFEST_PARSED, startPlay);
     hls.on(window.Hls.Events.ERROR, (_, errData) => {
-      if (errData?.fatal) {
-        tryFailoverStream();
+      if (!errData?.fatal || myLoadId !== state.player.streamLoadId) return;
+      if (errData.type === window.Hls.ErrorTypes.MEDIA_ERROR && hlsMediaRecoveries < 2) {
+        hlsMediaRecoveries += 1;
+        try {
+          if (hlsMediaRecoveries === 2) hls.swapAudioCodec();
+          hls.recoverMediaError();
+          return;
+        } catch {
+          // fall through to failover
+        }
       }
+      if (errData.type === window.Hls.ErrorTypes.NETWORK_ERROR && hlsNetRecoveries < 1) {
+        hlsNetRecoveries += 1;
+        try {
+          hls.startLoad();
+          return;
+        } catch {
+          // fall through to failover
+        }
+      }
+      tryFailoverStream();
     });
   } else {
     videoEl.src = proxyUrl;
@@ -7378,9 +8798,15 @@ async function loadActiveStream(
 
 async function tryFailoverStream() {
   const streams = getActiveEpisodeStreams();
+  const curStream = streams[state.player.streamIdx] || streams[0];
   if (state.player.failoverTried + 1 >= streams.length) {
     $('#playerLoader')?.classList.add('hidden');
-    showToast('当前片源所有线路均繁忙，请稍后重试或切换其他片源');
+    const isHubRaw = curStream && (curStream.source_kind === 'magnet' || curStream.source_kind === 'pansou' || curStream.source_kind === 'hub');
+    if (isHubRaw && isWindowsDesktop()) {
+      showToast('浏览器内核暂不支持该原盘封装/编码，建议点击右上角「原生 GPU 引擎 (mpv)」秒播', 4800);
+    } else {
+      showToast('当前片源线路繁忙或编码不兼容，请切换其他线路或稍后重试', 3600);
+    }
     return;
   }
   state.player.failoverTried += 1;
@@ -7404,9 +8830,10 @@ async function persistPlaybackProgress() {
 
   const epIdx = state.player.episodeIdx || 0;
   const ep = state.player.detail.episodes?.[epIdx];
-  const epLabel = ep ? `第${ep.episode ?? epIdx + 1}集` : '';
+  const epLabel = ep ? `第${ep.episode ?? epIdx + 1}集` : (item.episodeLabel || '');
+  const activeStream = getActiveEpisodeStreams()[state.player.streamIdx] || null;
   saveEpisodeProgress(item.id, epIdx, pos, dur);
-  recordLocalContinueWatching(item, pos, dur, epIdx, epLabel);
+  recordLocalContinueWatching(item, pos, dur, epIdx, epLabel, activeStream);
   if (state.settings.rememberProgress) {
     try {
       await apiPost('/api/progress', {
@@ -7992,6 +9419,7 @@ async function closePlayer() {
   if (webglCanvas) webglCanvas.style.filter = '';
   resetMobilePlayerState();
   syncNativeShellState();
+  cleanupHubOnPlayerClose(apiPost).catch(() => {});
 
   if (state.view === 'home') renderHome();
   else if (state.view === 'library') renderLibrary();
@@ -8100,6 +9528,37 @@ function toggleFullscreen() {
 
 // ==================== Cast Modal ====================
 
+function resolveCastStreamContext(item) {
+  if (state.player.open && state.player.detail) {
+    const streams = getActiveEpisodeStreams();
+    const active = streams[state.player.streamIdx] || streams[0];
+    return {
+      title: state.player.detail.item?.title || item?.title || 'Biro 影院投屏',
+      media_id: state.player.detail.item?.id || item?.id || '',
+      stream_url: active?.url || '',
+      position_sec: Math.max(0, Math.floor(videoEl?.currentTime || 0)),
+    };
+  }
+  const detail = state.activeDetail;
+  if (detail) {
+    const ep = detail.episodes?.[0];
+    const list = ep?.streams?.length ? ep.streams : detail.streams || [];
+    const chosen = list[state.detailSelectedLine] || list[0];
+    return {
+      title: detail.item?.title || item?.title || 'Biro 影院投屏',
+      media_id: detail.item?.id || item?.id || '',
+      stream_url: chosen?.url || '',
+      position_sec: 0,
+    };
+  }
+  return {
+    title: item?.title || 'Biro 影院投屏',
+    media_id: item?.id || '',
+    stream_url: '',
+    position_sec: 0,
+  };
+}
+
 async function openCastModal(item) {
   if (document.fullscreenElement) {
     await document.exitFullscreen().catch(() => {});
@@ -8110,53 +9569,194 @@ async function openCastModal(item) {
   syncBodyModalLock();
   body.innerHTML = `
     <div style="display:flex;flex-direction:column;gap:10px">
-      <div class="skel" style="height:54px;border-radius:12px"></div>
-      <div class="skel" style="height:54px;border-radius:12px"></div>
+      <div class="skel" style="height:48px;border-radius:12px"></div>
+      <div class="skel" style="height:48px;border-radius:12px"></div>
     </div>
   `;
+
+  const castCtx = resolveCastStreamContext(item);
+  const canAirPlay = Boolean(videoEl && typeof videoEl.webkitShowPlaybackTargetPicker === 'function');
+  const canRemote = Boolean(videoEl && videoEl.remote && typeof videoEl.remote.prompt === 'function');
 
   try {
     const res = await apiGet('/api/cast/dlna');
     const dlna = res.dlna || [];
     const peers = res.lan_peers || [];
-    if (!dlna.length && !peers.length) {
-      body.innerHTML = `
-        <div class="empty-state-box" style="padding:24px 18px">
-          <h3>暂未发现附近可投屏设备</h3>
-          <p>请确保智能电视、投影仪或移动设备与本机处于同一 Wi-Fi 网络</p>
-          <div style="font-size:12px;color:var(--text-tertiary)">本机接力服务已就绪：${esc(state.settings.deviceName || 'Biro 桌面端')}</div>
-        </div>
-      `;
-      return;
-    }
+    const lanIp = res.lan_ip || '127.0.0.1';
+
     body.innerHTML = `
-      ${dlna
-        .map(
-          (d) => `
-          <div class="source-item-row">
-            <div><div style="font-weight:600">${esc(d.friendly_name || d.name || 'DLNA 电视')}</div><div style="font-size:11px;color:var(--text-tertiary)">DLNA 局域网代理推送</div></div>
-            <button class="action-btn" data-cast-push="${esc(d.friendly_name || '电视')}">投屏</button>
+      <div style="display:flex;flex-direction:column;gap:10px">
+        ${
+          canAirPlay || canRemote
+            ? `
+          <div class="source-item-row" style="margin-top:0">
+            <div>
+              <div style="font-weight:600">${canAirPlay ? 'AirPlay 隔空播放' : '浏览器系统投屏'}</div>
+              <div style="font-size:11.5px;color:var(--text-tertiary)">调用系统原生投屏选择器</div>
+            </div>
+            <button class="action-btn" id="btnCastNativeSystem" type="button">选择设备</button>
           </div>`
-        )
-        .join('')}
-      ${peers
-        .map(
-          (p) => `
-          <div class="source-item-row">
-            <div><div style="font-weight:600">${esc(p.device_name || '影院设备')}</div><div style="font-size:11px;color:var(--text-tertiary)">${esc(p.endpoint || '')}</div></div>
-            <button class="action-btn outline" data-cast-push="${esc(p.device_name || '设备')}">无缝接力</button>
+            : ''
+        }
+
+        ${
+          dlna.length
+            ? `
+          <div style="display:flex;align-items:center;justify-content:space-between;padding:4px 2px 0;font-size:12px;color:var(--text-secondary)">
+            <span>附近 DLNA 电视 / 投影仪</span>
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+              <span>本机代理中转</span>
+              <span class="ios-switch sm"><input type="checkbox" id="castUseProxyChk" /><i></i></span>
+            </label>
+          </div>
+          ${dlna
+            .map(
+              (d, idx) => `
+            <div class="source-item-row" style="margin-top:0">
+              <div style="min-width:0">
+                <div style="font-weight:600">${esc(d.friendly_name || 'DLNA 智能电视')}</div>
+                <div style="font-size:11px;color:var(--text-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(d.control_url ? 'AVTransport 已就绪' : d.location || '')}</div>
+              </div>
+              <button class="action-btn" data-cast-dlna="${idx}" ${d.control_url ? '' : 'disabled style="opacity:0.45"'} type="button">投屏</button>
+            </div>`
+            )
+            .join('')}`
+            : ''
+        }
+
+        ${
+          peers.length
+            ? peers
+                .map(
+                  (p, idx) => `
+              <div class="source-item-row" style="margin-top:0">
+                <div>
+                  <div style="font-weight:600">${esc(p.name || p.device_name || 'Biro 设备')}</div>
+                  <div style="font-size:11px;color:var(--text-tertiary)">${esc(p.endpoint || '')}</div>
+                </div>
+                <button class="action-btn outline" data-cast-peer="${idx}" type="button">接力播放</button>
+              </div>`
+                )
+                .join('')
+            : ''
+        }
+
+        ${
+          !dlna.length && !peers.length
+            ? `
+          <div class="empty-state-box" style="padding:18px 16px">
+            <h3 style="margin-bottom:6px">暂未扫描到 DLNA 电视</h3>
+            <p style="margin:0 0 8px">请确认电视与本机（${esc(lanIp)}）在同一 Wi-Fi，且路由器未开启 AP 隔离</p>
+            <button class="action-btn outline" id="btnCastRescan" type="button">重新扫描</button>
           </div>`
-        )
-        .join('')}
+            : ''
+        }
+
+        <div class="source-item-row" style="margin-top:0">
+          <div style="min-width:0">
+            <div style="font-weight:600">局域网直连投屏链接</div>
+            <div style="font-size:11.5px;color:var(--text-tertiary)">供电视浏览器 / VLC / Infuse / iPad 直接打开</div>
+          </div>
+          <button class="action-btn outline" id="btnCastLanUrl" type="button">生成并复制</button>
+        </div>
+        <div id="castLanUrlResult" style="display:none;font-size:11.5px;word-break:break-all;color:var(--text-secondary);padding:8px 10px;border-radius:10px;background:rgba(255,255,255,0.04);border:1px solid var(--hairline)"></div>
+      </div>
     `;
-    $$('[data-cast-push]', body).forEach((b) => {
-      b.addEventListener('click', () => {
-        showToast(`已将「${item?.title || '当前影片'}」推送至 ${b.dataset.castPush}`);
+
+    $('#btnCastRescan', body)?.addEventListener('click', () => openCastModal(item));
+
+    $('#btnCastNativeSystem', body)?.addEventListener('click', async () => {
+      try {
+        if (canAirPlay) {
+          videoEl.webkitShowPlaybackTargetPicker();
+        } else if (canRemote) {
+          await videoEl.remote.prompt();
+        }
         closeCastModal();
+      } catch (e) {
+        showToast(e?.message || '当前页面需先开始播放视频后再调用系统投屏');
+      }
+    });
+
+    $$('[data-cast-dlna]', body).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const dev = dlna[Number(btn.dataset.castDlna)];
+        if (!castCtx.stream_url) return showToast('请先进入影片详情或开始播放后再投屏');
+        btn.disabled = true;
+        btn.textContent = '推送中…';
+        try {
+          const use_proxy = Boolean($('#castUseProxyChk', body)?.checked);
+          const pushRes = await apiPost('/api/cast/push', {
+            kind: 'dlna',
+            control_url: dev.control_url || '',
+            stream_url: castCtx.stream_url,
+            title: castCtx.title,
+            media_id: castCtx.media_id,
+            position_sec: castCtx.position_sec,
+            use_proxy,
+          });
+          if (pushRes.ok) {
+            showToast(`已成功投屏到「${dev.friendly_name}」${pushRes.proxied ? '（局域网代理）' : ''}`, 3000);
+            closeCastModal();
+          } else {
+            showToast(pushRes.error || 'DLNA 投屏失败', 3600);
+            btn.disabled = false;
+            btn.textContent = '投屏';
+          }
+        } catch (e) {
+          showToast(`投屏失败：${e.message}`);
+          btn.disabled = false;
+          btn.textContent = '投屏';
+        }
       });
     });
+
+    $$('[data-cast-peer]', body).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const peer = peers[Number(btn.dataset.castPeer)];
+        if (!castCtx.stream_url) return showToast('当前无可接力的视频线路');
+        const pushRes = await apiPost('/api/cast/push', {
+          kind: 'handoff',
+          endpoint: peer.endpoint || '',
+          stream_url: castCtx.stream_url,
+          title: castCtx.title,
+          media_id: castCtx.media_id,
+          position_sec: castCtx.position_sec,
+          use_proxy: false,
+        });
+        if (pushRes.ok) {
+          showToast(`已接力至「${peer.name || peer.device_name || '局域网设备'}」`);
+          closeCastModal();
+        } else {
+          showToast(pushRes.error || '接力失败');
+        }
+      });
+    });
+
+    $('#btnCastLanUrl', body)?.addEventListener('click', async () => {
+      if (!castCtx.stream_url) return showToast('请先在影片详情页或播放中再生成投屏链接');
+      const pushRes = await apiPost('/api/cast/push', {
+        kind: 'lan_url',
+        stream_url: castCtx.stream_url,
+        title: castCtx.title,
+        media_id: castCtx.media_id,
+        position_sec: castCtx.position_sec,
+        use_proxy: true,
+      });
+      if (pushRes.ok && pushRes.lan_play_url) {
+        navigator.clipboard?.writeText(pushRes.lan_play_url).catch(() => {});
+        const box = $('#castLanUrlResult', body);
+        if (box) {
+          box.style.display = 'block';
+          box.textContent = pushRes.lan_play_url;
+        }
+        showToast('局域网投屏链接已复制到剪贴板', 2800);
+      } else {
+        showToast(pushRes.error || '生成失败');
+      }
+    });
   } catch {
-    body.innerHTML = `<div class="empty-state-box"><h3>设备扫描失败</h3><p>请稍后重试</p></div>`;
+    body.innerHTML = `<div class="empty-state-box"><h3>设备扫描失败</h3><p>请确认本地服务正常运行后重试</p></div>`;
   }
 }
 
@@ -8344,6 +9944,7 @@ function bindPlayerControls() {
   $('#playerEpSortBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     state.player.epReverse = !state.player.epReverse;
+    saveUiPrefs({ playerEpReverse: state.player.epReverse });
     state.player.epPage = 0;
     populateEpisodesMenu();
     resetPopoverIdleTimer();
@@ -8357,11 +9958,13 @@ function bindPlayerControls() {
     });
   });
 
-  videoEl.volume = 0.85;
+  videoEl.volume = Number.isFinite(Number(uiPrefs.volume)) ? Math.max(0, Math.min(1, Number(uiPrefs.volume))) : 0.85;
+  videoEl.muted = Boolean(uiPrefs.muted);
   syncVolumeIcons();
   $('#muteBtn')?.addEventListener('click', () => {
     videoEl.muted = !videoEl.muted;
     if (!videoEl.muted && videoEl.volume <= 0.01) videoEl.volume = 0.5;
+    saveUiPrefs({ volume: videoEl.volume, muted: videoEl.muted });
     syncVolumeIcons({ expandControl: true, showOsd: true });
     bumpHud();
   });
@@ -8369,6 +9972,7 @@ function bindPlayerControls() {
     const v = Number(e.target.value);
     videoEl.volume = v;
     videoEl.muted = v <= 0.001;
+    saveUiPrefs({ volume: v, muted: videoEl.muted });
     syncVolumeIcons({ expandControl: true, showOsd: false });
     bumpHud();
   });
@@ -8411,43 +10015,135 @@ function bindPlayerControls() {
       resetPopoverIdleTimer();
       const r = Number(item.dataset.rate);
       videoEl.playbackRate = r;
+      saveUiPrefs({ playbackRate: r });
       $$('#speedMenuList .pop-menu-item').forEach((x) => x.classList.toggle('active', x === item));
       $('#btnPopoverSpeed').textContent = r === 1 ? '倍速' : `${r}×`;
       showGestureToast(`播放倍速 ${r}×`, 900);
     });
   });
 
-  // Strictly Independent AI Super-Res + Optical-Flow Frame Interp + Zhencai Color + Audio DSP
+  // Strictly Independent AI Super-Res + Native GPU Motion Interp + Zhencai Color + Audio DSP
   $$('#popoverAi .seg-row[data-field], #popoverColor .seg-row[data-field]').forEach((row) => {
     const field = row.dataset.field;
     $$('.seg-btn', row).forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const val = btn.dataset.val;
+        // NEVER fake frame interpolation with broken WebGL2 320x180 jello block-matching!
+        if (field === 'interp' && val !== 'off') {
+          await fetchAiStatus();
+          const ai = state.aiStatus || {};
+          if (!ai.mpv_gpu_ready || (val === 'rife_lite_half_scale' && !ai.rife_gpu_ready)) {
+            showToast(
+              val === 'rife_lite_half_scale'
+                ? '真实 RIFE 60fps 无果冻补帧需先在「我的 → AI 画质扩展包」下载原生 GPU 内核与 RIFE 补帧包'
+                : '真实零果冻影院补帧需先在「我的 → AI 画质扩展包」下载「原生 GPU-Next 影院内核」',
+              3800
+            );
+            state.player.enhancement.interp = 'off';
+            applyEnhancementPipeline();
+            return;
+          }
+          if (
+            val === 'rife_lite_half_scale' &&
+            isL4SuperRes(state.player.enhancement.super_res) &&
+            !ai.l4_rife_concurrent_ok
+          ) {
+            state.player.enhancement.super_res = 'art_cnn_c4_f32';
+            showGestureToast('为防 6-8GB 显存爆卡，已将 L4 超分切至 L3/L2 旗舰 4K 以配合 RIFE 补帧', 3200);
+          }
+          state.player.enhancement.interp = 'off';
+          applyEnhancementPipeline();
+          await launchNativeGpuPlayback({ interpOverride: val });
+          return;
+        }
+
+        // L4 ONNX Hardware Gate, VRAM Mutual Exclusion & Zero-Error Fallback to L2
+        if (field === 'super_res' && isL4SuperRes(val)) {
+          if (!state.aiStatus) await fetchAiStatus();
+          const ai = state.aiStatus || {};
+          const { l4Eligible, l4RifeConcurrentOk } = getL4HardwareState();
+          if (!l4Eligible) {
+            state.player.enhancement.super_res = val === 'animejanai_onnx' ? 'anime4k_medium' : 'art_cnn_c4_f32';
+            applyEnhancementPipeline();
+            showGestureToast('L4 发烧超分仅对 6GB+ 独显开放，已为你启用 L2 神经超分', 2800);
+            return;
+          }
+          let vramSwitchedInterp = false;
+          if (state.player.enhancement.interp === 'rife_lite_half_scale' && !l4RifeConcurrentOk) {
+            state.player.enhancement.interp = 'temporal_smooth';
+            vramSwitchedInterp = true;
+          }
+          state.player.enhancement.super_res = val;
+          applyEnhancementPipeline();
+          const packReady =
+            val === 'span_onnx'
+              ? Boolean(ai.l4_span_ready ?? ai.l4_sr_ready)
+              : Boolean(ai.l4_animejanai_ready ?? ai.l4_sr_ready);
+          if (vramSwitchedInterp) {
+            showGestureToast('L4 超分与 RIFE 补帧显存互斥，已切换为影院平滑防爆卡', 3200);
+          } else if (!packReady) {
+            showGestureToast(
+              ai.vapoursynth_ready === false
+                ? 'L4 原生推理需 VapourSynth 运行时与 L4 模型包，当前已自动平滑回落至 L2 神经超分'
+                : '未安装 L4 扩展包，当前已自动平滑回落至 L2 神经超分（可在「我的 → AI 画质扩展包」下载）',
+              3200
+            );
+          } else {
+            showGestureToast(
+              ai.mpv_gpu_ready
+                ? `已选 ${SR_LABELS[val] || val}（点击下方「切换原生 GPU 引擎播放」运行 ONNX DirectML 发烧超分）`
+                : `已选 ${SR_LABELS[val] || val}（当前画布平滑回落 L2 神经超分）`,
+              2600
+            );
+          }
+          return;
+        }
+
         state.player.enhancement[field] = val;
         applyEnhancementPipeline();
+        const settingFieldMap = {
+          super_res: 'defaultSuperRes',
+          lut: 'defaultLut',
+          hdr_mode: 'defaultHdr',
+          audio_dsp: 'defaultAudioDsp',
+        };
+        if (settingFieldMap[field]) {
+          updateSettings({ [settingFieldMap[field]]: val }, true);
+        }
 
         const toastMap = {
           super_res:
             val === 'off'
               ? 'AI 超分已关闭'
-              : val === 'rtx_vsr'
-                ? webgl.isNvidiaWebGL
-                  ? '已启用 RTX 硬件直通超分（请确认 NVIDIA App 已开启 RTX 视频增强）'
-                  : '当前运行于非 RTX 显卡，已自动启用双阶神经 4K 重建'
-                : `AI 神经超分：${SR_LABELS[val] || val}`,
-          interp: val === 'off' ? '运动补帧已关闭（原帧率）' : `运动补帧：${INTERP_LABELS[val] || val}（双向光流 MEMC 已激活）`,
+              : val === 'cas_light'
+                ? 'L1 清晰锐化（纯 GPU 单遍 CAS · 零神经开销）'
+                : val === 'anime4k_small'
+                  ? 'L2 轻超分（Anime4K v4 Restore-S 4层神经去糊）'
+                  : val === 'rtx_vsr'
+                    ? state.aiStatus?.mpv_gpu_ready
+                      ? '已选 L3 RTX 超分（点击下方「切换原生 GPU 引擎播放」以启用 D3D11VPP 真 RTX 硬件超分）'
+                      : '浏览器画布无法直接调用 D3D11VPP，建议下载「原生 GPU-Next 内核」获得真 RTX 硬件超分'
+                    : val === 'art_cnn_c4_f32' && state.aiStatus?.mpv_gpu_ready && state.aiStatus?.shaders_pro_ready
+                      ? '已选 L2/L3 旗舰 4K（点下方「切换原生 GPU 引擎播放」运行真实 32 层 ArtCNN C4F32 神经网络）'
+                      : `AI 神经超分：${SR_LABELS[val] || val}`,
+          interp: '运动补帧已关闭（原帧率）',
           lut: val === 'none' ? '已恢复原色' : `色彩风格：${LUT_LABELS[val] || val}`,
           hdr_mode: val === 'auto_passthrough' ? 'HDR 增强已关闭' : `动态范围：${HDR_LABELS[val] || val}`,
           audio_dsp: `影院音效：${AUDIO_LABELS[val] || val}`,
         };
-        if (toastMap[field]) showGestureToast(toastMap[field], 1400);
+        if (toastMap[field]) showGestureToast(toastMap[field], 2200);
       });
     });
+  });
+
+  $('#btnLaunchNativeGpuPlayer')?.addEventListener('click', () => {
+    launchNativeGpuPlayback();
   });
 
   $('#srStrengthRange')?.addEventListener('input', (e) => {
     const pct = Number(e.target.value) || 100;
     state.player.enhancement.sr_strength = pct / 100;
+    saveUiPrefs({ srStrength: state.player.enhancement.sr_strength });
     const valEl = $('#srStrengthVal');
     if (valEl) valEl.textContent = `${pct}%`;
     webgl.setConfig(state.player.enhancement);
@@ -8456,6 +10152,7 @@ function bindPlayerControls() {
 
   $('#toggleDeband')?.addEventListener('change', (e) => {
     state.player.enhancement.deband = e.target.checked;
+    updateSettings({ defaultDeband: Boolean(e.target.checked) }, true);
     applyEnhancementPipeline();
     showGestureToast(e.target.checked ? '已开启暗场去色带' : '已关闭暗场去色带', 1000);
   });
@@ -8524,9 +10221,17 @@ function bindPlayerControls() {
   });
 
   $$('#purifyWmSegRow [data-purify-wm]').forEach((btn) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const mode = btn.dataset.purifyWm;
+      if (mode === 'auto_ai_inpaint') {
+        await fetchAiStatus();
+        if (!state.aiStatus?.lama_model_ready || !state.aiStatus?.directml_dll_ready) {
+          showToast('真 AI 深度去水印需先在「我的 → AI 画质扩展包」下载「深度 AI 去水印引擎包 (LaMa + DirectML)」', 4000);
+          return;
+        }
+      }
       state.player.enhancement.purify.watermark_mode = mode;
+      saveUiPrefs({ watermarkMode: mode });
       state.player.purifyLastOcrSig = '';
       state.player.purifyLastCleanRefCanvas = null;
       state.player.purifyReverifyMissCount = 0;
@@ -8538,17 +10243,18 @@ function bindPlayerControls() {
       savePerSeriesPurifyProfile();
       const msg =
         mode === 'off'
-          ? '画面水印语义清除已关闭'
+          ? '画面水印清除已关闭'
           : mode === 'auto_ai_inpaint'
-            ? '已开启 AI 深度语义去水印（提前 45 秒预扫 · 无水印 0 干预）'
-            : '已开启自动无痕去水印（本地 OCR 提前 45 秒预扫 · 无水印 0 干预）';
-      showGestureToast(msg, 1600);
+            ? '已开启 LaMa GPU 深度神经网络去水印（DirectML 独显推理）'
+            : '已开启自动无痕去水印（本地 OCR 提前 45 秒预扫）';
+      showGestureToast(msg, 1800);
     });
   });
 
   $('#toggleManualPresenceGate')?.addEventListener('change', (e) => {
     const on = Boolean(e.target.checked);
     state.player.manualPresenceGate = on;
+    saveUiPrefs({ manualPresenceGate: on });
     const rois = state.player.enhancement.purify.fallback_rois || [];
     rois.forEach((r) => {
       r.presence_gated = on;
@@ -8856,8 +10562,12 @@ function bindPlayerControls() {
   seekTrack?.addEventListener('pointerup', endSeekDrag);
   seekTrack?.addEventListener('pointercancel', () => endSeekDrag(null));
 
-  stage.addEventListener('mousemove', bumpHud);
+  stage.addEventListener('mousemove', () => {
+    if (isTouchPlayerShell()) return;
+    bumpHud();
+  });
   stage.addEventListener('mouseleave', () => {
+    if (isTouchPlayerShell()) return;
     if (state.player.open && !videoEl.paused && !state.player.activePopover && !state.player.isDraggingSeek && !state.player.isDraggingSplit && !state.player.roiDrawActive) {
       stage.classList.add('hud-hidden');
     }
@@ -8894,7 +10604,8 @@ function bindPlayerControls() {
           n.classList.contains('m-player-center') ||
           n.classList.contains('m-player-lock-overlay') ||
           n.classList.contains('m-player-quick-bar') ||
-          n.classList.contains('m-sheet') ||
+          n.classList.contains('m-popover') ||
+          n.classList.contains('m-popover-layer') ||
           n.classList.contains('split-handle'))
     );
 
@@ -8922,7 +10633,8 @@ function bindPlayerControls() {
     if (e.button !== 0 || isInsidePlayerChrome(e)) return;
     if (state.player.activePopover) return;
 
-    if (e.pointerType === 'touch') {
+    const isMobileTouch = e.pointerType === 'touch' || isTouchPlayerShell();
+    if (isMobileTouch) {
       touchGesture = {
         id: e.pointerId,
         startX: e.clientX,
@@ -8931,23 +10643,26 @@ function bindPlayerControls() {
         startTime: videoEl.currentTime || 0,
         startVol: videoEl.volume ?? 0.85,
         startBright: brightnessVal,
+        wasHudHidden: stage.classList.contains('hud-hidden'),
         moved: false,
         targetSec: videoEl.currentTime || 0,
       };
     }
 
     clearTimeout(state.player.holdTimer);
-    state.player.holdTimer = setTimeout(() => {
-      if (touchGesture && touchGesture.moved) return;
-      if (!videoEl.paused) {
-        state.player.isHoldingSpeed = true;
-        state.player.suppressNextClick = true;
-        state.player.preHoldRate = videoEl.playbackRate;
-        videoEl.playbackRate = 2.0;
-        $('#speedPill')?.classList.remove('hidden');
-        try { window.__BIRO_NATIVE__?.haptic?.('medium'); } catch {}
-      }
-    }, 420);
+    if (!isMobilePopoverOpen()) {
+      state.player.holdTimer = setTimeout(() => {
+        if (touchGesture && touchGesture.moved) return;
+        if (!videoEl.paused) {
+          state.player.isHoldingSpeed = true;
+          state.player.suppressNextClick = true;
+          state.player.preHoldRate = videoEl.playbackRate;
+          videoEl.playbackRate = 2.0;
+          $('#speedPill')?.classList.remove('hidden');
+          try { window.__BIRO_NATIVE__?.haptic?.('medium'); } catch {}
+        }
+      }, 420);
+    }
   });
 
   stage.addEventListener('pointermove', (e) => {
@@ -9012,29 +10727,41 @@ function bindPlayerControls() {
             bumpHud();
           }
         }
-      } else if (e && e.pointerType === 'touch' && !state.player.activePopover) {
-        // Touch tap vs double-tap: single tap toggles HUD cleanly; double-tap L/C/R seeks or plays!
+      } else if (e && (e.pointerType === 'touch' || isTouchPlayerShell()) && !state.player.activePopover) {
+        // Mobile tap vs double-tap:
+        //  - If floating popover is open -> dismiss popover & keep HUD visible
+        //  - If HUD was hidden at tap -> reveal HUD IMMEDIATELY (0ms, zero race with synthetic mousemove!)
+        //  - If HUD was visible -> double-tap L/C/R seeks ±10s or toggles play; single tap hides HUD
         state.player.suppressNextClick = true;
-        const now = Date.now();
-        const rect = stage.getBoundingClientRect();
-        const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
-        if (now - lastTouchTapTs < 290 && Math.abs(e.clientX - lastTouchTapX) < 70) {
+        if (isMobilePopoverOpen()) {
+          closeMobileSheet();
+          bumpHud();
+        } else if (touchGesture.wasHudHidden) {
           clearTimeout(singleTapTimer);
           lastTouchTapTs = 0;
-          if (relX < 0.34) seekBy(-10);
-          else if (relX > 0.66) seekBy(10);
-          else togglePlayPause(true);
+          bumpHud();
         } else {
-          lastTouchTapTs = now;
-          lastTouchTapX = e.clientX;
-          clearTimeout(singleTapTimer);
-          singleTapTimer = setTimeout(() => {
-            if (stage.classList.contains('hud-hidden')) {
-              bumpHud();
-            } else {
-              stage.classList.add('hud-hidden');
-            }
-          }, 260);
+          const now = Date.now();
+          const rect = stage.getBoundingClientRect();
+          const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+          if (now - lastTouchTapTs < 290 && Math.abs(e.clientX - lastTouchTapX) < 75) {
+            clearTimeout(singleTapTimer);
+            lastTouchTapTs = 0;
+            if (relX < 0.34) seekBy(-10);
+            else if (relX > 0.66) seekBy(10);
+            else togglePlayPause(true);
+          } else {
+            lastTouchTapTs = now;
+            lastTouchTapX = e.clientX;
+            clearTimeout(singleTapTimer);
+            singleTapTimer = setTimeout(() => {
+              if (!isMobilePopoverOpen() && !videoEl.paused) {
+                stage.classList.add('hud-hidden');
+              } else if (!isMobilePopoverOpen()) {
+                stage.classList.add('hud-hidden');
+              }
+            }, 240);
+          }
         }
       }
       touchGesture = null;
@@ -9049,6 +10776,7 @@ function bindPlayerControls() {
     }
     if (state.player.roiDrawActive) return;
     if (isInsidePlayerChrome(e)) return;
+    if (isTouchPlayerShell()) return;
     if (state.player.suppressNextClick) {
       state.player.suppressNextClick = false;
       return;
@@ -9062,7 +10790,7 @@ function bindPlayerControls() {
   });
 
   stage.addEventListener('dblclick', (e) => {
-    if (state.player.roiDrawActive) return;
+    if (state.player.roiDrawActive || isTouchPlayerShell()) return;
     if (isInsidePlayerChrome(e)) return;
     if (state.player.activePopover || Date.now() - (state.player.lastPopoverCloseTs || 0) < 380) {
       return;
@@ -9088,7 +10816,7 @@ function bindGlobalEvents() {
     btn.addEventListener('click', () => setView(btn.dataset.view));
   });
   $('#openSearchBtn')?.addEventListener('click', () => openSearchIsland());
-  $('#openSettingsBtn')?.addEventListener('click', () => openSettingsPage('general'));
+  $('#openProfileBtn')?.addEventListener('click', () => openProfilePage());
 
   // Mobile catalog category quick-switcher delegation
   $('#appMain')?.addEventListener('click', (e) => {
@@ -9196,7 +10924,7 @@ function bindGlobalEvents() {
     }
     if (e.target.id === 'searchGoSourcesBtn') {
       closeSearchIsland();
-      openSettingsPage('sources');
+      openProfilePage('vod');
       return;
     }
     const pick = e.target.closest('[data-search-pick]');
@@ -9214,11 +10942,180 @@ function bindGlobalEvents() {
       quickPlay(playBtn.dataset.kind, playBtn.dataset.searchPlay);
       return;
     }
+    const hubPansouRow = e.target.closest('[data-search-hub-pansou]');
+    if (hubPansouRow) {
+      const hits = state.searchHub?.pansou_hits || [];
+      const idx = Number(hubPansouRow.dataset.searchHubPansou);
+      const hit = hits[idx];
+      if (!hit) return;
+      if (state.searchQuery) pushSearchHistory(state.searchQuery);
+      closeSearchIsland();
+      const ordered = [hit, ...hits.filter((x, i) => i !== idx && x.can_direct_play)].slice(0, 6);
+      const streams = ordered.map((h, i) => ({
+        id: `hub:pansou:${h.provider}:${i}`,
+        label: `✦ ${String(h.provider || 'quark').toUpperCase()} #${h.rank || i + 1} · ${h.quality_tag || '4K HDR'}${h.resource_badge ? ` · ${h.resource_badge}` : ''}`,
+        quality: h.quality_tag || '4K HDR',
+        url: `biro-hub://pansou?provider=${encodeURIComponent(h.provider)}&share_url=${encodeURIComponent(h.share_url)}&passcode=${encodeURIComponent(h.passcode || '')}&title=${encodeURIComponent(h.display_title || h.title || '')}`,
+        format: 'mp4',
+        source_kind: 'pansou',
+      }));
+      const pansouItem = {
+        id: hit.matched_card_id || `pansou:${hit.share_url}`,
+        kind: hit.matched_kind || 'movie',
+        title: hit.display_title || hit.title || state.searchQuery,
+        rawName: hit.title || '',
+        poster_url: hit.poster_url || null,
+        backdrop_url: hit.backdrop_url || hit.poster_url || null,
+        rating: hit.rating ?? null,
+        year: hit.year || null,
+        genres: hit.genres || [],
+        overview: hit.overview || '',
+        source_label: `${hit.provider} 4K`,
+        sourceLabel: hit.provider === 'quark' ? '夸克' : hit.provider === 'uc' ? 'UC' : hit.provider === 'aliyun' ? '阿里云盘' : (hit.provider || '网盘'),
+        qualityTag: hit.quality_tag || '4K',
+        matchedCardId: hit.matched_card_id || null,
+        hubReplay: {
+          kind: 'pansou',
+          provider: hit.provider,
+          share_url: hit.share_url,
+          passcode: hit.passcode || '',
+          title: hit.display_title || hit.title || state.searchQuery || '',
+        },
+      };
+      pansouItem.specBadges = extractStreamSpecBadges(pansouItem, streams[0]);
+      launchPlayer(
+        {
+          item: pansouItem,
+          episodes: [],
+          streams,
+          danmaku_samples: [],
+        },
+        0,
+        0,
+        { manualLine: true }
+      );
+      enrichItemMetadataAsync(pansouItem, {
+        sourceKind: 'pansou',
+        provider: hit.provider,
+        url: hit.share_url,
+        qualityHint: hit.quality_tag,
+      });
+      return;
+    }
+    const hubEmbyRow = e.target.closest('[data-search-hub-emby]');
+    if (hubEmbyRow) {
+      const em = (state.searchHub?.emby_items || [])[Number(hubEmbyRow.dataset.searchHubEmby)];
+      if (!em?.url) return;
+      if (state.searchQuery) pushSearchHistory(state.searchQuery);
+      closeSearchIsland();
+      const embyItem = {
+        id: em.matched_card_id || `emby:${em.url}`,
+        kind: em.matched_kind || 'movie',
+        title: em.display_title || em.label || state.searchQuery,
+        rawName: em.label || '',
+        poster_url: em.poster_url || null,
+        backdrop_url: em.backdrop_url || em.poster_url || null,
+        rating: em.rating ?? null,
+        year: em.year || null,
+        genres: em.genres || [],
+        overview: em.overview || '',
+        source_label: 'Emby 原画',
+        sourceLabel: 'Emby',
+        qualityTag: em.quality || '4K',
+        matchedCardId: em.matched_card_id || null,
+        hubReplay: {
+          kind: 'direct',
+          source_kind: 'emby',
+          url: em.url,
+          label: em.display_title || em.label || 'Emby 原画',
+        },
+      };
+      const embyStream = {
+        id: `hub:emby:direct`,
+        label: `✦ ${em.display_title || em.label}`,
+        quality: em.quality || '4K 原画',
+        url: em.url,
+        format: em.url.toLowerCase().includes('.m3u8') ? 'hls' : 'mp4',
+        source_kind: 'emby',
+      };
+      embyItem.specBadges = extractStreamSpecBadges(embyItem, embyStream);
+      launchPlayer(
+        {
+          item: embyItem,
+          episodes: [],
+          streams: [embyStream],
+          danmaku_samples: [],
+        },
+        0,
+        0,
+        { manualLine: true }
+      );
+      enrichItemMetadataAsync(embyItem, {
+        sourceKind: 'emby',
+        url: em.url,
+        qualityHint: em.quality,
+      });
+      return;
+    }
+    const hubMagRow = e.target.closest('[data-search-hub-magnet]');
+    if (hubMagRow) {
+      const mags = state.searchHub?.magnet_hits || [];
+      const idx = Number(hubMagRow.dataset.searchHubMagnet);
+      const m = mags[idx];
+      if (!m) return;
+      if (state.searchQuery) pushSearchHistory(state.searchQuery);
+      closeSearchIsland();
+      const ordered = [m, ...mags.filter((_, i) => i !== idx)].slice(0, 5);
+      const streams = ordered.map((x, i) => ({
+        id: `hub:magnet:${i}`,
+        label: `✦ 磁力 #${x.rank || i + 1} · ${x.quality || '4K 原盘'}`,
+        quality: x.quality || '4K 原盘',
+        url: x.playable_immediately && x.url ? x.url : `biro-hub://magnet?magnet=${encodeURIComponent(x.magnet || '')}`,
+        format: 'mp4',
+        source_kind: x.playable_immediately ? 'stremio' : 'magnet',
+      }));
+      const magItem = {
+        id: m.matched_card_id || `magnet:${m.magnet || m.label}`,
+        kind: m.matched_kind || 'movie',
+        title: m.display_title || state.searchQuery || m.label,
+        rawName: m.label || '',
+        poster_url: m.poster_url || null,
+        backdrop_url: m.backdrop_url || m.poster_url || null,
+        rating: m.rating ?? null,
+        year: m.year || null,
+        genres: m.genres || [],
+        overview: m.overview || '',
+        source_label: 'Stremio 4K',
+        sourceLabel: '磁力',
+        qualityTag: m.quality || '4K',
+        matchedCardId: m.matched_card_id || null,
+        hubReplay: m.playable_immediately && m.url
+          ? { kind: 'direct', source_kind: 'stremio', url: m.url, label: m.label || 'Stremio 4K' }
+          : { kind: 'magnet', magnet: m.magnet || '', label: m.label || '', quality: m.quality || '4K' },
+      };
+      magItem.specBadges = extractStreamSpecBadges(magItem, streams[0]);
+      launchPlayer(
+        {
+          item: magItem,
+          episodes: [],
+          streams,
+          danmaku_samples: [],
+        },
+        0,
+        0,
+        { manualLine: true }
+      );
+      enrichItemMetadataAsync(magItem, {
+        sourceKind: 'magnet',
+        url: m.magnet || m.url || '',
+        qualityHint: m.quality,
+      });
+      return;
+    }
     const row = e.target.closest('[data-search-open]');
     if (row) {
       if (state.searchQuery) pushSearchHistory(state.searchQuery);
-      closeSearchIsland();
-      openDetail(row.dataset.kind, row.dataset.searchOpen);
+      openDetail(row.dataset.kind, row.dataset.searchOpen, { fromSearch: true });
     }
   });
 
@@ -9328,12 +11225,14 @@ function bindGlobalEvents() {
     const hotTab = e.target.closest('[data-home-hot-tab]');
     if (hotTab) {
       state.homeHotTab = hotTab.dataset.homeHotTab;
+      saveUiPrefs({ homeHotTab: state.homeHotTab });
       renderHomeHotBoard();
       return;
     }
     const animeSub = e.target.closest('[data-home-anime-sub]');
     if (animeSub) {
       state.homeAnimeSub = animeSub.dataset.homeAnimeSub;
+      saveUiPrefs({ homeAnimeSub: state.homeAnimeSub });
       renderHomeAnimeSlot();
       return;
     }
@@ -9349,12 +11248,14 @@ function bindGlobalEvents() {
     const catSub = e.target.closest('[data-cat-sub]');
     if (catSub) {
       state.catalog.sub = catSub.dataset.catSub;
+      persistCatalogPrefs();
       fetchCatalogPage(false);
       return;
     }
     const catSort = e.target.closest('[data-cat-sort]');
     if (catSort) {
       state.catalog.sort = catSort.dataset.catSort;
+      persistCatalogPrefs();
       fetchCatalogPage(false);
       return;
     }
@@ -9364,23 +11265,27 @@ function bindGlobalEvents() {
       state.catalog.kind = nextKind;
       const validSubs = (CATALOG_CONFIGS[nextKind] || CATALOG_CONFIGS.all).subs;
       if (!validSubs.includes(state.catalog.sub)) state.catalog.sub = '全部';
+      persistCatalogPrefs();
       fetchCatalogPage(false);
       return;
     }
     const catRegion = e.target.closest('[data-cat-region]');
     if (catRegion) {
       state.catalog.region = catRegion.dataset.catRegion;
+      persistCatalogPrefs();
       fetchCatalogPage(false);
       return;
     }
     const catYear = e.target.closest('[data-cat-year]');
     if (catYear) {
       state.catalog.year = catYear.dataset.catYear;
+      persistCatalogPrefs();
       fetchCatalogPage(false);
       return;
     }
     if (e.target.closest('#btnToggleCatalogDrawer')) {
       state.catalog.drawerOpen = !state.catalog.drawerOpen;
+      persistCatalogPrefs();
       const drawer = $('#catalogFilterDrawer');
       const toggle = $('#btnToggleCatalogDrawer');
       if (drawer) drawer.classList.toggle('open', state.catalog.drawerOpen);
@@ -9396,6 +11301,7 @@ function bindGlobalEvents() {
       state.catalog.region = '全部';
       state.catalog.year = '全部';
       state.catalog.sort = 'hot';
+      persistCatalogPrefs();
       fetchCatalogPage(false);
       return;
     }
@@ -9420,32 +11326,23 @@ function bindGlobalEvents() {
     }
   });
 
-  // Capture-phase Escape handler
+  // Capture-phase Escape + Alt+Left + Mouse side Back button unified navigation
   document.addEventListener(
     'keydown',
     (e) => {
-      if (e.key !== 'Escape') return;
-      if (!$('#castOverlay').classList.contains('hidden')) {
-        e.preventDefault();
-        return closeCastModal();
-      }
-      if (state.player.open) {
-        e.preventDefault();
-        if (state.player.roiDrawActive) return exitRoiDrawMode();
-        if (state.player.activePopover) return closeAllPopovers();
-        return closePlayer();
-      }
-      if (state.searchPhase !== 'closed') {
-        e.preventDefault();
-        return closeSearchIsland();
-      }
-      if (state.view === 'detail') {
-        e.preventDefault();
-        return setView(state.prevView || 'home');
+      if (e.key === 'Escape' || (e.altKey && e.key === 'ArrowLeft')) {
+        if (navigateBack()) {
+          e.preventDefault();
+        }
       }
     },
     true
   );
+  window.addEventListener('mouseup', (e) => {
+    if (e.button === 3) {
+      if (navigateBack()) e.preventDefault();
+    }
+  });
 
   // Essential keyboard controls (Left/Right seek/hero, Space play/pause, Enter, shortcuts)
   window.addEventListener('keydown', (e) => {
@@ -9750,6 +11647,7 @@ async function fetchHardware() {
     if (res.ok) {
       state.hardware = res.hardware;
       state.capabilities = res.capabilities;
+      updateNativeGpuBadge();
     }
   } catch {
     // non-fatal
@@ -9832,7 +11730,7 @@ async function refreshDiscoverCatalog(force = false) {
 
 // ==================== Cross-Platform Mobile / iPad / iOS 26 Liquid Glass Bridge ====================
 
-const MOBILE_TAB_ORDER = ['home', 'all', 'calendar', 'library', 'settings'];
+const MOBILE_TAB_ORDER = ['home', 'all', 'calendar', 'library', 'profile'];
 
 function isTouchMobileOrTablet() {
   return (
@@ -9858,12 +11756,12 @@ function detectPlatformCapabilities() {
   let liquidGlass = false;
 
   if (forced) {
-    if (forced === 'ios26' || forced === 'iphone26') {
-      isIos = true; iosMajor = 26; liquidGlass = true;
+    if (forced === 'ios26' || forced === 'iphone26' || forced === 'ios27' || forced === 'iphone27') {
+      isIos = true; iosMajor = forced.includes('27') ? 27 : 26; liquidGlass = true;
     } else if (forced === 'ios18' || forced === 'ios' || forced === 'iphone') {
       isIos = true; iosMajor = 18; liquidGlass = false;
-    } else if (forced === 'ipad26') {
-      isIos = true; isIpad = true; iosMajor = 26; liquidGlass = true;
+    } else if (forced === 'ipad26' || forced === 'ipad27') {
+      isIos = true; isIpad = true; iosMajor = forced.includes('27') ? 27 : 26; liquidGlass = true;
     } else if (forced === 'ipad18' || forced === 'ipad') {
       isIos = true; isIpad = true; iosMajor = 18; liquidGlass = false;
     } else if (forced === 'android') {
@@ -9872,24 +11770,38 @@ function detectPlatformCapabilities() {
   } else if (native && native.platform) {
     const np = String(native.platform).toLowerCase();
     isIos = np === 'ios' || np === 'ipados';
-    isIpad = np === 'ipados' || Boolean(native.isIpad);
+    isIpad = np === 'ipados' || Boolean(native.isIpad) || Boolean(native.isTablet);
     isAndroid = np === 'android';
     iosMajor = Number(native.iosVersion || 0);
     liquidGlass = Boolean(native.liquidGlass || (isIos && iosMajor >= 26));
   } else {
+    // Strictly isolate Windows / Linux / Desktop browsers from Mobile & iPad modes
+    // (even on touchscreen Windows laptops where navigator.maxTouchPoints > 0!)
+    const isWindowsUa = /Windows NT|Win64|Win32|WOW64/i.test(ua);
+    const isCoarsePointer = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
     isAndroid = /Android/i.test(ua);
     const uaIpad = /iPad/i.test(ua) || (/Macintosh/i.test(ua) && isTouch);
     const uaIphone = /iPhone|iPod/i.test(ua);
+    const uaMobile = /Mobile/i.test(ua);
     isIos = uaIpad || uaIphone;
-    isIpad = uaIpad || (!isWindowsDesktop() && isTouch && vw >= 740 && vw <= 1366);
+    isIpad = uaIpad || (isAndroid && vw >= 740);
     if (isIos) {
       const m = ua.match(/OS (\d+)[._]/i) || ua.match(/Version\/(\d+)[._]/i);
       iosMajor = m ? Number(m[1]) : 0;
       liquidGlass = iosMajor >= 26;
     }
+    if (!isWindowsUa && !isIos && !isAndroid && isCoarsePointer && vw >= 740 && vw <= 1366) {
+      isIpad = true;
+    }
   }
 
-  const isPhone = !isWindowsDesktop() && !isIpad && (vw <= 739 || (isIos && !isIpad) || (isAndroid && vw < 740));
+  const isWindowsUaFinal = /Windows NT|Win64|Win32|WOW64/i.test(ua);
+  const isPhone =
+    !isWindowsDesktop() &&
+    !isIpad &&
+    ((isIos && !isIpad) ||
+      (isAndroid && vw < 740) ||
+      (!isWindowsUaFinal && vw <= 739 && (/Mobile/i.test(ua) || Boolean(window.matchMedia?.('(pointer: coarse)')?.matches))));
   return {
     isIos,
     isIpad,
@@ -9923,6 +11835,8 @@ function applyPlatformClasses() {
   b.toggle('ios-legacy-glass', cap.isIos && !cap.liquidGlass);
   b.toggle('has-native-tabbar', cap.hasNativeTabBar);
   b.toggle('has-native-detail-back', Boolean(window.__BIRO_NATIVE__?.nativeDetailBack));
+  b.toggle('has-native-search-btn', Boolean(window.__BIRO_NATIVE__?.nativeSearchBtn));
+  b.toggle('has-native-ipad-nav', Boolean(window.__BIRO_NATIVE__?.nativeIpadNav));
   syncMobileTabBar();
 }
 
@@ -9930,6 +11844,7 @@ function mapViewToMobileTab(view) {
   if (view === 'movie' || view === 'series' || view === 'anime' || view === 'variety' || view === 'all') {
     return 'all';
   }
+  if (view === 'settings') return 'profile';
   if (MOBILE_TAB_ORDER.includes(view)) return view;
   return 'home';
 }
@@ -9939,6 +11854,9 @@ function syncMobileTabBar(overrideIdx = null, dragging = false) {
 }
 
 function syncNativeShellState() {
+  const modalOpen =
+    document.body.classList.contains('modal-open') ||
+    Boolean(document.querySelector('.hub-modal-backdrop.open, .modal-backdrop:not(.hidden)'));
   const payload = {
     view: state.view,
     tab: mapViewToMobileTab(state.view),
@@ -9946,6 +11864,7 @@ function syncNativeShellState() {
     playerOpen: Boolean(state.player.open),
     searchOpen: state.searchPhase !== 'closed',
     detailOpen: state.view === 'detail',
+    modalOpen,
     title: state.activeDetail?.item?.title || 'Biro',
   };
   try {
@@ -9965,7 +11884,8 @@ function initPlatformBridge() {
     getView: () => state.view,
     mapViewToMobileTab,
     navigate: (tab) => {
-      if (tab === 'settings') openSettingsPage('general');
+      if (tab === 'profile') openProfilePage();
+      else if (tab === 'settings') openSettingsPage('appearance');
       else setView(tab);
     },
     openDetail: (kind, id) => openDetail(kind, id),
@@ -10009,6 +11929,7 @@ function initPlatformBridge() {
     },
     setPlaybackRate: (r) => {
       videoEl.playbackRate = r;
+      saveUiPrefs({ playbackRate: r });
       $$('#speedMenuList [data-rate]').forEach((b) => b.classList.toggle('active', Number(b.dataset.rate) === r));
       showGestureToast(`${r}× 倍速`, 1100);
     },
@@ -10022,28 +11943,13 @@ function initPlatformBridge() {
 
   window.__biroNavigate = (view) => {
     closeMobileSheet();
-    if (view === 'settings') openSettingsPage('general');
+    if (view === 'profile') openProfilePage();
+    else if (view === 'settings') openSettingsPage(null, { pushNav: true });
     else setView(view || 'home');
   };
   window.__biroOpenSearch = () => openSearchIsland();
-  window.__biroGoBack = () => {
-    if ($('#mobileSheet')?.classList.contains('is-open')) { closeMobileSheet(); return true; }
-    if (state.player.open) { closePlayer(); return true; }
-    if (state.searchPhase !== 'closed') { closeSearchIsland(); return true; }
-    if (state.view === 'detail') { setView(state.prevView || 'home'); return true; }
-    if (state.view !== 'home') { setView('home'); return true; }
-    return false;
-  };
-  window.__biroHandleBack = () => {
-    if ($('#mobileSheet')?.classList.contains('is-open')) { closeMobileSheet(); return true; }
-    if (state.player.activePopover) { closeAllPopovers(); return true; }
-    if (!$('#castOverlay')?.classList.contains('hidden')) {
-      $('#castOverlay')?.classList.add('hidden');
-      syncBodyModalLock();
-      return true;
-    }
-    return window.__biroGoBack();
-  };
+  window.__biroGoBack = () => navigateBack();
+  window.__biroHandleBack = () => navigateBack();
   window.__biroRefreshPlatform = () => applyPlatformClasses();
   window.addEventListener('biro-toast', (e) => {
     if (e?.detail) showToast(String(e.detail));
@@ -10078,10 +11984,13 @@ async function init() {
   await Promise.allSettled([
     refreshDiscoverCatalog(false),
     loadPersistedSettings(),
+    fetchHubState(apiGet),
+    fetchAiStatus(),
     fetchVodSources(),
     fetchHardware(),
     fetchLibraryData(),
   ]);
+  hydrateContinueWatchingMetadata();
 
   if (!state.discover) {
     $('#appMain').innerHTML = `

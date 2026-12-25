@@ -87,6 +87,9 @@ pub struct PackAssetSpec {
     /// Optional expected SHA-256 hex (when pinned by custom manifest or verified release)
     #[serde(default)]
     pub expected_sha256: Option<String>,
+    /// Optional relative subdirectory inside the pack root to auto-extract `.zip` / `.7z` / `.nupkg` archives into
+    #[serde(default)]
+    pub extract_to: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -218,6 +221,95 @@ impl PackManager {
             *g = next.clone();
         }
         next
+    }
+
+    pub fn shaders_dir(&self) -> PathBuf {
+        self.resolve_pack_dir("shaders")
+    }
+
+    pub fn enhancer_dir(&self) -> PathBuf {
+        self.resolve_pack_dir("enhancer")
+    }
+
+    pub fn find_mpv_exe(&self) -> Option<PathBuf> {
+        let base = self.enhancer_dir().join("mpv");
+        let direct = base.join("mpv.exe");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        find_file_recursive(&base, "mpv.exe", 3)
+    }
+
+    pub fn find_onnxruntime_dll(&self) -> Option<PathBuf> {
+        let base = self.enhancer_dir().join("runtime");
+        let direct = base.join("onnxruntime.dll");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        find_file_recursive(&base, "onnxruntime.dll", 5)
+    }
+
+    pub fn find_lama_model(&self) -> Option<PathBuf> {
+        let p = self.enhancer_dir().join("models").join("lama_roi_fp16.onnx");
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    pub fn find_rife_script(&self) -> Option<PathBuf> {
+        let model = self.enhancer_dir().join("models").join("rife_v4.25_lite.onnx");
+        let vpy = self.enhancer_dir().join("scripts").join("rife_60fps.vpy");
+        if model.is_file() && vpy.is_file() {
+            Some(vpy)
+        } else {
+            None
+        }
+    }
+
+    pub fn has_vapoursynth_runtime(&self) -> bool {
+        let vs_dir = self.enhancer_dir().join("vapoursynth");
+        if !vs_dir.is_dir() {
+            return false;
+        }
+        let has_vs = vs_dir.join("vsscript.dll").is_file()
+            || vs_dir.join("vapoursynth.dll").is_file()
+            || find_file_recursive(&vs_dir, "vsscript.dll", 2).is_some()
+            || find_file_recursive(&vs_dir, "vapoursynth.dll", 2).is_some();
+        let has_vsort = vs_dir.join("vs-plugins").join("vsort.dll").is_file()
+            || find_file_recursive(&vs_dir, "vsort.dll", 3).is_some();
+        has_vs && has_vsort
+    }
+
+    pub fn find_l4_span_model(&self) -> Option<PathBuf> {
+        let p = self.enhancer_dir().join("models").join("span_x2_fp16.onnx");
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    pub fn find_l4_animejanai_model(&self) -> Option<PathBuf> {
+        let p = self.enhancer_dir().join("models").join("animejanai_x2.onnx");
+        if p.is_file() { Some(p) } else { None }
+    }
+
+    pub fn find_l4_span_script(&self) -> Option<PathBuf> {
+        let vpy = self.enhancer_dir().join("scripts").join("sr_l4_span.vpy");
+        if self.find_l4_span_model().is_some() && vpy.is_file() && self.has_vapoursynth_runtime() {
+            Some(vpy)
+        } else {
+            None
+        }
+    }
+
+    pub fn find_l4_animejanai_script(&self) -> Option<PathBuf> {
+        let vpy = self
+            .enhancer_dir()
+            .join("scripts")
+            .join("sr_l4_animejanai.vpy");
+        if self.find_l4_animejanai_model().is_some()
+            && vpy.is_file()
+            && self.has_vapoursynth_runtime()
+        {
+            Some(vpy)
+        } else {
+            None
+        }
     }
 
     pub fn resolve_pack_dir(&self, install_target: &str) -> PathBuf {
@@ -712,6 +804,40 @@ impl PackManager {
                 Some(h) => {
                     completed_bytes += asset_size;
                     manifest_lines.push((h, asset.rel_path.clone()));
+                    if let Some(extract_rel) = asset.extract_to.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let target_dir = dir.join(extract_rel);
+                        self.set_progress(PackInstallProgress {
+                            pack_id: def.id.clone(),
+                            status: "verifying".into(),
+                            current_file: asset.rel_path.clone(),
+                            active_mirror: "正在解压至本地引擎目录…".into(),
+                            files_done: idx,
+                            files_total,
+                            downloaded_bytes: completed_bytes,
+                            total_bytes: def.approx_total_bytes.max(completed_bytes),
+                            speed_bps: 0,
+                            message: format!("正在解压 {}…", asset.rel_path),
+                            error: None,
+                        });
+                        if let Err(e) = extract_archive_to(&dst, &target_dir) {
+                            self.set_progress(PackInstallProgress {
+                                pack_id: def.id,
+                                status: "failed".into(),
+                                current_file: asset.rel_path.clone(),
+                                active_mirror: String::new(),
+                                files_done: idx,
+                                files_total,
+                                downloaded_bytes: completed_bytes,
+                                total_bytes: def.approx_total_bytes.max(completed_bytes),
+                                speed_bps: 0,
+                                message: format!("解压 {} 失败", asset.rel_path),
+                                error: Some(e),
+                            });
+                            return;
+                        }
+                        // Post-extract layout normalization for DirectML NuGet & VS-ORT plugins
+                        post_extract_normalize(&def.id, &dir, &target_dir);
+                    }
                 }
                 None => {
                     self.set_progress(PackInstallProgress {
@@ -746,7 +872,19 @@ impl PackManager {
             let scripts_dir = dir.join("scripts");
             let _ = std::fs::create_dir_all(&scripts_dir);
             let vpy = generate_default_enhancer_vpy(&dir);
-            let _ = std::fs::write(scripts_dir.join("cinema_pipeline.vpy"), vpy);
+            let _ = std::fs::write(scripts_dir.join("cinema_pipeline.vpy"), &vpy);
+            let rife_vpy = generate_rife_60fps_vpy(&dir);
+            let _ = std::fs::write(scripts_dir.join("rife_60fps.vpy"), rife_vpy);
+            let span_vpy = generate_l4_span_vpy(&dir);
+            let _ = std::fs::write(scripts_dir.join("sr_l4_span.vpy"), span_vpy);
+            let animejanai_vpy = generate_l4_animejanai_vpy(&dir);
+            let _ = std::fs::write(scripts_dir.join("sr_l4_animejanai.vpy"), animejanai_vpy);
+            // Keep vsmlrt.py mirrored into portable VapourSynth dir if present
+            let vs_dir = dir.join("vapoursynth");
+            let vsmlrt_src = scripts_dir.join("vsmlrt.py");
+            if vs_dir.is_dir() && vsmlrt_src.is_file() {
+                let _ = std::fs::copy(&vsmlrt_src, vs_dir.join("vsmlrt.py"));
+            }
         }
 
         self.set_progress(PackInstallProgress {
@@ -1098,6 +1236,165 @@ fn default_mirror_stubs() -> Vec<MirrorProbeResult> {
     ]
 }
 
+fn find_file_recursive(root: &Path, filename: &str, max_depth: usize) -> Option<PathBuf> {
+    if max_depth == 0 || !root.is_dir() {
+        return None;
+    }
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return None;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            if p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case(filename))
+                .unwrap_or(false)
+            {
+                return Some(p);
+            }
+        } else if p.is_dir() {
+            if let Some(found) = find_file_recursive(&p, filename, max_depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn extract_archive_to(archive_path: &Path, target_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(target_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
+    let mut cmd = std::process::Command::new("tar");
+    cmd.arg("-xf").arg(archive_path).arg("-C").arg(target_dir);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("调用系统 tar 解压失败: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("tar 解压返回异常: {}", stderr.trim()));
+    }
+    Ok(())
+}
+
+fn post_extract_normalize(pack_id: &str, pack_root: &Path, target_dir: &Path) {
+    if pack_id == "lama-roi-onnx" {
+        // Copy runtimes/win-x64/native/*.dll from Microsoft.ML.OnnxRuntime.DirectML NuGet into runtime/
+        let native_dir = target_dir.join("runtimes").join("win-x64").join("native");
+        if let Ok(rd) = std::fs::read_dir(&native_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("dll")).unwrap_or(false) {
+                    if let Some(name) = p.file_name() {
+                        let _ = std::fs::copy(&p, target_dir.join(name));
+                    }
+                }
+            }
+        }
+    } else if pack_id == "rife-lite-onnx" {
+        // Ensure vsmlrt.py is importable from VapourSynth portable directory
+        let vs_dir = pack_root.join("vapoursynth");
+        let vsmlrt_src = pack_root.join("scripts").join("vsmlrt.py");
+        if vs_dir.is_dir() && vsmlrt_src.is_file() {
+            let _ = std::fs::copy(&vsmlrt_src, vs_dir.join("vsmlrt.py"));
+        }
+        // Promote vsort.dll & onnxruntime.dll into vapoursynth/vs-plugins if nested
+        let plugins_dir = vs_dir.join("vs-plugins");
+        let _ = std::fs::create_dir_all(&plugins_dir);
+        for dll in ["vsort.dll", "onnxruntime.dll", "DirectML.dll"] {
+            if let Some(found) = find_file_recursive(&plugins_dir, dll, 4) {
+                let dst = plugins_dir.join(dll);
+                if found != dst {
+                    let _ = std::fs::copy(&found, &dst);
+                }
+            }
+        }
+    }
+}
+
+fn generate_rife_60fps_vpy(pack_dir: &Path) -> String {
+    let pack_str = pack_dir.to_string_lossy().replace('\\', "/");
+    format!(
+        "# Auto-generated by Biro Real GPU RIFE v4.25 Lite Pipeline (DirectML FP16)\n\
+         import sys, os\n\
+         sys.path.insert(0, r\"{pack_str}/scripts\")\n\
+         sys.path.insert(0, r\"{pack_str}/vapoursynth\")\n\
+         import vapoursynth as vs\n\
+         import vsmlrt\n\
+         core = vs.core\n\
+         core.num_threads = 4\n\
+         clip = globals().get('video_in')\n\
+         if clip is not None:\n\
+             src_fps = float(globals().get('container_fps', 24.0) or 24.0)\n\
+             if src_fps < 48.0:\n\
+                 w, h = clip.width, clip.height\n\
+                 # Clamp intermediate optical flow to 1080p for 6GB VRAM RTX 3060 locked 60fps\n\
+                 if h > 1080:\n\
+                     nw = int(round(w * 1080 / h)) & ~1\n\
+                     clip = clip.resize.Spline36(nw, 1080)\n\
+                 rgb = clip.resize.Bicubic(format=vs.RGBH, matrix_in_s='709')\n\
+                 interp = vsmlrt.RIFE(\n\
+                     rgb,\n\
+                     multi=2,\n\
+                     model=vsmlrt.RIFEModel.v4_25_lite,\n\
+                     backend=vsmlrt.Backend.ORT_DML(fp16=True, device_id=0, num_streams=2),\n\
+                 )\n\
+                 clip = interp.resize.Bicubic(format=vs.YUV420P8, matrix_s='709')\n\
+             clip.set_output()\n"
+    )
+}
+
+fn generate_l4_sr_vpy(pack_dir: &Path, model_filename: &str, label: &str) -> String {
+    let pack_str = pack_dir.to_string_lossy().replace('\\', "/");
+    format!(
+        "# Auto-generated by Biro L4 ONNX Super-Resolution ({label}, DirectML FP16)\n\
+         import sys, os\n\
+         sys.path.insert(0, r\"{pack_str}/scripts\")\n\
+         sys.path.insert(0, r\"{pack_str}/vapoursynth\")\n\
+         import vapoursynth as vs\n\
+         import vsmlrt\n\
+         core = vs.core\n\
+         core.num_threads = 4\n\
+         MODEL_PATH = r\"{pack_str}/models/{model_filename}\"\n\
+         clip = globals().get('video_in')\n\
+         if clip is not None:\n\
+             w, h = clip.width, clip.height\n\
+             # Strict <=1080p input guard so 6GB VRAM GPUs stay smooth without OOM\n\
+             if os.path.isfile(MODEL_PATH) and h <= 1080 and w <= 1920:\n\
+                 try:\n\
+                     rgb = clip.resize.Bicubic(format=vs.RGBS, matrix_in_s='709')\n\
+                     tiles = (640, 360) if h > 720 else None\n\
+                     ov = (16, 16) if tiles is not None else (0, 0)\n\
+                     sr = vsmlrt.inference(\n\
+                         rgb,\n\
+                         network_path=MODEL_PATH,\n\
+                         overlap=ov,\n\
+                         tilesize=tiles,\n\
+                         backend=vsmlrt.Backend.ORT_DML(fp16=True, device_id=0, num_streams=1),\n\
+                     )\n\
+                     clip = sr.resize.Bicubic(format=vs.YUV420P8, matrix_s='709')\n\
+                 except Exception:\n\
+                     pass\n\
+             clip.set_output()\n"
+    )
+}
+
+fn generate_l4_span_vpy(pack_dir: &Path) -> String {
+    generate_l4_sr_vpy(pack_dir, "span_x2_fp16.onnx", "SPAN x2 Real-World")
+}
+
+fn generate_l4_animejanai_vpy(pack_dir: &Path) -> String {
+    generate_l4_sr_vpy(
+        pack_dir,
+        "animejanai_x2.onnx",
+        "2x-AnimeJaNai / Real-CUGAN Pro",
+    )
+}
+
 fn generate_default_enhancer_vpy(pack_dir: &Path) -> String {
     let models_dir = pack_dir
         .join("models")
@@ -1119,11 +1416,31 @@ fn generate_default_enhancer_vpy(pack_dir: &Path) -> String {
 pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
     vec![
         PackDefinition {
+            id: "native-mpv-gpu".into(),
+            name: "原生 GPU-Next 影院内核（mpv + libplacebo + RTX VSR）".into(),
+            version: "2026.12".into(),
+            category: "原生引擎".into(),
+            description: "真正的桌面原生 Vulkan / D3D11 渲染引擎：直接运行下载的 ArtCNN C4F32 / Anime4K L 着色器、NVIDIA RTX 硬件超分/HDR 与无果冻补帧。".into(),
+            install_target: "enhancer".into(),
+            min_vram_mb: 2048,
+            approx_total_bytes: 34_623_732,
+            generate_vpy: false,
+            assets: vec![PackAssetSpec {
+                rel_path: "downloads/mpv-x86_64.7z".into(),
+                source_kind: AssetSourceKind::DirectUrl,
+                source_spec: "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-25-af4a2cd749/mpv-x86_64-20261225-git-af4a2cd749.7z".into(),
+                approx_bytes: 34_623_732,
+                min_bytes: 10_000_000,
+                expected_sha256: None,
+                extract_to: Some("mpv".into()),
+            }],
+        },
+        PackDefinition {
             id: "shaders-pro".into(),
-            name: "旗舰 GLSL 超分着色器包（Anime4K v4 + ArtCNN）".into(),
+            name: "旗舰神经网络超分包（ArtCNN C4F32 + Anime4K v4 L）".into(),
             version: "4.0.1".into(),
             category: "画质超分".into(),
-            description: "为原生 libmpv / libplacebo 管线补充完整 Anime4K v4.0.1 (S/M/L) 与 ArtCNN (C4F16/C4F32) 神经网络着色器，体积轻量秒级下载。".into(),
+            description: "真正的 32 通道 CNN 神经网络超分着色器（非锐化滤镜），搭配「原生 GPU-Next 内核」实时重建发丝、建筑纹理与动漫线条。".into(),
             install_target: "shaders".into(),
             min_vram_mb: 2048,
             approx_total_bytes: 280 * 1024,
@@ -1136,6 +1453,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     approx_bytes: 1_300,
                     min_bytes: 400,
                     expected_sha256: None,
+                    extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "Anime4K_Restore_CNN_S.glsl".into(),
@@ -1144,6 +1462,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     approx_bytes: 4_800,
                     min_bytes: 1_500,
                     expected_sha256: None,
+                    extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "Anime4K_Restore_CNN_M.glsl".into(),
@@ -1152,6 +1471,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     approx_bytes: 10_300,
                     min_bytes: 4_000,
                     expected_sha256: None,
+                    extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "Anime4K_Restore_CNN_L.glsl".into(),
@@ -1160,6 +1480,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     approx_bytes: 22_800,
                     min_bytes: 8_000,
                     expected_sha256: None,
+                    extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "Anime4K_Upscale_CNN_x2_S.glsl".into(),
@@ -1168,6 +1489,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     approx_bytes: 5_200,
                     min_bytes: 1_500,
                     expected_sha256: None,
+                    extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "Anime4K_Upscale_CNN_x2_M.glsl".into(),
@@ -1176,6 +1498,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     approx_bytes: 12_400,
                     min_bytes: 4_000,
                     expected_sha256: None,
+                    extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "Anime4K_Upscale_CNN_x2_L.glsl".into(),
@@ -1184,6 +1507,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     approx_bytes: 23_800,
                     min_bytes: 8_000,
                     expected_sha256: None,
+                    extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "ArtCNN_C4F16.glsl".into(),
@@ -1192,6 +1516,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     approx_bytes: 52_000,
                     min_bytes: 10_000,
                     expected_sha256: None,
+                    extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "ArtCNN_C4F32.glsl".into(),
@@ -1200,56 +1525,129 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     approx_bytes: 138_000,
                     min_bytes: 20_000,
                     expected_sha256: None,
+                    extract_to: None,
                 },
             ],
         },
         PackDefinition {
             id: "rife-lite-onnx".into(),
-            name: "AI 补帧模型包（RIFE v4.25 Lite ONNX + vs-mlrt 脚本）".into(),
-            version: "4.25-lite".into(),
+            name: "真 AI 补帧引擎包（RIFE v4.25 + VapourSynth DirectML）".into(),
+            version: "4.25-dml".into(),
             category: "AI 补帧".into(),
-            description: "适配 6GB 独显（如 RTX 3060 Laptop）的 RIFE v4.25 Lite 轻量光流补帧模型与 vs-mlrt 调度脚本，经国内 HF-Mirror 高速直连。".into(),
+            description: "含 RIFE v4.25 Lite 光流模型、VapourSynth 便携运行时与 VS-ORT DirectML GPU 插件，在独显上以原生管线实现无果冻 60fps 补帧。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 4096,
-            approx_total_bytes: 22 * 1024 * 1024,
+            approx_total_bytes: 112 * 1024 * 1024,
             generate_vpy: true,
             assets: vec![
                 PackAssetSpec {
                     rel_path: "models/rife_v4.25_lite.onnx".into(),
                     source_kind: AssetSourceKind::HuggingFaceFile,
                     source_spec: "t9749/rife-4.25-lite-onnx/rife_v425lite.onnx".into(),
-                    approx_bytes: 21 * 1024 * 1024,
-                    min_bytes: 100_000,
+                    approx_bytes: 22_677_513,
+                    min_bytes: 1_000_000,
                     expected_sha256: None,
+                    extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "scripts/vsmlrt.py".into(),
                     source_kind: AssetSourceKind::GithubRepoFile,
-                    source_spec: "amusementclub/vs-mlrt@master/scripts/vsmlrt.py".into(),
+                    source_spec: "AmusementClub/vs-mlrt@master/scripts/vsmlrt.py".into(),
                     approx_bytes: 75_000,
                     min_bytes: 5_000,
                     expected_sha256: None,
+                    extract_to: None,
+                },
+                PackAssetSpec {
+                    rel_path: "downloads/VapourSynth64-Portable-R82.zip".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://github.com/vapoursynth/vapoursynth/releases/download/R82/VapourSynth64-Portable-R82.zip".into(),
+                    approx_bytes: 31_770_000,
+                    min_bytes: 5_000_000,
+                    expected_sha256: None,
+                    extract_to: Some("vapoursynth".into()),
+                },
+                PackAssetSpec {
+                    rel_path: "downloads/VSORT-Windows-x64.v15.16.7z".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://github.com/AmusementClub/vs-mlrt/releases/download/v15.16/VSORT-Windows-x64.v15.16.7z".into(),
+                    approx_bytes: 59_140_000,
+                    min_bytes: 5_000_000,
+                    expected_sha256: None,
+                    extract_to: Some("vapoursynth/vs-plugins".into()),
                 },
             ],
         },
         PackDefinition {
             id: "lama-roi-onnx".into(),
-            name: "深度 AI 局部去水印模型包（LaMa ONNX）".into(),
-            version: "1.0".into(),
+            name: "深度 AI 去水印引擎包（LaMa FFC ONNX + DirectML GPU）".into(),
+            version: "1.24-dml".into(),
             category: "深度净化".into(),
-            description: "Stage 2 桌面端离线 LaMa 神经网络修复模型，与内置 WinRT OCR 联动用于极复杂纹理区域的离线深度补全。".into(),
+            description: "内含微软 DirectML GPU 推理运行时与 208MB LaMa 傅里叶卷积修复模型，直接在 RTX/独显上无痕重建被赌博水印遮挡的背景纹理。".into(),
+            install_target: "enhancer".into(),
+            min_vram_mb: 4096,
+            approx_total_bytes: 220_503_465,
+            generate_vpy: false,
+            assets: vec![
+                PackAssetSpec {
+                    rel_path: "downloads/Microsoft.ML.OnnxRuntime.DirectML.1.24.4.nupkg".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg".into(),
+                    approx_bytes: 12_458_649,
+                    min_bytes: 2_000_000,
+                    expected_sha256: None,
+                    extract_to: Some("runtime".into()),
+                },
+                PackAssetSpec {
+                    rel_path: "models/lama_roi_fp16.onnx".into(),
+                    source_kind: AssetSourceKind::HuggingFaceFile,
+                    source_spec: "Carve/LaMa-ONNX/lama_fp32.onnx".into(),
+                    approx_bytes: 208_044_816,
+                    min_bytes: 50_000_000,
+                    expected_sha256: None,
+                    extract_to: None,
+                },
+            ],
+        },
+        PackDefinition {
+            id: "sr-l4-onnx".into(),
+            name: "L4 发烧级神经超分包（SPAN x2 + 2x-AnimeJaNai ONNX）".into(),
+            version: "2.0-dml".into(),
+            category: "L4 超分".into(),
+            description: "6GB+ 独显专属发烧级 L4 ONNX 神经超分模型包：含真实世界 SPAN x2（2xNomosUni）与二次元 Real-CUGAN Pro 2x ONNX 模型及 DirectML 推理脚本（需配合原生 GPU 内核与 VapourSynth 运行时；未就绪时自动平滑回落 L3/L2）。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 6144,
-            approx_total_bytes: 208 * 1024 * 1024,
+            approx_total_bytes: 6_897_782,
             generate_vpy: true,
-            assets: vec![PackAssetSpec {
-                rel_path: "models/lama_roi_fp16.onnx".into(),
-                source_kind: AssetSourceKind::HuggingFaceFile,
-                source_spec: "Carve/LaMa-ONNX/lama_fp32.onnx".into(),
-                approx_bytes: 208_044_816,
-                min_bytes: 1_000_000,
-                expected_sha256: None,
-            }],
+            assets: vec![
+                PackAssetSpec {
+                    rel_path: "models/span_x2_fp16.onnx".into(),
+                    source_kind: AssetSourceKind::HuggingFaceFile,
+                    source_spec: "nesaorg/2xNomosUni_span_multijpg_fp32_opset17/2xNomosUni_span_multijpg_fp32_opset17.onnx".into(),
+                    approx_bytes: 1_655_053,
+                    min_bytes: 500_000,
+                    expected_sha256: None,
+                    extract_to: None,
+                },
+                PackAssetSpec {
+                    rel_path: "models/animejanai_x2.onnx".into(),
+                    source_kind: AssetSourceKind::HuggingFaceFile,
+                    source_spec: "Hoshino-Yumetsuki/Real-CUGAN-ONNX/weights_pro/pro-conservative-up2x.onnx".into(),
+                    approx_bytes: 5_167_729,
+                    min_bytes: 1_000_000,
+                    expected_sha256: None,
+                    extract_to: None,
+                },
+                PackAssetSpec {
+                    rel_path: "scripts/vsmlrt.py".into(),
+                    source_kind: AssetSourceKind::GithubRepoFile,
+                    source_spec: "AmusementClub/vs-mlrt@master/scripts/vsmlrt.py".into(),
+                    approx_bytes: 75_000,
+                    min_bytes: 5_000,
+                    expected_sha256: None,
+                    extract_to: None,
+                },
+            ],
         },
     ]
 }
@@ -1267,6 +1665,7 @@ mod tests {
             approx_bytes: 4000,
             min_bytes: 500,
             expected_sha256: None,
+            extract_to: None,
         };
         let mut cfg = PackDownloadConfig::default();
         cfg.custom_github_mirror = "https://cdn.my-r2.dev/gh".into();
@@ -1288,6 +1687,7 @@ mod tests {
             approx_bytes: 20_000_000,
             min_bytes: 100_000,
             expected_sha256: None,
+            extract_to: None,
         };
         let hf_urls = build_candidate_urls(&hf_asset, &PackDownloadConfig::default(), &[]);
         assert_eq!(hf_urls.len(), 2);
@@ -1325,6 +1725,58 @@ mod tests {
         let bad_rep = mgr.verify_pack("shaders-pro").unwrap();
         assert!(!bad_rep.ok);
         assert_eq!(bad_rep.mismatched_files.len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn l4_onnx_pack_definition_and_runtime_helpers_work() {
+        let defs = builtin_pack_definitions();
+        let l4 = defs.iter().find(|p| p.id == "sr-l4-onnx").expect("sr-l4-onnx pack");
+        assert_eq!(l4.category, "L4 超分");
+        assert_eq!(l4.install_target, "enhancer");
+        assert_eq!(l4.min_vram_mb, 6144);
+        assert!(l4.generate_vpy);
+        assert!(l4.assets.iter().any(|a| a.rel_path == "models/span_x2_fp16.onnx"));
+        assert!(l4.assets.iter().any(|a| a.rel_path == "models/animejanai_x2.onnx"));
+
+        let tmp_dir = std::env::temp_dir().join(format!("biro-l4-pack-test-{}", uuid::Uuid::new_v4()));
+        let mgr = PackManager::new(tmp_dir.clone(), None);
+        let enh = mgr.enhancer_dir();
+        std::fs::create_dir_all(enh.join("models")).unwrap();
+        std::fs::create_dir_all(enh.join("scripts")).unwrap();
+
+        assert!(!mgr.has_vapoursynth_runtime());
+        assert!(mgr.find_l4_span_model().is_none());
+        assert!(mgr.find_l4_span_script().is_none());
+
+        std::fs::write(enh.join("models").join("span_x2_fp16.onnx"), b"fake-onnx").unwrap();
+        std::fs::write(enh.join("models").join("animejanai_x2.onnx"), b"fake-onnx").unwrap();
+        std::fs::write(enh.join("scripts").join("sr_l4_span.vpy"), generate_l4_span_vpy(&enh)).unwrap();
+        std::fs::write(
+            enh.join("scripts").join("sr_l4_animejanai.vpy"),
+            generate_l4_animejanai_vpy(&enh),
+        )
+        .unwrap();
+
+        // Models exist, but VapourSynth runtime missing -> scripts not yet launch-ready
+        assert!(mgr.find_l4_span_model().is_some());
+        assert!(mgr.find_l4_animejanai_model().is_some());
+        assert!(mgr.find_l4_span_script().is_none());
+        assert!(mgr.find_l4_animejanai_script().is_none());
+
+        // Add VapourSynth + VS-ORT DLLs -> full L4 script readiness unlocked
+        std::fs::create_dir_all(enh.join("vapoursynth").join("vs-plugins")).unwrap();
+        std::fs::write(enh.join("vapoursynth").join("vsscript.dll"), b"dll").unwrap();
+        std::fs::write(
+            enh.join("vapoursynth").join("vs-plugins").join("vsort.dll"),
+            b"dll",
+        )
+        .unwrap();
+
+        assert!(mgr.has_vapoursynth_runtime());
+        assert!(mgr.find_l4_span_script().is_some());
+        assert!(mgr.find_l4_animejanai_script().is_some());
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

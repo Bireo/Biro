@@ -1100,7 +1100,7 @@ uniform vec2 u_srcSize;
 uniform vec2 u_neuralTexel;
 uniform float u_neuralScale; // baseW / vidW (1.0 on RTX/full-res, <1.0 on iGPU capped budget)
 uniform int u_hasNeural;    // 1 when authentic trained CNN output texture is bound
-uniform int u_superRes;     // 0=off, 1=standard, 2=anime4k, 3=dlss_detail, 4=ultra_4k
+uniform int u_superRes;     // 0=off, 1=cas_light(L1), 2=anime4k_l2, 3=fsrcnnx_l2, 4=dual_4k_l2, 5=anime4k_s_l2
 uniform float u_srStrength; // 0.5 .. 1.5 (default 1.0)
 uniform int u_hdrMode;      // 0=off, 1=placebo_tone_map, 2=placebo_inverse_hdr, 3=rtx_hdr_fallback
 uniform int u_lut;          // 0=none, 1=cinema_vivid, 2=anime_clear, 3=film_dark, 4=night_warm
@@ -1171,7 +1171,7 @@ vec3 sampleBicubicClean(sampler2D tex, vec2 uv) {
   return clamp(res, max(vec3(0.0), mn), min(vec3(1.0), mx));
 }
 
-// Graceful fallback if device lacks EXT_color_buffer_float (rare)
+// AMD FidelityFX CAS (Contrast Adaptive Sharpening) for L1 Pure CAS & float-FBO fallback
 vec3 applyFallbackSR(vec2 uv, float s) {
   vec2 t = u_srcTexel;
   vec3 e = sampleBicubicClean(u_clean, uv);
@@ -1179,16 +1179,16 @@ vec3 applyFallbackSR(vec2 uv, float s) {
   vec3 d = texture(u_clean, uv + vec2(-t.x,  0.0)).rgb;
   vec3 f = texture(u_clean, uv + vec2( t.x,  0.0)).rgb;
   vec3 h = texture(u_clean, uv + vec2( 0.0, -t.y)).rgb;
-  vec3 mn4 = min(min(b, d), min(f, h));
-  vec3 mx4 = max(max(b, d), max(f, h));
-  vec3 mn5 = min(mn4, e);
-  vec3 mx5 = max(mx4, e);
-  vec3 hitMin = mn5 / max(4.0 * mx4, vec3(1e-4));
-  vec3 hitMax = (1.0 - mx5) / min(4.0 * mn4 - 4.0, vec3(-1e-4));
-  vec3 lobeRGB = max(-hitMin, hitMax);
-  float maxLobe = max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b));
-  float lobe = clamp(max(-0.16, min(maxLobe, 0.0)) * clamp(s * 0.8, 0.3, 1.0), -0.16, 0.0);
-  return clamp(((b + d + f + h) * lobe + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
+  vec3 mnRGB = min(min(min(d, e), min(f, b)), h);
+  vec3 mxRGB = max(max(max(d, e), max(f, b)), h);
+  vec3 rcpMxRGB = vec3(1.0) / max(mxRGB, vec3(1e-4));
+  vec3 ampRGB = sqrt(clamp(min(mnRGB, 1.0 - mxRGB) * rcpMxRGB, vec3(0.0), vec3(1.0)));
+  // s in [0.5, 1.5] -> sharpness in [0.0, 1.0] -> peak in [-1/9, -1/5.5] (1 + 4*w >= 0.27)
+  float sharpness = clamp(s - 0.5, 0.0, 1.0);
+  float peak = -1.0 / mix(9.0, 5.5, sharpness);
+  vec3 wRGB = ampRGB * peak;
+  vec3 rcpWeightRGB = vec3(1.0) / (1.0 + 4.0 * wRGB);
+  return clamp(((b + d + f + h) * wRGB + e) * rcpWeightRGB, 0.0, 1.0);
 }
 
 // Skin-Tone-Protected Perceptual Vibrance (enriches skies/armor/foliage without turning faces orange!)
@@ -1354,7 +1354,7 @@ void main() {
         vec3 cU = texture(u_clean, fboUv - vec2(0.0, u_srcTexel.y)).rgb;
         vec3 cD = texture(u_clean, fboUv + vec2(0.0, u_srcTexel.y)).rgb;
         float nativeEdge = clamp(luma(baseCol) - luma((cL + cR + cU + cD) * 0.25), -0.045, 0.045);
-        float preserveScale = (u_superRes == 2) ? 0.65 : 0.42;
+        float preserveScale = (u_superRes == 2) ? 0.65 : (u_superRes == 5 ? 0.48 : 0.42);
         float preserveAmt = clamp((1.0 - u_neuralScale) * preserveScale, 0.0, 0.45);
         neuralCol = clamp(neuralCol + vec3(nativeEdge * preserveAmt), 0.0, 1.0);
       }
@@ -1483,6 +1483,13 @@ export class WebGLCinemaPipeline {
     this._cleanGen = 0;
     this._cachedNeuralKey = '';
     this._cachedNeuralOut = null;
+
+    // Mobile / iPad L2 thermal frame-time circuit breaker
+    this.onThermalFallback = null;
+    this._l2WarmupFrames = 0;
+    this._l2SlowStreak = 0;
+    this._l2SlowSumMs = 0;
+    this.thermalFallbackCount = 0;
 
     // Level 2 & Level 3 automatic lossless purification state
     this.detectedLetterboxTop = 0;
@@ -1950,13 +1957,28 @@ export class WebGLCinemaPipeline {
     gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
   }
 
+  _getDeviceClass() {
+    const cls = document?.body?.classList;
+    if (cls?.contains('biro-mobile')) return 'phone';
+    if (cls?.contains('biro-ipad')) return 'ipad';
+    return 'desktop';
+  }
+
   setConfig(cfg) {
+    const prevSr = this.config.super_res;
     const prevWm = this.config.purify?.watermark_mode || 'off';
     const nextPurify = cfg.purify
       ? { ...this.config.purify, ...cfg.purify }
       : this.config.purify;
     const nextWm = nextPurify?.watermark_mode || 'off';
     this.config = { ...this.config, ...cfg, purify: nextPurify };
+
+    if (this.config.super_res !== prevSr) {
+      this._l2WarmupFrames = 0;
+      this._l2SlowStreak = 0;
+      this._l2SlowSumMs = 0;
+      this._cachedNeuralOut = null;
+    }
 
     // Turning auto watermark mode OFF clears auto/OCR active targets immediately for zero-touch bypass
     if (prevWm !== 'off' && nextWm === 'off') {
@@ -2811,12 +2833,14 @@ export class WebGLCinemaPipeline {
 
     const srMap = {
       off: 0,
-      cas_light: 1,
-      anime4k_small: 2,
+      cas_light: 1,       // L1 pure GPU CAS sharpening in pFinal (zero CNN overhead)
+      anime4k_small: 5,   // L2 lightweight 4-layer Anime4K Restore-CNN (S) with mobile resolution cap
       anime4k_medium: 2,
       anime4k_large: 2,
+      animejanai_onnx: 2, // WebGL2 fallback for L4 anime
       art_cnn_c4_f16: 3,
       art_cnn_c4_f32: 4,
+      span_onnx: 4,       // WebGL2 fallback for L4 live-action
       ultra_4k: 4,
       rtx_vsr: 4, // When RTX direct passthrough cannot engage (iGPU / split-compare / LUT / MEMC), runs Dual-CNN 4K!
     };
@@ -2846,7 +2870,7 @@ export class WebGLCinemaPipeline {
     const srStrength = Number(this.config.sr_strength ?? 1.0);
 
     const baseDpr = Math.min(window.devicePixelRatio || 1, 2);
-    const srBoost = srMode === 4 ? 1.5 : srMode >= 2 ? 1.35 : srMode >= 1 ? 1.15 : 1.0;
+    const srBoost = srMode === 4 ? 1.5 : (srMode >= 2 && srMode <= 3) ? 1.35 : srMode >= 1 ? 1.15 : 1.0;
     const effScale = Math.min(2.0, Math.max(baseDpr, srBoost));
 
     const rect = this.canvas.getBoundingClientRect();
@@ -3172,16 +3196,30 @@ export class WebGLCinemaPipeline {
     }
 
     // === PASS 4: AUTHENTIC PRE-TRAINED NEURAL CNN SUPER-RESOLUTION (Cached per clean frame!) ===
+    // L1 Pure CAS (srMode === 1) skips neuralSr completely for zero CNN overhead on mobile/iGPU.
+    const deviceClass = this._getDeviceClass();
     let neuralOut = null;
-    if (srMode > 0 && this.neuralSr?.supported) {
-      const nKey = `${srMode}:${this._cleanGen}:${this.vidW}x${this.vidH}`;
+    let ranNeuralThisFrame = false;
+    if (srMode >= 2 && this.neuralSr?.supported) {
+      const nKey = `${srMode}:${deviceClass}:${this._cleanGen}:${this.vidW}x${this.vidH}`;
       if (this._cachedNeuralKey === nKey && this._cachedNeuralOut) {
         neuralOut = this._cachedNeuralOut;
       } else {
-        neuralOut = this.neuralSr.run(srMode, this.fboClean.tex, this.vidW, this.vidH, this.isNvidiaWebGL);
+        neuralOut = this.neuralSr.run(
+          srMode,
+          this.fboClean.tex,
+          this.vidW,
+          this.vidH,
+          this.isNvidiaWebGL,
+          { deviceClass }
+        );
         this._cachedNeuralKey = nKey;
         this._cachedNeuralOut = neuralOut;
+        ranNeuralThisFrame = Boolean(neuralOut);
       }
+    } else {
+      this._cachedNeuralKey = '';
+      this._cachedNeuralOut = null;
     }
 
     // === FINAL DISPLAY PASS: Authentic Neural CNN Output + Perceptual HDR & Cinema Color ===
@@ -3226,6 +3264,45 @@ export class WebGLCinemaPipeline {
     this.dirty = false;
     const elapsed = performance.now() - t0;
     this.renderMsEma = this.renderMsEma ? this.renderMsEma * 0.88 + elapsed * 0.12 : elapsed;
+
+    // Mobile / iPad Thermal Frame-Time Circuit Breaker for L2 lightweight CNN
+    if (
+      (deviceClass === 'phone' || deviceClass === 'ipad') &&
+      this.config.super_res === 'anime4k_small' &&
+      ranNeuralThisFrame &&
+      !this.neuralSr?._compiledDuringRun
+    ) {
+      if (this._l2WarmupFrames < 15) {
+        this._l2WarmupFrames += 1;
+      } else {
+        const thresholdMs = deviceClass === 'phone' ? 28 : 26;
+        if (elapsed > thresholdMs) {
+          this._l2SlowStreak += 1;
+          this._l2SlowSumMs += elapsed;
+          if (this._l2SlowStreak >= 12) {
+            const avgMs = Math.round(this._l2SlowSumMs / this._l2SlowStreak);
+            this.config.super_res = 'cas_light';
+            this._cachedNeuralKey = '';
+            this._cachedNeuralOut = null;
+            this.thermalFallbackCount += 1;
+            this._l2WarmupFrames = 0;
+            this._l2SlowStreak = 0;
+            this._l2SlowSumMs = 0;
+            this.dirty = true;
+            this.onThermalFallback?.({
+              from: 'anime4k_small',
+              to: 'cas_light',
+              avgMs,
+              cap: deviceClass === 'phone' ? '720p' : '900p',
+            });
+          }
+        } else if (this._l2SlowStreak > 0) {
+          const prevStreak = this._l2SlowStreak;
+          this._l2SlowStreak = Math.max(0, prevStreak - 1);
+          this._l2SlowSumMs = this._l2SlowStreak === 0 ? 0 : this._l2SlowSumMs * (this._l2SlowStreak / prevStreak);
+        }
+      }
+    }
   }
 
   getTelemetry() {
@@ -3233,8 +3310,18 @@ export class WebGLCinemaPipeline {
       ? this.video.getVideoPlaybackQuality()
       : null;
     const rtxDirect = this.isHardwareRtxDirectActive();
+    const srKey = this.config.super_res || 'off';
+    const deviceClass = this._getDeviceClass();
+    const srTier = rtxDirect
+      ? 'L3'
+      : srKey === 'cas_light'
+        ? 'L1'
+        : srKey !== 'off'
+          ? 'L2'
+          : 'off';
+    const mobileResCap = deviceClass === 'phone' ? '720p' : deviceClass === 'ipad' ? '900p' : '1080p';
     const neuralOut = this._cachedNeuralOut;
-    const neuralActive = Boolean(this.config.super_res !== 'off' && !rtxDirect && this.neuralSr?.supported && neuralOut);
+    const neuralActive = Boolean(srKey !== 'off' && srKey !== 'cas_light' && !rtxDirect && this.neuralSr?.supported && neuralOut);
     const purifyActive = this._isPurifyPassActive();
     const ocrActiveCount =
       (this.ocrBox0Live[2] > this.ocrBox0Live[0] + 0.005 ? 1 : 0) +
@@ -3248,6 +3335,9 @@ export class WebGLCinemaPipeline {
       webglRenderer: this.webglRenderer,
       isNvidiaWebGL: this.isNvidiaWebGL,
       rtxDirectActive: rtxDirect,
+      srTier,
+      mobileResCap,
+      thermalFallbackCount: this.thermalFallbackCount,
       neuralSupported: Boolean(this.neuralSr?.supported),
       neuralActive,
       neuralModel: neuralActive ? (this.neuralSr?.lastActiveModel || 'Neural CNN') : 'off',

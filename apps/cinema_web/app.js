@@ -1,6 +1,14 @@
 import { WebGLCinemaPipeline } from '/assets/player-webgl.js';
 import { CinemaAudioDsp } from '/assets/player-audio.js';
 import { DanmakuOverlay } from '/assets/player-danmaku.js';
+import {
+  initMobileUi,
+  syncMobileTabBarThumb,
+  refreshMobilePlayerUi,
+  closeMobileSheet,
+  resetMobilePlayerState,
+  isMobilePlayerLocked,
+} from '/assets/mobile-ui.js';
 
 // ==================== Constants & Labels ====================
 
@@ -1710,6 +1718,13 @@ function renderHeroMarkup(slide, deck, transition = {}) {
         <button class="btn-secondary-cinema frosted hero-dislike-btn" data-hero-dislike="${esc(item.id)}" title="不再推荐此片，并降低同类影片推荐权重">
           ${SVG_NOT_INTERESTED}<span>不感兴趣</span>
         </button>
+        <button class="m-hero-more-btn frosted" data-hero-more="${esc(item.id)}" data-kind="${esc(item.kind || 'movie')}" aria-label="更多操作">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+            <circle cx="6" cy="12" r="1.7"></circle>
+            <circle cx="12" cy="12" r="1.7"></circle>
+            <circle cx="18" cy="12" r="1.7"></circle>
+          </svg>
+        </button>
       </div>
     </div>
     ${
@@ -3222,9 +3237,7 @@ function renderDetailPage() {
             }
             <div class="hero-meta-row">
               ${item.rating ? `<span class="spec-badge rating">★ ${Number(item.rating).toFixed(1)}</span>` : ''}
-              ${item.year ? `<span>${esc(item.year)}</span>` : ''}
-              ${item.runtime ? `<span>· ${esc(item.runtime)}</span>` : ''}
-              ${item.genres?.length ? `<span>· ${esc(item.genres.slice(0, 4).join(' / '))}</span>` : ''}
+              ${[item.year, item.runtime, item.genres?.length ? item.genres.slice(0, 4).join(' / ') : ''].filter(Boolean).length ? `<span>${esc([item.year, item.runtime, item.genres?.length ? item.genres.slice(0, 4).join(' / ') : ''].filter(Boolean).join(' · '))}</span>` : ''}
               <span class="spec-badge">${esc(item.source_label || KIND_LABELS[item.kind] || '高清正片')}</span>
             </div>
             <div class="hero-actions" style="margin-top:18px">
@@ -4247,11 +4260,12 @@ function bindSettingsTabContentEvents(root) {
   $$('[data-set-theme]', root).forEach((btn) => {
     btn.addEventListener('click', async () => {
       const row = btn.closest('.seg-row');
-      await updateSettings({ theme: btn.dataset.setTheme });
       if (row) {
         $$('[data-set-theme]', row).forEach((b) => b.classList.toggle('active', b === btn));
         syncSlidingGlider(row);
       }
+      await updateSettings({ theme: btn.dataset.setTheme });
+      if (row) requestAnimationFrame(() => syncSlidingGlider(row));
     });
   });
 
@@ -5154,6 +5168,7 @@ function syncPlayPauseIcons() {
   const paused = videoEl.paused;
   $('#playPauseBtn')?.classList.toggle('is-paused', paused);
   syncPipWindowState();
+  refreshMobilePlayerUi();
 }
 
 let volActiveTimer = null;
@@ -6913,6 +6928,9 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
 
   updatePlayerHeader();
   populateQualityMenu();
+  resetMobilePlayerState();
+  refreshMobilePlayerUi();
+  syncNativeShellState();
   populateEpisodesMenu();
 
   danmaku.load(detail.danmaku_samples || []);
@@ -7971,6 +7989,8 @@ async function closePlayer() {
     try { screen.orientation?.unlock?.(); } catch {}
   }
   if (videoEl) videoEl.style.filter = '';
+  if (webglCanvas) webglCanvas.style.filter = '';
+  resetMobilePlayerState();
   syncNativeShellState();
 
   if (state.view === 'home') renderHome();
@@ -8192,6 +8212,12 @@ function bindPlayerControls() {
     const dur = videoEl.duration || 0;
     $('#timeCurrent').textContent = formatTime(cur);
     $('#timeTotal').textContent = formatTime(dur);
+    if (document.body.classList.contains('biro-mobile')) {
+      const mc = $('#mTimeCurrent');
+      const mt = $('#mTimeTotal');
+      if (mc) mc.textContent = formatTime(cur);
+      if (mt) mt.textContent = formatTime(dur);
+    }
     if (dur > 0) {
       const pct = Math.max(0, Math.min(100, (cur / dur) * 100));
       $('#seekPlayed').style.width = `${pct}%`;
@@ -8864,6 +8890,11 @@ function bindPlayerControls() {
           n.classList.contains('skip-intro-wrap') ||
           n.classList.contains('skip-intro-pill') ||
           n.classList.contains('player-tools-fold') ||
+          n.classList.contains('m-player-top-actions') ||
+          n.classList.contains('m-player-center') ||
+          n.classList.contains('m-player-lock-overlay') ||
+          n.classList.contains('m-player-quick-bar') ||
+          n.classList.contains('m-sheet') ||
           n.classList.contains('split-handle'))
     );
 
@@ -8887,7 +8918,7 @@ function bindPlayerControls() {
   };
 
   stage.addEventListener('pointerdown', (e) => {
-    if (state.player.roiDrawActive) return;
+    if (state.player.roiDrawActive || isMobilePlayerLocked()) return;
     if (e.button !== 0 || isInsidePlayerChrome(e)) return;
     if (state.player.activePopover) return;
 
@@ -8954,7 +8985,7 @@ function bindPlayerControls() {
       const nextVol = Math.max(0, Math.min(1, touchGesture.startVol - dy / Math.max(180, rect.height * 0.55)));
       videoEl.volume = nextVol;
       videoEl.muted = nextVol === 0;
-      syncVolumeUi(true);
+      syncVolumeIcons({ showOsd: true });
     } else if (touchGesture.mode === 'bright') {
       brightnessVal = Math.max(0.35, Math.min(1.25, touchGesture.startBright - dy / Math.max(180, rect.height * 0.55)));
       videoEl.style.filter = brightnessVal === 1.0 ? '' : `brightness(${brightnessVal.toFixed(2)})`;
@@ -9874,14 +9905,24 @@ function applyPlatformClasses() {
   const cap = detectPlatformCapabilities();
   state.platform = cap;
   const b = document.body.classList;
+  const isMobilePhone = cap.isPhone;
+  const isTabletIpad = !isMobilePhone && cap.isIpad;
+  const isNativeLiquidGlass = (isMobilePhone || isTabletIpad) && cap.liquidGlass;
+  const isImitationGlass = (isMobilePhone || isTabletIpad) && !isNativeLiquidGlass;
+
+  // Strictly isolated UI mode classes — PC Desktop gets NONE of these!
+  b.toggle('biro-mobile', isMobilePhone);
+  b.toggle('biro-ipad', isTabletIpad);
   b.toggle('platform-ios', cap.isIos);
-  b.toggle('platform-ipad', cap.isIpad);
+  b.toggle('platform-ipad', isTabletIpad);
   b.toggle('platform-android', cap.isAndroid);
-  b.toggle('platform-phone', cap.isPhone);
+  b.toggle('platform-phone', isMobilePhone);
   b.toggle('ios-26', cap.isIos && cap.iosMajor >= 26);
-  b.toggle('liquid-glass', cap.liquidGlass);
+  b.toggle('liquid-glass', isNativeLiquidGlass);
+  b.toggle('imitation-glass', isImitationGlass);
   b.toggle('ios-legacy-glass', cap.isIos && !cap.liquidGlass);
   b.toggle('has-native-tabbar', cap.hasNativeTabBar);
+  b.toggle('has-native-detail-back', Boolean(window.__BIRO_NATIVE__?.nativeDetailBack));
   syncMobileTabBar();
 }
 
@@ -9894,75 +9935,7 @@ function mapViewToMobileTab(view) {
 }
 
 function syncMobileTabBar(overrideIdx = null, dragging = false) {
-  const bar = $('#mobileTabBar');
-  const thumb = $('#mobileTabThumb');
-  if (!bar || !thumb) return;
-  const activeTab = overrideIdx != null ? MOBILE_TAB_ORDER[overrideIdx] : mapViewToMobileTab(state.view);
-  const items = $$('.mobile-tab-item', bar);
-  let activeIdx = 0;
-  items.forEach((btn, idx) => {
-    const isAct = btn.dataset.mtab === activeTab;
-    btn.classList.toggle('active', isAct);
-    if (isAct) activeIdx = idx;
-  });
-  const count = Math.max(1, items.length);
-  const pct = (activeIdx * 100) / count;
-  thumb.style.width = `calc((100% - 10px) / ${count})`;
-  thumb.style.transform = `translate3d(${activeIdx * 100}%, 0, 0)${dragging ? ' scaleX(1.07) scaleY(0.95)' : ''}`;
-  bar.classList.toggle('is-scrubbing', dragging);
-}
-
-function bindMobileTabBarScrub() {
-  const bar = $('#mobileTabBar');
-  if (!bar) return;
-  let scrubbing = false;
-  let lastIdx = -1;
-
-  const idxFromClientX = (clientX) => {
-    const rect = bar.getBoundingClientRect();
-    const rel = Math.max(0, Math.min(0.9999, (clientX - rect.left) / Math.max(1, rect.width)));
-    return Math.min(MOBILE_TAB_ORDER.length - 1, Math.floor(rel * MOBILE_TAB_ORDER.length));
-  };
-
-  bar.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
-    scrubbing = true;
-    bar.setPointerCapture?.(e.pointerId);
-    const idx = idxFromClientX(e.clientX);
-    lastIdx = idx;
-    syncMobileTabBar(idx, true);
-  });
-
-  bar.addEventListener('pointermove', (e) => {
-    if (!scrubbing) return;
-    const idx = idxFromClientX(e.clientX);
-    if (idx !== lastIdx) {
-      lastIdx = idx;
-      syncMobileTabBar(idx, true);
-      try { window.__BIRO_NATIVE__?.haptic?.('light'); } catch {}
-    }
-  });
-
-  const finishScrub = (e) => {
-    if (!scrubbing) return;
-    scrubbing = false;
-    const idx = e && Number.isFinite(e.clientX) ? idxFromClientX(e.clientX) : lastIdx;
-    const target = MOBILE_TAB_ORDER[idx >= 0 ? idx : 0];
-    syncMobileTabBar(idx >= 0 ? idx : 0, false);
-    if (target) {
-      try { window.__BIRO_NATIVE__?.haptic?.('light'); } catch {}
-      if (target === 'settings') openSettingsPage('general');
-      else setView(target);
-    }
-    lastIdx = -1;
-  };
-
-  bar.addEventListener('pointerup', finishScrub);
-  bar.addEventListener('pointercancel', () => {
-    scrubbing = false;
-    lastIdx = -1;
-    syncMobileTabBar();
-  });
+  syncMobileTabBarThumb(overrideIdx, { dragging });
 }
 
 function syncNativeShellState() {
@@ -9987,15 +9960,74 @@ function syncNativeShellState() {
 }
 
 function initPlatformBridge() {
+  initMobileUi({
+    state,
+    getView: () => state.view,
+    mapViewToMobileTab,
+    navigate: (tab) => {
+      if (tab === 'settings') openSettingsPage('general');
+      else setView(tab);
+    },
+    openDetail: (kind, id) => openDetail(kind, id),
+    shuffleHero: () => shuffleHeroBatch(),
+    dislikeHero: (id) => dismissHeroSlide(id),
+    getActiveEpisodeStreams: () => getActiveEpisodeStreams(),
+    switchEpisode: (idx) => {
+      const eps = state.player.detail?.episodes || [];
+      if (idx < 0 || idx >= eps.length) return;
+      persistPlaybackProgress();
+      state.player.episodeIdx = idx;
+      state.player.streamIdx = 0;
+      state.player.failoverTried = 0;
+      updatePlayerHeader();
+      populateQualityMenu();
+      loadActiveStream(0);
+      refreshMobilePlayerUi();
+    },
+    switchLine: (idx) => {
+      const streams = getActiveEpisodeStreams();
+      if (idx < 0 || idx >= streams.length) return;
+      state.player.streamIdx = idx;
+      state.player.failoverTried = 0;
+      populateQualityMenu();
+      updatePlayerHeader();
+      loadActiveStream(videoEl.currentTime || 0, { manualLine: true });
+    },
+    setEnhancementField: (field, val) => {
+      if (field === 'super_res') state.player.enhancement.super_res = val;
+      else if (field === 'interp') state.player.enhancement.interp = val;
+      else if (field === 'lut') state.player.enhancement.lut = val;
+      else if (field === 'hdr_mode') state.player.enhancement.hdr_mode = val;
+      else if (field === 'audio_dsp') state.player.enhancement.audio_dsp = val;
+      applyEnhancementPipeline();
+      refreshMobilePlayerUi();
+    },
+    setWatermarkMode: (mode) => {
+      const btn = $(`#purifyWmSegRow [data-purify-wm="${mode}"]`);
+      if (btn) btn.click();
+      refreshMobilePlayerUi();
+    },
+    setPlaybackRate: (r) => {
+      videoEl.playbackRate = r;
+      $$('#speedMenuList [data-rate]').forEach((b) => b.classList.toggle('active', Number(b.dataset.rate) === r));
+      showGestureToast(`${r}× 倍速`, 1100);
+    },
+    seekBy: (sec) => seekBy(sec),
+    togglePlayPause: (ripple) => togglePlayPause(ripple),
+    toggleFullscreen: () => toggleFullscreen(),
+    bumpHud: () => bumpHud(),
+    showGestureToast: (msg, ms) => showGestureToast(msg, ms),
+  });
   applyPlatformClasses();
-  bindMobileTabBarScrub();
 
   window.__biroNavigate = (view) => {
+    closeMobileSheet();
     if (view === 'settings') openSettingsPage('general');
     else setView(view || 'home');
   };
   window.__biroOpenSearch = () => openSearchIsland();
   window.__biroGoBack = () => {
+    if ($('#mobileSheet')?.classList.contains('is-open')) { closeMobileSheet(); return true; }
     if (state.player.open) { closePlayer(); return true; }
     if (state.searchPhase !== 'closed') { closeSearchIsland(); return true; }
     if (state.view === 'detail') { setView(state.prevView || 'home'); return true; }
@@ -10003,6 +10035,7 @@ function initPlatformBridge() {
     return false;
   };
   window.__biroHandleBack = () => {
+    if ($('#mobileSheet')?.classList.contains('is-open')) { closeMobileSheet(); return true; }
     if (state.player.activePopover) { closeAllPopovers(); return true; }
     if (!$('#castOverlay')?.classList.contains('hidden')) {
       $('#castOverlay')?.classList.add('hidden');

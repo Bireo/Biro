@@ -40,6 +40,7 @@ struct BiroWebView: UIViewRepresentable {
         let liquidGlass = osMajor >= 26
         let platformName = isIpad ? "ipados" : "ios"
         let nativeTabBar = !isIpad
+        let nativeDetailBack = liquidGlass && !isIpad
 
         let initScript = """
         (function() {
@@ -58,6 +59,7 @@ struct BiroWebView: UIViewRepresentable {
             iosVersion: \(osMajor),
             liquidGlass: \(liquidGlass ? "true" : "false"),
             nativeTabBar: \(nativeTabBar ? "true" : "false"),
+            nativeDetailBack: \(nativeDetailBack ? "true" : "false"),
             ocrEngine: 'apple-vision-ane',
             syncState: function(payload) {
               try {

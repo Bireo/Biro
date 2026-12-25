@@ -20,8 +20,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Biro"
-        CFBundleShortVersionString: "1.0.5"
-        CFBundleVersion: "10500"
+        CFBundleShortVersionString: "1.0.6"
+        CFBundleVersion: "10600"
         LSRequiresIPhoneOS: true
         UIViewControllerBasedStatusBarAppearance: true
         NSAppTransportSecurity:
@@ -47,8 +47,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.biro.cinema
         PRODUCT_NAME: Biro
-        MARKETING_VERSION: "1.0.5"
-        CURRENT_PROJECT_VERSION: "10500"
+        MARKETING_VERSION: "1.0.6"
+        CURRENT_PROJECT_VERSION: "10600"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"

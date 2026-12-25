@@ -9,6 +9,7 @@
   <meta name="format-detection" content="telephone=no" />
   <title>Biro</title>
   <link rel="stylesheet" href="/assets/styles.css" />
+  <link rel="stylesheet" href="/assets/mobile.css" />
   <script src="/assets/vendor/hls.min.js" defer></script>
 </head>
 <body>
@@ -217,6 +218,36 @@
       <!-- Subtle Center Play/Pause Ripple Indicator -->
       <div class="center-feedback hidden" id="centerFeedback"></div>
 
+      <!-- Mobile Cinema Player Center Transport (-10s · Play/Pause · +10s) & Lock Screen Unlock -->
+      <div class="m-player-center mobile-only-el" id="mobilePlayerCenter">
+        <button class="m-transport-btn" id="mCenterBackBtn" aria-label="后退 10 秒">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9.6 6.7A8.8 8.8 0 1 1 5.4 15.6"></path>
+            <polyline points="11.2 3.2 8.2 6.8 12.1 9.2"></polyline>
+          </svg>
+          <span class="m-skip-badge">10</span>
+        </button>
+        <button class="m-transport-btn primary is-paused" id="mCenterPlayBtn" aria-label="播放暂停">
+          <svg class="m-icon-play" viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><path d="M6.8 4.8a1 1 0 0 1 1.52-.85l11 7.2a1 1 0 0 1 0 1.7l-11 7.2A1 1 0 0 1 6.8 19.2V4.8z"></path></svg>
+          <svg class="m-icon-pause" viewBox="0 0 24 24" width="26" height="26" fill="currentColor"><rect x="6" y="4.5" width="4.2" height="15" rx="1.4"></rect><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.4"></rect></svg>
+        </button>
+        <button class="m-transport-btn" id="mCenterFwdBtn" aria-label="前进 10 秒">
+          <svg viewBox="0 0 28 28" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18.4 6.7A8.8 8.8 0 1 0 22.6 15.6"></path>
+            <polyline points="16.8 3.2 19.8 6.8 15.9 9.2"></polyline>
+          </svg>
+          <span class="m-skip-badge">10</span>
+        </button>
+      </div>
+      <div class="m-player-lock-overlay mobile-only-el" id="mobilePlayerLockOverlay">
+        <button class="m-icon-circle" id="mUnlockBtn" aria-label="解锁屏幕">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="11" width="16" height="10" rx="2.5"></rect>
+            <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+          </svg>
+        </button>
+      </div>
+
       <!-- Cinema Side-Wing Seek Ripple Feedback (-10s / +10s) -->
       <div class="seek-ripple left" id="seekRippleLeft" aria-hidden="true">
         <div class="sr-inner">
@@ -336,6 +367,28 @@
               </button>
             </div>
             <button class="p-icon-btn frosted player-tools-trigger" id="playerToolsTrigger" title="画中画与投屏" aria-label="展开工具">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor">
+                <circle cx="6" cy="12" r="1.7"></circle>
+                <circle cx="12" cy="12" r="1.7"></circle>
+                <circle cx="18" cy="12" r="1.7"></circle>
+              </svg>
+            </button>
+          </div>
+          <!-- Dedicated Mobile Player Top Actions (Strictly Hidden on PC!) -->
+          <div class="m-player-top-actions mobile-only-el">
+            <button class="m-icon-circle" id="mPlayerLockBtn" aria-label="锁定屏幕">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="11" width="16" height="10" rx="2.5"></rect>
+                <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
+              </svg>
+            </button>
+            <button class="m-icon-circle" id="mPlayerCastBtn" aria-label="投屏">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2 16.1A5 5 0 0 1 5.9 20M2 12.05A9 9 0 0 1 9.95 20M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"></path>
+                <line x1="2" y1="20" x2="2.01" y2="20"></line>
+              </svg>
+            </button>
+            <button class="m-icon-circle" id="mPlayerMoreBtn" aria-label="播放设置">
               <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor">
                 <circle cx="6" cy="12" r="1.7"></circle>
                 <circle cx="12" cy="12" r="1.7"></circle>
@@ -657,6 +710,21 @@
             <button class="p-pill" id="btnPopoverColor" data-open-popover="color" title="臻彩色彩与音效 (L)">臻彩</button>
             <button class="p-btn" id="fullscreenBtn" title="全屏 (F / F11)" aria-label="全屏">
               <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Dedicated Compact Mobile Player Quick Bar (Strictly Hidden on PC!) -->
+        <div class="m-player-quick-bar mobile-only-el" id="mobilePlayerQuickBar">
+          <div class="m-time-display"><span id="mTimeCurrent">00:00</span> / <span id="mTimeTotal">00:00</span></div>
+          <div class="m-quick-actions">
+            <button class="m-quick-pill hidden" id="mQuickEpBtn">选集</button>
+            <button class="m-quick-pill" id="mQuickSpeedBtn">1.0×</button>
+            <button class="m-quick-pill" id="mQuickEnhBtn">画质·净化</button>
+            <button class="m-quick-pill icon-only" id="mQuickFsBtn" aria-label="横屏全屏">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path>
               </svg>
             </button>

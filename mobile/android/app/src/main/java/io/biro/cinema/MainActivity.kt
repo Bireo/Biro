@@ -1,10 +1,12 @@
 package io.biro.cinema
 
 import android.annotation.SuppressLint
+import android.app.PictureInPictureParams
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -35,7 +37,7 @@ class MainActivity : AppCompatActivity() {
     private var isDarkTheme: Boolean = true
 
     companion object {
-        private const val ASSET_VERSION = "1.0.5"
+        private const val ASSET_VERSION = "1.0.6"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -132,6 +134,19 @@ class MainActivity : AppCompatActivity() {
         )
 
         bootRustServer()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (isPlayerOpen && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun bootRustServer() {

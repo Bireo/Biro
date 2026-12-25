@@ -57,6 +57,11 @@ struct BiroRootView: View {
         !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen
     }
 
+    private var showNativeDetailBack: Bool {
+        let isIos26 = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+        return isIos26 && !isIpad && bridgeState.detailOpen && !bridgeState.playerOpen && !bridgeState.searchOpen
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             (bridgeState.isDarkTheme
@@ -93,6 +98,22 @@ struct BiroRootView: View {
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(.white.opacity(0.78))
                 }
+            }
+
+            // Native iOS 26+ Liquid Glass Circular Back Button on Detail screen
+            if bridgeState.serverUrl != nil && showNativeDetailBack {
+                VStack {
+                    HStack {
+                        BiroGlassBackCircleButton(isDark: bridgeState.isDarkTheme) {
+                            bridgeState.webView?.evaluateJavaScript("window.__biroGoBack && window.__biroGoBack();", completionHandler: nil)
+                        }
+                        .padding(.leading, 14)
+                        .padding(.top, 10)
+                        Spacer()
+                    }
+                    Spacer()
+                }
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
             }
 
             // Native iOS 26+ Liquid Glass Floating Tab Bar (iPhone only; iPad uses spacious top Liquid Glass pill)

@@ -1,0 +1,1413 @@
+//! Live Chinese-First Boutique Media Aggregator, Faceted Full-Catalog Engine & Personalized Recommender:
+//! - Combines 10 live-benchmarked MacCMS v10 HD VOD stations + Chinese-first Douban Hot Charts + Bangumi Calendar
+//! - Real-time paginated multi-source `/api/catalog` with sub-category routing (国漫/日漫/欧美动漫/国产剧/韩剧/日剧/美剧/动作/科幻/大陆综艺...)
+//! - Hybrid Personalized Affinity + Multi-Source Consensus Heat recommendation engine (`/api/recommend`)
+//! - Strict low-quality/camrip/NSFW rejection + cross-source title dedup + exact-title playback matching
+
+use crate::vod::{self, AggregatedVodItem, SearchFilterStats, VodSourceConfig};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebMediaCard {
+    pub id: String,
+    pub kind: String, // movie | series | anime | variety
+    #[serde(default)]
+    pub sub_category: Option<String>, // 国漫 | 日漫 | 国产剧 | 韩剧 | 动作片 | 大陆综艺 ...
+    #[serde(default)]
+    pub region: Option<String>, // 中国大陆 | 中国港台 | 日本 | 韩国 | 欧美 | 其他
+    #[serde(default)]
+    pub heat_score: f32,
+    pub title: String,
+    pub original_title: Option<String>,
+    pub year: Option<String>,
+    pub rating: Option<f32>,
+    pub overview: String,
+    pub genres: Vec<String>,
+    pub poster_url: Option<String>,
+    pub backdrop_url: Option<String>,
+    pub clear_logo_url: Option<String>,
+    pub runtime: Option<String>,
+    pub cast: Vec<String>,
+    pub director: Vec<String>,
+    pub awards: Option<String>,
+    pub badges: Vec<String>,
+    pub source_label: String,
+    pub local_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebEpisode {
+    pub id: String,
+    pub season: u32,
+    pub episode: u32,
+    pub title: String,
+    pub overview: String,
+    pub thumbnail: Option<String>,
+    pub released: Option<String>,
+    #[serde(default)]
+    pub streams: Vec<WebPlayableStream>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebPlayableStream {
+    pub id: String,
+    pub label: String,
+    pub quality: String,
+    pub url: String,
+    pub format: String, // hls | mp4
+    pub specs: Vec<String>,
+    pub bitrate_label: String,
+    pub source_kind: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebDetailResponse {
+    pub item: WebMediaCard,
+    pub episodes: Vec<WebEpisode>,
+    pub streams: Vec<WebPlayableStream>,
+    pub danmaku_samples: Vec<DanmakuSeed>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DanmakuSeed {
+    pub time_sec: f64,
+    pub text: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CalendarDayDto {
+    pub weekday_id: u8,
+    pub weekday_cn: String,
+    pub items: Vec<WebMediaCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverPayload {
+    pub updated_at: String,
+    pub hero: Vec<WebMediaCard>,
+    pub hot_all: Vec<WebMediaCard>,
+    pub movies: Vec<WebMediaCard>,
+    pub series: Vec<WebMediaCard>,
+    pub cn_anime: Vec<WebMediaCard>,
+    pub jp_anime: Vec<WebMediaCard>,
+    pub anime: Vec<WebMediaCard>,
+    pub variety: Vec<WebMediaCard>,
+    pub calendar: Vec<CalendarDayDto>,
+    pub quality_stats: SearchFilterStats,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CatalogQueryParams {
+    pub kind: Option<String>,   // all | movie | series | anime | variety
+    pub sub: Option<String>,    // 全部 | 国漫 | 日漫 | 国产剧 | 韩剧 | 动作片 ...
+    pub region: Option<String>, // 全部 | 中国大陆 | 中国港台 | 日本 | 韩国 | 欧美 | 其他
+    pub year: Option<String>,   // 全部 | 2026 | 2025 | 2024 | 2023 | 2020-2022 | 更早
+    pub sort: Option<String>,   // hot | newest | rating
+    pub page: Option<u32>,
+    pub filter_low_quality: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogPageResponse {
+    pub items: Vec<WebMediaCard>,
+    pub page: u32,
+    pub has_more: bool,
+    pub filtered_low_quality: usize,
+    pub sources_queried: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct TasteProfileReq {
+    pub kind_weights: HashMap<String, f32>,
+    pub sub_weights: HashMap<String, f32>,
+    pub genre_weights: HashMap<String, f32>,
+    pub region_weights: HashMap<String, f32>,
+    pub exclude_ids: Vec<String>,
+    pub disliked_titles: Vec<String>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecommendResponse {
+    pub items: Vec<WebMediaCard>,
+    pub is_personalized: bool,
+    pub reason_tags: Vec<String>,
+    pub pool_size: usize,
+}
+
+pub struct LiveCatalogCache {
+    http: Client,
+    vod_sources: Arc<RwLock<Vec<VodSourceConfig>>>,
+    discover_cache: Arc<RwLock<Option<(Instant, DiscoverPayload)>>>,
+    catalog_page_cache: Arc<RwLock<HashMap<String, (Instant, CatalogPageResponse)>>>,
+    vod_index: Arc<RwLock<HashMap<String, AggregatedVodItem>>>,
+    item_index: Arc<RwLock<HashMap<String, WebMediaCard>>>,
+    poster_fallbacks: Arc<RwLock<HashMap<String, Vec<String>>>>,
+}
+
+fn record_agg_fallbacks(map: &mut HashMap<String, Vec<String>>, agg: &AggregatedVodItem) {
+    if map.len() > 4000 {
+        map.clear();
+    }
+    if let Some(primary) = agg.card.poster_url.as_deref() {
+        if !agg.poster_fallbacks.is_empty() {
+            let entry = map.entry(primary.to_string()).or_default();
+            for fb in &agg.poster_fallbacks {
+                if fb != primary && !entry.contains(fb) && entry.len() < 4 {
+                    entry.push(fb.clone());
+                }
+            }
+        }
+    }
+    if let (Some(bg), Some(poster)) = (agg.card.backdrop_url.as_deref(), agg.card.poster_url.as_deref()) {
+        if bg != poster {
+            let entry = map.entry(bg.to_string()).or_default();
+            if !entry.contains(&poster.to_string()) {
+                entry.insert(0, poster.to_string());
+            }
+            for fb in &agg.poster_fallbacks {
+                if fb != bg && !entry.contains(fb) && entry.len() < 4 {
+                    entry.push(fb.clone());
+                }
+            }
+        }
+    }
+}
+
+impl LiveCatalogCache {
+    pub fn new(initial_sources: Option<Vec<VodSourceConfig>>) -> Self {
+        let http = Client::builder()
+            .user_agent(UA)
+            .connect_timeout(Duration::from_millis(2000))
+            .timeout(Duration::from_secs(6))
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(32)
+            .build()
+            .expect("http client");
+        let sources = initial_sources
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(vod::default_vod_sources);
+        Self {
+            http,
+            vod_sources: Arc::new(RwLock::new(sources)),
+            discover_cache: Arc::new(RwLock::new(None)),
+            catalog_page_cache: Arc::new(RwLock::new(HashMap::new())),
+            vod_index: Arc::new(RwLock::new(HashMap::new())),
+            item_index: Arc::new(RwLock::new(HashMap::new())),
+            poster_fallbacks: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub async fn get_poster_fallbacks(&self, primary_url: &str) -> Vec<String> {
+        self.poster_fallbacks
+            .read()
+            .await
+            .get(primary_url)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub async fn list_vod_sources(&self) -> Vec<VodSourceConfig> {
+        self.vod_sources.read().await.clone()
+    }
+
+    pub async fn set_vod_sources(&self, next: Vec<VodSourceConfig>) {
+        *self.vod_sources.write().await = next;
+        *self.discover_cache.write().await = None;
+        self.catalog_page_cache.write().await.clear();
+    }
+
+    pub async fn sync_ziyuanzhan(&self) -> Result<Vec<VodSourceConfig>, String> {
+        let existing = self.list_vod_sources().await;
+        let added = vod::sync_ziyuanzhan_clean_sources(&self.http, &existing).await?;
+        if !added.is_empty() {
+            let mut guard = self.vod_sources.write().await;
+            guard.extend(added.clone());
+            *self.discover_cache.write().await = None;
+            self.catalog_page_cache.write().await.clear();
+        }
+        Ok(added)
+    }
+
+    pub async fn get_discover(
+        &self,
+        force_refresh: bool,
+        filter_low_quality: bool,
+    ) -> DiscoverPayload {
+        if !force_refresh {
+            if let Some((ts, cached)) = self.discover_cache.read().await.as_ref() {
+                if ts.elapsed() < Duration::from_secs(600) {
+                    return cached.clone();
+                }
+            }
+        }
+
+        let enabled: Vec<VodSourceConfig> = self
+            .vod_sources
+            .read()
+            .await
+            .iter()
+            .filter(|s| s.enabled)
+            .cloned()
+            .collect();
+
+        // Concurrently pull Chinese-first multi-source VOD sub-categories (国漫, 日漫, 国产剧, 动作/科幻电影, 大陆综艺)
+        let mut futs = Vec::new();
+        for src in enabled.iter() {
+            let queries: Vec<&str> = match src.id.as_str() {
+                "vod:jisu" => vec![
+                    "ac=detail&t=24&pg=1", // 国漫
+                    "ac=detail&t=25&pg=1", // 日漫
+                    "ac=detail&t=20&pg=1", // 国产剧
+                    "ac=detail&t=9&pg=1",  // 动作片
+                    "ac=detail&t=12&pg=1", // 科幻片
+                ],
+                "vod:jinying" => vec![
+                    "ac=detail&t=24&pg=1", // 国漫
+                    "ac=detail&t=20&pg=1", // 国产剧
+                    "ac=detail&t=27&pg=1", // 综艺
+                    "ac=detail&t=11&pg=1", // 喜剧片
+                ],
+                "vod:modu" => vec![
+                    "ac=detail&t=1&pg=1",  // 国产动漫
+                    "ac=detail&t=2&pg=1",  // 日韩动漫
+                    "ac=detail&t=3&pg=1",  // 欧美动漫
+                ],
+                "vod:feifan" => vec![
+                    "ac=detail&t=13&pg=1", // 国产剧
+                    "ac=detail&t=25&pg=1", // 大陆综艺
+                    "ac=detail&t=6&pg=1",  // 动作片
+                ],
+                _ => vec![],
+            };
+            for q in queries {
+                let http = self.http.clone();
+                let s = src.clone();
+                futs.push(async move {
+                    let (items, filt, lat) = vod::fetch_vod_query(&http, &s, q, filter_low_quality).await;
+                    (s.id, items, filt, lat)
+                });
+            }
+        }
+
+        // Parallel Chinese-first Douban Hot Charts + Live VOD Sub-Categories + Bangumi + Balanced Hero
+        let (
+            vod_batches,
+            db_cn_movies,
+            db_top_movies,
+            db_cn_series,
+            db_kr_series,
+            db_us_series,
+            db_jp_anime,
+            db_variety,
+            calendar_res,
+            hero_items,
+        ) = tokio::join!(
+            futures_util::future::join_all(futs),
+            self.fetch_douban_hot("movie", "华语", "movie", Some("华语电影"), Some("中国大陆"), 20),
+            self.fetch_douban_hot("movie", "豆瓣高分", "movie", Some("剧情片"), None, 16),
+            self.fetch_douban_hot("tv", "国产剧", "series", Some("国产剧"), Some("中国大陆"), 22),
+            self.fetch_douban_hot("tv", "韩剧", "series", Some("韩剧"), Some("韩国"), 12),
+            self.fetch_douban_hot("tv", "美剧", "series", Some("欧美剧"), Some("欧美"), 10),
+            self.fetch_douban_hot("tv", "日本动画", "anime", Some("日漫"), Some("日本"), 20),
+            self.fetch_douban_hot("tv", "综艺", "variety", Some("大陆综艺"), Some("中国大陆"), 20),
+            self.fetch_bangumi_calendar(),
+            self.build_verified_hero(&enabled, filter_low_quality),
+        );
+
+        let mut raw_all = Vec::new();
+        let mut total_filtered = 0usize;
+        let mut latencies: HashMap<String, u32> = HashMap::new();
+
+        for (sid, items, filt, lat) in vod_batches {
+            raw_all.extend(items);
+            total_filtered += filt;
+            if let Some(ms) = lat {
+                latencies.insert(sid, ms);
+            }
+        }
+
+        if !latencies.is_empty() {
+            let mut guard = self.vod_sources.write().await;
+            for src in guard.iter_mut() {
+                if let Some(ms) = latencies.get(&src.id) {
+                    src.last_latency_ms = Some(*ms);
+                }
+            }
+        }
+
+        let raw_count = raw_all.len() + total_filtered;
+        let merged = vod::dedup_and_merge(raw_all);
+        let merged_count = merged.len();
+
+        let mut movies = Vec::new();
+        let mut series = Vec::new();
+        let mut cn_anime = Vec::new();
+        let mut jp_anime = Vec::new();
+        let mut anime = Vec::new();
+        let mut variety = Vec::new();
+        let mut seen_titles: HashSet<String> = HashSet::new();
+
+        let mut push_unique = |target: &mut Vec<WebMediaCard>, list: Vec<WebMediaCard>, cap: usize| {
+            for card in list {
+                let k = format!("{}:{}", card.kind, vod::normalize_dedup_title(&card.title));
+                if target.len() < cap && seen_titles.insert(k) {
+                    target.push(card);
+                }
+            }
+        };
+
+        // 1. Chinese-first curated Douban hot hits lead each bucket
+        push_unique(&mut movies, db_cn_movies.unwrap_or_default(), 20);
+        push_unique(&mut movies, db_top_movies.unwrap_or_default(), 32);
+        push_unique(&mut series, db_cn_series.unwrap_or_default(), 22);
+        push_unique(&mut series, db_kr_series.unwrap_or_default(), 32);
+        push_unique(&mut series, db_us_series.unwrap_or_default(), 40);
+        push_unique(&mut jp_anime, db_jp_anime.unwrap_or_default(), 20);
+        push_unique(&mut variety, db_variety.unwrap_or_default(), 20);
+
+        // 2. Index ALL VOD merged items + split 国漫 vs 日漫 + append fresh VOD hits
+        {
+            let mut vidx = self.vod_index.write().await;
+            let mut cidx = self.item_index.write().await;
+            let mut fb = self.poster_fallbacks.write().await;
+            for agg in &merged {
+                record_agg_fallbacks(&mut fb, agg);
+                vidx.insert(agg.card.id.clone(), agg.clone());
+                cidx.insert(agg.card.id.clone(), agg.card.clone());
+            }
+            for c in movies
+                .iter()
+                .chain(series.iter())
+                .chain(jp_anime.iter())
+                .chain(variety.iter())
+            {
+                cidx.insert(c.id.clone(), c.clone());
+            }
+        }
+
+        let mut vod_sorted = merged;
+        vod_sorted.sort_by(|a, b| {
+            b.card
+                .heat_score
+                .partial_cmp(&a.card.heat_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for agg in vod_sorted {
+            if agg.card.poster_url.is_none() {
+                continue;
+            }
+            let sub = agg.card.sub_category.as_deref().unwrap_or("");
+            let k = format!("{}:{}", agg.card.kind, vod::normalize_dedup_title(&agg.card.title));
+            if !seen_titles.insert(k) {
+                continue;
+            }
+            match agg.card.kind.as_str() {
+                "movie" if movies.len() < 56 => movies.push(agg.card),
+                "series" if series.len() < 56 => series.push(agg.card),
+                "anime" => {
+                    if sub == "国漫" && cn_anime.len() < 32 {
+                        cn_anime.push(agg.card);
+                    } else if jp_anime.len() < 36 {
+                        jp_anime.push(agg.card);
+                    }
+                }
+                "variety" if variety.len() < 44 => variety.push(agg.card),
+                _ => {}
+            }
+        }
+
+        // Interleave 国漫 & 日漫 into unified `anime` rail so Chinese & Japanese anime both shine!
+        let max_a = cn_anime.len().max(jp_anime.len());
+        for i in 0..max_a {
+            if let Some(c) = cn_anime.get(i) {
+                anime.push(c.clone());
+            }
+            if let Some(j) = jp_anime.get(i) {
+                anime.push(j.clone());
+            }
+        }
+
+        // Build balanced Real-Time Multi-Source Hot All-Star Leaderboard (`hot_all`)
+        let mut hot_all = Vec::new();
+        let mut hot_seen = HashSet::new();
+        let buckets: [&Vec<WebMediaCard>; 5] = [&series, &cn_anime, &movies, &jp_anime, &variety];
+        for rank in 0..8 {
+            for b in buckets {
+                if let Some(card) = b.get(rank) {
+                    if hot_seen.insert(card.id.clone()) {
+                        hot_all.push(card.clone());
+                    }
+                }
+            }
+        }
+
+        let calendar = calendar_res.unwrap_or_default();
+        {
+            let mut cidx = self.item_index.write().await;
+            for day in &calendar {
+                for item in &day.items {
+                    cidx.insert(item.id.clone(), item.clone());
+                }
+            }
+            for item in cn_anime.iter().chain(anime.iter()) {
+                cidx.insert(item.id.clone(), item.clone());
+            }
+        }
+
+        let hero = if !hero_items.is_empty() {
+            hero_items
+        } else {
+            movies.iter().take(5).cloned().collect()
+        };
+
+        let payload = DiscoverPayload {
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            hero,
+            hot_all,
+            movies,
+            series,
+            cn_anime,
+            jp_anime,
+            anime,
+            variety,
+            calendar,
+            quality_stats: SearchFilterStats {
+                raw_count,
+                merged_count,
+                filtered_low_quality: total_filtered,
+                sources_queried: enabled.len(),
+            },
+        };
+
+        *self.discover_cache.write().await = Some((Instant::now(), payload.clone()));
+        payload
+    }
+
+    /// Real paginated multi-source faceted catalog endpoint (`/api/catalog`):
+    /// Lets users browse HUNDREDS/THOUSANDS of titles across ALL sources with fine-grained sub-categories!
+    pub async fn browse_catalog(&self, params: &CatalogQueryParams) -> CatalogPageResponse {
+        let kind = params.kind.as_deref().unwrap_or("all");
+        let sub = params.sub.as_deref().unwrap_or("全部");
+        let region = params.region.as_deref().unwrap_or("全部");
+        let year = params.year.as_deref().unwrap_or("全部");
+        let sort = params.sort.as_deref().unwrap_or("hot");
+        let page = params.page.unwrap_or(1).clamp(1, 30);
+        let filter_lq = params.filter_low_quality.unwrap_or(true);
+
+        let cache_key = format!("{kind}|{sub}|{region}|{year}|{sort}|{page}|{filter_lq}");
+        if let Some((ts, cached)) = self.catalog_page_cache.read().await.get(&cache_key) {
+            if ts.elapsed() < Duration::from_secs(300) {
+                return cached.clone();
+            }
+        }
+
+        let enabled: Vec<VodSourceConfig> = self
+            .vod_sources
+            .read()
+            .await
+            .iter()
+            .filter(|s| s.enabled)
+            .cloned()
+            .collect();
+
+        // Map (kind, sub) -> exact MacCMS type_ids across our fastest clean multi-family stations!
+        let mut futs = Vec::new();
+        let mut queried_sources = HashSet::new();
+
+        for src in enabled.iter() {
+            let tids = resolve_vod_type_ids(&src.id, kind, sub);
+            for tid in tids {
+                queried_sources.insert(src.id.clone());
+                let q = format!("ac=detail&t={tid}&pg={page}");
+                let http = self.http.clone();
+                let s = src.clone();
+                futs.push(async move { vod::fetch_vod_query(&http, &s, &q, filter_lq).await });
+            }
+        }
+
+        // Also blend real Douban hot charts on page=1 when sort="hot" for curated popularity!
+        let db_fut = async {
+            if page != 1 || sort != "hot" {
+                return Vec::new();
+            }
+            let req_pair: Option<(&str, &str, &str, Option<&str>, Option<&str>)> = match (kind, sub) {
+                ("movie", "全部") | ("movie", "华语电影") => {
+                    Some(("movie", "华语", "movie", Some("华语电影"), Some("中国大陆")))
+                }
+                ("series", "全部") | ("series", "国产剧") => {
+                    Some(("tv", "国产剧", "series", Some("国产剧"), Some("中国大陆")))
+                }
+                ("series", "韩剧") => Some(("tv", "韩剧", "series", Some("韩剧"), Some("韩国"))),
+                ("series", "日剧") => Some(("tv", "日剧", "series", Some("日剧"), Some("日本"))),
+                ("series", "欧美剧") => Some(("tv", "美剧", "series", Some("欧美剧"), Some("欧美"))),
+                ("anime", "日漫") => Some(("tv", "日本动画", "anime", Some("日漫"), Some("日本"))),
+                ("variety", "全部") | ("variety", "大陆综艺") => {
+                    Some(("tv", "综艺", "variety", Some("大陆综艺"), Some("中国大陆")))
+                }
+                _ => None,
+            };
+            if let Some((dt, tag, k, sc, rg)) = req_pair {
+                self.fetch_douban_hot(dt, tag, k, sc, rg, 16)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+
+        let (batches, db_cards) = tokio::join!(futures_util::future::join_all(futs), db_fut);
+
+        let mut raw_all = Vec::new();
+        let mut filtered_total = 0usize;
+        for (items, filt, _) in batches {
+            raw_all.extend(items);
+            filtered_total += filt;
+        }
+
+        let merged = vod::dedup_and_merge(raw_all);
+        let has_more = merged.len() >= 12;
+
+        // Index newly discovered VOD items so clicking ANY page-2/3/4 item plays immediately!
+        {
+            let mut vidx = self.vod_index.write().await;
+            let mut cidx = self.item_index.write().await;
+            let mut fb = self.poster_fallbacks.write().await;
+            for agg in &merged {
+                record_agg_fallbacks(&mut fb, agg);
+                vidx.insert(agg.card.id.clone(), agg.clone());
+                cidx.insert(agg.card.id.clone(), agg.card.clone());
+            }
+            for c in &db_cards {
+                cidx.insert(c.id.clone(), c.clone());
+            }
+        }
+
+        let mut cards: Vec<WebMediaCard> = Vec::new();
+        let mut seen = HashSet::new();
+        for c in db_cards {
+            let k = format!("{}:{}", c.kind, vod::normalize_dedup_title(&c.title));
+            if seen.insert(k) {
+                cards.push(c);
+            }
+        }
+        for agg in merged {
+            if agg.card.poster_url.is_none() {
+                continue;
+            }
+            let k = format!("{}:{}", agg.card.kind, vod::normalize_dedup_title(&agg.card.title));
+            if seen.insert(k) {
+                cards.push(agg.card);
+            }
+        }
+
+        // Apply fine-grained client-selected facet filters (kind, sub, region, year)
+        cards.retain(|c| {
+            if kind != "all" && c.kind != kind {
+                return false;
+            }
+            if sub != "全部" {
+                let sc = c.sub_category.as_deref().unwrap_or("");
+                let g_match = c.genres.iter().any(|g| g.contains(sub));
+                let r_match = sub == "华语电影"
+                    && matches!(c.region.as_deref(), Some("中国大陆") | Some("中国港台"));
+                if sc != sub && !g_match && !r_match {
+                    return false;
+                }
+            }
+            if region != "全部" && c.region.as_deref().unwrap_or("其他") != region {
+                return false;
+            }
+            if year != "全部" {
+                let y = c.year.as_deref().and_then(|s| s.parse::<u16>().ok());
+                let ok = match (year, y) {
+                    ("2026", Some(2026)) => true,
+                    ("2025", Some(2025)) => true,
+                    ("2024", Some(2024)) => true,
+                    ("2023", Some(2023)) => true,
+                    ("2020-2022", Some(v)) if (2020..=2022).contains(&v) => true,
+                    ("更早", Some(v)) if v < 2020 => true,
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+            true
+        });
+
+        match sort {
+            "rating" => cards.sort_by(|a, b| {
+                b.rating
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.rating.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            "newest" => cards.sort_by(|a, b| b.year.cmp(&a.year)),
+            _ => cards.sort_by(|a, b| {
+                b.heat_score
+                    .partial_cmp(&a.heat_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+        }
+
+        let resp = CatalogPageResponse {
+            items: cards,
+            page,
+            has_more,
+            filtered_low_quality: filtered_total,
+            sources_queried: queried_sources.len().max(1),
+        };
+        self.catalog_page_cache
+            .write()
+            .await
+            .insert(cache_key, (Instant::now(), resp.clone()));
+        resp
+    }
+
+    /// Hybrid Personalized Affinity + Multi-Source Consensus Heat Recommendation Engine.
+    pub async fn recommend_personalized(&self, req: &TasteProfileReq) -> RecommendResponse {
+        let exclude: HashSet<&str> = req.exclude_ids.iter().map(String::as_str).collect();
+        let disliked_titles: HashSet<String> = req
+            .disliked_titles
+            .iter()
+            .map(|t| vod::normalize_dedup_title(t))
+            .filter(|t| !t.is_empty())
+            .collect();
+        let has_taste = !req.kind_weights.is_empty()
+            || !req.sub_weights.is_empty()
+            || !req.genre_weights.is_empty()
+            || !req.region_weights.is_empty();
+
+        // Collect all indexed cards across ALL sources (Douban + 10 VOD stations + Bangumi)
+        let pool: Vec<WebMediaCard> = {
+            let idx = self.item_index.read().await;
+            idx.values()
+                .filter(|c| {
+                    c.poster_url.is_some()
+                        && !exclude.contains(c.id.as_str())
+                        && (disliked_titles.is_empty()
+                            || !disliked_titles.contains(&vod::normalize_dedup_title(&c.title)))
+                })
+                .cloned()
+                .collect()
+        };
+        let pool_size = pool.len();
+
+        // Compute top human-readable taste tags for UI transparency
+        let mut top_tags: Vec<(String, f32)> = Vec::new();
+        for (k, &w) in &req.sub_weights {
+            if w > 0.5 {
+                top_tags.push((k.clone(), w * 1.2));
+            }
+        }
+        for (k, &w) in &req.genre_weights {
+            if w > 0.5 && !top_tags.iter().any(|(t, _)| t == k) {
+                top_tags.push((k.clone(), w));
+            }
+        }
+        top_tags.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let reason_tags: Vec<String> = if top_tags.is_empty() {
+            vec!["全网实时热度".into(), "华语精选".into(), "多源口碑".into()]
+        } else {
+            top_tags.into_iter().take(3).map(|(k, _)| k).collect()
+        };
+
+        // Score every candidate: 55% personal affinity + 45% real-time multi-source heat + Chinese-first balance
+        let mut scored: Vec<(f32, WebMediaCard)> = pool
+            .into_iter()
+            .map(|c| {
+                let mut affinity = 0.0f32;
+                if let Some(&w) = req.kind_weights.get(&c.kind) {
+                    affinity += w * 14.0;
+                }
+                if let Some(sc) = c.sub_category.as_deref() {
+                    if let Some(&w) = req.sub_weights.get(sc) {
+                        affinity += w * 24.0;
+                    }
+                }
+                if let Some(rg) = c.region.as_deref() {
+                    if let Some(&w) = req.region_weights.get(rg) {
+                        affinity += w * 10.0;
+                    }
+                }
+                for g in &c.genres {
+                    if let Some(&w) = req.genre_weights.get(g) {
+                        affinity += w * 12.0;
+                    }
+                }
+
+                // Multi-source real-time heat baseline (Chinese/Asian mainstream balance on cold start)
+                let mut heat = c.heat_score.min(180.0);
+                if c.source_label.contains("合并") {
+                    heat += 22.0;
+                }
+                if matches!(c.region.as_deref(), Some("中国大陆") | Some("中国港台")) {
+                    heat += 18.0;
+                } else if matches!(c.region.as_deref(), Some("日本") | Some("韩国")) {
+                    heat += 8.0;
+                }
+                if let Some(r) = c.rating {
+                    heat += r * 4.5;
+                }
+
+                let total = if has_taste {
+                    affinity.clamp(-180.0, 180.0) * 0.58 + heat * 0.42
+                } else {
+                    heat
+                };
+                (total, c)
+            })
+            .collect();
+
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Diversity-aware selection so one category doesn't completely monopolize all slots
+        let limit = req.limit.clamp(6, 24);
+        let skip = req.offset;
+        let mut picked = Vec::new();
+        let mut seen_norm = HashSet::new();
+        let mut kind_counts: HashMap<String, usize> = HashMap::new();
+        let max_per_kind = if has_taste { (limit * 2) / 3 } else { (limit + 2) / 3 };
+
+        let mut skipped = 0usize;
+        for (_, card) in scored {
+            let nk = vod::normalize_dedup_title(&card.title);
+            if !seen_norm.insert(nk) {
+                continue;
+            }
+            let kc = kind_counts.entry(card.kind.clone()).or_insert(0);
+            if *kc >= max_per_kind && picked.len() + 3 < limit {
+                continue;
+            }
+            if skipped < skip {
+                skipped += 1;
+                continue;
+            }
+            *kc += 1;
+            picked.push(card);
+            if picked.len() >= limit {
+                break;
+            }
+        }
+
+        RecommendResponse {
+            items: picked,
+            is_personalized: has_taste,
+            reason_tags,
+            pool_size,
+        }
+    }
+
+    /// Balanced Chinese-First + Global Blockbuster Hero Spotlights paired strictly with verified VOD streams!
+    async fn build_verified_hero(
+        &self,
+        sources: &[VodSourceConfig],
+        filter_low_quality: bool,
+    ) -> Vec<WebMediaCard> {
+        // Balanced: Chinese animated blockbuster + Top Chinese drama + Top 国漫 + Global Sci-Fi epics!
+        let spotlights: &[(&str, &str, &str, &str, &str, Option<&str>)] = &[
+            ("tt34956443", "movie", "哪吒之魔童闹海", "哪吒之魔童闹海", "2025", Some("华语电影")),
+            ("tt11099394", "series", "庆余年 第一季", "庆余年", "2019", Some("国产剧")),
+            ("tt29368186", "anime", "仙逆", "仙逆", "2023", Some("国漫")),
+            ("tt15239678", "movie", "沙丘2", "沙丘2", "2024", Some("科幻片")),
+            ("tt0816692", "movie", "星际穿越", "星际穿越", "2014", Some("科幻片")),
+        ];
+
+        let mut futs = Vec::new();
+        for &(imdb, kind, cn_title, search_kw, expect_year, sub_cat) in spotlights {
+            let http = self.http.clone();
+            let srcs = sources.iter().take(6).cloned().collect::<Vec<_>>();
+            futs.push(async move {
+                let meta_kind = if kind == "anime" { "series" } else { kind };
+                let meta_url = format!("https://v3-cinemeta.strem.io/meta/{meta_kind}/{imdb}.json");
+                let enc = url::form_urlencoded::byte_serialize(search_kw.as_bytes()).collect::<String>();
+                let q_str = format!("ac=detail&wd={enc}");
+
+                let meta_fut = async {
+                    let r = http.get(&meta_url).timeout(Duration::from_secs(4)).send().await.ok()?;
+                    r.json::<Value>().await.ok()
+                };
+                let vod_futs = srcs.iter().map(|s| {
+                    let h = http.clone();
+                    let s2 = s.clone();
+                    let q2 = q_str.clone();
+                    async move { vod::fetch_vod_query(&h, &s2, &q2, filter_low_quality).await.0 }
+                });
+
+                let (meta_opt, vod_vecs) =
+                    tokio::join!(meta_fut, futures_util::future::join_all(vod_futs));
+
+                let mut raw: Vec<_> = vod_vecs.into_iter().flatten().collect();
+                let norm_kw = vod::normalize_dedup_title(search_kw);
+                raw.retain(|r| {
+                    let nt = vod::normalize_dedup_title(&r.title);
+                    let title_ok = nt == norm_kw || nt.starts_with(&norm_kw);
+                    let year_ok = r
+                        .year
+                        .as_deref()
+                        .and_then(|y| y.parse::<i32>().ok())
+                        .zip(expect_year.parse::<i32>().ok())
+                        .map(|(ry, ey)| (ry - ey).abs() <= 3)
+                        .unwrap_or(true);
+                    title_ok && year_ok
+                });
+                let mut merged = vod::dedup_and_merge(raw);
+                merged.sort_by(|a, b| {
+                    let ea = vod::normalize_dedup_title(&a.card.title) == norm_kw;
+                    let eb = vod::normalize_dedup_title(&b.card.title) == norm_kw;
+                    eb.cmp(&ea).then_with(|| b.lines.len().cmp(&a.lines.len()))
+                });
+                let mut agg = merged.into_iter().next()?;
+                agg.card.title = cn_title.to_string();
+                agg.card.kind = kind.to_string();
+                if let Some(sc) = sub_cat {
+                    agg.card.sub_category = Some(sc.to_string());
+                }
+
+                if let Some(meta) = meta_opt.and_then(|v| v.get("meta").cloned()) {
+                    if let Some(bg) = meta.get("background").and_then(|x| x.as_str()) {
+                        agg.card.backdrop_url = Some(bg.to_string());
+                    }
+                    if let Some(lg) = meta.get("logo").and_then(|x| x.as_str()) {
+                        agg.card.clear_logo_url = Some(lg.to_string());
+                    }
+                    if let Some(r) = meta
+                        .get("imdbRating")
+                        .and_then(|x| x.as_str())
+                        .and_then(|s| s.parse::<f32>().ok())
+                    {
+                        agg.card.rating = Some(r);
+                    }
+                    if let Some(y) = meta
+                        .get("year")
+                        .and_then(|x| x.as_str())
+                        .and_then(|s| s.get(0..4))
+                    {
+                        agg.card.year = Some(y.to_string());
+                    }
+                }
+                Some(agg)
+            });
+        }
+
+        let resolved: Vec<AggregatedVodItem> = futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+
+        let mut cards = Vec::new();
+        let mut vidx = self.vod_index.write().await;
+        let mut cidx = self.item_index.write().await;
+        let mut fb = self.poster_fallbacks.write().await;
+        for agg in resolved {
+            record_agg_fallbacks(&mut fb, &agg);
+            cards.push(agg.card.clone());
+            cidx.insert(agg.card.id.clone(), agg.card.clone());
+            vidx.insert(agg.card.id.clone(), agg);
+        }
+        cards
+    }
+
+    pub async fn search_all(
+        &self,
+        query: &str,
+        filter_low_quality: bool,
+    ) -> (Vec<WebMediaCard>, SearchFilterStats) {
+        let q = query.trim();
+        if q.is_empty() {
+            return (
+                Vec::new(),
+                SearchFilterStats {
+                    raw_count: 0,
+                    merged_count: 0,
+                    filtered_low_quality: 0,
+                    sources_queried: 0,
+                },
+            );
+        }
+
+        let enabled: Vec<VodSourceConfig> = self
+            .vod_sources
+            .read()
+            .await
+            .iter()
+            .filter(|s| s.enabled)
+            .cloned()
+            .collect();
+
+        let mapped_cn = map_english_query_to_cn(q);
+        let effective_q = mapped_cn.unwrap_or(q);
+        let encoded = url::form_urlencoded::byte_serialize(effective_q.as_bytes()).collect::<String>();
+        let params = format!("ac=detail&wd={encoded}");
+
+        let futs = enabled.iter().map(|src| {
+            let http = self.http.clone();
+            let s = src.clone();
+            let p = params.clone();
+            async move { vod::fetch_vod_query(&http, &s, &p, filter_low_quality).await }
+        });
+
+        let batches = futures_util::future::join_all(futs).await;
+        let mut raw_all = Vec::new();
+        let mut filtered_total = 0usize;
+        for (items, filt, _) in batches {
+            raw_all.extend(items);
+            filtered_total += filt;
+        }
+
+        if mapped_cn.is_none() && q.is_ascii() && raw_all.len() < 4 {
+            let enc2 = url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>();
+            let p2 = format!("ac=detail&wd={enc2}");
+            for src in enabled.iter().take(2) {
+                let (items, filt, _) = vod::fetch_vod_query(&self.http, src, &p2, filter_low_quality).await;
+                raw_all.extend(items);
+                filtered_total += filt;
+            }
+        }
+
+        let raw_count = raw_all.len() + filtered_total;
+        let q_lower = effective_q.to_ascii_lowercase();
+        let orig_lower = q.to_ascii_lowercase();
+        let q_norm = vod::normalize_dedup_title(effective_q);
+
+        let before_rel = raw_all.len();
+        raw_all.retain(|item| {
+            let t = item.title.to_ascii_lowercase();
+            let nt = vod::normalize_dedup_title(&item.title);
+            let sub = item.sub_title.as_deref().unwrap_or("").to_ascii_lowercase();
+            let cast_hit = item
+                .cast
+                .iter()
+                .any(|c| c.to_ascii_lowercase().contains(&q_lower) || c.to_ascii_lowercase().contains(&orig_lower));
+            t.contains(&q_lower)
+                || t.contains(&orig_lower)
+                || (!q_norm.is_empty() && nt.contains(&q_norm))
+                || sub.contains(&q_lower)
+                || sub.contains(&orig_lower)
+                || cast_hit
+        });
+        filtered_total += before_rel.saturating_sub(raw_all.len());
+
+        let mut merged = vod::dedup_and_merge(raw_all);
+        merged.sort_by(|a, b| {
+            let sa = search_vod_score(a, &q_lower, &orig_lower);
+            let sb = search_vod_score(b, &q_lower, &orig_lower);
+            sb.cmp(&sa)
+        });
+
+        let mut results = Vec::new();
+        {
+            let mut vidx = self.vod_index.write().await;
+            let mut cidx = self.item_index.write().await;
+            let mut fb = self.poster_fallbacks.write().await;
+            for agg in merged.into_iter().take(48) {
+                record_agg_fallbacks(&mut fb, &agg);
+                results.push(agg.card.clone());
+                cidx.insert(agg.card.id.clone(), agg.card.clone());
+                vidx.insert(agg.card.id.clone(), agg);
+            }
+        }
+
+        let stats = SearchFilterStats {
+            raw_count,
+            merged_count: results.len(),
+            filtered_low_quality: filtered_total,
+            sources_queried: enabled.len(),
+        };
+        (results, stats)
+    }
+
+    pub async fn get_detail(&self, _kind: &str, id: &str) -> Option<WebDetailResponse> {
+        if let Some(agg) = self.vod_index.read().await.get(id).cloned() {
+            let (episodes, streams) = vod::build_vod_detail_parts(&agg);
+            let danmaku_samples = build_cinema_danmaku(&agg.card.title);
+            return Some(WebDetailResponse {
+                item: agg.card,
+                episodes,
+                streams,
+                danmaku_samples,
+            });
+        }
+
+        let base_card = self.item_index.read().await.get(id).cloned()?;
+        let norm_target = vod::normalize_dedup_title(&base_card.title);
+        let stripped_title = base_card
+            .title
+            .split(|c| c == ' ' || c == '：' || c == ':' || c == '·')
+            .next()
+            .unwrap_or(&base_card.title)
+            .trim();
+
+        let (mut matched_cards, _) = self.search_all(&base_card.title, true).await;
+        if matched_cards.is_empty() && stripped_title != base_card.title && stripped_title.chars().count() >= 2 {
+            let (fallback_cards, _) = self.search_all(stripped_title, true).await;
+            matched_cards = fallback_cards;
+        }
+        let norm_stripped = vod::normalize_dedup_title(stripped_title);
+
+        let matched_agg = {
+            let vidx = self.vod_index.read().await;
+            matched_cards
+                .iter()
+                .find(|c| vod::normalize_dedup_title(&c.title) == norm_target)
+                .or_else(|| {
+                    matched_cards.iter().find(|c| {
+                        let nc = vod::normalize_dedup_title(&c.title);
+                        (norm_target.chars().count() >= 2 && (nc.starts_with(&norm_target) || norm_target.starts_with(&nc)))
+                            || (norm_stripped.chars().count() >= 2 && (nc == norm_stripped || nc.starts_with(&norm_stripped)))
+                    })
+                })
+                .and_then(|c| vidx.get(&c.id).cloned())
+        };
+
+        if let Some(mut agg) = matched_agg {
+            if base_card.poster_url.is_some() {
+                agg.card.poster_url = base_card.poster_url.clone();
+            }
+            if base_card.rating.is_some() {
+                agg.card.rating = base_card.rating;
+            }
+            if base_card.sub_category.is_some() && agg.card.sub_category.is_none() {
+                agg.card.sub_category = base_card.sub_category.clone();
+            }
+            let (episodes, streams) = vod::build_vod_detail_parts(&agg);
+            let danmaku_samples = build_cinema_danmaku(&agg.card.title);
+            self.vod_index.write().await.insert(id.to_string(), agg.clone());
+            return Some(WebDetailResponse {
+                item: agg.card,
+                episodes,
+                streams,
+                danmaku_samples,
+            });
+        }
+
+        Some(WebDetailResponse {
+            item: base_card.clone(),
+            episodes: Vec::new(),
+            streams: Vec::new(),
+            danmaku_samples: build_cinema_danmaku(&base_card.title),
+        })
+    }
+
+    async fn fetch_douban_hot(
+        &self,
+        db_type: &str,
+        tag: &str,
+        kind: &str,
+        sub_cat: Option<&str>,
+        region: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<WebMediaCard>, String> {
+        let enc_tag = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect::<String>();
+        let url = format!(
+            "https://movie.douban.com/j/search_subjects?type={db_type}&tag={enc_tag}&sort=recommend&page_limit={limit}&page_start=0"
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, UA)
+            .header(reqwest::header::REFERER, "https://movie.douban.com/")
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let Some(arr) = val.get("subjects").and_then(|x| x.as_array()) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (rank, s) in arr.iter().enumerate() {
+            let id = s.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            let title = s.get("title").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if id.is_empty() || title.is_empty() {
+                continue;
+            }
+            let rate = s
+                .get("rate")
+                .and_then(|x| x.as_str())
+                .and_then(|r| r.parse::<f32>().ok())
+                .filter(|&f| f > 0.5);
+            let cover = s
+                .get("cover")
+                .and_then(|x| x.as_str())
+                .filter(|u| u.starts_with("http"))
+                .map(String::from);
+            let is_new = s.get("is_new").and_then(|x| x.as_bool()).unwrap_or(false);
+            let mut genres = vec![sub_cat.unwrap_or(tag).to_string()];
+            if is_new {
+                genres.push("新片".into());
+            }
+            let heat = 115.0 - (rank as f32 * 2.2) + rate.unwrap_or(7.0) * 5.0;
+            out.push(WebMediaCard {
+                id: format!("db:{kind}:{id}"),
+                kind: kind.to_string(),
+                sub_category: sub_cat.map(String::from),
+                region: region.map(String::from),
+                heat_score: heat,
+                title: title.to_string(),
+                original_title: None,
+                year: None,
+                rating: rate,
+                overview: format!("豆瓣{tag}实时热榜佳作，点击智能匹配 10 大高清资源站正片线路。"),
+                genres,
+                poster_url: cover.clone(),
+                backdrop_url: cover,
+                clear_logo_url: None,
+                runtime: if is_new { Some("热映新片".into()) } else { None },
+                cast: Vec::new(),
+                director: Vec::new(),
+                awards: None,
+                badges: vec!["实时热榜".into()],
+                source_label: "多源热榜 · 自动匹配正片".into(),
+                local_path: None,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_bangumi_calendar(&self) -> Result<Vec<CalendarDayDto>, String> {
+        let resp = self
+            .http
+            .get("https://api.bgm.tv/calendar")
+            .header(reqwest::header::USER_AGENT, "PersonalCinema/0.3")
+            .timeout(Duration::from_secs(8))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let arr: Vec<Value> = resp.json().await.map_err(|e| e.to_string())?;
+        let mut days = Vec::new();
+        for day in arr {
+            let weekday_id = day
+                .pointer("/weekday/id")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(1) as u8;
+            let weekday_cn = day
+                .pointer("/weekday/cn")
+                .and_then(|x| x.as_str())
+                .unwrap_or("今日")
+                .to_string();
+            let mut items = Vec::new();
+            if let Some(list) = day.get("items").and_then(|x| x.as_array()) {
+                for item in list.iter().take(18) {
+                    let id = item.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                    let name_cn = item
+                        .get("name_cn")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty());
+                    let name_jp = item.get("name").and_then(|x| x.as_str()).unwrap_or("新番");
+                    let title = name_cn.unwrap_or(name_jp).to_string();
+                    let poster = item
+                        .pointer("/images/large")
+                        .or_else(|| item.pointer("/images/common"))
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.replace("http://", "https://"));
+                    let rating = item
+                        .pointer("/rating/score")
+                        .and_then(|x| x.as_f64())
+                        .map(|f| f as f32)
+                        .filter(|&r| r > 0.0);
+                    let year = item
+                        .get("air_date")
+                        .and_then(|x| x.as_str())
+                        .and_then(|s| s.get(0..4))
+                        .map(String::from);
+
+                    items.push(WebMediaCard {
+                        id: format!("bgm:{id}"),
+                        kind: "anime".into(),
+                        sub_category: Some("日漫".into()),
+                        region: Some("日本".into()),
+                        heat_score: 75.0 + rating.unwrap_or(6.5) * 4.0,
+                        title,
+                        original_title: Some(name_jp.to_string()),
+                        year,
+                        rating,
+                        overview: format!("{weekday_cn} 更新连载番剧，点击自动匹配多源高清正片线路。"),
+                        genres: vec!["日漫".into(), weekday_cn.clone()],
+                        poster_url: poster.clone(),
+                        backdrop_url: poster,
+                        clear_logo_url: None,
+                        runtime: Some(format!("{weekday_cn}更新")),
+                        cast: Vec::new(),
+                        director: Vec::new(),
+                        awards: None,
+                        badges: vec!["当季新番".into()],
+                        source_label: "番剧放送表 · 自动匹配正片".into(),
+                        local_path: None,
+                    });
+                }
+            }
+            days.push(CalendarDayDto {
+                weekday_id,
+                weekday_cn,
+                items,
+            });
+        }
+        Ok(days)
+    }
+}
+
+/// Exact MacCMS v10 `type_id` router per verified station for full paginated sub-category browsing!
+fn resolve_vod_type_ids(source_id: &str, kind: &str, sub: &str) -> Vec<&'static str> {
+    match source_id {
+        "vod:jisu" | "vod:jinying" => match (kind, sub) {
+            ("all", "全部") => vec!["2", "1", "24", "25", "27"],
+            ("all", "国漫") | ("anime", "国漫") => vec!["24"],
+            ("all", "日漫") | ("anime", "日漫") => vec!["25"],
+            ("all", "欧美动漫") | ("anime", "欧美动漫") => vec!["26"],
+            ("all", "动漫电影") | ("anime", "动漫电影") => vec!["23"],
+            ("anime", "全部") => vec!["24", "25", "26", "23"],
+            ("all", "国产剧") | ("series", "国产剧") => vec!["20"],
+            ("all", "韩剧") | ("series", "韩剧") => vec!["5"],
+            ("all", "日剧") | ("series", "日剧") => vec!["6"],
+            ("all", "欧美剧") | ("series", "欧美剧") => vec!["3"],
+            ("all", "港台剧") | ("series", "港台剧") => vec!["4", "28"],
+            ("all", "泰剧") | ("series", "泰剧") => vec!["7"],
+            ("series", "全部") => vec!["20", "5", "6", "3"],
+            ("all", "动作片") | ("movie", "动作片") => vec!["9"],
+            ("all", "爱情片") | ("movie", "爱情片") => vec!["10"],
+            ("all", "喜剧片") | ("movie", "喜剧片") => vec!["11"],
+            ("all", "科幻片") | ("movie", "科幻片") => vec!["12"],
+            ("all", "恐怖片") | ("movie", "恐怖片") => vec!["13"],
+            ("all", "剧情片") | ("movie", "剧情片") => vec!["14"],
+            ("all", "战争片") | ("movie", "战争片") => vec!["15"],
+            ("all", "纪录片") | ("movie", "纪录片") => vec!["16"],
+            ("all", "动画片") | ("movie", "动画片") => vec!["23"],
+            ("movie", "全部") | ("movie", "华语电影") | ("all", "华语电影") => vec!["2"],
+            ("variety", _) | ("all", "大陆综艺") | ("all", "日韩综艺") => vec!["27"],
+            _ => vec![],
+        },
+        "vod:modu" => match (kind, sub) {
+            ("all", "国漫") | ("anime", "国漫") => vec!["1"],
+            ("all", "日漫") | ("anime", "日漫") => vec!["2"],
+            ("all", "欧美动漫") | ("anime", "欧美动漫") => vec!["3"],
+            ("all", "动漫电影") | ("anime", "动漫电影") => vec!["5"],
+            ("anime", "全部") => vec!["1", "2"],
+            ("all", "全部") => vec!["1", "2", "7", "8"],
+            ("movie", "悬疑片") => vec!["21"],
+            ("variety", _) => vec!["9"],
+            _ => vec![],
+        },
+        "vod:feifan" => match (kind, sub) {
+            ("all", "国产剧") | ("series", "国产剧") => vec!["13"],
+            ("all", "港台剧") | ("series", "港台剧") => vec!["14", "21"],
+            ("all", "韩剧") | ("series", "韩剧") => vec!["15"],
+            ("all", "欧美剧") | ("series", "欧美剧") => vec!["16"],
+            ("all", "日剧") | ("series", "日剧") => vec!["22"],
+            ("all", "泰剧") | ("series", "泰剧") => vec!["24"],
+            ("series", "全部") => vec!["13", "15", "16"],
+            ("all", "大陆综艺") | ("variety", "大陆综艺") => vec!["25"],
+            ("variety", "港台综艺") => vec!["26"],
+            ("all", "日韩综艺") | ("variety", "日韩综艺") => vec!["27"],
+            ("variety", "欧美综艺") => vec!["28"],
+            ("variety", "全部") => vec!["25", "27", "26"],
+            ("movie", "动作片") => vec!["6"],
+            ("movie", "喜剧片") => vec!["7"],
+            ("movie", "爱情片") => vec!["8"],
+            ("movie", "科幻片") => vec!["9"],
+            ("movie", "恐怖片") => vec!["10"],
+            ("movie", "剧情片") => vec!["11"],
+            ("movie", "战争片") => vec!["12"],
+            ("movie", "全部") | ("movie", "华语电影") => vec!["1"],
+            ("all", "全部") => vec!["1", "13", "25"],
+            _ => vec![],
+        },
+        "vod:guangsu" => match (kind, sub) {
+            ("movie", "全部") => vec!["1"],
+            ("series", "国产剧") => vec!["13"],
+            ("anime", "动漫电影") => vec!["20"],
+            _ => vec![],
+        },
+        _ => vec![],
+    }
+}
+
+fn map_english_query_to_cn(q: &str) -> Option<&'static str> {
+    match q.trim().to_ascii_lowercase().as_str() {
+        "dune" => Some("沙丘"),
+        "dune 2" | "dune part two" | "dune: part two" => Some("沙丘2"),
+        "interstellar" => Some("星际穿越"),
+        "oppenheimer" => Some("奥本海默"),
+        "breaking bad" => Some("绝命毒师"),
+        "inception" => Some("盗梦空间"),
+        "avatar" => Some("阿凡达"),
+        "dexter" => Some("嗜血法医"),
+        "stranger things" => Some("怪奇物语"),
+        "attack on titan" => Some("进击的巨人"),
+        "demon slayer" => Some("鬼灭之刃"),
+        "one piece" => Some("海贼王"),
+        "naruto" => Some("火影忍者"),
+        "spirited away" => Some("千与千寻"),
+        "the dark knight" => Some("蝙蝠侠：黑暗骑士"),
+        "avengers" => Some("复仇者联盟"),
+        "matrix" | "the matrix" => Some("黑客帝国"),
+        _ => None,
+    }
+}
+
+fn search_vod_score(agg: &AggregatedVodItem, q_lower: &str, orig_lower: &str) -> i64 {
+    let title = agg.card.title.to_ascii_lowercase();
+    let orig = agg
+        .card
+        .original_title
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let mut score: i64 = 0;
+    if title == q_lower || title == orig_lower || orig == q_lower || orig == orig_lower {
+        score += 1200;
+    } else if title.starts_with(q_lower) || title.starts_with(orig_lower) {
+        score += 800;
+    } else if title.contains(q_lower) || orig.contains(q_lower) {
+        score += 400;
+    }
+
+    score += (agg.lines.len() as i64) * 140;
+    if agg.lines.iter().any(|l| l.ad_free) {
+        score += 90;
+    }
+    if agg.card.poster_url.is_some() {
+        score += 60;
+    }
+    if let Some(y) = agg
+        .card
+        .year
+        .as_deref()
+        .and_then(|s| s.get(0..4))
+        .and_then(|s| s.parse::<i64>().ok())
+    {
+        if y >= 2020 {
+            score += 75;
+        } else if y >= 2010 {
+            score += 35;
+        }
+    }
+    score += (agg.card.rating.unwrap_or(6.0) * 25.0) as i64;
+    score
+}
+
+pub fn build_cinema_danmaku(title: &str) -> Vec<DanmakuSeed> {
+    vec![
+        DanmakuSeed { time_sec: 3.0, text: format!("《{title}》高能开场，影院模式启动！"), color: "#FFFFFF".into() },
+        DanmakuSeed { time_sec: 12.0, text: "画质超清晰，开启 AI 超分细节拉满".into(), color: "#E6F4FF".into() },
+        DanmakuSeed { time_sec: 25.0, text: "流畅补帧丝滑到离谱".into(), color: "#FDE68A".into() },
+        DanmakuSeed { time_sec: 42.0, text: "这个光影构图和配乐太顶了".into(), color: "#FFFFFF".into() },
+        DanmakuSeed { time_sec: 65.0, text: "前方名场面预警！".into(), color: "#FCA5A5".into() },
+    ]
+}

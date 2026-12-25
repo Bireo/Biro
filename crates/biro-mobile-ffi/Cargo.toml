@@ -1,0 +1,18 @@
+[package]
+name = "biro-mobile-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "biro_mobile_ffi"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+cinema-server = { path = "../cinema-server" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

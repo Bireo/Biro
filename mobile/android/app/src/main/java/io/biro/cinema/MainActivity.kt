@@ -1,0 +1,297 @@
+package io.biro.cinema
+
+import android.annotation.SuppressLint
+import android.content.pm.ActivityInfo
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.view.HapticFeedbackConstants
+import android.view.View
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.activity.OnBackPressedCallback
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.Executors
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var webView: WebView
+    private lateinit var rootContainer: FrameLayout
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private var lastBackTapMs: Long = 0
+    private var isPlayerOpen: Boolean = false
+    private var isDarkTheme: Boolean = true
+
+    companion object {
+        private const val ASSET_VERSION = "1.0.5"
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+        }
+        applySystemBars(dark = true, immersive = false)
+
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#050608"))
+        }
+
+        webView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#050608"))
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isVerticalScrollBarEnabled = false
+            isHorizontalScrollBarEnabled = false
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                mediaPlaybackRequiresUserGesture = false
+                allowFileAccess = true
+                allowContentAccess = true
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                setSupportZoom(false)
+                builtInZoomControls = false
+                displayZoomControls = false
+                cacheMode = WebSettings.LOAD_DEFAULT
+            }
+            addJavascriptInterface(AndroidBridge(), "BiroAndroidBridge")
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    injectNativeBootstrap()
+                    pushSafeAreaInsets()
+                }
+
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean {
+                    val host = request?.url?.host ?: return false
+                    return host != "127.0.0.1" && host != "localhost"
+                }
+            }
+            webChromeClient = WebChromeClient()
+        }
+
+        rootContainer.addView(
+            webView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        setContentView(rootContainer)
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, insets ->
+            pushSafeAreaInsets(insets)
+            insets
+        }
+
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    webView.evaluateJavascript(
+                        "(function(){return Boolean(window.__biroHandleBack && window.__biroHandleBack());})()",
+                    ) { result ->
+                        if (result != "true") {
+                            val now = System.currentTimeMillis()
+                            if (now - lastBackTapMs < 1800) {
+                                finish()
+                            } else {
+                                lastBackTapMs = now
+                                webView.evaluateJavascript(
+                                    "window.dispatchEvent(new CustomEvent('biro-toast',{detail:'再按一次退出 Biro'}));",
+                                    null,
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+        )
+
+        bootRustServer()
+    }
+
+    private fun bootRustServer() {
+        ioExecutor.execute {
+            val dataDir = File(filesDir, "biro_data").apply { mkdirs() }
+            val webDir = File(filesDir, "biro_web")
+            val shadersDir = File(dataDir, "shaders")
+            val versionMarker = File(webDir, ".biro_ver")
+            val currentMarker = if (versionMarker.exists()) versionMarker.readText().trim() else ""
+
+            if (currentMarker != ASSET_VERSION) {
+                webDir.deleteRecursively()
+                copyAssetDir("web", webDir)
+                copyAssetDir("shaders", shadersDir)
+                versionMarker.writeText(ASSET_VERSION)
+            }
+
+            val port = BiroNative.nativeStartServer(
+                dataDir.absolutePath,
+                webDir.absolutePath,
+                18789,
+                "Biro-Android-${Build.MODEL}",
+            )
+
+            runOnUiThread {
+                if (port > 0) {
+                    webView.loadUrl("http://127.0.0.1:$port/")
+                } else {
+                    webView.loadDataWithBaseURL(
+                        null,
+                        "<html><body style='background:#050608;color:#fff;font-family:sans-serif;padding:48px 24px;text-align:center'><h2>Biro 核心启动失败</h2><p>请重启应用重试</p></body></html>",
+                        "text/html",
+                        "utf-8",
+                        null,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun copyAssetDir(assetPath: String, destDir: File) {
+        val entries = assets.list(assetPath) ?: return
+        if (entries.isEmpty()) return
+        destDir.mkdirs()
+        for (entry in entries) {
+            val childAsset = "$assetPath/$entry"
+            val subEntries = assets.list(childAsset)
+            val destChild = File(destDir, entry)
+            if (subEntries != null && subEntries.isNotEmpty()) {
+                copyAssetDir(childAsset, destChild)
+            } else {
+                assets.open(childAsset).use { input ->
+                    FileOutputStream(destChild).use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun injectNativeBootstrap() {
+        val isTablet = resources.configuration.smallestScreenWidthDp >= 600
+        val js = """
+            (function(){
+              window.__BIRO_NATIVE__ = {
+                platform: 'android',
+                isIpad: false,
+                isTablet: ${if (isTablet) "true" else "false"},
+                iosVersion: 0,
+                liquidGlass: false,
+                nativeTabBar: false,
+                syncState: function(p) {
+                  try { BiroAndroidBridge.syncState(JSON.stringify(p || {})); } catch (e) {}
+                },
+                haptic: function(style) {
+                  try { BiroAndroidBridge.haptic(style || 'light'); } catch (e) {}
+                },
+                setOrientation: function(mode) {
+                  try { BiroAndroidBridge.setOrientation(mode || 'auto'); } catch (e) {}
+                }
+              };
+              if (window.__biroRefreshPlatform) window.__biroRefreshPlatform();
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun pushSafeAreaInsets(insetsOpt: WindowInsetsCompat? = null) {
+        val insets = insetsOpt ?: ViewCompat.getRootWindowInsets(rootContainer) ?: return
+        val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val topDp = (bars.top / density).toInt()
+        val botDp = (bars.bottom / density).toInt()
+        val leftDp = (bars.left / density).toInt()
+        val rightDp = (bars.right / density).toInt()
+        val js = """
+            document.documentElement.style.setProperty('--safe-top','${topDp}px');
+            document.documentElement.style.setProperty('--safe-bottom','${botDp}px');
+            document.documentElement.style.setProperty('--safe-left','${leftDp}px');
+            document.documentElement.style.setProperty('--safe-right','${rightDp}px');
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    private fun applySystemBars(dark: Boolean, immersive: Boolean) {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.isAppearanceLightStatusBars = !dark
+        controller.isAppearanceLightNavigationBars = !dark
+        if (immersive) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    inner class AndroidBridge {
+        @JavascriptInterface
+        fun syncState(jsonStr: String) {
+            runOnUiThread {
+                try {
+                    val obj = JSONObject(jsonStr)
+                    val theme = obj.optString("theme", "dark")
+                    val playerOpen = obj.optBoolean("playerOpen", false)
+                    val nextDark = theme != "light"
+                    if (nextDark != isDarkTheme || playerOpen != isPlayerOpen) {
+                        isDarkTheme = nextDark
+                        isPlayerOpen = playerOpen
+                        val bgColor = if (isDarkTheme) Color.parseColor("#050608") else Color.parseColor("#F5F5F7")
+                        rootContainer.setBackgroundColor(bgColor)
+                        webView.setBackgroundColor(bgColor)
+                        applySystemBars(dark = isDarkTheme || isPlayerOpen, immersive = isPlayerOpen)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun haptic(style: String) {
+            runOnUiThread {
+                val code = if (style == "medium") {
+                    HapticFeedbackConstants.LONG_PRESS
+                } else {
+                    HapticFeedbackConstants.CLOCK_TICK
+                }
+                webView.performHapticFeedback(code)
+            }
+        }
+
+        @JavascriptInterface
+        fun setOrientation(mode: String) {
+            runOnUiThread {
+                requestedOrientation = when (mode) {
+                    "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+        }
+    }
+}

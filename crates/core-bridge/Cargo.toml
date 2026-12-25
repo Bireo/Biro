@@ -1,0 +1,33 @@
+[package]
+name = "core-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "core_bridge"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "cinema-cli"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+core-casting.workspace = true
+core-domain.workspace = true
+core-hw.workspace = true
+core-metadata.workspace = true
+core-player.workspace = true
+core-sources.workspace = true
+core-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

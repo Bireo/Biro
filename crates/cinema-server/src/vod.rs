@@ -1,0 +1,998 @@
+//! Multi-source MacCMS v10 (AppleCMS) VOD aggregator with:
+//! - Curated top-benchmarked clean Chinese cinema sources (zero-ad & 1080P HD prioritized)
+//! - Live `mylazily/ziyuanzhan` (`online.json`) health sync & custom source management
+//! - Strict low-quality / camrip / trailer / NSFW filtering (`TC/TS/CAM/枪版/预告/伦理`)
+//! - Cross-source smart title deduplication & multi-line episode fusion
+
+use crate::catalog::{WebEpisode, WebMediaCard, WebPlayableStream};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VodSourceConfig {
+    pub id: String,
+    pub name: String,
+    pub api_url: String,
+    pub enabled: bool,
+    pub ad_free: bool,
+    pub priority: u8,
+    pub last_latency_ms: Option<u32>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchFilterStats {
+    pub raw_count: usize,
+    pub merged_count: usize,
+    pub filtered_low_quality: usize,
+    pub sources_queried: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct VodLineEpisodes {
+    pub source_id: String,
+    pub source_name: String,
+    pub ad_free: bool,
+    pub priority: u8,
+    pub quality: String,
+    pub remarks: String,
+    pub episodes: Vec<(String, String)>, // (episode_label, m3u8_or_mp4_url)
+}
+
+#[derive(Debug, Clone)]
+pub struct AggregatedVodItem {
+    pub card: WebMediaCard,
+    pub lines: Vec<VodLineEpisodes>,
+    pub poster_fallbacks: Vec<String>,
+}
+
+/// Rank poster CDN reliability/speed so slow or flaky hosts (e.g. jinyingimg) never beat fast CDNs!
+pub fn poster_cdn_score(url: &str) -> i32 {
+    let u = url.to_ascii_lowercase();
+    if u.contains("doubanio.com") {
+        100
+    } else if u.contains("bgm.tv") || u.contains("lain.bgm.tv") {
+        92
+    } else if u.contains("ffzy") || u.contains("modu") || u.contains("jisu") || u.contains("huya") || u.contains("lzzy") || u.contains("ikun") || u.contains("guangsu") || u.contains("hongniu") || u.contains("dytt") {
+        80
+    } else if u.contains("jinyingimg") {
+        22
+    } else if u.contains("metahub.space") {
+        28
+    } else {
+        60
+    }
+}
+
+pub fn default_vod_sources() -> Vec<VodSourceConfig> {
+    vec![
+        VodSourceConfig {
+            id: "vod:jinying".into(),
+            name: "金鹰高清".into(),
+            api_url: "https://jyzyapi.com/provide/vod/".into(),
+            enabled: true,
+            ad_free: true,
+            priority: 1,
+            last_latency_ms: Some(215),
+            status: "在线 · 无广秒播".into(),
+        },
+        VodSourceConfig {
+            id: "vod:jisu".into(),
+            name: "极速极清".into(),
+            api_url: "https://jszyapi.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: true,
+            priority: 2,
+            last_latency_ms: Some(360),
+            status: "在线 · 无广秒播".into(),
+        },
+        VodSourceConfig {
+            id: "vod:hongniu".into(),
+            name: "红牛影源".into(),
+            api_url: "http://hongniuzy2.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: true,
+            priority: 3,
+            last_latency_ms: Some(380),
+            status: "在线 · 无广稳定".into(),
+        },
+        VodSourceConfig {
+            id: "vod:guangsu".into(),
+            name: "光速影院".into(),
+            api_url: "https://api.guangsuapi.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: true,
+            priority: 4,
+            last_latency_ms: Some(480),
+            status: "在线 · 无广高速".into(),
+        },
+        VodSourceConfig {
+            id: "vod:huya".into(),
+            name: "虎牙高清".into(),
+            api_url: "https://huyazy.net/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: true,
+            priority: 5,
+            last_latency_ms: Some(570),
+            status: "在线 · 无广稳定".into(),
+        },
+        VodSourceConfig {
+            id: "vod:feifan".into(),
+            name: "非凡 1080P".into(),
+            api_url: "https://ffzy5.tv/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 6,
+            last_latency_ms: Some(690),
+            status: "在线 · 1080P 去广".into(),
+        },
+        VodSourceConfig {
+            id: "vod:modu".into(),
+            name: "魔都 1080P".into(),
+            api_url: "https://www.mdzyapi.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 7,
+            last_latency_ms: Some(590),
+            status: "在线 · 1080P 番剧".into(),
+        },
+        VodSourceConfig {
+            id: "vod:dytt".into(),
+            name: "电影天堂 1080P".into(),
+            api_url: "http://caiji.dyttzyapi.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 8,
+            last_latency_ms: Some(550),
+            status: "在线 · 1080P 电影".into(),
+        },
+        VodSourceConfig {
+            id: "vod:iqiyi".into(),
+            name: "爱奇艺云源".into(),
+            api_url: "https://iqiyizyapi.com/api.php/provide/vod".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 9,
+            last_latency_ms: Some(980),
+            status: "在线 · 剧集综艺".into(),
+        },
+        VodSourceConfig {
+            id: "vod:ikun".into(),
+            name: "爱坤高清".into(),
+            api_url: "https://ikunzyapi.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 10,
+            last_latency_ms: Some(435),
+            status: "在线 · 快速检索".into(),
+        },
+    ]
+}
+
+// Strict NSFW / blocked category terms
+const BLOCKED_TYPE_TERMS: &[&str] = &[
+    "伦理", "福利", "成人", "里番", "写真", "三级", "情色", "午夜", "美女", "热舞", "短剧",
+    "爽文", "女频", "反转", "有声", "解说", "预告", "花絮", "体育", "足球", "篮球", "赛事",
+    "电影解说", "影视解说",
+];
+
+// Low quality / camrip / preview remarks rejected when quality filter is enabled
+const LOW_QUALITY_REMARKS: &[&str] = &[
+    "TC", "TS", "CAM", "HC", "HDRIP", "枪版", "抢先", "清晰版", "尝鲜", "预告", "先导",
+    "花絮", "解说", "送审", "TC中字", "TC国语", "TS中字",
+];
+
+pub fn is_blocked_category(type_name: &str, title: &str) -> bool {
+    let hay = format!("{type_name} {title}");
+    BLOCKED_TYPE_TERMS.iter().any(|k| hay.contains(k))
+}
+
+pub fn is_low_quality_release(remarks: &str, title: &str) -> bool {
+    let up = format!("{remarks} {title}").to_uppercase();
+    for kw in LOW_QUALITY_REMARKS {
+        if up.contains(&kw.to_uppercase()) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn infer_kind(type_name: &str) -> Option<&'static str> {
+    if is_blocked_category(type_name, "") {
+        return None;
+    }
+    if type_name.contains("动漫") || type_name.contains("动画") || type_name.contains("番剧") {
+        return Some("anime");
+    }
+    if type_name.contains("综艺") || type_name.contains("真人秀") || type_name.contains("脱口秀") {
+        return Some("variety");
+    }
+    if type_name.contains("剧") || type_name.contains("连续") {
+        return Some("series");
+    }
+    if type_name.contains("片") || type_name.contains("电影") || type_name.contains("记录") || type_name.contains("纪录") {
+        return Some("movie");
+    }
+    Some("movie")
+}
+
+/// Canonical deduplication key: merges same movie/show across multiple VOD sites
+/// (strips language/edition/quality/trailing-year variants like 普通话版/原声版/1080P/2021).
+pub fn normalize_dedup_title(raw: &str) -> String {
+    let mut s = raw.trim().to_lowercase();
+    for noise in [
+        "1080p", "4k", "2160p", "720p", "bd", "hd", "蓝光", "普通话版", "普通话", "国语版",
+        "国语", "粤语版", "粤语", "原声版", "原声", "英语版", "英语", "日语版", "韩语版",
+        "中文字幕", "中英双字", "中字", "双语", "未删减版", "未删减", "完整版", "导演剪辑版",
+        "加长版", "高清版", "修复版", "重制版", "正片", "全集", "（国语）", "(国语)",
+        "（粤语）", "(粤语)", "（普通话）", "(普通话)", "[hd]", "【hd】",
+    ] {
+        s = s.replace(noise, "");
+    }
+    let mut cleaned: String = s
+        .chars()
+        .filter(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(c))
+        .collect();
+    // Strip trailing 4-digit release year if title itself is longer (e.g. "沙丘2021" -> "沙丘", keep "2012")
+    if cleaned.len() > 4 {
+        let chars: Vec<char> = cleaned.chars().collect();
+        let n = chars.len();
+        if n >= 5 && chars[n - 4..].iter().all(|c| c.is_ascii_digit()) {
+            let tail: String = chars[n - 4..].iter().collect();
+            if let Ok(y) = tail.parse::<u16>() {
+                if (1980..=2029).contains(&y) {
+                    cleaned = chars[..n - 4].iter().collect();
+                }
+            }
+        }
+    }
+    if cleaned.is_empty() {
+        raw.trim().to_lowercase()
+    } else {
+        cleaned
+    }
+}
+
+/// Extract the best direct `.m3u8` / `.mp4` episode list from MacCMS `vod_play_from` + `vod_play_url`.
+pub fn parse_direct_episodes(play_from: &str, play_url: &str) -> Vec<(String, String)> {
+    let from_groups: Vec<&str> = play_from.split("$$$").collect();
+    let url_groups: Vec<&str> = play_url.split("$$$").collect();
+
+    let mut best: Vec<(String, String)> = Vec::new();
+    let mut best_score: i32 = -1;
+
+    for (idx, group) in url_groups.iter().enumerate() {
+        let from_name = from_groups.get(idx).copied().unwrap_or("").to_ascii_lowercase();
+        let mut eps = Vec::new();
+        for seg in group.split('#') {
+            let seg = seg.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            let (label, url) = match seg.split_once('$') {
+                Some((l, u)) => (l.trim().to_string(), u.trim().to_string()),
+                None => ("正片".to_string(), seg.to_string()),
+            };
+            let ul = url.to_ascii_lowercase();
+            if (ul.starts_with("http://") || ul.starts_with("https://"))
+                && (ul.contains(".m3u8") || ul.contains(".mp4"))
+            {
+                eps.push((if label.is_empty() { "正片".into() } else { label }, url));
+            }
+        }
+        if eps.is_empty() {
+            continue;
+        }
+        let mut score = eps.len() as i32;
+        if from_name.contains("m3u8") {
+            score += 500;
+        }
+        if eps[0].1.to_ascii_lowercase().contains(".m3u8") {
+            score += 300;
+        }
+        if score > best_score {
+            best_score = score;
+            best = eps;
+        }
+    }
+    best
+}
+
+fn infer_quality_badge(remarks: &str, source_name: &str) -> String {
+    let up = format!("{remarks} {source_name}").to_uppercase();
+    if up.contains("4K") || up.contains("2160") {
+        "4K 超清".into()
+    } else if up.contains("1080") || up.contains("蓝光") || up.contains("BD") {
+        "1080P 蓝光".into()
+    } else if up.contains("HD") || up.contains("正片") || up.contains("完结") || up.contains("集") {
+        "1080P 高清".into()
+    } else {
+        "高清".into()
+    }
+}
+
+fn clean_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut inside = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => inside = true,
+            '>' => inside = false,
+            _ if !inside => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_rating(v: &Value) -> Option<f32> {
+    let f = v
+        .get("vod_douban_score")
+        .or_else(|| v.get("vod_score"))
+        .and_then(|x| {
+            x.as_f64()
+                .or_else(|| x.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        })?;
+    if f > 0.5 && f <= 10.0 {
+        Some(f as f32)
+    } else {
+        None
+    }
+}
+
+fn parse_year(v: &Value) -> Option<String> {
+    let raw = v.get("vod_year").and_then(|x| {
+        x.as_str()
+            .map(|s| s.to_string())
+            .or_else(|| x.as_i64().map(|n| n.to_string()))
+    })?;
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).take(4).collect();
+    if digits.len() == 4 {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedVodRaw {
+    pub kind: &'static str,
+    pub sub_category: String,
+    pub area: Option<String>,
+    pub hits: u32,
+    pub title: String,
+    pub sub_title: Option<String>,
+    pub year: Option<String>,
+    pub rating: Option<f32>,
+    pub overview: String,
+    pub genres: Vec<String>,
+    pub poster_url: Option<String>,
+    pub cast: Vec<String>,
+    pub director: Vec<String>,
+    pub remarks: String,
+    pub line: VodLineEpisodes,
+}
+
+pub fn normalize_sub_category(type_name: &str, area: &str, kind: &str) -> String {
+    let t = type_name;
+    let a = area;
+    if kind == "anime" {
+        if t.contains("国产") || t.contains("中国") || t.contains("大陆") || a.contains("中国") || a.contains("大陆") {
+            return "国漫".into();
+        }
+        if t.contains("欧美") || a.contains("美国") || a.contains("欧美") || a.contains("英国") {
+            return "欧美动漫".into();
+        }
+        if t.contains("电影") || t.contains("剧场") {
+            return "动漫电影".into();
+        }
+        if t.contains("日本") || t.contains("日韩") || a.contains("日本") {
+            return "日漫".into();
+        }
+        return "国漫".into();
+    }
+    if kind == "series" {
+        if t.contains("国产") || t.contains("内地") || t.contains("大陆") || a.contains("中国大陆") || a == "大陆" || a == "中国" {
+            return "国产剧".into();
+        }
+        if t.contains("韩") || a.contains("韩国") {
+            return "韩剧".into();
+        }
+        if t.contains("日") || a.contains("日本") {
+            return "日剧".into();
+        }
+        if t.contains("欧美") || a.contains("美国") || a.contains("英国") || a.contains("欧美") {
+            return "欧美剧".into();
+        }
+        if t.contains("港") || t.contains("台") || a.contains("香港") || a.contains("台湾") {
+            return "港台剧".into();
+        }
+        if t.contains("泰") || a.contains("泰国") {
+            return "泰剧".into();
+        }
+        return "国产剧".into();
+    }
+    if kind == "variety" {
+        if t.contains("大陆") || t.contains("国产") || a.contains("中国大陆") || a == "大陆" || a == "中国" {
+            return "大陆综艺".into();
+        }
+        if t.contains("港台") || a.contains("香港") || a.contains("台湾") {
+            return "港台综艺".into();
+        }
+        if t.contains("日韩") || a.contains("韩国") || a.contains("日本") {
+            return "日韩综艺".into();
+        }
+        if t.contains("欧美") || a.contains("美国") || a.contains("欧美") {
+            return "欧美综艺".into();
+        }
+        return "大陆综艺".into();
+    }
+    // movie
+    for m in ["动作片", "科幻片", "喜剧片", "爱情片", "悬疑片", "恐怖片", "战争片", "剧情片", "动画片", "纪录片", "记录片"] {
+        if t.contains(m) {
+            return if m == "记录片" { "纪录片".into() } else { m.into() };
+        }
+    }
+    if a.contains("中国") || a.contains("大陆") || a.contains("香港") || a.contains("台湾") {
+        return "华语电影".into();
+    }
+    "剧情片".into()
+}
+
+pub fn normalize_region(area: &str, type_name: &str) -> String {
+    let hay = format!("{area} {type_name}");
+    if hay.contains("中国大陆") || hay.contains("内地") || hay.contains("国产") || hay.contains("大陆") || area.trim() == "中国" {
+        return "中国大陆".into();
+    }
+    if hay.contains("香港") || hay.contains("台湾") || hay.contains("港台") || hay.contains("港澳") {
+        return "中国港台".into();
+    }
+    if hay.contains("日本") || hay.contains("日剧") || hay.contains("日漫") {
+        return "日本".into();
+    }
+    if hay.contains("韩国") || hay.contains("韩剧") {
+        return "韩国".into();
+    }
+    if hay.contains("美国") || hay.contains("英国") || hay.contains("欧美") || hay.contains("法国") || hay.contains("德国") || hay.contains("加拿大") {
+        return "欧美".into();
+    }
+    "其他".into()
+}
+
+fn parse_vod_entry(v: &Value, src: &VodSourceConfig, filter_low_quality: bool) -> Result<Option<ParsedVodRaw>, bool> {
+    let title = v
+        .get("vod_name")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if title.is_empty() {
+        return Ok(None);
+    }
+    let type_name = v
+        .get("type_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    if is_blocked_category(type_name, title) {
+        return Err(true); // filtered
+    }
+    let Some(kind) = infer_kind(type_name) else {
+        return Err(true);
+    };
+
+    let remarks = v
+        .get("vod_remarks")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if filter_low_quality && is_low_quality_release(&remarks, title) {
+        return Err(true); // low quality rejected
+    }
+
+    let play_from = v.get("vod_play_from").and_then(|x| x.as_str()).unwrap_or("");
+    let play_url = v.get("vod_play_url").and_then(|x| x.as_str()).unwrap_or("");
+    let episodes = parse_direct_episodes(play_from, play_url);
+    if episodes.is_empty() {
+        return Err(true); // unplayable (only iframe or dead)
+    }
+
+    let poster_url = v
+        .get("vod_pic")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(String::from);
+
+    let mut genres = Vec::new();
+    if !type_name.is_empty() {
+        genres.push(type_name.to_string());
+    }
+    if let Some(cls) = v.get("vod_class").and_then(|x| x.as_str()) {
+        for g in cls.split(|c| c == ',' || c == '/' || c == ' ' || c == '、') {
+            let g = g.trim();
+            if !g.is_empty() && !genres.iter().any(|e| e == g) && genres.len() < 4 {
+                genres.push(g.to_string());
+            }
+        }
+    }
+
+    let cast = v
+        .get("vod_actor")
+        .and_then(|x| x.as_str())
+        .map(|s| {
+            s.split(|c| c == ',' || c == '/' || c == '、')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .take(8)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let director = v
+        .get("vod_director")
+        .and_then(|x| x.as_str())
+        .map(|s| {
+            s.split(|c| c == ',' || c == '/' || c == '、')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .take(4)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let overview = v
+        .get("vod_content")
+        .or_else(|| v.get("vod_blurb"))
+        .and_then(|x| x.as_str())
+        .map(clean_html)
+        .unwrap_or_default();
+
+    let sub_title = v
+        .get("vod_sub")
+        .or_else(|| v.get("vod_en"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != title)
+        .map(String::from);
+
+    let area_raw = v
+        .get("vod_area")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let area = Some(normalize_region(area_raw, type_name));
+    let sub_category = normalize_sub_category(type_name, area_raw, kind);
+    let hits = v
+        .get("vod_hits")
+        .and_then(|x| {
+            x.as_u64()
+                .or_else(|| x.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+        .unwrap_or(0) as u32;
+
+    let quality = infer_quality_badge(&remarks, &src.name);
+
+    Ok(Some(ParsedVodRaw {
+        kind,
+        sub_category,
+        area,
+        hits,
+        title: title.to_string(),
+        sub_title,
+        year: parse_year(v),
+        rating: parse_rating(v),
+        overview,
+        genres,
+        poster_url,
+        cast,
+        director,
+        remarks: remarks.clone(),
+        line: VodLineEpisodes {
+            source_id: src.id.clone(),
+            source_name: src.name.clone(),
+            ad_free: src.ad_free,
+            priority: src.priority,
+            quality,
+            remarks,
+            episodes,
+        },
+    }))
+}
+
+pub async fn fetch_vod_query(
+    http: &Client,
+    src: &VodSourceConfig,
+    params: &str,
+    filter_low_quality: bool,
+) -> (Vec<ParsedVodRaw>, usize, Option<u32>) {
+    let sep = if src.api_url.contains('?') { "&" } else { "?" };
+    let url = format!("{}{sep}{params}", src.api_url);
+    let t0 = Instant::now();
+    let resp = match http
+        .get(&url)
+        .header(reqwest::header::USER_AGENT, UA)
+        .timeout(Duration::from_millis(4200))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => r,
+        _ => return (Vec::new(), 0, None),
+    };
+    let latency = t0.elapsed().as_millis() as u32;
+    let Ok(val) = resp.json::<Value>().await else {
+        return (Vec::new(), 0, Some(latency));
+    };
+    let Some(list) = val.get("list").and_then(|x| x.as_array()) else {
+        return (Vec::new(), 0, Some(latency));
+    };
+
+    let mut parsed = Vec::new();
+    let mut filtered = 0usize;
+    for item in list {
+        match parse_vod_entry(item, src, filter_low_quality) {
+            Ok(Some(p)) => parsed.push(p),
+            Ok(None) => {}
+            Err(_) => filtered += 1,
+        }
+    }
+    (parsed, filtered, Some(latency))
+}
+
+/// Cross-source deduplication & multi-line quality fusion.
+pub fn dedup_and_merge(raw_items: Vec<ParsedVodRaw>) -> Vec<AggregatedVodItem> {
+    let mut grouped: HashMap<String, AggregatedVodItem> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+
+    for raw in raw_items {
+        let norm = normalize_dedup_title(&raw.title);
+        // Merge single-episode movie dubs misclassified as "series" (e.g. 沙丘2 普通话版) cleanly under movie!
+        let kind_bucket = if raw.kind == "anime" || raw.kind == "variety" {
+            raw.kind
+        } else if raw.line.episodes.len() <= 1 {
+            "movie"
+        } else if raw.line.episodes.len() > 2 {
+            "series"
+        } else {
+            raw.kind
+        };
+        let key = format!("{kind_bucket}:{norm}");
+        let stable_id = format!("vod:{kind_bucket}:{norm}");
+
+        if let Some(existing) = grouped.get_mut(&key) {
+            // Merge best metadata + prefer faster/more reliable poster CDN while keeping alternates as fallbacks!
+            if let Some(new_pic) = raw.poster_url.clone() {
+                match existing.card.poster_url.clone() {
+                    None => {
+                        existing.card.poster_url = Some(new_pic.clone());
+                        existing.card.backdrop_url = Some(new_pic);
+                    }
+                    Some(cur_pic) if cur_pic != new_pic => {
+                        if poster_cdn_score(&new_pic) > poster_cdn_score(&cur_pic) {
+                            if !existing.poster_fallbacks.contains(&cur_pic) {
+                                existing.poster_fallbacks.push(cur_pic);
+                            }
+                            existing.card.poster_url = Some(new_pic.clone());
+                            existing.card.backdrop_url = Some(new_pic);
+                        } else if !existing.poster_fallbacks.contains(&new_pic) {
+                            existing.poster_fallbacks.push(new_pic);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if existing.card.overview.len() < raw.overview.len() {
+                existing.card.overview = raw.overview;
+            }
+            if existing.card.rating.is_none() && raw.rating.is_some() {
+                existing.card.rating = raw.rating;
+            }
+            if existing.card.year.is_none() && raw.year.is_some() {
+                existing.card.year = raw.year;
+            }
+            if existing.card.cast.is_empty() && !raw.cast.is_empty() {
+                existing.card.cast = raw.cast;
+            }
+            if existing.card.director.is_empty() && !raw.director.is_empty() {
+                existing.card.director = raw.director;
+            }
+            existing.card.heat_score = existing.card.heat_score.max(raw.hits.min(500) as f32 * 0.08);
+            // Add line if source not yet present
+            if !existing.lines.iter().any(|l| l.source_id == raw.line.source_id) {
+                existing.lines.push(raw.line);
+            }
+        } else {
+            let mut badges = vec![raw.line.quality.clone()];
+            if !raw.remarks.is_empty() && raw.remarks.chars().count() <= 10 {
+                badges.push(raw.remarks.clone());
+            }
+            let card = WebMediaCard {
+                id: stable_id,
+                kind: kind_bucket.to_string(),
+                sub_category: Some(raw.sub_category),
+                region: raw.area,
+                heat_score: (raw.hits.min(1000) as f32) * 0.05 + raw.rating.unwrap_or(6.2) * 6.0,
+                title: raw.title,
+                original_title: raw.sub_title,
+                year: raw.year,
+                rating: raw.rating,
+                overview: raw.overview,
+                genres: raw.genres,
+                poster_url: raw.poster_url.clone(),
+                backdrop_url: raw.poster_url,
+                clear_logo_url: None,
+                runtime: if raw.remarks.is_empty() { None } else { Some(raw.remarks) },
+                cast: raw.cast,
+                director: raw.director,
+                awards: None,
+                badges,
+                source_label: format!("{} · 1 条高清线", raw.line.source_name),
+                local_path: None,
+            };
+            order.push(key.clone());
+            grouped.insert(
+                key,
+                AggregatedVodItem {
+                    card,
+                    lines: vec![raw.line],
+                    poster_fallbacks: Vec::new(),
+                },
+            );
+        }
+    }
+
+    let mut out = Vec::with_capacity(order.len());
+    for key in order {
+        if let Some(mut agg) = grouped.remove(&key) {
+            // Rank lines: ad-free first -> most episodes -> highest source priority
+            agg.lines.sort_by(|a, b| {
+                b.ad_free
+                    .cmp(&a.ad_free)
+                    .then_with(|| b.episodes.len().cmp(&a.episodes.len()))
+                    .then_with(|| a.priority.cmp(&b.priority))
+            });
+            let line_cnt = agg.lines.len();
+            let best = &agg.lines[0];
+            let max_eps = agg.lines.iter().map(|l| l.episodes.len()).max().unwrap_or(1);
+            // Multi-source consensus strongly boosts real-time popularity heat
+            agg.card.heat_score += (line_cnt as f32) * 18.0
+                + if agg.card.year.as_deref().is_some_and(|y| y >= "2025") { 16.0 } else { 0.0 };
+            agg.card.source_label = if line_cnt > 1 {
+                format!("已合并 {} 条高清线路", line_cnt)
+            } else {
+                format!("{} · {}", best.source_name, best.quality)
+            };
+            if max_eps > 1 && agg.card.runtime.is_none() {
+                agg.card.runtime = Some(format!("共 {max_eps} 集"));
+            }
+            out.push(agg);
+        }
+    }
+    out
+}
+
+/// Converts an aggregated multi-line VOD item into WebEpisodes + WebPlayableStreams (for active episode).
+pub fn build_vod_detail_parts(agg: &AggregatedVodItem) -> (Vec<WebEpisode>, Vec<WebPlayableStream>) {
+    let primary = &agg.lines[0];
+    let mut episodes = Vec::new();
+
+    // Build episode list from the line with the most episodes
+    let max_line = agg
+        .lines
+        .iter()
+        .max_by_key(|l| l.episodes.len())
+        .unwrap_or(primary);
+
+    if max_line.episodes.len() > 1 || agg.card.kind != "movie" {
+        for (idx, (label, _url)) in max_line.episodes.iter().enumerate() {
+            // Gather per-episode multi-line streams across all sources
+            let mut ep_streams = Vec::new();
+            for line in &agg.lines {
+                let matched_url = line
+                    .episodes
+                    .iter()
+                    .find(|(l, _)| l == label)
+                    .or_else(|| line.episodes.get(idx))
+                    .map(|(_, u)| u.clone());
+                if let Some(u) = matched_url {
+                    ep_streams.push(WebPlayableStream {
+                        id: format!("{}:ep{idx}", line.source_id),
+                        label: format!(
+                            "{}{}",
+                            line.source_name,
+                            if line.ad_free { " · 无广" } else { " · 去广" }
+                        ),
+                        quality: line.quality.clone(),
+                        url: u,
+                        format: if line.episodes[0].1.to_ascii_lowercase().contains(".mp4") {
+                            "mp4".into()
+                        } else {
+                            "hls".into()
+                        },
+                        specs: vec![line.quality.clone(), if line.ad_free { "纯净无广".into() } else { "智能过滤".into() }],
+                        bitrate_label: if line.ad_free { "极速直连".into() } else { "高速节点".into() },
+                        source_kind: "vod".into(),
+                        note: if line.remarks.is_empty() {
+                            format!("{} 正片源", line.source_name)
+                        } else {
+                            line.remarks.clone()
+                        },
+                    });
+                }
+            }
+            episodes.push(WebEpisode {
+                id: format!("{}:ep:{}", agg.card.id, idx + 1),
+                season: 1,
+                episode: (idx + 1) as u32,
+                title: label.clone(),
+                overview: String::new(),
+                thumbnail: agg.card.poster_url.clone(),
+                released: agg.card.year.clone(),
+                streams: ep_streams,
+            });
+        }
+    }
+
+    // Top-level streams (episode 0 / movie main feature across all merged lines)
+    let streams: Vec<WebPlayableStream> = agg
+        .lines
+        .iter()
+        .filter_map(|line| {
+            let (_, url) = line.episodes.first()?;
+            Some(WebPlayableStream {
+                id: line.source_id.clone(),
+                label: format!(
+                    "{}{}",
+                    line.source_name,
+                    if line.ad_free { " · 无广极速" } else { " · 高清去广" }
+                ),
+                quality: line.quality.clone(),
+                url: url.clone(),
+                format: if url.to_ascii_lowercase().contains(".mp4") {
+                    "mp4".into()
+                } else {
+                    "hls".into()
+                },
+                specs: vec![
+                    line.quality.clone(),
+                    if line.ad_free { "纯净无广".into() } else { "智能去广".into() },
+                ],
+                bitrate_label: if line.ad_free { "极速直连".into() } else { "多线冗余".into() },
+                source_kind: "vod".into(),
+                note: if line.remarks.is_empty() {
+                    format!("{} 正片直连", line.source_name)
+                } else {
+                    format!("{} · {}", line.source_name, line.remarks)
+                },
+            })
+        })
+        .collect();
+
+    (episodes, streams)
+}
+
+/// Syncs clean healthy mainstream cinema sites from `mylazily/ziyuanzhan` (`online.json`)
+/// with automatic multi-mirror failover so mainland China users never stall on GitHub Pages.
+pub async fn sync_ziyuanzhan_clean_sources(
+    http: &Client,
+    existing: &[VodSourceConfig],
+) -> Result<Vec<VodSourceConfig>, String> {
+    let mirrors = [
+        "https://mylazily.github.io/ziyuanzhan/data/online.json",
+        "https://gh-proxy.com/https://mylazily.github.io/ziyuanzhan/data/online.json",
+        "https://cdn.jsdelivr.net/gh/mylazily/ziyuanzhan@main/data/online.json",
+    ];
+    let mut val_opt: Option<Value> = None;
+    let mut last_err = String::from("无法连接 ziyuanzhan 监测源");
+    for url in mirrors {
+        match http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, UA)
+            .timeout(Duration::from_secs(7))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                Ok(v) if v.get("data").and_then(|x| x.as_array()).is_some() => {
+                    val_opt = Some(v);
+                    break;
+                }
+                Ok(_) => last_err = "ziyuanzhan 返回格式异常".into(),
+                Err(e) => last_err = format!("解析 ziyuanzhan 数据失败: {e}"),
+            },
+            Ok(resp) => last_err = format!("ziyuanzhan 镜像返回 HTTP {}", resp.status().as_u16()),
+            Err(e) => last_err = format!("无法连接 ziyuanzhan 监测源: {e}"),
+        }
+    }
+    let val = val_opt.ok_or(last_err)?;
+    let Some(arr) = val.get("data").and_then(|x| x.as_array()) else {
+        return Err("ziyuanzhan 返回格式异常".into());
+    };
+
+    let known_urls: HashSet<String> = existing
+        .iter()
+        .map(|s| s.api_url.trim_end_matches('/').to_lowercase())
+        .collect();
+
+    // Whitelist of reputable mainstream cinema site keywords (strictly avoiding adult-only & unstable sites)
+    let reputable = [
+        "极速", "金鹰", "光速", "红牛", "豪华", "非凡", "魔都", "量子", "卧龙", "虎牙", "索尼",
+        "无尽", "最大", "360", "速播", "电影天堂", "爱奇艺", "爱坤",
+    ];
+    let blocked_names = ["麻豆", "成人", "福利", "伦理", "色", "18", "AV", "JKUN", "155", "奶香", "玉兔", "森林", "鲨鱼", "辣椒", "乐播", "番号"];
+
+    let mut added = Vec::new();
+    let mut next_prio = (existing.len() as u8).saturating_add(1);
+
+    for s in arr {
+        let name = s.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let api = s.get("api").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let status = s.get("status").and_then(|x| x.as_str()).unwrap_or("");
+        if status != "ok" || !api.contains("provide/vod") {
+            continue;
+        }
+        if blocked_names.iter().any(|b| name.contains(b)) {
+            continue;
+        }
+        if !reputable.iter().any(|r| name.contains(r)) {
+            continue;
+        }
+        let norm_api = api.trim_end_matches('/').to_lowercase();
+        if known_urls.contains(&norm_api) {
+            continue;
+        }
+        let resp_ms = s.get("responseTime").and_then(|x| x.as_u64()).map(|n| n as u32);
+        let id = format!("vod:sync:{}", added.len() + existing.len() + 1);
+        added.push(VodSourceConfig {
+            id,
+            name: name.replace("资源站", "").replace("采集站", ""),
+            api_url: api.to_string(),
+            enabled: true,
+            ad_free: false,
+            priority: next_prio,
+            last_latency_ms: resp_ms,
+            status: "已同步 · 在线".into(),
+        });
+        next_prio = next_prio.saturating_add(1);
+        if added.len() >= 4 {
+            break;
+        }
+    }
+    Ok(added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_low_quality_and_nsfw_and_merges_multi_source_duplicates() {
+        assert!(is_blocked_category("伦理片", "测试"));
+        assert!(is_low_quality_release("TC中字", "沙丘2"));
+        assert!(is_low_quality_release("抢先版", "星际穿越"));
+        assert!(!is_low_quality_release("HD1080P中字", "沙丘2"));
+
+        assert_eq!(normalize_dedup_title("沙丘2 1080P 国语"), "沙丘2");
+        assert_eq!(normalize_dedup_title("沙丘2（蓝光中字）"), "沙丘2");
+
+        let eps = parse_direct_episodes(
+            "jsyun$$$jsm3u8",
+            "HD$https://share.example.com/1$$$正片$https://cdn.example.com/dune2.m3u8",
+        );
+        assert_eq!(eps.len(), 1);
+        assert!(eps[0].1.ends_with("dune2.m3u8"));
+    }
+}

@@ -1,0 +1,165 @@
+import SwiftUI
+import UIKit
+import BiroMobileFFI
+
+final class BiroOrientationManager {
+    static let shared = BiroOrientationManager()
+    var orientationMask: UIInterfaceOrientationMask = UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
+
+    func apply(mode: String) {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            orientationMask = .all
+            return
+        }
+        switch mode {
+        case "landscape":
+            orientationMask = .landscape
+        case "portrait":
+            orientationMask = .portrait
+        default:
+            orientationMask = .allButUpsideDown
+        }
+        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+            let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: orientationMask)
+            scene.requestGeometryUpdate(prefs) { _ in }
+            scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        }
+    }
+}
+
+final class BiroAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        BiroOrientationManager.shared.orientationMask
+    }
+}
+
+@main
+struct BiroApp: App {
+    @UIApplicationDelegateAdaptor(BiroAppDelegate.self) var appDelegate
+    @StateObject private var bridgeState = BiroWebBridgeState()
+
+    var body: some Scene {
+        WindowGroup {
+            BiroRootView(bridgeState: bridgeState)
+                .preferredColorScheme(bridgeState.isDarkTheme ? .dark : .light)
+        }
+    }
+}
+
+struct BiroRootView: View {
+    @ObservedObject var bridgeState: BiroWebBridgeState
+    private let isIpad = UIDevice.current.userInterfaceIdiom == .pad
+
+    private var showNativeTabBar: Bool {
+        !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            (bridgeState.isDarkTheme
+                ? Color(red: 0.02, green: 0.024, blue: 0.032)
+                : Color(red: 0.96, green: 0.96, blue: 0.97))
+                .ignoresSafeArea()
+
+            if let url = bridgeState.serverUrl {
+                BiroWebView(url: url, isIpad: isIpad, bridgeState: bridgeState)
+                    .ignoresSafeArea()
+            } else if let err = bridgeState.startupError {
+                VStack(spacing: 14) {
+                    Text("Biro 核心服务启动失败")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text(err)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 28)
+                    Button("重试启动") {
+                        bootEmbeddedServer()
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .background(Color.white, in: Capsule())
+                    .foregroundStyle(.black)
+                }
+            } else {
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .tint(.white)
+                    Text("正在启动 Biro 影院核心…")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.78))
+                }
+            }
+
+            // Native iOS 26+ Liquid Glass Floating Tab Bar (iPhone only; iPad uses spacious top Liquid Glass pill)
+            if bridgeState.serverUrl != nil && showNativeTabBar {
+                BiroLiquidGlassTabBar(
+                    activeTab: bridgeState.activeTab,
+                    isDark: bridgeState.isDarkTheme
+                ) { targetTab in
+                    bridgeState.navigateTo(targetTab)
+                }
+                .padding(.bottom, 6)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: showNativeTabBar)
+        .onAppear {
+            if bridgeState.serverUrl == nil {
+                bootEmbeddedServer()
+            }
+        }
+    }
+
+    private func bootEmbeddedServer() {
+        bridgeState.startupError = nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+                DispatchQueue.main.async { bridgeState.startupError = "无法访问应用数据目录" }
+                return
+            }
+            let dataDir = appSupport.appendingPathComponent("Biro", isDirectory: true)
+            try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+
+            guard let webRoot = Bundle.main.url(forResource: "web", withExtension: nil) else {
+                DispatchQueue.main.async { bridgeState.startupError = "缺少内置前端资源包 (web)" }
+                return
+            }
+
+            // Sync bundled GLSL shaders into dataDir/shaders if present
+            if let shadersSrc = Bundle.main.url(forResource: "shaders", withExtension: nil) {
+                let shadersDst = dataDir.appendingPathComponent("shaders", isDirectory: true)
+                try? fm.createDirectory(at: shadersDst, withIntermediateDirectories: true)
+                if let files = try? fm.contentsOfDirectory(at: shadersSrc, includingPropertiesForKeys: nil) {
+                    for f in files where f.pathExtension == "glsl" {
+                        let dst = shadersDst.appendingPathComponent(f.lastPathComponent)
+                        try? fm.removeItem(at: dst)
+                        try? fm.copyItem(at: f, to: dst)
+                    }
+                }
+            }
+
+            let devName = isIpad ? "Biro-iPadOS" : "Biro-iOS"
+            let port = dataDir.path.withCString { dPtr in
+                webRoot.path.withCString { wPtr in
+                    devName.withCString { nPtr in
+                        biro_mobile_start_server(dPtr, wPtr, 18789, nPtr)
+                    }
+                }
+            }
+
+            DispatchQueue.main.async {
+                if port > 0, let url = URL(string: "http://127.0.0.1:\(port)/") {
+                    bridgeState.serverUrl = url
+                } else {
+                    bridgeState.startupError = "本地回环核心端口绑定失败"
+                }
+            }
+        }
+    }
+}

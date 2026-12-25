@@ -1,0 +1,48 @@
+[package]
+name = "cinema-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "cinema_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cinema-server"
+path = "src/main.rs"
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+core-bridge = { path = "../core-bridge" }
+core-casting.workspace = true
+core-domain.workspace = true
+core-hw.workspace = true
+core-metadata.workspace = true
+core-player.workspace = true
+core-sources.workspace = true
+core-storage.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+image.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "ios"))'.dependencies]
+reqwest = { workspace = true, features = ["native-tls"] }
+
+[target.'cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios")))'.dependencies]
+reqwest = { workspace = true, features = ["rustls-tls"] }

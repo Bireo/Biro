@@ -1,0 +1,473 @@
+//! Offline-first SQLite (WAL) store for media library, watch progress,
+//! HLC oplog sync state, dismissed hints, and LRU cache index.
+
+use crate::StorageError;
+use chrono::{DateTime, Utc};
+use core_domain::{HlcTimestamp, MediaItem, MediaKind, OplogEntry, WatchProgress};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+const SCHEMA_SQL: &str = r#"
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media_items (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    year INTEGER,
+    source_id TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_media_kind ON media_items(kind);
+CREATE INDEX IF NOT EXISTS idx_media_source ON media_items(source_id, source_path);
+
+CREATE TABLE IF NOT EXISTS watch_progress (
+    media_id TEXT PRIMARY KEY,
+    position_ms INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    completed INTEGER NOT NULL,
+    selected_audio_track TEXT,
+    selected_subtitle_track TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS oplog (
+    op_id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    hlc_physical_ms INTEGER NOT NULL,
+    hlc_logical INTEGER NOT NULL,
+    hlc_device_id TEXT NOT NULL,
+    deleted INTEGER NOT NULL,
+    synced INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_oplog_synced ON oplog(synced, hlc_physical_ms);
+
+CREATE TABLE IF NOT EXISTS lww_state (
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    hlc_physical_ms INTEGER NOT NULL,
+    hlc_logical INTEGER NOT NULL,
+    hlc_device_id TEXT NOT NULL,
+    deleted INTEGER NOT NULL,
+    PRIMARY KEY (entity_type, entity_id, field)
+);
+
+CREATE TABLE IF NOT EXISTS cache_entries (
+    cache_key TEXT PRIMARY KEY,
+    category TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    blurhash TEXT,
+    accent_hex TEXT,
+    last_accessed_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cache_lru ON cache_entries(last_accessed_ms ASC);
+
+CREATE TABLE IF NOT EXISTS dismissed_hints (
+    hint_key TEXT PRIMARY KEY,
+    dismissed_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS kv_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+);
+"#;
+
+/// Thread-safe SQLite repository handle.
+#[derive(Clone)]
+pub struct LocalDatabase {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl LocalDatabase {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_meta(key, value) VALUES('version', '1')",
+            [],
+        )?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub(crate) fn with_conn<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        f(&mut guard)
+    }
+
+    pub fn upsert_media_item(&self, item: &MediaItem) -> Result<(), StorageError> {
+        let payload = serde_json::to_string(item)?;
+        let kind_str = serde_json::to_string(&item.kind)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO media_items(id, kind, title, year, source_id, source_path, payload_json, updated_at)
+                VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                ON CONFLICT(id) DO UPDATE SET
+                    kind=excluded.kind,
+                    title=excluded.title,
+                    year=excluded.year,
+                    source_id=excluded.source_id,
+                    source_path=excluded.source_path,
+                    payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+                "#,
+                params![
+                    item.id,
+                    kind_str,
+                    item.title,
+                    item.year.map(i64::from),
+                    item.source_id,
+                    item.source_path,
+                    payload,
+                    item.updated_at.to_rfc3339()
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_media_items(
+        &self,
+        kind: Option<MediaKind>,
+        limit: usize,
+    ) -> Result<Vec<MediaItem>, StorageError> {
+        self.with_conn(|conn| {
+            let mut items = Vec::new();
+            if let Some(k) = kind {
+                let kind_str = serde_json::to_string(&k)?;
+                let mut stmt = conn.prepare(
+                    "SELECT payload_json FROM media_items WHERE kind = ?1 ORDER BY updated_at DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![kind_str, limit as i64], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    items.push(serde_json::from_str(&row?)?);
+                }
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT payload_json FROM media_items ORDER BY updated_at DESC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    items.push(serde_json::from_str(&row?)?);
+                }
+            }
+            Ok(items)
+        })
+    }
+
+    pub fn upsert_watch_progress(&self, progress: &WatchProgress) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO watch_progress(
+                    media_id, position_ms, duration_ms, completed,
+                    selected_audio_track, selected_subtitle_track, updated_at
+                )
+                VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    position_ms=excluded.position_ms,
+                    duration_ms=excluded.duration_ms,
+                    completed=excluded.completed,
+                    selected_audio_track=excluded.selected_audio_track,
+                    selected_subtitle_track=excluded.selected_subtitle_track,
+                    updated_at=excluded.updated_at
+                "#,
+                params![
+                    progress.media_id,
+                    progress.position_ms as i64,
+                    progress.duration_ms as i64,
+                    if progress.completed { 1i64 } else { 0i64 },
+                    progress.selected_audio_track,
+                    progress.selected_subtitle_track,
+                    progress.updated_at.to_rfc3339()
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_watch_progress(&self, media_id: &str) -> Result<Option<WatchProgress>, StorageError> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                r#"
+                SELECT media_id, position_ms, duration_ms, completed,
+                       selected_audio_track, selected_subtitle_track, updated_at
+                FROM watch_progress WHERE media_id = ?1
+                "#,
+                params![media_id],
+                |row| {
+                    let updated_raw: String = row.get(6)?;
+                    let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
+                        .map(|dt| dt.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now());
+                    Ok(WatchProgress {
+                        media_id: row.get(0)?,
+                        position_ms: row.get::<_, i64>(1)?.max(0) as u64,
+                        duration_ms: row.get::<_, i64>(2)?.max(0) as u64,
+                        completed: row.get::<_, i64>(3)? != 0,
+                        selected_audio_track: row.get(4)?,
+                        selected_subtitle_track: row.get(5)?,
+                        updated_at,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StorageError::from)
+        })
+    }
+
+    /// Appends a local or remote oplog entry and applies HLC field-level LWW merge atomically.
+    /// Returns `true` if this entry won LWW and updated the materialized field state.
+    pub fn apply_oplog_entry(
+        &self,
+        entry: &OplogEntry,
+        mark_synced: bool,
+    ) -> Result<bool, StorageError> {
+        let value_json = serde_json::to_string(&entry.value)?;
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+
+            tx.execute(
+                r#"
+                INSERT OR IGNORE INTO oplog(
+                    op_id, entity_type, entity_id, field, value_json,
+                    hlc_physical_ms, hlc_logical, hlc_device_id, deleted, synced
+                )
+                VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "#,
+                params![
+                    entry.op_id,
+                    entry.entity_type,
+                    entry.entity_id,
+                    entry.field,
+                    value_json,
+                    entry.hlc.physical_ms as i64,
+                    entry.hlc.logical as i64,
+                    entry.hlc.device_id,
+                    if entry.deleted { 1i64 } else { 0i64 },
+                    if mark_synced { 1i64 } else { 0i64 },
+                ],
+            )?;
+
+            let existing_hlc: Option<HlcTimestamp> = tx
+                .query_row(
+                    r#"
+                    SELECT hlc_physical_ms, hlc_logical, hlc_device_id
+                    FROM lww_state
+                    WHERE entity_type = ?1 AND entity_id = ?2 AND field = ?3
+                    "#,
+                    params![entry.entity_type, entry.entity_id, entry.field],
+                    |row| {
+                        Ok(HlcTimestamp {
+                            physical_ms: row.get::<_, i64>(0)?.max(0) as u64,
+                            logical: row.get::<_, i64>(1)?.max(0) as u32,
+                            device_id: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+
+            let should_apply = match existing_hlc {
+                None => true,
+                Some(prev) => entry.hlc > prev,
+            };
+
+            if should_apply {
+                tx.execute(
+                    r#"
+                    INSERT INTO lww_state(
+                        entity_type, entity_id, field, value_json,
+                        hlc_physical_ms, hlc_logical, hlc_device_id, deleted
+                    )
+                    VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    ON CONFLICT(entity_type, entity_id, field) DO UPDATE SET
+                        value_json=excluded.value_json,
+                        hlc_physical_ms=excluded.hlc_physical_ms,
+                        hlc_logical=excluded.hlc_logical,
+                        hlc_device_id=excluded.hlc_device_id,
+                        deleted=excluded.deleted
+                    "#,
+                    params![
+                        entry.entity_type,
+                        entry.entity_id,
+                        entry.field,
+                        value_json,
+                        entry.hlc.physical_ms as i64,
+                        entry.hlc.logical as i64,
+                        entry.hlc.device_id,
+                        if entry.deleted { 1i64 } else { 0i64 },
+                    ],
+                )?;
+            }
+
+            tx.commit()?;
+            Ok(should_apply)
+        })
+    }
+
+    pub fn pending_oplog_entries(&self) -> Result<Vec<OplogEntry>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT op_id, entity_type, entity_id, field, value_json,
+                       hlc_physical_ms, hlc_logical, hlc_device_id, deleted
+                FROM oplog WHERE synced = 0 ORDER BY hlc_physical_ms ASC, hlc_logical ASC
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let raw_val: String = row.get(4)?;
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    raw_val,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (op_id, entity_type, entity_id, field, raw_val, phys, log, dev, del) = row?;
+                out.push(OplogEntry {
+                    op_id,
+                    entity_type,
+                    entity_id,
+                    field,
+                    value: serde_json::from_str(&raw_val)?,
+                    hlc: HlcTimestamp {
+                        physical_ms: phys.max(0) as u64,
+                        logical: log.max(0) as u32,
+                        device_id: dev,
+                    },
+                    deleted: del != 0,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn mark_oplog_synced(&self, op_ids: &[String]) -> Result<(), StorageError> {
+        if op_ids.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let tx = conn.transaction()?;
+            for id in op_ids {
+                tx.execute("UPDATE oplog SET synced = 1 WHERE op_id = ?1", params![id])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn get_lww_field(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        field: &str,
+    ) -> Result<Option<serde_json::Value>, StorageError> {
+        self.with_conn(|conn| {
+            let row: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT value_json, deleted FROM lww_state WHERE entity_type = ?1 AND entity_id = ?2 AND field = ?3",
+                    params![entity_type, entity_id, field],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some((raw, del)) if del == 0 => Ok(Some(serde_json::from_str(&raw)?)),
+                _ => Ok(None),
+            }
+        })
+    }
+
+    pub fn record_dismissed_hint(&self, hint_key: &str) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO dismissed_hints(hint_key, dismissed_at) VALUES(?1, ?2)",
+                params![hint_key, Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn list_dismissed_hints(&self) -> Result<Vec<String>, StorageError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT hint_key FROM dismissed_hints")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn set_setting(&self, key: &str, value: &serde_json::Value) -> Result<(), StorageError> {
+        let raw = serde_json::to_string(value)?;
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO kv_settings(key, value_json) VALUES(?1, ?2)",
+                params![key, raw],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<serde_json::Value>, StorageError> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM kv_settings WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match raw {
+                Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+                None => Ok(None),
+            }
+        })
+    }
+}

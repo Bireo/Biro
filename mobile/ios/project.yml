@@ -1,0 +1,60 @@
+name: Biro
+options:
+  bundleIdPrefix: io.biro
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  Biro:
+    type: application
+    platform: iOS
+    sources:
+      - path: BiroApp
+      - path: Resources/web
+        type: folder
+        buildPhase: resources
+      - path: Resources/shaders
+        type: folder
+        buildPhase: resources
+    info:
+      path: BiroApp/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleDisplayName: "Biro"
+        CFBundleShortVersionString: "1.0.5"
+        CFBundleVersion: "10500"
+        LSRequiresIPhoneOS: true
+        UIViewControllerBasedStatusBarAppearance: true
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: "Biro 使用本地网络运行内置影视核心与局域网投屏/私有片库连接。"
+        UIBackgroundModes:
+          - audio
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.biro.cinema
+        PRODUCT_NAME: Biro
+        MARKETING_VERSION: "1.0.5"
+        CURRENT_PROJECT_VERSION: "10500"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.9"
+        SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/BiroCore"
+        LIBRARY_SEARCH_PATHS: "$(PROJECT_DIR)/libs"
+        OTHER_LDFLAGS: "-lbiro_mobile_ffi -lresolv -framework Security -framework SystemConfiguration -framework Vision"
+        ENABLE_BITCODE: NO
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO

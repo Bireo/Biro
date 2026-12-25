@@ -1,0 +1,66 @@
+{
+  "themeName": "Cinema Dark (Netflix x Apple TV)",
+  "version": "0.1.0-alpha.1",
+  "colors": {
+    "dark": {
+      "canvasPureBlack": "#000000",
+      "canvasPrimary": "#0A0B0E",
+      "surfaceCard": "#121419",
+      "surfaceElevated": "#181B22",
+      "frostedOverlay": "rgba(18, 20, 26, 0.72)",
+      "frostedBorderHairline": "rgba(255, 255, 255, 0.10)",
+      "textPrimary": "#F5F7FA",
+      "textSecondary": "rgba(245, 247, 250, 0.70)",
+      "textTertiary": "rgba(245, 247, 250, 0.44)",
+      "accentFallback": "#E5E7EB",
+      "accentMaxSaturation": 0.35,
+      "badgeBorder": "rgba(255, 255, 255, 0.22)",
+      "heroBottomVignetteStops": [
+        { "stop": 0.0, "color": "rgba(10, 11, 14, 0.00)" },
+        { "stop": 0.55, "color": "rgba(10, 11, 14, 0.28)" },
+        { "stop": 0.82, "color": "rgba(10, 11, 14, 0.78)" },
+        { "stop": 1.0, "color": "rgba(10, 11, 14, 1.00)" }
+      ]
+    },
+    "lightOptional": {
+      "canvasPrimary": "#F5F5F7",
+      "surfaceCard": "#FFFFFF",
+      "frostedOverlay": "rgba(255, 255, 255, 0.76)",
+      "textPrimary": "#111318"
+    }
+  },
+  "blur": {
+    "hudBackdropSigma": 20.0,
+    "capsuleHintSigma": 16.0,
+    "drawerSigma": 24.0
+  },
+  "springs": {
+    "microTactile": {
+      "mass": 1.0,
+      "stiffness": 380.0,
+      "damping": 30.0,
+      "cardFocusScale": 1.04,
+      "buttonPressScale": 0.97
+    },
+    "spatialHero": {
+      "mass": 1.0,
+      "stiffness": 250.0,
+      "damping": 27.0,
+      "interruptible": true
+    },
+    "cinemaPanel": {
+      "mass": 1.1,
+      "stiffness": 190.0,
+      "damping": 25.0
+    }
+  },
+  "layout": {
+    "heroHeightViewportRatio": 0.68,
+    "posterAspectRatio": 0.6667,
+    "posterCornerRadius": 10.0,
+    "cardFocusGlowOpacity": 0.14,
+    "imageCrossfadeMs": 200,
+    "hudAutoHideMs": 3000,
+    "oneshotHintAutoDismissMs": 5000
+  }
+}

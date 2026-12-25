@@ -1,0 +1,205 @@
+import SwiftUI
+import UIKit
+import WebKit
+
+final class BiroWebBridgeState: ObservableObject {
+    @Published var activeTab: String = "home"
+    @Published var isDarkTheme: Bool = true
+    @Published var playerOpen: Bool = false
+    @Published var searchOpen: Bool = false
+    @Published var detailOpen: Bool = false
+    @Published var serverUrl: URL? = nil
+    @Published var startupError: String? = nil
+
+    weak var webView: WKWebView?
+
+    func navigateTo(_ tab: String) {
+        activeTab = tab
+        let escaped = tab.replacingOccurrences(of: "'", with: "")
+        webView?.evaluateJavaScript("window.__biroNavigate && window.__biroNavigate('\(escaped)');", completionHandler: nil)
+    }
+}
+
+struct BiroWebView: UIViewRepresentable {
+    let url: URL
+    let isIpad: Bool
+    @ObservedObject var bridgeState: BiroWebBridgeState
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(bridgeState: bridgeState)
+    }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.allowsPictureInPictureMediaPlayback = true
+        config.allowsAirPlayForMediaPlayback = true
+
+        let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+        let liquidGlass = osMajor >= 26
+        let platformName = isIpad ? "ipados" : "ios"
+        let nativeTabBar = !isIpad
+
+        let initScript = """
+        (function() {
+          const pendingOcr = new Map();
+          let ocrSeq = 1;
+          window.__biroNativeOcrResolve = function(id, lines) {
+            const cb = pendingOcr.get(id);
+            if (cb) {
+              pendingOcr.delete(id);
+              cb(Array.isArray(lines) ? lines : []);
+            }
+          };
+          window.__BIRO_NATIVE__ = {
+            platform: '\(platformName)',
+            isIpad: \(isIpad ? "true" : "false"),
+            iosVersion: \(osMajor),
+            liquidGlass: \(liquidGlass ? "true" : "false"),
+            nativeTabBar: \(nativeTabBar ? "true" : "false"),
+            ocrEngine: 'apple-vision-ane',
+            syncState: function(payload) {
+              try {
+                window.webkit.messageHandlers.biroBridge.postMessage({ type: 'state', payload: payload || {} });
+              } catch (e) {}
+            },
+            haptic: function(style) {
+              try {
+                window.webkit.messageHandlers.biroBridge.postMessage({ type: 'haptic', style: style || 'light' });
+              } catch (e) {}
+            },
+            setOrientation: function(mode) {
+              try {
+                window.webkit.messageHandlers.biroBridge.postMessage({ type: 'orientation', mode: mode || 'auto' });
+              } catch (e) {}
+            },
+            ocrProbe: function(imageB64, crop) {
+              return new Promise(function(resolve) {
+                const id = ocrSeq++;
+                pendingOcr.set(id, resolve);
+                setTimeout(function() {
+                  if (pendingOcr.has(id)) {
+                    pendingOcr.delete(id);
+                    resolve([]);
+                  }
+                }, 4000);
+                try {
+                  window.webkit.messageHandlers.biroBridge.postMessage({
+                    type: 'ocr',
+                    id: id,
+                    imageB64: imageB64,
+                    crop: crop || null
+                  });
+                } catch (e) {
+                  pendingOcr.delete(id);
+                  resolve([]);
+                }
+              });
+            }
+          };
+        })();
+        """
+
+        let userScript = WKUserScript(source: initScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        config.userContentController.addUserScript(userScript)
+        config.userContentController.add(context.coordinator, name: "biroBridge")
+
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.isOpaque = false
+        webView.backgroundColor = UIColor(red: 0.02, green: 0.024, blue: 0.032, alpha: 1.0)
+        webView.scrollView.backgroundColor = webView.backgroundColor
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.bounces = true
+        webView.scrollView.showsVerticalScrollIndicator = false
+        webView.scrollView.showsHorizontalScrollIndicator = false
+        webView.allowsBackForwardNavigationGestures = false
+        webView.navigationDelegate = context.coordinator
+
+        bridgeState.webView = webView
+        webView.load(URLRequest(url: url))
+        return webView
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        let bg = bridgeState.isDarkTheme
+            ? UIColor(red: 0.02, green: 0.024, blue: 0.032, alpha: 1.0)
+            : UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
+        uiView.backgroundColor = bg
+        uiView.scrollView.backgroundColor = bg
+    }
+
+    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+        let bridgeState: BiroWebBridgeState
+
+        init(bridgeState: BiroWebBridgeState) {
+            self.bridgeState = bridgeState
+        }
+
+        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.name == "biroBridge",
+                  let dict = message.body as? [String: Any],
+                  let type = dict["type"] as? String else {
+                return
+            }
+
+            switch type {
+            case "state":
+                if let payload = dict["payload"] as? [String: Any] {
+                    DispatchQueue.main.async {
+                        if let tab = payload["tab"] as? String {
+                            self.bridgeState.activeTab = tab
+                        }
+                        if let theme = payload["theme"] as? String {
+                            self.bridgeState.isDarkTheme = (theme != "light")
+                        }
+                        if let playerOpen = payload["playerOpen"] as? Bool {
+                            self.bridgeState.playerOpen = playerOpen
+                        }
+                        if let searchOpen = payload["searchOpen"] as? Bool {
+                            self.bridgeState.searchOpen = searchOpen
+                        }
+                        if let detailOpen = payload["detailOpen"] as? Bool {
+                            self.bridgeState.detailOpen = detailOpen
+                        }
+                    }
+                }
+            case "haptic":
+                let style = (dict["style"] as? String) ?? "light"
+                DispatchQueue.main.async {
+                    let fbStyle: UIImpactFeedbackGenerator.FeedbackStyle = (style == "medium") ? .medium : .light
+                    UIImpactFeedbackGenerator(style: fbStyle).impactOccurred()
+                }
+            case "orientation":
+                let mode = (dict["mode"] as? String) ?? "auto"
+                DispatchQueue.main.async {
+                    BiroOrientationManager.shared.apply(mode: mode)
+                }
+            case "ocr":
+                guard let reqId = dict["id"] as? Int,
+                      let b64 = dict["imageB64"] as? String else { return }
+                let crop = dict["crop"] as? [Double]
+                BiroVisionOcr.recognize(base64Image: b64, crop: crop) { lines in
+                    guard let jsonData = try? JSONSerialization.data(withJSONObject: lines),
+                          let jsonStr = String(data: jsonData, encoding: .utf8) else {
+                        DispatchQueue.main.async {
+                            self.bridgeState.webView?.evaluateJavaScript(
+                                "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve(\(reqId), []);",
+                                completionHandler: nil
+                            )
+                        }
+                        return
+                    }
+                    DispatchQueue.main.async {
+                        self.bridgeState.webView?.evaluateJavaScript(
+                            "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve(\(reqId), \(jsonStr));",
+                            completionHandler: nil
+                        )
+                    }
+                }
+            default:
+                break
+            }
+        }
+    }
+}

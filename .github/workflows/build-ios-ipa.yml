@@ -1,0 +1,115 @@
+name: Biro Release Installers (Android APK + iOS/iPadOS IPA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Full semantic version (e.g. 1.0.5)"
+        required: true
+        default: "1.0.5"
+      platform:
+        description: "Target platform (all / android / ios)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - android
+          - ios
+
+jobs:
+  android-apk:
+    if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'android' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - name: Configure Android SDK, NDK & cargo-ndk
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | head -n 1)"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "ndk;26.3.11579264" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_HOME=$SDK_ROOT" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/26.3.11579264" >> $GITHUB_ENV
+          cargo install cargo-ndk --locked
+      - name: Compile Rust Core (libbiro_mobile_ffi.so arm64-v8a with 16KB page alignment)
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          mkdir -p mobile/android/app/src/main/jniLibs/arm64-v8a
+          cargo ndk -t arm64-v8a -o mobile/android/app/src/main/jniLibs build --release -p biro-mobile-ffi
+          ls -lh mobile/android/app/src/main/jniLibs/arm64-v8a/libbiro_mobile_ffi.so
+      - name: Stage Web UI & Shaders into Android Assets
+        run: |
+          mkdir -p mobile/android/app/src/main/assets/web mobile/android/app/src/main/assets/shaders
+          cp -r apps/cinema_web/* mobile/android/app/src/main/assets/web/
+          cp assets/shaders/*.glsl mobile/android/app/src/main/assets/shaders/
+      - name: Build Clean Release Android APK
+        working-directory: mobile/android
+        run: |
+          VER="${{ inputs.version }}"
+          gradle assembleRelease --no-daemon
+          mkdir -p "../../dist-release/${VER}"
+          cp app/build/outputs/apk/release/app-release.apk "../../dist-release/${VER}/Biro-Android-${VER}.apk"
+          ls -lh "../../dist-release/${VER}/Biro-Android-${VER}.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Biro-Android-${{ inputs.version }}
+          path: dist-release/${{ inputs.version }}/Biro-Android-${{ inputs.version }}.apk
+
+  ios-ipa:
+    if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Show Xcode & Swift Versions (iOS 26 SDK check)
+        run: |
+          xcodebuild -version
+          swift --version
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Compile Rust Core for iOS/iPadOS (aarch64-apple-ios)
+        run: |
+          cargo build --release --target aarch64-apple-ios -p biro-mobile-ffi
+          mkdir -p mobile/ios/libs mobile/ios/BiroCore
+          cp target/aarch64-apple-ios/release/libbiro_mobile_ffi.a mobile/ios/libs/
+          cp crates/biro-mobile-ffi/include/biro_mobile.h mobile/ios/BiroCore/
+          cp crates/biro-mobile-ffi/include/module.modulemap mobile/ios/BiroCore/
+      - name: Stage Web UI & Shaders into iOS Bundle Resources
+        run: |
+          mkdir -p mobile/ios/Resources/web mobile/ios/Resources/shaders
+          cp -r apps/cinema_web/* mobile/ios/Resources/web/
+          cp assets/shaders/*.glsl mobile/ios/Resources/shaders/
+      - name: Generate Universal iOS/iPadOS Xcode Project & Build Clean Unsigned IPA
+        working-directory: mobile/ios
+        run: |
+          VER="${{ inputs.version }}"
+          xcodegen generate
+          xcodebuild -project Biro.xcodeproj -scheme Biro -sdk iphoneos -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Biro.app Payload/
+          file Payload/Biro.app/Biro
+          plutil -p Payload/Biro.app/Info.plist | grep -E "CFBundleShortVersionString|CFBundleDisplayName|CFBundleIdentifier"
+          mkdir -p "../../dist-release/${VER}"
+          zip -r -9 "../../dist-release/${VER}/Biro-iOS-${VER}.ipa" Payload
+          ls -lh "../../dist-release/${VER}/Biro-iOS-${VER}.ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Biro-iOS-${{ inputs.version }}
+          path: dist-release/${{ inputs.version }}/Biro-iOS-${{ inputs.version }}.ipa

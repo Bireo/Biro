@@ -1,0 +1,4 @@
+module BiroMobileFFI {
+    header "biro_mobile.h"
+    export *
+}

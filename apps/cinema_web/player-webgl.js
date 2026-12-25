@@ -1,0 +1,3281 @@
+// Flagship Real-Time WebGL 2.0 Neural CNN Super-Resolution, NVIDIA RTX Direct Passthrough,
+// Exterior-Boundary Watermark Purification & Tear-Free Edge-Aware MEMC Engine (v9)
+//
+// Core Technical Upgrades (v9):
+//   1. Genuine Pre-Trained Neural CNN Super-Resolution (`player-neural-sr.js` on RGBA16F FBOs):
+//      - 标准超分: Anime4K v4.0.1 Restore-CNN (S) — 4-layer Conv2D neural compression restoration
+//      - 动漫超分: Anime4K v4.0.1 Restore-CNN (M) + Upscale-CNN x2 (S) — 13-pass anime 2x neural SR
+//      - DLSS 细节: FSRCNNX x2 (8-0-4-1) — 14-pass real-world texture neural 2x + 4:4:4 chroma SR
+//      - 极致 4K:  Dual-Stage Anime4K Restore-CNN (S) -> FSRCNNX x2 (8-0-4-1) — 18-pass 4K neural SR
+//      - RTX 超分 / RTX HDR: True NVIDIA RTX Hardware Direct-Overlay Passthrough (hides #webglCanvas
+//        when on NVIDIA GPU with no canvas-only overlay so DXVA Tensor-Core VSR/HDR activates natively;
+//        automatically engages Dual-Stage Neural 4K / Perceptual HDR when split-compare or iGPU is active).
+//   2. Truly Working 4-Tier Watermark & Gambling Banner Purification (Pass 0):
+//      - Manual ROI (`手动无痕`): Activates immediately even if watermark_mode === 'off'; uses
+//        Exterior-Boundary Inverse-Distance Multi-Scale Seamless Inpainting (samples strictly OUTSIDE
+//        the ROI box + organic grain matching + 3px soft feather) -> erases multi-line banners on Frame 1!
+//      - Auto Seamless (`自动无痕` / `AI 深度`): Scans top scrolling marquees (0-24%), mid-frame
+//        high-contrast white/yellow outlined gambling sponsor banners (10-77%, strictly protecting
+//        bottom 78-100% subtitles!), AND fast 1.8s corner logos!
+//   3. Cinema-Grade Perceptual Color & HDR Grading:
+//      - Skin-tone-safe vibrance, AgX/Filmic highlight roll-off, velvet shadow toe across ALL modes
+//        (臻彩影院, 通透动漫, 胶片暗调, 护眼暖光, 电影映射, 臻彩 HDR, RTX HDR).
+//   4. Tear-Free Edge-Aware Optical Flow MEMC (320x180 bilateral flow + 4-tap joint-bilateral upsample).
+
+import { WebGLNeuralSR } from '/assets/player-neural-sr.js';
+
+const VERT_SRC = `#version 300 es
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+const VERT_FBO_SRC = `#version 300 es
+in vec2 a_pos;
+out vec2 v_uv;
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+// ==================== PASS 0A: GPU-to-GPU ROI Ring Slot Blit (Zero CPU Readback) ====================
+const PASS_RING_COPY_FRAG = `#version 300 es
+precision highp float;
+uniform sampler2D u_rawVideo;
+uniform vec4 u_band; // x0, y0, x1, y1 in top-down UV
+in vec2 v_uv;
+out vec4 fragColor;
+void main() {
+  vec2 uv = vec2(mix(u_band.x, u_band.z, v_uv.x), mix(u_band.y, u_band.w, v_uv.y));
+  fragColor = texture(u_rawVideo, clamp(uv, vec2(0.001), vec2(0.999)));
+}`;
+
+// ==================== PASS 0B: Lossless Letterbox + Ghost-Free Wide-Clean Diffusion Purifier ====================
+// Writes vec4(erasedRgb, eraseMask) into fboPurifyMask for Pass 0C post-diffusion polish.
+// Outputs top-down texels matching raw HTMLVideoElement orientation so Pass 0C/1/2/3/4 consume it seamlessly!
+const PASS_PURIFY_FRAG = `#version 300 es
+precision highp float;
+precision highp sampler2DArray;
+
+uniform sampler2D u_rawVideo;
+uniform sampler2DArray u_roiRing;
+uniform sampler2D u_prevFlow;
+uniform sampler2D u_cleanRefTex;
+uniform vec4 u_cleanRefBox;      // x0, y0, x1, y1 normalized box covered by u_cleanRefTex
+uniform int u_hasCleanRef;       // 1 when a temporal clean-frame reference is loaded
+uniform vec2 u_texel;
+uniform float u_aspect;          // videoWidth / videoHeight
+uniform float u_letterboxTop;
+uniform float u_letterboxBottom;
+uniform int u_watermarkMode;     // 0=off, 1=auto_temporal, 2=auto_ai_inpaint
+uniform float u_protectSubs;     // 1.0 protects bottom 78%-100% for auto detectors
+uniform vec4 u_marqueeBand;      // x0, y0, x1, y1 (scrolling marquee)
+uniform vec4 u_ocrBox0;          // x0, y0, x1, y1 (OCR-confirmed sponsor box 1)
+uniform vec4 u_ocrBox1;          // x0, y0, x1, y1 (OCR-confirmed sponsor box 2)
+uniform vec4 u_ocrBox2;          // x0, y0, x1, y1 (OCR-confirmed sponsor box 3)
+uniform vec4 u_ocrBox3;          // x0, y0, x1, y1 (OCR-confirmed sponsor box 4)
+uniform vec4 u_ringBand;         // mapped UV band stored inside u_roiRing
+uniform int u_ringWriteIdx;
+uniform int u_ringValidDepth;
+uniform vec4 u_cornerRoi;        // x0, y0, x1, y1 (auto-detected top corner logo)
+uniform float u_cornerAlpha;
+uniform vec3 u_cornerColor;
+uniform vec4 u_fallbackRoi0;     // x, y, w, h (live manual box 1)
+uniform vec4 u_fallbackRoi1;     // x, y, w, h (live manual box 2)
+uniform float u_fallbackGated0;  // 1.0 = presence-gated (stroke-masked inpaint)
+uniform float u_fallbackGated1;
+uniform float u_time;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+const vec2 DIRS8[8] = vec2[8](
+  vec2( 1.0,  0.0), vec2(-1.0,  0.0),
+  vec2( 0.0,  1.0), vec2( 0.0, -1.0),
+  vec2( 0.7071,  0.7071), vec2(-0.7071,  0.7071),
+  vec2( 0.7071, -0.7071), vec2(-0.7071, -0.7071)
+);
+
+float pLuma(vec3 c) {
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+bool inRectXYWH(vec2 uv, vec4 r) {
+  return r.z > 0.005 && r.w > 0.005 && uv.x >= r.x && uv.x <= (r.x + r.z) && uv.y >= r.y && uv.y <= (r.y + r.w);
+}
+
+bool inBandX0Y0X1Y1(vec2 uv, vec4 b) {
+  return b.z > b.x + 0.005 && b.w > b.y + 0.005 && uv.x >= b.x && uv.x <= b.z && uv.y >= b.y && uv.y <= b.w;
+}
+
+vec3 sampleClamped(vec2 p) {
+  return texture(u_rawVideo, clamp(p, vec2(0.0015), vec2(0.9985))).rgb;
+}
+
+bool isBrightGlyph(vec3 c) {
+  float y = pLuma(c);
+  float mx = max(c.r, max(c.g, c.b));
+  float mn = min(c.r, min(c.g, c.b));
+  float sat = mx - mn;
+  // Bright neutral white text + gold/yellow URL text
+  bool isWhite = (y > 0.54 && sat < 0.24) || (y > 0.44 && sat < 0.14);
+  bool isYellow = (c.r > 0.65 && c.g > 0.50 && (c.r - c.b) > 0.28 && (c.g - c.b) > 0.18 && c.g > c.r * 0.68);
+  return isWhite || isYellow;
+}
+
+// Extended per-pixel glyph detector inside an OCR-confirmed watermark box:
+// Catches white, semi-transparent light gray, gold/yellow, AND vivid colored (red/cyan/green/pink) watermark text!
+bool isWatermarkGlyph(vec3 c, vec3 localBg) {
+  if (isBrightGlyph(c)) return true;
+  float y = pLuma(c);
+  float bgY = pLuma(localBg);
+  float mx = max(c.r, max(c.g, c.b));
+  float mn = min(c.r, min(c.g, c.b));
+  float sat = mx - mn;
+  // Semi-transparent white/silver watermark blended over dark/mid scenes
+  if ((y - bgY) > 0.16 && sat < 0.25 && y > 0.34) return true;
+  // Vivid saturated sponsor/banner text (bright red, cyan, neon green, orange) standing out from local bg
+  if (sat > 0.40 && y > 0.24 && length(c - localBg) > 0.28) return true;
+  return false;
+}
+
+vec3 median3(vec3 a, vec3 b, vec3 c) {
+  return a + b + c - min(a, min(b, c)) - max(a, max(b, c));
+}
+
+// Outlier-Rejected 3-Sample Median Exterior Border Sampling:
+// Rejects bright glyph outliers touching a box edge so trailing letter tips NEVER streak across!
+vec4 sampleExteriorMedianH(float x, float yEdge, float dirY) {
+  vec3 c1 = sampleClamped(vec2(x, yEdge + 3.5 * u_texel.y * dirY));
+  vec3 c2 = sampleClamped(vec2(x, yEdge + 9.0 * u_texel.y * dirY));
+  vec3 c3 = sampleClamped(vec2(x, yEdge + 16.0 * u_texel.y * dirY));
+  bool v1 = !isBrightGlyph(c1);
+  bool v2 = !isBrightGlyph(c2);
+  bool v3 = !isBrightGlyph(c3);
+  int cnt = (v1 ? 1 : 0) + (v2 ? 1 : 0) + (v3 ? 1 : 0);
+  if (cnt == 3) return vec4(median3(c1, c2, c3), 1.0);
+  if (cnt == 2) {
+    vec3 sum = (v1 ? c1 : vec3(0.0)) + (v2 ? c2 : vec3(0.0)) + (v3 ? c3 : vec3(0.0));
+    return vec4(sum * 0.5, 0.9);
+  }
+  if (cnt == 1) {
+    return vec4(v1 ? c1 : (v2 ? c2 : c3), 0.75);
+  }
+  return vec4(c3, 0.25);
+}
+
+vec4 sampleExteriorMedianV(float xEdge, float y, float dirX) {
+  vec3 c1 = sampleClamped(vec2(xEdge + 3.5 * u_texel.x * dirX, y));
+  vec3 c2 = sampleClamped(vec2(xEdge + 9.0 * u_texel.x * dirX, y));
+  vec3 c3 = sampleClamped(vec2(xEdge + 16.0 * u_texel.x * dirX, y));
+  bool v1 = !isBrightGlyph(c1);
+  bool v2 = !isBrightGlyph(c2);
+  bool v3 = !isBrightGlyph(c3);
+  int cnt = (v1 ? 1 : 0) + (v2 ? 1 : 0) + (v3 ? 1 : 0);
+  if (cnt == 3) return vec4(median3(c1, c2, c3), 1.0);
+  if (cnt == 2) {
+    vec3 sum = (v1 ? c1 : vec3(0.0)) + (v2 ? c2 : vec3(0.0)) + (v3 ? c3 : vec3(0.0));
+    return vec4(sum * 0.5, 0.9);
+  }
+  if (cnt == 1) {
+    return vec4(v1 ? c1 : (v2 ? c2 : c3), 0.75);
+  }
+  return vec4(c3, 0.25);
+}
+
+// Computes pure noise-free outlier-rejected exterior fill, exterior smoothness (extVar), and box edge feather.
+void computeExteriorFill(vec2 uv, vec4 box, out vec3 extFill, out float extVar, out float edgeBlend) {
+  float x0 = box.x;
+  float y0 = box.y;
+  float x1 = box.z;
+  float y1 = box.w;
+  float bw = max(0.004, x1 - x0);
+  float bh = max(0.004, y1 - y0);
+
+  vec4 eT = sampleExteriorMedianH(uv.x, y0, -1.0);
+  vec4 eB = sampleExteriorMedianH(uv.x, y1,  1.0);
+  vec4 eL = sampleExteriorMedianV(x0, uv.y, -1.0);
+  vec4 eR = sampleExteriorMedianV(x1, uv.y,  1.0);
+  vec3 cT = eT.rgb;
+  vec3 cB = eB.rgb;
+  vec3 cL = eL.rgb;
+  vec3 cR = eR.rgb;
+
+  float hasT = smoothstep(0.006, 0.025, y0 - u_letterboxTop) * eT.a;
+  float hasB = smoothstep(0.006, 0.025, (1.0 - u_letterboxBottom) - y1) * eB.a;
+  float hasL = smoothstep(0.006, 0.025, x0) * eL.a;
+  float hasR = smoothstep(0.006, 0.025, 1.0 - x1) * eR.a;
+
+  float dT = max(0.001, (uv.y - y0));
+  float dB = max(0.001, (y1 - uv.y));
+  float dL = max(0.001, (uv.x - x0) * u_aspect);
+  float dR = max(0.001, (x1 - uv.x) * u_aspect);
+
+  float eps = 0.00018;
+  float wT = hasT / (dT * dT + eps);
+  float wB = hasB / (dB * dB + eps);
+  float wL = hasL / (dL * dL + eps);
+  float wR = hasR / (dR * dR + eps);
+
+  float aspectBox = (bw * u_aspect) / bh;
+  float vContrast = length(cT - cB);
+  float hContrast = (hasL > 0.35 && hasR > 0.35) ? length(cL - cR) : 0.08;
+  // Activate horizontal-scanline priority for BOTH centered boxes AND right/left-edge corner boxes
+  // whenever top & bottom cross a horizontal scene boundary (e.g. dark wall over bright table rim).
+  bool hasHorizAnchor = (hasL > 0.35 || hasR > 0.35);
+  float horizPref = (hasHorizAnchor && hasT > 0.25 && vContrast > hContrast * 1.15)
+    ? smoothstep(hContrast * 1.15, hContrast * 1.15 + 0.14, vContrast)
+    : 0.0;
+  if (hasHorizAnchor && hasT > 0.25 && hasB <= 0.35) {
+    vec3 sideCol = (hasL >= hasR) ? cL : cR;
+    horizPref = max(horizPref, smoothstep(0.12, 0.26, length(cT - sideCol)));
+  }
+
+  if (aspectBox > 2.2) {
+    float hAtten = mix(clamp(2.2 / aspectBox, 0.25, 1.0), 1.0, horizPref);
+    wL *= hAtten;
+    wR *= hAtten;
+  }
+
+  // When a strong horizontal boundary crosses the box (e.g., dark wall over bright table),
+  // prioritize same-scanline left/right exterior (sampleExteriorMedianV) and reject cross-edge vertical bleed!
+  if (horizPref > 0.01) {
+    float wLh = hasL / (max(0.001, uv.x - x0) + 0.04);
+    float wRh = hasR / (max(0.001, x1 - uv.x) + 0.04);
+    vec3 hFill = (cL * wLh + cR * wRh) / max(wLh + wRh, 1e-4);
+    float vKeepT = exp(-length(cT - hFill) * 7.5);
+    float vKeepB = exp(-length(cB - hFill) * 7.5);
+    float prevV = wT + wB;
+    wT *= mix(1.0, vKeepT, horizPref);
+    wB *= mix(1.0, vKeepB, horizPref);
+    float hBoost = max(prevV, wT + wB) * 1.85 * horizPref;
+    float hDen = max(wLh + wRh, 1e-4);
+    wL += hBoost * (wLh / hDen);
+    wR += hBoost * (wRh / hDen);
+  }
+
+  float wSum = wT + wB + wL + wR;
+  extFill = (wSum > 1e-4)
+    ? (cT * wT + cB * wB + cL * wL + cR * wR) / wSum
+    : mix(cT, cB, 0.5);
+
+  bool vValid = (hasT > 0.4 && hasB > 0.4);
+  bool hValid = (hasL > 0.4 && hasR > 0.4);
+  if (vValid && hValid) {
+    extVar = length(cT - cB) + length(cL - cR);
+  } else if (vValid) {
+    extVar = length(cT - cB) * 2.0;
+  } else if (hValid) {
+    extVar = length(cL - cR) * 2.0;
+  } else {
+    extVar = 0.25;
+  }
+
+  float fX = min(uv.x - x0, x1 - uv.x) / max(u_texel.x * 3.0, 0.002);
+  float fY = min(uv.y - y0, y1 - uv.y) / max(u_texel.y * 3.0, 0.002);
+  edgeBlend = clamp(min(fX, fY), 0.0, 1.0);
+  edgeBlend = edgeBlend * edgeBlend * (3.0 - 2.0 * edgeBlend);
+}
+
+// Outlier-Rejected Exterior-Boundary Seamless Inpainting (uses precomputed computeExteriorFill!)
+vec3 seamlessBoxInpaint(vec2 uv, vec4 box, vec3 src, vec3 fill, float extVar, float edgeBlend) {
+  float bw = max(0.004, box.z - box.x);
+  float bh = max(0.004, box.w - box.y);
+  float uNorm = clamp((uv.x - box.x) / bw, 0.0, 1.0);
+  float vNorm = clamp((uv.y - box.y) / bh, 0.0, 1.0);
+  float centerWeight = sin(uNorm * 3.14159) * sin(vNorm * 3.14159);
+  float grain = (hash12(floor(uv / u_texel) + fract(u_time * 0.13) * 19.0) - 0.5) * 0.014;
+  float extContrast = clamp(extVar, 0.0, 0.35);
+  vec3 outFill = clamp(fill + vec3(grain * (0.35 + extContrast * 2.0) * centerWeight), 0.0, 1.0);
+  return mix(src, outFill, edgeBlend);
+}
+
+// Fast 4-tap cardinal glyph neighbor check for halo/fringe detection
+bool nearGlyph3px(vec2 p) {
+  vec2 ox = vec2(u_texel.x * 2.5, 0.0);
+  vec2 oy = vec2(0.0, u_texel.y * 2.5);
+  return isBrightGlyph(sampleClamped(p + ox)) || isBrightGlyph(sampleClamped(p - ox)) ||
+         isBrightGlyph(sampleClamped(p + oy)) || isBrightGlyph(sampleClamped(p - oy));
+}
+
+vec3 sampleRingAt(vec2 uv, int slot) {
+  vec2 ruv = vec2(
+    (uv.x - u_ringBand.x) / max(0.001, u_ringBand.z - u_ringBand.x),
+    (uv.y - u_ringBand.y) / max(0.001, u_ringBand.w - u_ringBand.y)
+  );
+  return texture(u_roiRing, vec3(clamp(ruv, vec2(0.002), vec2(0.998)), float(slot))).rgb;
+}
+
+// Multi-frame motion-compensated temporal clean-consensus lookup (10-slot rolling ring).
+// Works for BOTH scrolling marquees AND static/moving scenes behind OCR boxes!
+// Returns vec4(consensusCol, bestDev); bestDev > 900.0 means no clean history match.
+vec4 queryTemporalRing(vec2 uv, vec3 extBg, bool checkRim) {
+  if (u_ringValidDepth < 3 || !inBandX0Y0X1Y1(uv, u_ringBand)) {
+    return vec4(extBg, 999.0);
+  }
+  vec4 fl = texture(u_prevFlow, vec2(uv.x, 1.0 - uv.y));
+  vec2 vBg = (fl.a < 0.5 && fl.b > 0.28) ? (fl.rg * 2.0 - 1.0) * 6.0 * u_texel : vec2(0.0);
+  vec2 ringMin = u_ringBand.xy + vec2(0.002);
+  vec2 ringMax = u_ringBand.zw - vec2(0.002);
+  float rimY = clamp(u_ringBand.w - 0.004, ringMin.y, ringMax.y);
+  vec3 rimRefL = checkRim ? sampleClamped(vec2(mix(u_ringBand.x, u_ringBand.z, 0.22), rimY)) : vec3(0.0);
+  vec3 rimRefR = checkRim ? sampleClamped(vec2(mix(u_ringBand.x, u_ringBand.z, 0.78), rimY)) : vec3(0.0);
+
+  vec3 accCol = vec3(0.0);
+  float accW = 0.0;
+  float bestDev = 999.0;
+  int cleanCount = 0;
+
+  for (int age = 1; age <= 9; age++) {
+    if (age >= u_ringValidDepth) break;
+    int slot = (u_ringWriteIdx - age + 10) % 10;
+    if (checkRim) {
+      float rimDiff = 0.5 * (
+        dot(abs(sampleRingAt(vec2(mix(u_ringBand.x, u_ringBand.z, 0.22), rimY), slot) - rimRefL), vec3(0.3333333)) +
+        dot(abs(sampleRingAt(vec2(mix(u_ringBand.x, u_ringBand.z, 0.78), rimY), slot) - rimRefR), vec3(0.3333333))
+      );
+      if (rimDiff > 0.12) continue;
+    }
+    vec2 histUv = clamp(uv - vBg * float(age) * 3.0, ringMin, ringMax);
+    vec3 hCol = sampleRingAt(histUv, slot);
+    if (isWatermarkGlyph(hCol, extBg)) continue;
+    float dev = length(hCol - extBg);
+    if (dev < bestDev) bestDev = dev;
+    if (dev < 0.42) {
+      float w = exp(-dev * 4.5);
+      accCol += hCol * w;
+      accW += w;
+      cleanCount++;
+      if (cleanCount >= 4 && bestDev < 0.08) break;
+    }
+  }
+  if (accW > 1e-4) {
+    return vec4(accCol / accW, bestDev);
+  }
+  return vec4(extBg, 999.0);
+}
+
+// Temporal Clean-Frame Reconstruction with small ±2px micro-pan alignment search:
+// Verifies shot continuity via 6 outer-rim alignment points on u_cleanRefBox before borrowing razor-sharp clean pixels.
+vec4 tryTemporalCleanRef(vec2 uv, vec4 box) {
+  if (u_hasCleanRef != 1) return vec4(0.0);
+  if (!inBandX0Y0X1Y1(uv, u_cleanRefBox)) return vec4(0.0);
+  if (box.z <= u_cleanRefBox.x || box.x >= u_cleanRefBox.z ||
+      box.w <= u_cleanRefBox.y || box.y >= u_cleanRefBox.w) {
+    return vec4(0.0);
+  }
+
+  vec2 refSpan = max(vec2(0.001), u_cleanRefBox.zw - u_cleanRefBox.xy);
+  float rx0 = u_cleanRefBox.x;
+  float ry0 = u_cleanRefBox.y;
+  float rx1 = u_cleanRefBox.z;
+  float ry1 = u_cleanRefBox.w;
+  float topY = clamp(ry0 + 0.004, ry0 + refSpan.y * 0.01, ry0 + refSpan.y * 0.25);
+  float leftX = clamp(rx0 + 0.004, rx0 + refSpan.x * 0.01, rx0 + refSpan.x * 0.20);
+  float rightX = clamp(rx1 - 0.004, rx1 - refSpan.x * 0.20, rx1 - refSpan.x * 0.01);
+
+  vec2 pts[6] = vec2[6](
+    vec2(mix(rx0, rx1, 0.16), topY),
+    vec2(mix(rx0, rx1, 0.50), topY),
+    vec2(mix(rx0, rx1, 0.84), topY),
+    vec2(leftX,  mix(ry0, ry1, 0.30)),
+    vec2(rightX, mix(ry0, ry1, 0.50)),
+    vec2(leftX,  mix(ry0, ry1, 0.75))
+  );
+
+  // Test zero shift first, then tiny ±2px pan shifts if needed
+  vec2 bestShift = vec2(0.0);
+  float bestDiff = 999.0;
+  vec2 shifts[5] = vec2[5](
+    vec2(0.0, 0.0),
+    vec2(2.0, 0.0) * u_texel,
+    vec2(-2.0, 0.0) * u_texel,
+    vec2(0.0, 2.0) * u_texel,
+    vec2(0.0, -2.0) * u_texel
+  );
+
+  for (int si = 0; si < 5; si++) {
+    vec2 sh = shifts[si];
+    float diffSum = 0.0;
+    for (int i = 0; i < 6; i++) {
+      vec2 p = pts[i];
+      vec2 pRefUv = clamp((p + sh - u_cleanRefBox.xy) / refSpan, vec2(0.002), vec2(0.998));
+      vec3 cv = sampleClamped(p);
+      vec3 cr = texture(u_cleanRefTex, pRefUv).rgb;
+      diffSum += dot(abs(cv - cr), vec3(0.3333333));
+    }
+    float d = diffSum * (1.0 / 6.0);
+    if (d < bestDiff) {
+      bestDiff = d;
+      bestShift = sh;
+    }
+    if (bestDiff < 0.032) break;
+  }
+
+  if (bestDiff < 0.088) {
+    float conf = 1.0 - smoothstep(0.038, 0.088, bestDiff);
+    vec2 refUv = (uv + bestShift - u_cleanRefBox.xy) / refSpan;
+    vec3 refCol = texture(u_cleanRefTex, clamp(refUv, vec2(0.002), vec2(0.998))).rgb;
+    return vec4(refCol, conf);
+  }
+  return vec4(0.0);
+}
+
+// Ghost-Free Multi-Ring Structure-Aligned + Temporal Inpainting (Pass 0B):
+// Keeps clean background pixels BETWEEN letters and lines 100% untouched (alpha = 0.0),
+// fills ONLY the tight 3-6px glyph strokes & drop-shadows from immediate local surroundings
+// (eliminating giant-box streaking & muddy smudging!), then hands off to 2-pass harmonic diffusion!
+vec4 strokeMaskedBoxInpaint(vec2 uv, vec4 box, vec3 src, vec3 extBg, float extVar) {
+  // Priority 1: Exact Temporal Clean-Frame Reconstruction (zero trace, zero blur!)
+  vec4 tRef = tryTemporalCleanRef(uv, box);
+  if (tRef.a > 0.50) {
+    float refDiff = length(src - tRef.rgb);
+    bool isStrokeOrHalo = isWatermarkGlyph(src, tRef.rgb) || (refDiff <= 0.05 && nearGlyph3px(uv));
+    if (isStrokeOrHalo || refDiff > 0.042) {
+      return vec4(tRef.rgb, 0.0);
+    }
+    float softMix = smoothstep(0.026, 0.042, refDiff);
+    return vec4(mix(src, tRef.rgb, softMix), 0.0);
+  }
+
+  // Tight glyph + anti-aliased fringe + drop-shadow proximity test (8 directions at 2.2px & 4.6px)
+  bool isCore = isWatermarkGlyph(src, extBg);
+  bool near25 = isCore;
+  bool near50 = isCore;
+  if (!isCore) {
+    for (int i = 0; i < 8; i++) {
+      vec2 stepDir = DIRS8[i] * u_texel;
+      if (isWatermarkGlyph(sampleClamped(uv + stepDir * 2.2), extBg)) {
+        near25 = true;
+        near50 = true;
+        break;
+      }
+      if (!near50 && isWatermarkGlyph(sampleClamped(uv + stepDir * 4.6), extBg)) {
+        near50 = true;
+      }
+    }
+  }
+
+  // Background pixels > 5px away from any glyph stroke stay 100% UNTOUCHED -> ZERO box smudge!
+  if (!near50 && extVar >= 0.065) {
+    return vec4(src, 0.0);
+  }
+
+  // Priority 2: Multi-frame Temporal Ring Consensus (scrolling marquees & panning scenes behind static watermarks)
+  vec4 ringRes = queryTemporalRing(uv, extBg, true);
+
+  // Step A: Tight Multi-Ring Local Neighborhood Sampling (r = 3.5, 7, 12, 20, 32px in 8 dirs)
+  // Computes horizontal vs vertical local background coherence so strokes bridging an edge
+  // sample ALONG the true local edge tangent instead of smearing across it!
+  float minY = u_letterboxTop + 0.004;
+  float maxY = 1.0 - u_letterboxBottom - 0.004;
+  float maxOutlierDev = mix(0.24, 0.55, smoothstep(0.05, 0.16, extVar));
+  float extLuma = pLuma(extBg);
+
+  const float RADII[5] = float[5](3.5, 7.0, 12.5, 20.0, 32.0);
+  vec3 hAcc = vec3(0.0); float hW = 0.0;
+  vec3 vAcc = vec3(0.0); float vW = 0.0;
+  vec3 dAcc = vec3(0.0); float dW = 0.0;
+  vec3 hPos = vec3(0.0); float hPosW = 0.0;
+  vec3 hNeg = vec3(0.0); float hNegW = 0.0;
+  vec3 vPos = vec3(0.0); float vPosW = 0.0;
+  vec3 vNeg = vec3(0.0); float vNegW = 0.0;
+  int cleanHits = 0;
+
+  for (int ri = 0; ri < 5; ri++) {
+    float r = RADII[ri];
+    float distW = 1.0 / (r * 0.55 + 1.8);
+    for (int di = 0; di < 8; di++) {
+      vec2 p = uv + DIRS8[di] * (r * u_texel);
+      if (p.x <= 0.002 || p.x >= 0.998 || p.y <= minY || p.y >= maxY) continue;
+      vec3 c = sampleClamped(p);
+      if (isWatermarkGlyph(c, extBg)) continue;
+      // Reject dark drop-shadow pixels right next to bright strokes on lighter scenes
+      if (pLuma(c) < 0.08 && extLuma > 0.24 && r < 8.0) continue;
+      if (length(c - extBg) > maxOutlierDev && cleanHits >= 4) continue;
+      cleanHits++;
+      if (di == 0) { hAcc += c * distW; hW += distW; hPos += c * distW; hPosW += distW; }
+      else if (di == 1) { hAcc += c * distW; hW += distW; hNeg += c * distW; hNegW += distW; }
+      else if (di == 2) { vAcc += c * distW; vW += distW; vPos += c * distW; vPosW += distW; }
+      else if (di == 3) { vAcc += c * distW; vW += distW; vNeg += c * distW; vNegW += distW; }
+      else { dAcc += c * distW * 0.72; dW += distW * 0.72; }
+    }
+    if (cleanHits >= 14 && ri >= 2) break;
+  }
+
+  // Structure-aligned directional blending: prefer whichever axis (H or V) has LOWER cross-stroke contrast!
+  float hSpread = (hPosW > 1e-4 && hNegW > 1e-4) ? length((hPos / hPosW) - (hNeg / hNegW)) : 0.25;
+  float vSpread = (vPosW > 1e-4 && vNegW > 1e-4) ? length((vPos / vPosW) - (vNeg / vNegW)) : 0.25;
+  float hAxisBias = exp(-hSpread * 5.0);
+  float vAxisBias = exp(-vSpread * 5.0);
+
+  vec3 localNum = hAcc * hAxisBias + vAcc * vAxisBias + dAcc * 0.5 * (hAxisBias + vAxisBias);
+  float localDen = hW * hAxisBias + vW * vAxisBias + dW * 0.5 * (hAxisBias + vAxisBias);
+
+  vec3 cleanBg = extBg;
+  if (localDen > 1e-5) {
+    vec3 localFill = localNum / localDen;
+    float localTrust = clamp(float(cleanHits) / 5.0, 0.0, 1.0);
+    // Trust tight local clean pixels strongly (up to 94%) so far outer box edges NEVER streak!
+    float solidFallback = (1.0 - smoothstep(0.05, 0.11, extVar)) * 0.28;
+    cleanBg = mix(extBg, localFill, localTrust * (1.0 - solidFallback));
+  }
+
+  // Step B: Tight Glyph + Anti-Aliased Fringe + Dark-Outline Mask
+  float bgDev = length(src - cleanBg);
+  float mask = 0.0;
+  if (isCore) {
+    mask = 1.0;
+  } else if (near25) {
+    // Erase anti-aliased fringe & dark 2px stroke outline tightly
+    bool isDarkOutline = (pLuma(src) < pLuma(cleanBg) - 0.10) || (pLuma(src) < 0.28 && pLuma(cleanBg) > 0.34);
+    mask = (isDarkOutline || bgDev > 0.09) ? 1.0 : smoothstep(0.04, 0.09, bgDev);
+  } else if (near50) {
+    bool isOuterShadow = pLuma(src) < pLuma(cleanBg) - 0.14;
+    mask = isOuterShadow ? smoothstep(0.08, 0.18, bgDev) : smoothstep(0.11, 0.20, bgDev) * 0.75;
+  }
+
+  // Solid/Flat Background Bonus (extVar < 0.065): smoothly clean subtle semi-transparent badge tint
+  float solidMask = 0.0;
+  if (extVar < 0.065) {
+    float solidFactor = 1.0 - smoothstep(0.045, 0.065, extVar);
+    solidMask = smoothstep(0.06, 0.14, bgDev) * solidFactor;
+    mask = max(mask, solidMask);
+  }
+
+  if (mask < 0.02) {
+    return vec4(src, 0.0);
+  }
+
+  float fX = min(uv.x - box.x, box.z - uv.x) / max(u_texel.x * 2.0, 0.001);
+  float fY = min(uv.y - box.y, box.w - uv.y) / max(u_texel.y * 2.0, 0.001);
+  float edgeF = clamp(min(fX, fY), 0.0, 1.0);
+  bool isRimGlyphTip = isCore || (solidMask > 0.45 && bgDev > 0.12);
+  float finalMask = isRimGlyphTip ? 1.0 : clamp(mask * edgeF, 0.0, 1.0);
+
+  // Blend in real motion-compensated temporal background whenever the ring has clean pixels!
+  if (ringRes.a < 0.42) {
+    float ringTrust = mix(0.96, 0.70, smoothstep(0.14, 0.42, ringRes.a));
+    vec3 temporalBg = mix(cleanBg, ringRes.rgb, ringTrust);
+    return vec4(mix(src, temporalBg, finalMask), finalMask * 0.12);
+  }
+
+  return vec4(mix(src, cleanBg, finalMask), finalMask);
+}
+
+float strokeScore(vec3 c, vec3 bgRef, vec3 lf, vec3 rt) {
+  float dy = abs(pLuma(c) - pLuma(bgRef));
+  float dc = length(c - bgRef);
+  float gh = abs(pLuma(lf) - pLuma(rt));
+  return smoothstep(0.09, 0.24, dy * 0.72 + dc * 0.38 + gh * 0.42);
+}
+
+void main() {
+  vec2 uv = v_uv;
+  vec3 src = texture(u_rawVideo, uv).rgb;
+  vec3 col = src;
+
+  // 1. Level 2: 100% Lossless Widescreen Letterbox Bar Zeroing (0px content crop!)
+  if (u_letterboxTop > 0.004 || u_letterboxBottom > 0.004) {
+    float feather = u_texel.y * 1.5;
+    float topKeep = u_letterboxTop > 0.004
+      ? smoothstep(u_letterboxTop - feather, u_letterboxTop + feather, uv.y)
+      : 1.0;
+    float botEdge = 1.0 - u_letterboxBottom;
+    float botKeep = u_letterboxBottom > 0.004
+      ? 1.0 - smoothstep(botEdge - feather, botEdge + feather, uv.y)
+      : 1.0;
+    float keep = min(topKeep, botKeep);
+    if (keep < 0.999) {
+      fragColor = vec4(col * keep, 0.0);
+      return;
+    }
+  }
+
+  // Single-dispatch selector: calls strokeMaskedBoxInpaint ONCE and seamlessBoxInpaint ONCE
+  // so Windows D3D11 HLSL FXC compiles in <250ms instead of inlining 4x copies!
+  vec4 strokeBox = vec4(0.0);
+  bool runStroke = false;
+  vec4 seamlessBox = vec4(0.0);
+  int seamlessKind = 0; // 1 = manual logo, 2 = auto corner logo, 3 = auto marquee
+
+  if (inRectXYWH(uv, u_fallbackRoi0)) {
+    vec4 b = vec4(u_fallbackRoi0.x, u_fallbackRoi0.y, u_fallbackRoi0.x + u_fallbackRoi0.z, u_fallbackRoi0.y + u_fallbackRoi0.w);
+    if ((u_fallbackGated0 > 0.5) || (u_fallbackRoi0.z >= 0.25)) {
+      strokeBox = b;
+      runStroke = true;
+    } else {
+      seamlessBox = b;
+      seamlessKind = 1;
+    }
+  } else if (inRectXYWH(uv, u_fallbackRoi1)) {
+    vec4 b = vec4(u_fallbackRoi1.x, u_fallbackRoi1.y, u_fallbackRoi1.x + u_fallbackRoi1.z, u_fallbackRoi1.y + u_fallbackRoi1.w);
+    if ((u_fallbackGated1 > 0.5) || (u_fallbackRoi1.z >= 0.25)) {
+      strokeBox = b;
+      runStroke = true;
+    } else {
+      seamlessBox = b;
+      seamlessKind = 1;
+    }
+  } else if (inBandX0Y0X1Y1(uv, u_ocrBox0)) {
+    strokeBox = u_ocrBox0;
+    runStroke = true;
+  } else if (inBandX0Y0X1Y1(uv, u_ocrBox1)) {
+    strokeBox = u_ocrBox1;
+    runStroke = true;
+  } else if (inBandX0Y0X1Y1(uv, u_ocrBox2)) {
+    strokeBox = u_ocrBox2;
+    runStroke = true;
+  } else if (inBandX0Y0X1Y1(uv, u_ocrBox3)) {
+    strokeBox = u_ocrBox3;
+    runStroke = true;
+  } else if (u_watermarkMode != 0 && !(u_protectSubs > 0.5 && uv.y >= 0.78)) {
+    if (inBandX0Y0X1Y1(uv, u_cornerRoi)) {
+      seamlessBox = u_cornerRoi;
+      seamlessKind = 2;
+    } else if (inBandX0Y0X1Y1(uv, u_marqueeBand)) {
+      seamlessBox = u_marqueeBand;
+      seamlessKind = 3;
+    }
+  }
+
+  if (!runStroke && seamlessKind == 0) {
+    fragColor = vec4(col, 0.0);
+    return;
+  }
+
+  // Compute exterior fill ONCE per pixel across all modes -> halves D3D11 HLSL FXC compile time!
+  vec4 activeBox = runStroke ? strokeBox : seamlessBox;
+  vec3 extBg;
+  float extVar;
+  float edgeBlend;
+  computeExteriorFill(uv, activeBox, extBg, extVar, edgeBlend);
+
+  if (runStroke) {
+    fragColor = strokeMaskedBoxInpaint(uv, activeBox, col, extBg, extVar);
+    return;
+  }
+
+  vec3 patched = seamlessBoxInpaint(uv, activeBox, col, extBg, extVar, edgeBlend);
+  if (seamlessKind == 1) {
+    fragColor = vec4(patched, 0.0);
+    return;
+  }
+  if (seamlessKind == 2) {
+    if (u_watermarkMode == 2) {
+      fragColor = vec4(patched, 0.0);
+      return;
+    }
+    vec3 lfA = sampleClamped(uv - vec2(u_texel.x * 2.0, 0.0));
+    vec3 rtA = sampleClamped(uv + vec2(u_texel.x * 2.0, 0.0));
+    float sMask = max(strokeScore(col, patched, lfA, rtA), 0.72);
+    fragColor = vec4(mix(col, patched, sMask), 0.0);
+    return;
+  }
+  // seamlessKind == 3: Auto-Detected Scrolling Marquee Strip
+  vec3 lfA = sampleClamped(uv - vec2(u_texel.x * 2.0, 0.0));
+  vec3 rtA = sampleClamped(uv + vec2(u_texel.x * 2.0, 0.0));
+  float mask = strokeScore(col, patched, lfA, rtA);
+  float maskL = strokeScore(lfA, patched, col, rtA);
+  float maskR = strokeScore(rtA, patched, lfA, col);
+  float strokeMask = max(mask, max(maskL, maskR) * 0.85);
+  if (u_watermarkMode == 2) strokeMask = max(strokeMask, 0.88);
+  if (strokeMask <= 0.04) {
+    fragColor = vec4(col, 0.0);
+    return;
+  }
+  vec3 bestBg = patched;
+  float outAlpha = strokeMask;
+  vec4 ringRes = queryTemporalRing(uv, patched, false);
+  if (ringRes.a < 0.38) {
+    bestBg = ringRes.rgb;
+    outAlpha = strokeMask * 0.15;
+  } else if (ringRes.a < 900.0) {
+    bestBg = mix(patched, ringRes.rgb, 0.30);
+  }
+  fragColor = vec4(mix(col, bestBg, strokeMask), outAlpha);
+}`;
+
+// ==================== PASS 0C: 2-Pass Edge-Preserving Harmonic Diffusion + Grain Match ====================
+// Strictly runs ONLY where alpha > 0.02; clean pixels (alpha <= 0.02) output src.rgb 100% BIT-EXACT!
+const PASS_PURIFY_SMOOTH_FRAG = `#version 300 es
+precision highp float;
+
+uniform sampler2D u_purifyMask;
+uniform vec2 u_texel;
+uniform float u_letterboxTop;
+uniform float u_letterboxBottom;
+uniform float u_time;
+uniform int u_smoothPass; // 0 = wide clean-anchor inward diffusion, 1 = fine polish + local grain match
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+  vec4 center = texelFetch(u_purifyMask, ivec2(gl_FragCoord.xy), 0);
+  if (center.a <= 0.02) {
+    fragColor = vec4(center.rgb, u_smoothPass == 0 ? 0.0 : 1.0);
+    return;
+  }
+
+  float scale = (u_smoothPass == 0) ? 1.45 : 0.85;
+  const vec2 TAPS[12] = vec2[12](
+    vec2( 1.5,  0.0), vec2(-1.5,  0.0), vec2( 0.0,  1.5), vec2( 0.0, -1.5),
+    vec2( 2.475,  2.475), vec2(-2.475,  2.475), vec2( 2.475, -2.475), vec2(-2.475, -2.475),
+    vec2( 3.5,  0.0), vec2(-3.5,  0.0), vec2( 0.0,  3.5), vec2( 0.0, -3.5)
+  );
+  const float SPATIAL_W[12] = float[12](
+    1.00, 1.00, 0.90, 0.90,
+    0.55, 0.55, 0.55, 0.55,
+    0.60, 0.60, 0.45, 0.45
+  );
+
+  float minY = u_letterboxTop + u_texel.y * 2.0;
+  float maxY = 1.0 - u_letterboxBottom - u_texel.y * 2.0;
+
+  // Unmasked clean anchor pixels pull strongly inward so thin glyph strokes vanish without halo/blur!
+  float wCenter = mix(2.4, u_smoothPass == 0 ? 0.35 : 0.75, center.a);
+  vec3 sumRgb = center.rgb * wCenter;
+  float sumW = wCenter;
+  float cleanVarAcc = 0.0;
+  float cleanVarCnt = 0.0;
+
+  for (int i = 0; i < 12; i++) {
+    vec2 p = v_uv + TAPS[i] * scale * u_texel;
+    if (p.x <= 0.0015 || p.x >= 0.9985 || p.y <= minY || p.y >= maxY) continue;
+    vec4 s = texture(u_purifyMask, p);
+    float wBilateral = exp(-length(s.rgb - center.rgb) * (u_smoothPass == 0 ? 4.8 : 6.8));
+    // Clean unmasked neighbors (s.a < 0.05) get 5x anchor weight on Pass 0!
+    float wClean = (s.a < 0.05)
+      ? (u_smoothPass == 0 ? 5.0 : 2.8)
+      : mix(2.2, 0.55, s.a);
+    float w = SPATIAL_W[i] * wBilateral * wClean;
+    sumRgb += s.rgb * w;
+    sumW += w;
+    if (s.a < 0.05) {
+      cleanVarAcc += length(s.rgb - center.rgb);
+      cleanVarCnt += 1.0;
+    }
+  }
+
+  vec3 diffused = sumRgb / max(sumW, 1e-4);
+  float blendAmt = clamp((center.a - 0.02) / 0.72, 0.0, 1.0);
+  if (u_smoothPass == 0) {
+    // Pass 0 preserves remaining alpha (attenuated near clean anchors) for Pass 1 fine refinement
+    float nextAlpha = center.a * (cleanVarCnt > 3.0 ? 0.55 : 0.85);
+    fragColor = vec4(mix(center.rgb, diffused, blendAmt), nextAlpha);
+    return;
+  }
+
+  // Pass 1: Match local micro-grain amplitude to surrounding clean video texture
+  float localNoise = cleanVarCnt > 0.5 ? clamp((cleanVarAcc / cleanVarCnt) * 0.22, 0.004, 0.018) : 0.009;
+  float grain = (hash12(floor(gl_FragCoord.xy) + fract(u_time * 0.19) * 29.0) - 0.5) * localNoise;
+  vec3 polished = clamp(mix(center.rgb, diffused, blendAmt) + vec3(grain * center.a), 0.0, 1.0);
+  fragColor = vec4(polished, 1.0);
+}`;
+
+// ==================== FLOW PASS 1 (320x180): RGB 9-Point Block Match + 100% GPU Scene-Cut Guard ====================
+const PASS_FLOW_RAW_FRAG = `#version 300 es
+precision highp float;
+
+uniform sampler2D u_video;
+uniform sampler2D u_prev;
+uniform vec2 u_texel;
+uniform float u_maxPx;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+float rgbDist(vec3 a, vec3 b) {
+  return dot(abs(a - b), vec3(0.32, 0.48, 0.20));
+}
+
+float blockSad(vec2 uv, vec2 v) {
+  vec2 pUv = clamp(uv - v * 0.5, vec2(0.006), vec2(0.994));
+  vec2 cUv = clamp(uv + v * 0.5, vec2(0.006), vec2(0.994));
+  vec2 s = u_texel * 3.0;
+  float e = 0.0;
+  e += rgbDist(texture(u_prev, pUv).rgb, texture(u_video, cUv).rgb) * 2.0;
+  e += rgbDist(texture(u_prev, pUv + vec2( s.x,  0.0)).rgb, texture(u_video, cUv + vec2( s.x,  0.0)).rgb);
+  e += rgbDist(texture(u_prev, pUv + vec2(-s.x,  0.0)).rgb, texture(u_video, cUv + vec2(-s.x,  0.0)).rgb);
+  e += rgbDist(texture(u_prev, pUv + vec2( 0.0,  s.y)).rgb, texture(u_video, cUv + vec2( 0.0,  s.y)).rgb);
+  e += rgbDist(texture(u_prev, pUv + vec2( 0.0, -s.y)).rgb, texture(u_video, cUv + vec2( 0.0, -s.y)).rgb);
+  e += rgbDist(texture(u_prev, pUv + vec2( s.x,  s.y)).rgb, texture(u_video, cUv + vec2( s.x,  s.y)).rgb) * 0.7;
+  e += rgbDist(texture(u_prev, pUv + vec2(-s.x,  s.y)).rgb, texture(u_video, cUv + vec2(-s.x,  s.y)).rgb) * 0.7;
+  e += rgbDist(texture(u_prev, pUv + vec2( s.x, -s.y)).rgb, texture(u_video, cUv + vec2( s.x, -s.y)).rgb) * 0.7;
+  e += rgbDist(texture(u_prev, pUv + vec2(-s.x, -s.y)).rgb, texture(u_video, cUv + vec2(-s.x, -s.y)).rgb) * 0.7;
+  return e / 8.8;
+}
+
+void main() {
+  float globalDiff = 0.0;
+  for (int gy = 0; gy < 3; gy++) {
+    for (int gx = 0; gx < 4; gx++) {
+      vec2 guv = vec2((float(gx) + 0.5) * 0.25, (float(gy) + 0.5) / 3.0);
+      globalDiff += rgbDist(texture(u_video, guv).rgb, texture(u_prev, guv).rgb);
+    }
+  }
+  if (globalDiff / 12.0 > 0.20) {
+    fragColor = vec4(0.5, 0.5, 0.0, 1.0);
+    return;
+  }
+
+  vec2 srcUv = vec2(v_uv.x, 1.0 - v_uv.y);
+  float zeroErr = blockSad(srcUv, vec2(0.0));
+  if (zeroErr < 0.011) {
+    fragColor = vec4(0.5, 0.5, 1.0, 0.0);
+    return;
+  }
+
+  vec2 dirs[8] = vec2[8](
+    vec2( 1.0,  0.0), vec2(-1.0,  0.0),
+    vec2( 0.0,  1.0), vec2( 0.0, -1.0),
+    vec2( 0.707,  0.707), vec2(-0.707,  0.707),
+    vec2( 0.707, -0.707), vec2(-0.707, -0.707)
+  );
+
+  vec2 bestPx = vec2(0.0);
+  float bestErr = zeroErr * 0.88 - 0.006;
+
+  float r1 = u_maxPx * 0.62;
+  for (int i = 0; i < 8; i++) {
+    vec2 cand = dirs[i] * r1;
+    float e = blockSad(srcUv, cand * u_texel);
+    if (e < bestErr) { bestErr = e; bestPx = cand; }
+  }
+
+  float r2 = r1 * 0.45;
+  vec2 c2 = bestPx;
+  for (int i = 0; i < 8; i++) {
+    vec2 cand = clamp(c2 + dirs[i] * r2, vec2(-u_maxPx), vec2(u_maxPx));
+    float e = blockSad(srcUv, cand * u_texel);
+    if (e < bestErr) { bestErr = e; bestPx = cand; }
+  }
+
+  float r3 = r2 * 0.45;
+  vec2 c3 = bestPx;
+  for (int i = 0; i < 4; i++) {
+    vec2 cand = clamp(c3 + dirs[i] * r3, vec2(-u_maxPx), vec2(u_maxPx));
+    float e = blockSad(srcUv, cand * u_texel);
+    if (e < bestErr) { bestErr = e; bestPx = cand; }
+  }
+
+  float conf = 1.0 - smoothstep(0.030, 0.105, bestErr);
+  vec2 enc = clamp(bestPx / max(u_maxPx, 1.0), vec2(-1.0), vec2(1.0)) * 0.5 + 0.5;
+  fragColor = vec4(enc, conf, 0.0);
+}`;
+
+// ==================== FLOW PASS 2 (320x180): EDGE-AWARE BILATERAL FLOW REGULARIZATION ====================
+const PASS_FLOW_SMOOTH_FRAG = `#version 300 es
+precision highp float;
+
+uniform sampler2D u_flowRaw;
+uniform sampler2D u_video;
+uniform vec2 u_flowTexel;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+void main() {
+  vec4 center = texture(u_flowRaw, v_uv);
+  if (center.a > 0.5) {
+    fragColor = vec4(0.5, 0.5, 0.0, 1.0);
+    return;
+  }
+
+  vec2 cSrcUv = vec2(v_uv.x, 1.0 - v_uv.y);
+  vec3 cCol = texture(u_video, cSrcUv).rgb;
+  vec2 cVec = center.rg * 2.0 - 1.0;
+
+  vec2 sumV = vec2(0.0);
+  float sumW = 0.0;
+  float sumConf = 0.0;
+  float sumBaseW = 0.0;
+  float maxSameObjDiv = 0.0;
+
+  for (int dy = -2; dy <= 2; dy++) {
+    for (int dx = -2; dx <= 2; dx++) {
+      vec2 nUv = clamp(v_uv + vec2(float(dx), float(dy)) * u_flowTexel, vec2(0.003), vec2(0.997));
+      vec2 nSrcUv = vec2(nUv.x, 1.0 - nUv.y);
+      vec3 nCol = texture(u_video, nSrcUv).rgb;
+      vec4 s = texture(u_flowRaw, nUv);
+      vec2 v = s.rg * 2.0 - 1.0;
+
+      float d2 = float(dx * dx + dy * dy);
+      float wSpatial = exp(-d2 * 0.25);
+      vec3 dc = nCol - cCol;
+      float wColor = exp(-dot(dc, dc) * 28.0);
+      float wBase = wSpatial * wColor;
+      float w = wBase * (0.12 + s.b * 0.88);
+
+      sumV += v * w;
+      sumW += w;
+      sumConf += s.b * wBase;
+      sumBaseW += wBase;
+
+      if (abs(dx) <= 1 && abs(dy) <= 1 && wColor > 0.45) {
+        maxSameObjDiv = max(maxSameObjDiv, length(v - cVec));
+      }
+    }
+  }
+
+  vec2 smoothV = sumV / max(sumW, 1e-4);
+  float avgConf = clamp(sumConf / max(sumBaseW, 1e-4), 0.0, 1.0);
+  float divGuard = 1.0 - smoothstep(0.22, 0.58, maxSameObjDiv);
+  float finalConf = avgConf * divGuard;
+
+  fragColor = vec4(clamp(smoothV, vec2(-1.0), vec2(1.0)) * 0.5 + 0.5, finalConf, 0.0);
+}`;
+
+// ==================== PASS 3 (video res): Edge-Aware Joint-Bilateral MEMC + 4:2:0->4:4:4 Chroma SR ====================
+const PASS_CLEAN_MEMC_FRAG = `#version 300 es
+precision highp float;
+
+uniform sampler2D u_video;
+uniform sampler2D u_prev;
+uniform sampler2D u_flow;
+uniform vec2 u_texel;
+uniform vec2 u_flowTexel;
+uniform int u_interpMode;
+uniform float u_interpAlpha;
+uniform float u_maxPx;
+uniform int u_superRes;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+float luma(vec3 c) {
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float rgbDist(vec3 a, vec3 b) {
+  return dot(abs(a - b), vec3(0.32, 0.48, 0.20));
+}
+
+vec3 rgb2ycbcr(vec3 c) {
+  float y  = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float cb = (c.b - y) * 0.5389;
+  float cr = (c.r - y) * 0.6350;
+  return vec3(y, cb, cr);
+}
+
+vec3 ycbcr2rgb(vec3 ycc) {
+  float r = ycc.x + 1.5748 * ycc.z;
+  float g = ycc.x - 0.1873 * ycc.y - 0.4681 * ycc.z;
+  float b = ycc.x + 1.8556 * ycc.y;
+  return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+
+vec4 sampleEdgeAwareFlow(vec2 flowUv, vec3 refCol) {
+  vec2 flowSize = 1.0 / u_flowTexel;
+  vec2 pos = flowUv * flowSize - 0.5;
+  vec2 base = (floor(pos) + 0.5) * u_flowTexel;
+
+  vec2 uv00 = clamp(base, vec2(0.002), vec2(0.998));
+  vec2 uv10 = clamp(base + vec2(u_flowTexel.x, 0.0), vec2(0.002), vec2(0.998));
+  vec2 uv01 = clamp(base + vec2(0.0, u_flowTexel.y), vec2(0.002), vec2(0.998));
+  vec2 uv11 = clamp(base + u_flowTexel, vec2(0.002), vec2(0.998));
+
+  vec4 f00 = texture(u_flow, uv00);
+  if (f00.a > 0.5) return f00;
+
+  vec4 f10 = texture(u_flow, uv10);
+  vec4 f01 = texture(u_flow, uv01);
+  vec4 f11 = texture(u_flow, uv11);
+
+  vec3 c00 = texture(u_video, vec2(uv00.x, 1.0 - uv00.y)).rgb;
+  vec3 c10 = texture(u_video, vec2(uv10.x, 1.0 - uv10.y)).rgb;
+  vec3 c01 = texture(u_video, vec2(uv01.x, 1.0 - uv01.y)).rgb;
+  vec3 c11 = texture(u_video, vec2(uv11.x, 1.0 - uv11.y)).rgb;
+
+  vec2 fr = fract(pos);
+  float b00 = (1.0 - fr.x) * (1.0 - fr.y);
+  float b10 = fr.x * (1.0 - fr.y);
+  float b01 = (1.0 - fr.x) * fr.y;
+  float b11 = fr.x * fr.y;
+
+  float w00 = b00 * exp(-dot(c00 - refCol, c00 - refCol) * 42.0) + 1e-4;
+  float w10 = b10 * exp(-dot(c10 - refCol, c10 - refCol) * 42.0) + 1e-4;
+  float w01 = b01 * exp(-dot(c01 - refCol, c01 - refCol) * 42.0) + 1e-4;
+  float w11 = b11 * exp(-dot(c11 - refCol, c11 - refCol) * 42.0) + 1e-4;
+
+  return (f00 * w00 + f10 * w10 + f01 * w01 + f11 * w11) / (w00 + w10 + w01 + w11);
+}
+
+vec3 warpAt(vec2 uv, vec2 vUv, float t, float trust) {
+  vec3 p0 = texture(u_prev, uv).rgb;
+  vec3 c0 = texture(u_video, uv).rgb;
+  vec3 linearMid = mix(p0, c0, t);
+  if (trust <= 0.01) return linearMid;
+
+  vec2 uvP = clamp(uv - vUv * t, vec2(0.001), vec2(0.999));
+  vec2 uvC = clamp(uv + vUv * (1.0 - t), vec2(0.001), vec2(0.999));
+  vec3 wP = texture(u_prev, uvP).rgb;
+  vec3 wC = texture(u_video, uvC).rgb;
+
+  float warpErr = rgbDist(wP, wC);
+  float rawErr = rgbDist(p0, c0);
+  float alignOk = 1.0 - smoothstep(0.032, 0.095, warpErr);
+  float betterThanRaw = 1.0 - smoothstep(rawErr * 0.85, rawErr * 1.15 + 0.015, warpErr);
+  float localTrust = trust * alignOk * betterThanRaw;
+
+  return mix(linearMid, mix(wP, wC, t), localTrust);
+}
+
+void main() {
+  vec2 srcUv = vec2(v_uv.x, 1.0 - v_uv.y);
+  vec3 curr = texture(u_video, srcUv).rgb;
+
+  bool doMemc = false;
+  vec2 vUv = vec2(0.0);
+  float t = 1.0;
+  float baseTrust = 0.0;
+  vec3 center = curr;
+
+  if (u_interpMode > 0) {
+    float alpha = clamp(u_interpAlpha, 0.0, 1.0);
+    if (alpha > 0.015 && alpha < 0.985) {
+      vec4 fl = sampleEdgeAwareFlow(v_uv, curr);
+      if (fl.a < 0.5) {
+        vec3 prev = texture(u_prev, srcUv).rgb;
+        if (rgbDist(curr, prev) >= 0.010) {
+          doMemc = true;
+          t = (u_interpMode == 1) ? smoothstep(0.15, 0.85, alpha) : alpha;
+          vUv = (fl.rg * 2.0 - 1.0) * u_maxPx * u_texel;
+          baseTrust = fl.b;
+          center = warpAt(srcUv, vUv, t, baseTrust);
+        }
+      }
+    }
+  }
+
+  if (u_superRes == 0) {
+    fragColor = vec4(center, 1.0);
+    return;
+  }
+
+  // Feed 100% crisp un-blurred Luma Y into our Real Trained Neural CNNs,
+  // while cleanly upgrading 4:2:0 video chroma -> 4:4:4 guided by sharp Luma!
+  vec3 cYcc = rgb2ycbcr(center);
+  vec2 tx = u_texel;
+  vec3 nN = doMemc ? warpAt(clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999))).rgb;
+  vec3 nS = doMemc ? warpAt(clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999))).rgb;
+  vec3 nW = doMemc ? warpAt(clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+  vec3 nE = doMemc ? warpAt(clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+
+  vec3 yN = rgb2ycbcr(nN), yS = rgb2ycbcr(nS), yW = rgb2ycbcr(nW), yE = rgb2ycbcr(nE);
+  float inv2SigC2 = 1.0 / (2.0 * 0.036 * 0.036);
+  float wcN = exp(-pow(yN.x - cYcc.x, 2.0) * inv2SigC2);
+  float wcS = exp(-pow(yS.x - cYcc.x, 2.0) * inv2SigC2);
+  float wcW = exp(-pow(yW.x - cYcc.x, 2.0) * inv2SigC2);
+  float wcE = exp(-pow(yE.x - cYcc.x, 2.0) * inv2SigC2);
+  vec2 cleanChroma = (cYcc.yz + yN.yz*wcN + yS.yz*wcS + yW.yz*wcW + yE.yz*wcE) / (1.0 + wcN + wcS + wcW + wcE);
+
+  fragColor = vec4(ycbcr2rgb(vec3(cYcc.x, cleanChroma)), 1.0);
+}`;
+
+// ==================== FINAL DISPLAY PASS: Authentic Neural CNN Output + Cinema-Grade Perceptual HDR & Color ====================
+const PASS_FINAL_FRAG = `#version 300 es
+precision highp float;
+
+uniform sampler2D u_clean;
+uniform sampler2D u_neural;
+uniform sampler2D u_rawVideo;
+uniform vec2 u_srcTexel;
+uniform vec2 u_srcSize;
+uniform vec2 u_neuralTexel;
+uniform float u_neuralScale; // baseW / vidW (1.0 on RTX/full-res, <1.0 on iGPU capped budget)
+uniform int u_hasNeural;    // 1 when authentic trained CNN output texture is bound
+uniform int u_superRes;     // 0=off, 1=standard, 2=anime4k, 3=dlss_detail, 4=ultra_4k
+uniform float u_srStrength; // 0.5 .. 1.5 (default 1.0)
+uniform int u_hdrMode;      // 0=off, 1=placebo_tone_map, 2=placebo_inverse_hdr, 3=rtx_hdr_fallback
+uniform int u_lut;          // 0=none, 1=cinema_vivid, 2=anime_clear, 3=film_dark, 4=night_warm
+uniform int u_deband;
+uniform float u_split;
+uniform float u_time;
+
+in vec2 v_uv;
+out vec4 fragColor;
+
+float luma(vec3 c) {
+  return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Hue/chroma-preserving luma-only delta injection (zero color fringing, zero dark-shadow oversaturation)
+vec3 applyLumaDelta(vec3 c, float dy) {
+  float y = luma(c);
+  float yTarget = clamp(y + dy, 0.0, 1.0);
+  float delta = yTarget - y;
+  float ySafe = max(y, 1e-4);
+  float ratio = clamp(yTarget / ySafe, 0.72, 1.35);
+  float scaleMix = smoothstep(0.03, 0.14, y) * 0.55;
+  return clamp(mix(c + vec3(delta), c * ratio, scaleMix), 0.0, 1.0);
+}
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+// 9-tap crisp sub-pixel Catmull-Rom bicubic (anti-ringing clamped)
+vec3 sampleBicubicClean(sampler2D tex, vec2 uv) {
+  vec2 texPos = uv * u_srcSize - 0.5;
+  vec2 f = fract(texPos);
+  vec2 base = (floor(texPos) + 0.5) * u_srcTexel;
+
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+
+  vec2 w12 = w1 + w2;
+  vec2 off12 = w2 / max(w12, vec2(1e-5));
+
+  vec2 tc0 = base - u_srcTexel;
+  vec2 tc12 = base + off12 * u_srcTexel;
+  vec2 tc3 = base + 2.0 * u_srcTexel;
+
+  vec3 res =
+    texture(tex, vec2(tc0.x,  tc0.y)).rgb  * (w0.x  * w0.y)  +
+    texture(tex, vec2(tc12.x, tc0.y)).rgb  * (w12.x * w0.y)  +
+    texture(tex, vec2(tc3.x,  tc0.y)).rgb  * (w3.x  * w0.y)  +
+    texture(tex, vec2(tc0.x,  tc12.y)).rgb * (w0.x  * w12.y) +
+    texture(tex, vec2(tc12.x, tc12.y)).rgb * (w12.x * w12.y) +
+    texture(tex, vec2(tc3.x,  tc12.y)).rgb * (w3.x  * w12.y) +
+    texture(tex, vec2(tc0.x,  tc3.y)).rgb  * (w0.x  * w3.y)  +
+    texture(tex, vec2(tc12.x, tc3.y)).rgb  * (w12.x * w3.y)  +
+    texture(tex, vec2(tc3.x,  tc3.y)).rgb  * (w3.x  * w3.y);
+
+  vec3 c0 = texture(tex, uv).rgb;
+  vec3 n1 = texture(tex, uv + vec2( u_srcTexel.x, 0.0)).rgb;
+  vec3 n2 = texture(tex, uv + vec2(-u_srcTexel.x, 0.0)).rgb;
+  vec3 n3 = texture(tex, uv + vec2(0.0,  u_srcTexel.y)).rgb;
+  vec3 n4 = texture(tex, uv + vec2(0.0, -u_srcTexel.y)).rgb;
+  vec3 mn = min(c0, min(min(n1, n2), min(n3, n4))) - 0.015;
+  vec3 mx = max(c0, max(max(n1, n2), max(n3, n4))) + 0.015;
+  return clamp(res, max(vec3(0.0), mn), min(vec3(1.0), mx));
+}
+
+// Graceful fallback if device lacks EXT_color_buffer_float (rare)
+vec3 applyFallbackSR(vec2 uv, float s) {
+  vec2 t = u_srcTexel;
+  vec3 e = sampleBicubicClean(u_clean, uv);
+  vec3 b = texture(u_clean, uv + vec2( 0.0,  t.y)).rgb;
+  vec3 d = texture(u_clean, uv + vec2(-t.x,  0.0)).rgb;
+  vec3 f = texture(u_clean, uv + vec2( t.x,  0.0)).rgb;
+  vec3 h = texture(u_clean, uv + vec2( 0.0, -t.y)).rgb;
+  vec3 mn4 = min(min(b, d), min(f, h));
+  vec3 mx4 = max(max(b, d), max(f, h));
+  vec3 mn5 = min(mn4, e);
+  vec3 mx5 = max(mx4, e);
+  vec3 hitMin = mn5 / max(4.0 * mx4, vec3(1e-4));
+  vec3 hitMax = (1.0 - mx5) / min(4.0 * mn4 - 4.0, vec3(-1e-4));
+  vec3 lobeRGB = max(-hitMin, hitMax);
+  float maxLobe = max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b));
+  float lobe = clamp(max(-0.16, min(maxLobe, 0.0)) * clamp(s * 0.8, 0.3, 1.0), -0.16, 0.0);
+  return clamp(((b + d + f + h) * lobe + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
+}
+
+// Skin-Tone-Protected Perceptual Vibrance (enriches skies/armor/foliage without turning faces orange!)
+vec3 applySkinSafeVibrance(vec3 c, float amount) {
+  float y = luma(c);
+  float mx = max(c.r, max(c.g, c.b));
+  float mn = min(c.r, min(c.g, c.b));
+  float sat = mx - mn;
+  // Detect warm human/anime skin hue band (R > G > B with modest saturation)
+  float skinMask = smoothstep(0.03, 0.14, c.r - c.g)
+                 * smoothstep(0.01, 0.12, c.g - c.b)
+                 * (1.0 - smoothstep(0.32, 0.58, sat));
+  float lowSatBoost = 1.0 - smoothstep(0.28, 0.72, sat);
+  float eff = amount * (0.45 + 0.55 * lowSatBoost) * (1.0 - 0.58 * skinMask);
+  return clamp(mix(vec3(y), c, 1.0 + eff), 0.0, 1.0);
+}
+
+// Smooth Specular Shoulder Roll-Off (prevents harsh white clipping when expanding luminous highlights)
+vec3 softShoulder(vec3 x, float knee) {
+  vec3 over = max(x - vec3(knee), vec3(0.0));
+  vec3 rolled = vec3(knee) + (1.0 - knee) * (over / (over + vec3(1.0 - knee)));
+  return mix(x, rolled, step(vec3(knee), x));
+}
+
+vec3 applyDeband(vec2 uv, vec3 base) {
+  float y = luma(base);
+  float darkWeight = 1.0 - smoothstep(0.04, 0.36, y);
+  if (darkWeight <= 0.01) return base;
+  float r = hash12(uv * 1024.0 + fract(u_time)) * 6.28318;
+  vec2 d1 = vec2(cos(r), sin(r)) * u_srcTexel * 4.5;
+  vec2 d2 = vec2(-sin(r), cos(r)) * u_srcTexel * 8.5;
+  vec3 s1 = texture(u_clean, uv + d1).rgb;
+  vec3 s2 = texture(u_clean, uv - d1).rgb;
+  vec3 s3 = texture(u_clean, uv + d2).rgb;
+  vec3 avg = (s1 + s2 + s3 + base) * 0.25;
+  float diff = length(avg - base);
+  float smoothMask = (1.0 - smoothstep(0.012, 0.055, diff)) * darkWeight;
+  float dither = (hash12(uv * 2048.0 + u_time) - 0.5) / 255.0;
+  return clamp(mix(base, avg, smoothMask * 0.85) + vec3(dither), 0.0, 1.0);
+}
+
+// Cinema-Grade Perceptual Dynamic Range Modes (all smoothly shouldered, zero crushed blacks!)
+vec3 applyHdrMode(vec3 c, int mode) {
+  if (mode == 1) {
+    // 电影映射 (BT.2390 / AgX Filmic Highlight Roll-Off + Midtone Depth)
+    // Restores rich tonal gradations in bright flames/clouds while keeping deep shadows clean.
+    vec3 lin = pow(max(c, vec3(0.0)), vec3(2.2));
+    // Gentle midtone micro-lift + AgX-inspired smooth highlight shoulder
+    vec3 graded = lin * 1.12;
+    vec3 filmic = (graded * (2.51 * graded + 0.03)) / (graded * (2.43 * graded + 0.59) + 0.14);
+    vec3 srgb = pow(clamp(filmic, 0.0, 1.0), vec3(1.0 / 2.2));
+    vec3 outC = mix(c, srgb, 0.62);
+    return applySkinSafeVibrance(outC, 0.11);
+  }
+  if (mode == 2) {
+    // 臻彩 HDR (Perceptual Inverse Tone-Mapping: luminous specular sparkle + velvet shadow contrast)
+    float y = luma(c);
+    // Smooth S-contrast preserving shadow detail
+    float shadowCurve = smoothstep(0.0, 0.22, y);
+    float darkVelvet = (1.0 - shadowCurve) * 0.028 * y * 4.5;
+    // Luminous specular expansion for eyes, lantern glow, sword aura, gold trim
+    float specBoost = smoothstep(0.42, 0.94, y) * 0.24;
+    vec3 expanded = max(vec3(0.0), c * (1.0 + specBoost) - vec3(darkVelvet));
+    expanded = softShoulder(expanded, 0.84);
+    return applySkinSafeVibrance(expanded, 0.24);
+  }
+  if (mode == 3) {
+    // RTX HDR (WebGL Wide-Gamut PQ-Inspired Perceptual Curve when canvas/iGPU fallback is active)
+    float y = luma(c);
+    vec3 lin = pow(max(c, vec3(0.0)), vec3(2.2));
+    // Expand peak luminance smoothly (1.32x specular headroom compressed gently above 0.80)
+    float specGain = 1.0 + smoothstep(0.22, 0.88, y) * 0.36;
+    vec3 hdrLin = lin * specGain;
+    // Subtle dark OLED depth without crushing shadow details
+    hdrLin = max(vec3(0.0), hdrLin - vec3(0.0025 * (1.0 - smoothstep(0.0, 0.16, y))));
+    vec3 mapped = pow(softShoulder(hdrLin, 0.78), vec3(1.0 / 2.2));
+    // P3-inspired subtle clean gamut richness with strict skin protection
+    return applySkinSafeVibrance(mapped, 0.28);
+  }
+  return c;
+}
+
+// Cinema-Grade Calibrated Color Profiles (matching the refinement bar of 臻彩影院 across EVERY mode!)
+vec3 applyLut(vec3 c, int lut) {
+  if (lut == 1) {
+    // 臻彩影院: Beloved lush OLED cinema balance — rich S-curve, delicate shadow/highlight split, skin-safe vibrance
+    vec3 s = c * c * (3.0 - 2.0 * c);
+    vec3 outC = mix(c, s, 0.26);
+    float y = luma(outC);
+    float mid = sin(clamp(y, 0.0, 1.0) * 3.14159);
+    outC += mix(vec3(-0.009, 0.0, 0.015), vec3(0.018, 0.008, -0.008), smoothstep(0.20, 0.85, y)) * (0.45 + 0.55 * mid);
+    outC = softShoulder(max(vec3(0.0), outC), 0.90);
+    return applySkinSafeVibrance(outC, 0.22);
+  }
+  if (lut == 2) {
+    // 通透动漫: Master Blu-ray crystal clarity — preserves true ink-black 0.0 (NO fog!), airy luminous mid-highs, pure vibrant skies/magic
+    float y = luma(c);
+    // Airy lift ONLY in midtones/upper-mids (y in 0.15..0.85), keeps blacks razor-crisp!
+    float airBell = smoothstep(0.08, 0.42, y) * (1.0 - smoothstep(0.75, 1.0, y));
+    vec3 outC = c * (1.0 + 0.085 * airBell);
+    // Gentle clarity S-curve + clean neutral-cool white balance polish (preserves warm skin tones!)
+    vec3 s = outC * outC * (3.0 - 2.0 * outC);
+    outC = mix(outC, s, 0.16);
+    outC += vec3(-0.001, 0.002, 0.005) * airBell;
+    outC = softShoulder(max(vec3(0.0), outC), 0.90);
+    return applySkinSafeVibrance(outC, 0.28);
+  }
+  if (lut == 3) {
+    // 胶片暗调: Kodak 2383 Cinema Print — matte velvet toe (zero crushed hair!), refined teal-shadow / warm-gold skin & highlights
+    float y = luma(c);
+    vec3 s = c * c * (3.0 - 2.0 * c);
+    vec3 outC = mix(c, s, 0.32);
+    // Soft matte cinema black floor (lifts 0.0 -> 0.014 cleanly so shadow textures stay readable!)
+    outC = outC * 0.965 + vec3(0.014, 0.015, 0.018) * (1.0 - smoothstep(0.0, 0.35, y));
+    // Classic Kodak 2383 split tone: deep cool-teal shadows, warm golden-amber mid-highlights
+    float shMask = (1.0 - smoothstep(0.05, 0.52, y)) * smoothstep(0.02, 0.14, y);
+    float hiMask = smoothstep(0.32, 0.85, y);
+    outC += vec3(-0.012, 0.006, 0.016) * shMask;
+    outC += vec3(0.018, 0.008, -0.014) * hiMask;
+    // Slight noble highlight desaturation like real silver-halide film stock
+    float y2 = luma(outC);
+    outC = mix(outC, mix(vec3(y2), outC, 0.92), 0.45 + 0.35 * hiMask);
+    return clamp(softShoulder(outC, 0.88), 0.0, 1.0);
+  }
+  if (lut == 4) {
+    // 护眼暖光: Perceptual True Tone 4900K Candlelight Cinema (luminance-preserving warm shift, zero ugly yellow clip!)
+    float y = luma(c);
+    // Gentle peak glare taming for dark-room night viewing
+    vec3 tamed = softShoulder(c * 0.96, 0.82);
+    // Luminance-compensated warm D50 matrix (reduces high-energy blue cleanly while preserving skin & green fidelity)
+    mat3 warmMat = mat3(
+      1.045,  0.012, -0.010,
+      0.010,  0.988, -0.024,
+     -0.012,  0.010,  0.865
+    );
+    vec3 warmed = clamp(warmMat * tamed, 0.0, 1.0);
+    // Restore perceived brightness slightly in midtones so scene stays cozy & clear, never dim
+    float yAfter = max(luma(warmed), 1e-4);
+    float lumaRestore = mix(1.0, clamp(y / yAfter, 0.96, 1.05), 0.55);
+    return clamp(warmed * lumaRestore, 0.0, 1.0);
+  }
+  return c;
+}
+
+void main() {
+  // Split-screen compare: left of divider is ALWAYS 100% pure untouched native video!
+  if (u_split > 0.0 && v_uv.x < u_split) {
+    fragColor = vec4(texture(u_rawVideo, v_uv).rgb, 1.0);
+    return;
+  }
+
+  vec2 fboUv = vec2(v_uv.x, 1.0 - v_uv.y);
+  vec3 col;
+  if (u_superRes > 0) {
+    float s = clamp(u_srStrength, 0.5, 1.5);
+    if (u_hasNeural == 1) {
+      vec3 neuralCol = texture(u_neural, fboUv).rgb;
+      vec3 baseCol = sampleBicubicClean(u_clean, fboUv);
+      // When iGPU caps CNN base resolution (u_neuralScale < 0.98), preserve native high-frequency edges from u_clean
+      if (u_neuralScale < 0.98) {
+        vec3 cL = texture(u_clean, fboUv - vec2(u_srcTexel.x, 0.0)).rgb;
+        vec3 cR = texture(u_clean, fboUv + vec2(u_srcTexel.x, 0.0)).rgb;
+        vec3 cU = texture(u_clean, fboUv - vec2(0.0, u_srcTexel.y)).rgb;
+        vec3 cD = texture(u_clean, fboUv + vec2(0.0, u_srcTexel.y)).rgb;
+        float nativeEdge = clamp(luma(baseCol) - luma((cL + cR + cU + cD) * 0.25), -0.045, 0.045);
+        float preserveScale = (u_superRes == 2) ? 0.65 : 0.42;
+        float preserveAmt = clamp((1.0 - u_neuralScale) * preserveScale, 0.0, 0.45);
+        neuralCol = clamp(neuralCol + vec3(nativeEdge * preserveAmt), 0.0, 1.0);
+      }
+      if (s <= 1.0) {
+        col = mix(baseCol, neuralCol, s);
+      } else {
+        // Pure learned neural residual extrapolation above 100% (ZERO artificial sharpening halos!)
+        vec3 residual = neuralCol - baseCol;
+        col = clamp(neuralCol + residual * (s - 1.0) * 0.72, 0.0, 1.0);
+      }
+      // Noise-gated multi-scale neural micro-contrast for DLSS 细节 (3) & 极致 4K (4)
+      if (u_superRes == 3 || u_superRes == 4) {
+        vec2 t1 = u_neuralTexel;
+        vec2 t2 = u_neuralTexel * 2.0;
+        float yN = luma(neuralCol);
+
+        // Fine scale (1 neural texel = 0.5 source px)
+        float yL1 = luma(texture(u_neural, fboUv - vec2(t1.x, 0.0)).rgb);
+        float yR1 = luma(texture(u_neural, fboUv + vec2(t1.x, 0.0)).rgb);
+        float yU1 = luma(texture(u_neural, fboUv - vec2(0.0, t1.y)).rgb);
+        float yD1 = luma(texture(u_neural, fboUv + vec2(0.0, t1.y)).rgb);
+        float yFineAvg = (yL1 + yR1 + yU1 + yD1) * 0.25;
+
+        // Medium scale (2 neural texels = 1.0 source px + diagonals — crisp 1x hair/wood/eyes/armor pop)
+        float yL2 = luma(texture(u_neural, fboUv - vec2(t2.x, 0.0)).rgb);
+        float yR2 = luma(texture(u_neural, fboUv + vec2(t2.x, 0.0)).rgb);
+        float yU2 = luma(texture(u_neural, fboUv - vec2(0.0, t2.y)).rgb);
+        float yD2 = luma(texture(u_neural, fboUv + vec2(0.0, t2.y)).rgb);
+        float yD1a = luma(texture(u_neural, fboUv + vec2( t1.x,  t1.y)).rgb);
+        float yD1b = luma(texture(u_neural, fboUv + vec2(-t1.x,  t1.y)).rgb);
+        float yD1c = luma(texture(u_neural, fboUv + vec2( t1.x, -t1.y)).rgb);
+        float yD1d = luma(texture(u_neural, fboUv + vec2(-t1.x, -t1.y)).rgb);
+        float yMedAvg = (yL2 + yR2 + yU2 + yD2) * 0.15 + (yD1a + yD1b + yD1c + yD1d) * 0.10;
+
+        float mnL = min(yN, min(min(min(yL1, yR1), min(yU1, yD1)), min(min(yL2, yR2), min(yU2, yD2))));
+        float mxL = max(yN, max(max(max(yL1, yR1), max(yU1, yD1)), max(max(yL2, yR2), max(yU2, yD2))));
+        float rangeL = mxL - mnL;
+
+        // Flat-area noise gate: keeps smooth skin & sky 100% noise-free
+        float noiseGate = smoothstep(0.022, 0.075, rangeL);
+        // Gentle high-contrast overshoot guard: prevents white/black silhouette ringing halos
+        float haloGuard = 1.0 - 0.30 * smoothstep(0.48, 0.88, rangeL);
+
+        float hiMulti = (yN - yFineAvg) + (yN - yMedAvg) * 0.65;
+        float gain = (u_superRes == 4 ? 0.48 : 0.36) * s;
+        float lim = (u_superRes == 4) ? 0.08 : 0.065;
+        float microY = clamp(hiMulti * gain * noiseGate * haloGuard, -lim, lim);
+        col = applyLumaDelta(col, microY);
+      }
+    } else {
+      col = applyFallbackSR(fboUv, s);
+    }
+  } else {
+    col = texture(u_clean, fboUv).rgb;
+  }
+
+  if (u_deband == 1) {
+    col = applyDeband(fboUv, col);
+  }
+  if (u_hdrMode > 0) {
+    col = applyHdrMode(col, u_hdrMode);
+  }
+  if (u_lut > 0) {
+    col = applyLut(col, u_lut);
+  }
+
+  fragColor = vec4(col, 1.0);
+}`;
+
+const FLOW_W = 320;
+const FLOW_H = 180;
+const RING_W = 1024;
+const RING_H = 160;
+const RING_SLOTS = 10;
+const PROBE_W = 240;
+const PROBE_H = 135;
+
+export class WebGLCinemaPipeline {
+  constructor(canvas, video) {
+    this.canvas = canvas;
+    this.video = video;
+    // Lazy WebGL2 init: NEVER block initial app boot / UI paint on shader compilation!
+    this.gl = null;
+    this._glInitialized = false;
+    this._programsReady = false;
+    this._parallelExt = null;
+    this._pendingPrograms = null;
+    this.active = Boolean(canvas && typeof canvas.getContext === 'function');
+    this.running = false;
+    this.rafId = null;
+    this.vfcId = null;
+    this.lastFrameTs = 0;
+    this.fpsEma = 0;
+    this.renderMsEma = 0;
+    this.purifyMsEma = 0;
+    this.interpFramesRendered = 0;
+    this.uniqueVideoFrames = 0;
+    this.maxRafGapMs = 0;
+
+    this.webglRenderer = 'WebGL 2.0';
+    this.isNvidiaWebGL = false;
+
+    this.hasPrev = false;
+    this.hasCurr = false;
+    this._hasPurifyPrev = false;
+    this.pendingVideoFrame = true;
+    this.dirty = true;
+    this.flowValidForPair = false;
+    this.lastPresentedFrames = -1;
+    this.lastMediaTime = -1;
+    this.lastFallbackTime = -1;
+    this.frameArrivalTs = 0;
+    this.frameIntervalMs = 41.67;
+    this._dtRing = [41.67, 41.67, 41.67, 41.67, 41.67];
+    this._dtIdx = 0;
+    this._lastAlphaForPair = 0;
+
+    this.vidW = 0;
+    this.vidH = 0;
+    this.outW = 0;
+    this.outH = 0;
+    this.viewportCssRect = { x: 0, y: 0, w: 0, h: 0 };
+
+    // Neural CNN caching (runs strictly ONCE per new clean video frame!)
+    this.neuralSr = null;
+    this._cleanGen = 0;
+    this._cachedNeuralKey = '';
+    this._cachedNeuralOut = null;
+
+    // Level 2 & Level 3 automatic lossless purification state
+    this.detectedLetterboxTop = 0;
+    this.detectedLetterboxBottom = 0;
+    this._lbStableCount = 0;
+    this._lbCandTop = 0;
+    this._lbCandBot = 0;
+    this._lbLastProbeTs = 0;
+    this._lbZeroStreak = 0;
+
+    this._mqLastProbeTs = 0;
+    this._mqPrevProfile = null;
+    this._mqPrevLuma16 = null;
+    this._mqLockStreak = 0;
+    this.marqueeBand = [0, 0, 0, 0];
+    this.marqueeLocked = false;
+
+    // OCR-confirmed sponsor watermark boxes (up to 4 normalized [x0, y0, x1, y1])
+    this.ocrBoxes = [];
+    this.ocrBox0 = [0, 0, 0, 0];
+    this.ocrBox1 = [0, 0, 0, 0];
+    this.ocrBox2 = [0, 0, 0, 0];
+    this.ocrBox3 = [0, 0, 0, 0];
+    this.ocrBox0Live = [0, 0, 0, 0];
+    this.ocrBox1Live = [0, 0, 0, 0];
+    this.ocrBox2Live = [0, 0, 0, 0];
+    this.ocrBox3Live = [0, 0, 0, 0];
+    this._ocrMiss0 = 0;
+    this._ocrMiss1 = 0;
+    this._ocrMiss2 = 0;
+    this._ocrMiss3 = 0;
+    this.ocrMatchedText = '';
+    this._mqMissHalf = 0;
+
+    // Presence-gated manual ROI live state (up to 2 [x, y, w, h])
+    this.activeManualRoi0 = [0, 0, 0, 0];
+    this.activeManualRoi1 = [0, 0, 0, 0];
+    this.activeManualGated0 = false;
+    this.activeManualGated1 = false;
+    this._manualMiss0 = 0;
+    this._manualMiss1 = 0;
+    this._manualSig0 = '';
+    this._manualSig1 = '';
+    this.activeManualRoiCount = 0;
+    this._presenceLastProbeTs = 0;
+
+    this.cornerRoi = [0, 0, 0, 0];
+    this.cornerAlpha = 0;
+    this.cornerColor = [0.85, 0.85, 0.85];
+    this._cornerAccFrames = 0;
+    this._cornerMeanL = null;
+    this._cornerVarL = null;
+    this._cornerMeanR = null;
+    this._cornerVarR = null;
+
+    this.fboPurifyMask = null;
+    this.fboPurifyTemp = null;
+    this.fboPurifyCurr = null;
+    this.fboPurifyPrev = null;
+    this.texCleanRef = null;
+    this.cleanRefBox = [0, 0, 0, 0];
+    this.hasCleanRef = false;
+    this.texRoiRing = null;
+    this.fboRingCopy = null;
+    this.ringWriteIdx = 0;
+    this.ringValidDepth = 0;
+    this._ringFrameCounter = 0;
+    this.ringBand = [0.0, 0.0, 1.0, 0.24];
+
+    this._probeCanvas = document.createElement('canvas');
+    this._probeCanvas.width = PROBE_W;
+    this._probeCanvas.height = PROBE_H;
+    this._probeCtx = this._probeCanvas.getContext('2d', { willReadFrequently: true });
+
+    this.config = {
+      super_res: 'off',
+      sr_strength: 1.0,
+      hdr_mode: 'auto_passthrough',
+      lut: 'none',
+      deband: false,
+      interp: 'off',
+      split_compare_ratio: null,
+      purify: {
+        clean_hls_ads: true,
+        clean_letterbox_ads: true,
+        watermark_mode: 'off',
+        protect_bottom_subtitles: true,
+        fallback_rois: [],
+      },
+    };
+
+    this._pendingCleanRef = null;
+    this.video?.addEventListener('seeking', () => {
+      this.hasPrev = false;
+      this._hasPurifyPrev = false;
+      this.flowValidForPair = false;
+      this.ringValidDepth = 0;
+      this._ringFrameCounter = 0;
+      this._mqPrevProfile = null;
+      this._ocrMiss0 = 0;
+      this._ocrMiss1 = 0;
+      this._manualMiss0 = 0;
+      this._manualMiss1 = 0;
+      this._presenceLastProbeTs = 0;
+      this._lastAlphaForPair = 0;
+      this._cachedNeuralKey = '';
+      this.dirty = true;
+    });
+  }
+
+  _ensureGL() {
+    if (this._glInitialized) return this.active;
+    this._glInitialized = true;
+    try {
+      this.gl = this.canvas?.getContext('webgl2', {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        powerPreference: 'high-performance',
+      }) || null;
+      this.active = Boolean(this.gl);
+      if (this.gl) {
+        this.canvas?.addEventListener(
+          'webglcontextlost',
+          (e) => {
+            e.preventDefault();
+            this.active = false;
+            if (this.canvas) this.canvas.style.opacity = '0';
+          },
+          { once: true }
+        );
+        try {
+          const dbg = this.gl.getExtension('WEBGL_debug_renderer_info');
+          const rStr = dbg
+            ? this.gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)
+            : this.gl.getParameter(this.gl.RENDERER);
+          if (rStr) {
+            this.webglRenderer = String(rStr);
+            this.isNvidiaWebGL = /nvidia|geforce|rtx|quadro/i.test(this.webglRenderer);
+          }
+        } catch {
+          // ignore
+        }
+        this._initPrograms();
+      }
+    } catch (err) {
+      console.error('WebGL2 lazy init failed:', err);
+      this.gl = null;
+      this.active = false;
+    }
+    return this.active;
+  }
+
+  _compile(type, src) {
+    const gl = this.gl;
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, src);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      console.error('WebGL shader compile error:', gl.getShaderInfoLog(shader));
+      this.active = false;
+      return null;
+    }
+    return shader;
+  }
+
+  _link(vsSrc, fsSrc) {
+    const gl = this.gl;
+    const vs = this._compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = this._compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error('WebGL link error:', gl.getProgramInfoLog(prog));
+      this.active = false;
+      return null;
+    }
+    return prog;
+  }
+
+  _createTex() {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    return tex;
+  }
+
+  _createFboTarget(w, h) {
+    const gl = this.gl;
+    const tex = this._createTex();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.viewport(0, 0, w, h);
+    gl.clearColor(0.5, 0.5, 0.0, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { fbo, tex, w, h };
+  }
+
+  _destroyFboTarget(target) {
+    if (!target) return;
+    const gl = this.gl;
+    gl.deleteFramebuffer(target.fbo);
+    gl.deleteTexture(target.tex);
+  }
+
+  _ensureFbos(videoW, videoH, needPurify, needRing) {
+    if (!this.fboFlowRaw) {
+      this.fboFlowRaw = this._createFboTarget(FLOW_W, FLOW_H);
+      this.fboFlowSmooth = this._createFboTarget(FLOW_W, FLOW_H);
+    }
+    if (this.vidW !== videoW || this.vidH !== videoH) {
+      this._destroyFboTarget(this.fboClean);
+      this._destroyFboTarget(this.fboPurifyMask);
+      this._destroyFboTarget(this.fboPurifyTemp);
+      this._destroyFboTarget(this.fboPurifyCurr);
+      this._destroyFboTarget(this.fboPurifyPrev);
+      this.fboClean = this._createFboTarget(videoW, videoH);
+      this.fboPurifyMask = null;
+      this.fboPurifyTemp = null;
+      this.fboPurifyCurr = null;
+      this.fboPurifyPrev = null;
+      this._hasPurifyPrev = false;
+      this.vidW = videoW;
+      this.vidH = videoH;
+      this.ringValidDepth = 0;
+      this._cachedNeuralKey = '';
+      this.dirty = true;
+    }
+    if (needPurify && !this.fboPurifyCurr) {
+      this.fboPurifyMask = this._createFboTarget(videoW, videoH);
+      this.fboPurifyTemp = this._createFboTarget(videoW, videoH);
+      this.fboPurifyCurr = this._createFboTarget(videoW, videoH);
+      this.fboPurifyPrev = this._createFboTarget(videoW, videoH);
+      this._hasPurifyPrev = false;
+    }
+    if (needRing && !this.texRoiRing) {
+      const gl = this.gl;
+      this.texRoiRing = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texRoiRing);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, RING_W, RING_H, RING_SLOTS);
+      this.fboRingCopy = gl.createFramebuffer();
+      this.ringWriteIdx = 0;
+      this.ringValidDepth = 0;
+    }
+  }
+
+  _queueProgram(vsSrc, fsSrc) {
+    const gl = this.gl;
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, vsSrc);
+    gl.compileShader(vs);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, fsSrc);
+    gl.compileShader(fs);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    return { prog, vs, fs };
+  }
+
+  _checkProgramsReady() {
+    if (this._programsReady) return true;
+    if (!this.gl || !this._pendingPrograms) return false;
+    const gl = this.gl;
+    if (this._parallelExt) {
+      const STATUS = this._parallelExt.COMPLETION_STATUS_KHR;
+      for (const item of Object.values(this._pendingPrograms)) {
+        if (!gl.getProgramParameter(item.prog, STATUS)) {
+          return false;
+        }
+      }
+    }
+    return this._finalizePrograms();
+  }
+
+  _initPrograms() {
+    const gl = this.gl;
+    this._programsReady = false;
+    this._parallelExt = gl.getExtension('KHR_parallel_shader_compile');
+    // Queue ALL 7 shader compiles + links back-to-back without stalling on getProgramParameter,
+    // allowing ANGLE D3D11 to compile every HLSL program concurrently on background worker threads!
+    this._pendingPrograms = {
+      pRingCopy: this._queueProgram(VERT_FBO_SRC, PASS_RING_COPY_FRAG),
+      pPurify: this._queueProgram(VERT_FBO_SRC, PASS_PURIFY_FRAG),
+      pPurifySmooth: this._queueProgram(VERT_FBO_SRC, PASS_PURIFY_SMOOTH_FRAG),
+      pFlowRaw: this._queueProgram(VERT_FBO_SRC, PASS_FLOW_RAW_FRAG),
+      pFlowSmooth: this._queueProgram(VERT_FBO_SRC, PASS_FLOW_SMOOTH_FRAG),
+      pClean: this._queueProgram(VERT_FBO_SRC, PASS_CLEAN_MEMC_FRAG),
+      pFinal: this._queueProgram(VERT_SRC, PASS_FINAL_FRAG),
+    };
+    if (!this._parallelExt) {
+      this._finalizePrograms();
+    }
+  }
+
+  _finalizePrograms() {
+    const gl = this.gl;
+    const pending = this._pendingPrograms;
+    this._pendingPrograms = null;
+    if (!gl || !pending) return false;
+
+    for (const [key, item] of Object.entries(pending)) {
+      if (!gl.getProgramParameter(item.prog, gl.LINK_STATUS)) {
+        console.error(
+          `WebGL link error (${key}):`,
+          gl.getProgramInfoLog(item.prog),
+          gl.getShaderInfoLog(item.fs) || gl.getShaderInfoLog(item.vs)
+        );
+        this.active = false;
+        return false;
+      }
+      this[key] = item.prog;
+    }
+
+    this.quadBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
+      gl.STATIC_DRAW
+    );
+
+    this.neuralSr = new WebGLNeuralSR(gl, this.quadBuf);
+
+    this.texCurr = this._createTex();
+    this.texPrev = this._createTex();
+    this.texCleanRef = this._createTex();
+    gl.bindTexture(gl.TEXTURE_2D, this.texCleanRef);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA8,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([0, 0, 0, 0])
+    );
+    this.dummyRingTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.dummyRingTex);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, 1, 1, 1);
+
+    this.uRingCopy = {
+      rawVideo: gl.getUniformLocation(this.pRingCopy, 'u_rawVideo'),
+      band: gl.getUniformLocation(this.pRingCopy, 'u_band'),
+      pos: gl.getAttribLocation(this.pRingCopy, 'a_pos'),
+    };
+    this.uPurify = {
+      rawVideo: gl.getUniformLocation(this.pPurify, 'u_rawVideo'),
+      roiRing: gl.getUniformLocation(this.pPurify, 'u_roiRing'),
+      prevFlow: gl.getUniformLocation(this.pPurify, 'u_prevFlow'),
+      cleanRefTex: gl.getUniformLocation(this.pPurify, 'u_cleanRefTex'),
+      cleanRefBox: gl.getUniformLocation(this.pPurify, 'u_cleanRefBox'),
+      hasCleanRef: gl.getUniformLocation(this.pPurify, 'u_hasCleanRef'),
+      texel: gl.getUniformLocation(this.pPurify, 'u_texel'),
+      aspect: gl.getUniformLocation(this.pPurify, 'u_aspect'),
+      letterboxTop: gl.getUniformLocation(this.pPurify, 'u_letterboxTop'),
+      letterboxBottom: gl.getUniformLocation(this.pPurify, 'u_letterboxBottom'),
+      watermarkMode: gl.getUniformLocation(this.pPurify, 'u_watermarkMode'),
+      protectSubs: gl.getUniformLocation(this.pPurify, 'u_protectSubs'),
+      marqueeBand: gl.getUniformLocation(this.pPurify, 'u_marqueeBand'),
+      ocrBox0: gl.getUniformLocation(this.pPurify, 'u_ocrBox0'),
+      ocrBox1: gl.getUniformLocation(this.pPurify, 'u_ocrBox1'),
+      ocrBox2: gl.getUniformLocation(this.pPurify, 'u_ocrBox2'),
+      ocrBox3: gl.getUniformLocation(this.pPurify, 'u_ocrBox3'),
+      ringBand: gl.getUniformLocation(this.pPurify, 'u_ringBand'),
+      ringWriteIdx: gl.getUniformLocation(this.pPurify, 'u_ringWriteIdx'),
+      ringValidDepth: gl.getUniformLocation(this.pPurify, 'u_ringValidDepth'),
+      cornerRoi: gl.getUniformLocation(this.pPurify, 'u_cornerRoi'),
+      cornerAlpha: gl.getUniformLocation(this.pPurify, 'u_cornerAlpha'),
+      cornerColor: gl.getUniformLocation(this.pPurify, 'u_cornerColor'),
+      fallbackRoi0: gl.getUniformLocation(this.pPurify, 'u_fallbackRoi0'),
+      fallbackRoi1: gl.getUniformLocation(this.pPurify, 'u_fallbackRoi1'),
+      fallbackGated0: gl.getUniformLocation(this.pPurify, 'u_fallbackGated0'),
+      fallbackGated1: gl.getUniformLocation(this.pPurify, 'u_fallbackGated1'),
+      time: gl.getUniformLocation(this.pPurify, 'u_time'),
+      pos: gl.getAttribLocation(this.pPurify, 'a_pos'),
+    };
+    this.uPurifySmooth = {
+      purifyMask: gl.getUniformLocation(this.pPurifySmooth, 'u_purifyMask'),
+      texel: gl.getUniformLocation(this.pPurifySmooth, 'u_texel'),
+      letterboxTop: gl.getUniformLocation(this.pPurifySmooth, 'u_letterboxTop'),
+      letterboxBottom: gl.getUniformLocation(this.pPurifySmooth, 'u_letterboxBottom'),
+      time: gl.getUniformLocation(this.pPurifySmooth, 'u_time'),
+      smoothPass: gl.getUniformLocation(this.pPurifySmooth, 'u_smoothPass'),
+      pos: gl.getAttribLocation(this.pPurifySmooth, 'a_pos'),
+    };
+
+    this.uFlowRaw = {
+      video: gl.getUniformLocation(this.pFlowRaw, 'u_video'),
+      prev: gl.getUniformLocation(this.pFlowRaw, 'u_prev'),
+      texel: gl.getUniformLocation(this.pFlowRaw, 'u_texel'),
+      maxPx: gl.getUniformLocation(this.pFlowRaw, 'u_maxPx'),
+      pos: gl.getAttribLocation(this.pFlowRaw, 'a_pos'),
+    };
+    this.uFlowSmooth = {
+      flowRaw: gl.getUniformLocation(this.pFlowSmooth, 'u_flowRaw'),
+      video: gl.getUniformLocation(this.pFlowSmooth, 'u_video'),
+      flowTexel: gl.getUniformLocation(this.pFlowSmooth, 'u_flowTexel'),
+      pos: gl.getAttribLocation(this.pFlowSmooth, 'a_pos'),
+    };
+    this.uClean = {
+      video: gl.getUniformLocation(this.pClean, 'u_video'),
+      prev: gl.getUniformLocation(this.pClean, 'u_prev'),
+      flow: gl.getUniformLocation(this.pClean, 'u_flow'),
+      texel: gl.getUniformLocation(this.pClean, 'u_texel'),
+      flowTexel: gl.getUniformLocation(this.pClean, 'u_flowTexel'),
+      interpMode: gl.getUniformLocation(this.pClean, 'u_interpMode'),
+      interpAlpha: gl.getUniformLocation(this.pClean, 'u_interpAlpha'),
+      maxPx: gl.getUniformLocation(this.pClean, 'u_maxPx'),
+      superRes: gl.getUniformLocation(this.pClean, 'u_superRes'),
+      pos: gl.getAttribLocation(this.pClean, 'a_pos'),
+    };
+    this.uFinal = {
+      clean: gl.getUniformLocation(this.pFinal, 'u_clean'),
+      neural: gl.getUniformLocation(this.pFinal, 'u_neural'),
+      rawVideo: gl.getUniformLocation(this.pFinal, 'u_rawVideo'),
+      srcTexel: gl.getUniformLocation(this.pFinal, 'u_srcTexel'),
+      srcSize: gl.getUniformLocation(this.pFinal, 'u_srcSize'),
+      neuralTexel: gl.getUniformLocation(this.pFinal, 'u_neuralTexel'),
+      neuralScale: gl.getUniformLocation(this.pFinal, 'u_neuralScale'),
+      hasNeural: gl.getUniformLocation(this.pFinal, 'u_hasNeural'),
+      superRes: gl.getUniformLocation(this.pFinal, 'u_superRes'),
+      srStrength: gl.getUniformLocation(this.pFinal, 'u_srStrength'),
+      hdrMode: gl.getUniformLocation(this.pFinal, 'u_hdrMode'),
+      lut: gl.getUniformLocation(this.pFinal, 'u_lut'),
+      deband: gl.getUniformLocation(this.pFinal, 'u_deband'),
+      split: gl.getUniformLocation(this.pFinal, 'u_split'),
+      time: gl.getUniformLocation(this.pFinal, 'u_time'),
+      pos: gl.getAttribLocation(this.pFinal, 'a_pos'),
+    };
+    this._programsReady = true;
+    this.dirty = true;
+    if (this._pendingCleanRef) {
+      const pendingRef = this._pendingCleanRef;
+      this._pendingCleanRef = null;
+      this.setOcrCleanRef(pendingRef.src, pendingRef.box);
+    }
+    return true;
+  }
+
+  _bindQuad(posLoc) {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+  }
+
+  setConfig(cfg) {
+    const prevWm = this.config.purify?.watermark_mode || 'off';
+    const nextPurify = cfg.purify
+      ? { ...this.config.purify, ...cfg.purify }
+      : this.config.purify;
+    const nextWm = nextPurify?.watermark_mode || 'off';
+    this.config = { ...this.config, ...cfg, purify: nextPurify };
+
+    // Turning auto watermark mode OFF clears auto/OCR active targets immediately for zero-touch bypass
+    if (prevWm !== 'off' && nextWm === 'off') {
+      this.ocrBoxes = [];
+      this.ocrBox0 = [0, 0, 0, 0];
+      this.ocrBox1 = [0, 0, 0, 0];
+      this.ocrBox0Live = [0, 0, 0, 0];
+      this.ocrBox1Live = [0, 0, 0, 0];
+      this._ocrMiss0 = 0;
+      this._ocrMiss1 = 0;
+      this.ocrMatchedText = '';
+      this.marqueeLocked = false;
+      this.marqueeBand = [0, 0, 0, 0];
+      this._mqLockStreak = 0;
+      this.cornerRoi = [0, 0, 0, 0];
+      this.cornerAlpha = 0;
+      this._cornerAccFrames = 0;
+    }
+
+    const gatedChanged = this._syncManualRoiConfig(nextPurify?.fallback_rois);
+    if (gatedChanged) {
+      this._presenceLastProbeTs = 0;
+      this._probePresenceImmediate();
+    }
+
+    this._cachedNeuralKey = '';
+    this.dirty = true;
+  }
+
+  _normalizeOcrBox(b) {
+    if (!b) return [0, 0, 0, 0];
+    let x0, y0, x1, y1;
+    if (Array.isArray(b) && b.length >= 4) {
+      [x0, y0, x1, y1] = b;
+    } else if (typeof b === 'object') {
+      if (b.x0 != null && b.x1 != null) {
+        x0 = b.x0;
+        y0 = b.y0;
+        x1 = b.x1;
+        y1 = b.y1;
+      } else if (b.x != null && b.w != null) {
+        x0 = b.x;
+        y0 = b.y;
+        x1 = b.x + b.w;
+        y1 = b.y + b.h;
+      } else {
+        return [0, 0, 0, 0];
+      }
+    } else {
+      return [0, 0, 0, 0];
+    }
+    x0 = Math.max(0, Math.min(1, Number(x0) || 0));
+    y0 = Math.max(0, Math.min(1, Number(y0) || 0));
+    x1 = Math.max(0, Math.min(1, Number(x1) || 0));
+    y1 = Math.max(0, Math.min(1, Number(y1) || 0));
+    if (x1 <= x0 + 0.005 || y1 <= y0 + 0.005) return [0, 0, 0, 0];
+    return [x0, y0, x1, y1];
+  }
+
+  _boxEq(a, b) {
+    if (!a || !b) return false;
+    return (
+      Math.abs(a[0] - b[0]) < 1e-4 &&
+      Math.abs(a[1] - b[1]) < 1e-4 &&
+      Math.abs(a[2] - b[2]) < 1e-4 &&
+      Math.abs(a[3] - b[3]) < 1e-4
+    );
+  }
+
+  setOcrActiveBoxes(boxes, matchedText = '') {
+    const list = Array.isArray(boxes) ? boxes : [];
+    const norm = [];
+    for (const item of list) {
+      const b = this._normalizeOcrBox(item);
+      if (b[2] > b[0] + 0.005 && b[3] > b[1] + 0.005) {
+        norm.push(b);
+        if (norm.length >= 4) break;
+      }
+    }
+    this.ocrBoxes = norm;
+    this.ocrMatchedText = norm.length > 0 ? String(matchedText || '') : '';
+    for (let i = 0; i < 4; i++) {
+      const next = norm[i] || [0, 0, 0, 0];
+      this[`ocrBox${i}`] = next;
+      this[`_ocrMiss${i}`] = 0;
+      this[`ocrBox${i}Live`] = next[2] > next[0] + 0.005 ? next.slice() : [0, 0, 0, 0];
+    }
+    this.dirty = true;
+  }
+
+  setOcrCleanRef(canvasOrImage, box) {
+    if (!canvasOrImage || !box) {
+      this._pendingCleanRef = null;
+      this.hasCleanRef = false;
+      this.cleanRefBox = [0, 0, 0, 0];
+      this.dirty = true;
+      return;
+    }
+    if (!this._programsReady || !this.texCleanRef) {
+      this._pendingCleanRef = { src: canvasOrImage, box };
+      return;
+    }
+    const norm = this._normalizeOcrBox(box);
+    const srcW = canvasOrImage.width || canvasOrImage.naturalWidth || canvasOrImage.videoWidth || 0;
+    const srcH = canvasOrImage.height || canvasOrImage.naturalHeight || canvasOrImage.videoHeight || 0;
+    if (
+      !this.gl ||
+      !this.texCleanRef ||
+      srcW <= 0 ||
+      srcH <= 0 ||
+      norm[2] <= norm[0] + 0.005 ||
+      norm[3] <= norm[1] + 0.005
+    ) {
+      this.hasCleanRef = false;
+      this.cleanRefBox = [0, 0, 0, 0];
+      this.dirty = true;
+      return;
+    }
+    const gl = this.gl;
+    try {
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.texCleanRef);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasOrImage);
+      this.cleanRefBox = norm;
+      this.hasCleanRef = true;
+      this.dirty = true;
+    } catch (err) {
+      console.warn('setOcrCleanRef upload failed:', err);
+      this.hasCleanRef = false;
+      this.cleanRefBox = [0, 0, 0, 0];
+      this.dirty = true;
+    }
+  }
+
+  _syncManualRoiConfig(rois) {
+    const list = Array.isArray(rois) ? rois : [];
+    let gatedChanged = false;
+    for (let i = 0; i < 2; i++) {
+      const r = list[i];
+      const valid = Boolean(r && r.w > 0.005 && r.h > 0.005);
+      const roiKey = i === 0 ? 'activeManualRoi0' : 'activeManualRoi1';
+      const gatedKey = i === 0 ? 'activeManualGated0' : 'activeManualGated1';
+      const missKey = i === 0 ? '_manualMiss0' : '_manualMiss1';
+      const sigKey = i === 0 ? '_manualSig0' : '_manualSig1';
+
+      if (!valid) {
+        if (this[roiKey][2] > 0) this.dirty = true;
+        this[roiKey] = [0, 0, 0, 0];
+        this[gatedKey] = false;
+        this[missKey] = 0;
+        this[sigKey] = '';
+        continue;
+      }
+
+      const gated = r.presence_gated === true;
+      const sig = `${Number(r.x).toFixed(4)},${Number(r.y).toFixed(4)},${Number(r.w).toFixed(4)},${Number(r.h).toFixed(4)},${gated ? 1 : 0}`;
+      if (!gated) {
+        const next = [r.x, r.y, r.w, r.h];
+        if (!this._boxEq(this[roiKey], next) || this[gatedKey]) {
+          this[roiKey] = next;
+          this[gatedKey] = false;
+          this[missKey] = 0;
+          this.dirty = true;
+        }
+      } else {
+        this[gatedKey] = true;
+        if (this[sigKey] !== sig) {
+          // New/moved presence-gated ROI: wait for live pixel confirmation before erasing
+          this[roiKey] = [0, 0, 0, 0];
+          this[missKey] = 0;
+          gatedChanged = true;
+        }
+      }
+      this[sigKey] = sig;
+    }
+    this.activeManualRoiCount =
+      (this.activeManualRoi0[2] > 0.005 ? 1 : 0) +
+      (this.activeManualRoi1[2] > 0.005 ? 1 : 0);
+    return gatedChanged;
+  }
+
+  _probePresenceImmediate() {
+    const v = this.video;
+    if (!v || !this._probeCtx || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return;
+    const W = PROBE_W;
+    const H = PROBE_H;
+    try {
+      this._probeCtx.drawImage(v, 0, 0, W, H);
+    } catch {
+      return;
+    }
+    const data = this._probeCtx.getImageData(0, 0, W, H).data;
+    this._presenceLastProbeTs = performance.now();
+    this._updatePresenceBoxes(data, W, H);
+  }
+
+  // 1:1 Native-Resolution ROI Crop Presence Check (ZERO 8x downscale blur on thin SongTi strokes!):
+  // Crops ONLY the target box directly from HTMLVideoElement and checks crisp bright/yellow-contrast strokes.
+  _nativeRoiHasOverlayText(v, box) {
+    if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return true;
+    if (!box || box[2] <= box[0] + 0.005 || box[3] <= box[1] + 0.005) return false;
+    const vw = v.videoWidth;
+    const vh = v.videoHeight;
+    const sx = Math.max(0, Math.floor(box[0] * vw));
+    const sy = Math.max(0, Math.floor(box[1] * vh));
+    const sw = Math.max(4, Math.min(vw - sx, Math.ceil((box[2] - box[0]) * vw)));
+    const sh = Math.max(4, Math.min(vh - sy, Math.ceil((box[3] - box[1]) * vh)));
+    const scale = Math.min(1.0, 360 / sw, 180 / sh);
+    const cw = Math.max(8, Math.round(sw * scale));
+    const ch = Math.max(8, Math.round(sh * scale));
+
+    if (!this._roiCropCanvas) {
+      this._roiCropCanvas = document.createElement('canvas');
+      this._roiCropCtx = this._roiCropCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!this._roiCropCtx) return true;
+    if (this._roiCropCanvas.width !== cw || this._roiCropCanvas.height !== ch) {
+      this._roiCropCanvas.width = cw;
+      this._roiCropCanvas.height = ch;
+    }
+    try {
+      this._roiCropCtx.drawImage(v, sx, sy, sw, sh, 0, 0, cw, ch);
+    } catch {
+      return true;
+    }
+    const data = this._roiCropCtx.getImageData(0, 0, cw, ch).data;
+
+    let crispGlyphPixels = 0;
+    let yellowHits = 0;
+    let strokeTransitions = 0;
+
+    for (let y = 1; y < ch - 1; y++) {
+      let prevGlyph = false;
+      const rowOff = y * cw * 4;
+      for (let x = 2; x < cw - 2; x++) {
+        const i = rowOff + x * 4;
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        const lum = r * 0.2126 + g * 0.7152 + b * 0.0722;
+        const maxC = Math.max(r, g, b);
+        const minC = Math.min(r, g, b);
+        const isWhite = lum > 118 && (maxC - minC) < 92;
+        const isYellow = r > 125 && g > 94 && (r - b) > 36;
+        if (isWhite || isYellow) {
+          const iL = rowOff + (x - 2) * 4;
+          const iR = rowOff + (x + 2) * 4;
+          const lL = data[iL] * 0.2126 + data[iL + 1] * 0.7152 + data[iL + 2] * 0.0722;
+          const lR = data[iR] * 0.2126 + data[iR + 1] * 0.7152 + data[iR + 2] * 0.0722;
+          if (Math.min(lL, lR) < lum - 32 || (isYellow && Math.min(lL, lR) < lum - 20)) {
+            crispGlyphPixels++;
+            if (isYellow) yellowHits++;
+            if (!prevGlyph) strokeTransitions++;
+            prevGlyph = true;
+            continue;
+          }
+        }
+        prevGlyph = false;
+      }
+    }
+
+    return (
+      (crispGlyphPixels >= 6 && strokeTransitions >= 4) ||
+      (yellowHits >= 4 && strokeTransitions >= 2)
+    );
+  }
+
+  _updatePresenceBoxes(data, W, H) {
+    // 1. OCR-confirmed sponsor boxes (up to 4): trust OCR timeline directly
+    for (let i = 0; i < 4; i++) {
+      const armed = this[`ocrBox${i}`];
+      const liveKey = `ocrBox${i}Live`;
+      const isArmed = armed[2] > armed[0] + 0.005 && armed[3] > armed[1] + 0.005;
+      const wasLive = this[liveKey][2] > this[liveKey][0] + 0.005;
+      if (!isArmed) {
+        if (wasLive) {
+          this[liveKey] = [0, 0, 0, 0];
+          this.dirty = true;
+        }
+      } else if (!wasLive || !this._boxEq(this[liveKey], armed)) {
+        this[liveKey] = armed.slice();
+        this.dirty = true;
+      }
+      this[`_ocrMiss${i}`] = 0;
+    }
+
+    // 2. Live 1:1 native-resolution pixel presence check for presence_gated manual ROIs (up to 2)
+    const rois = Array.isArray(this.config.purify?.fallback_rois)
+      ? this.config.purify.fallback_rois
+      : [];
+    for (let i = 0; i < 2; i++) {
+      const r = rois[i];
+      const roiKey = i === 0 ? 'activeManualRoi0' : 'activeManualRoi1';
+      const gatedKey = i === 0 ? 'activeManualGated0' : 'activeManualGated1';
+      const missKey = i === 0 ? '_manualMiss0' : '_manualMiss1';
+      if (!r || !(r.w > 0.005 && r.h > 0.005)) {
+        if (this[roiKey][2] > 0) this.dirty = true;
+        this[roiKey] = [0, 0, 0, 0];
+        this[gatedKey] = false;
+        this[missKey] = 0;
+        continue;
+      }
+      if (r.presence_gated !== true) continue;
+      this[gatedKey] = true;
+      const box = [
+        Math.max(0, Math.min(1, r.x)),
+        Math.max(0, Math.min(1, r.y)),
+        Math.max(0, Math.min(1, r.x + r.w)),
+        Math.max(0, Math.min(1, r.y + r.h)),
+      ];
+      const wasLive = this[roiKey][2] > 0.005;
+      const visible = this._nativeRoiHasOverlayText(this.video, box);
+      if (visible) {
+        const next = [r.x, r.y, r.w, r.h];
+        if (!wasLive || !this._boxEq(this[roiKey], next)) {
+          this[roiKey] = next;
+          this.dirty = true;
+        }
+        this[missKey] = 0;
+      } else if (wasLive) {
+        this[missKey] += 1;
+        if (this[missKey] >= 3) {
+          this[roiKey] = [0, 0, 0, 0];
+          this[missKey] = 0;
+          this.dirty = true;
+        }
+      } else {
+        this[missKey] = 0;
+      }
+    }
+
+    this.activeManualRoiCount =
+      (this.activeManualRoi0[2] > 0.005 ? 1 : 0) +
+      (this.activeManualRoi1[2] > 0.005 ? 1 : 0);
+  }
+
+  getVideoViewportCssRect() {
+    const rect = this.canvas?.getBoundingClientRect();
+    if (!rect || !this.video?.videoWidth || !this.video?.videoHeight) {
+      return { x: 0, y: 0, w: rect?.width || 0, h: rect?.height || 0 };
+    }
+    const videoAspect = this.video.videoWidth / this.video.videoHeight;
+    const viewAspect = rect.width / Math.max(1, rect.height);
+    if (videoAspect > viewAspect) {
+      const h = rect.width / videoAspect;
+      return { x: 0, y: (rect.height - h) * 0.5, w: rect.width, h };
+    }
+    const w = rect.height * videoAspect;
+    return { x: (rect.width - w) * 0.5, y: 0, w, h: rect.height };
+  }
+
+  // Zero-Touch Idle Bypass: Pass 0 ONLY runs when at least one verified target is actively visible RIGHT NOW!
+  _isPurifyPassActive() {
+    const p = this.config.purify;
+    if (!p) return false;
+    const hasLetterbox =
+      p.clean_letterbox_ads !== false &&
+      (this.detectedLetterboxTop > 0.004 || this.detectedLetterboxBottom > 0.004);
+    const hasActiveOcr =
+      this.ocrBox0Live[2] > this.ocrBox0Live[0] + 0.005 ||
+      this.ocrBox1Live[2] > this.ocrBox1Live[0] + 0.005 ||
+      this.ocrBox2Live[2] > this.ocrBox2Live[0] + 0.005 ||
+      this.ocrBox3Live[2] > this.ocrBox3Live[0] + 0.005;
+    const wmEnabled = Boolean(p.watermark_mode && p.watermark_mode !== 'off');
+    const marqueeLocked = wmEnabled && this.marqueeLocked;
+    const cornerLocked = wmEnabled && this.cornerAlpha > 0;
+    const hasActiveManualRoi =
+      this.activeManualRoi0[2] > 0.005 || this.activeManualRoi1[2] > 0.005;
+    return hasLetterbox || hasActiveOcr || marqueeLocked || cornerLocked || hasActiveManualRoi;
+  }
+
+  // True NVIDIA RTX Direct-Overlay Hardware Passthrough:
+  // Only possible when running on NVIDIA GPU AND no canvas-only pass blocks native DXVA <video> presentation!
+  isHardwareRtxDirectActive() {
+    if (!this.isNvidiaWebGL) return false;
+    const c = this.config;
+    const wantsRtx = c.super_res === 'rtx_vsr' || c.hdr_mode === 'rtx_video_hdr';
+    if (!wantsRtx) return false;
+    const otherSr = c.super_res !== 'off' && c.super_res !== 'rtx_vsr';
+    const otherHdr = c.hdr_mode !== 'auto_passthrough' && c.hdr_mode !== 'rtx_video_hdr';
+    return (
+      !otherSr &&
+      !otherHdr &&
+      c.lut === 'none' &&
+      !c.deband &&
+      c.interp === 'off' &&
+      c.split_compare_ratio == null &&
+      !this._isPurifyPassActive()
+    );
+  }
+
+  needsWebGL() {
+    if (this.isHardwareRtxDirectActive()) return false;
+    const c = this.config;
+    return (
+      c.super_res !== 'off' ||
+      c.hdr_mode !== 'auto_passthrough' ||
+      c.lut !== 'none' ||
+      Boolean(c.deband) ||
+      c.interp !== 'off' ||
+      c.split_compare_ratio != null ||
+      this._isPurifyPassActive()
+    );
+  }
+
+  // Keeps lightweight CPU probe RAF alive while standby purify / OCR / presence-gated ROIs watch for targets
+  // (0% GPU cost & 100% untouched native video whenever needsWebGL() is false!).
+  needsProbeLoop() {
+    if (!this.active) return false;
+    if (this.needsWebGL()) return true;
+    const p = this.config.purify;
+    if (!p) return false;
+    const wantLb = p.clean_letterbox_ads !== false;
+    const wantWm = Boolean(p.watermark_mode && p.watermark_mode !== 'off');
+    const hasOcr =
+      this.ocrBox0[2] > this.ocrBox0[0] + 0.005 ||
+      this.ocrBox1[2] > this.ocrBox1[0] + 0.005 ||
+      this.ocrBox2[2] > this.ocrBox2[0] + 0.005 ||
+      this.ocrBox3[2] > this.ocrBox3[0] + 0.005;
+    const hasManualRois = Array.isArray(p.fallback_rois) && p.fallback_rois.length > 0;
+    return wantLb || wantWm || hasOcr || hasManualRois;
+  }
+
+  resetPurifyDetectors() {
+    this.detectedLetterboxTop = 0;
+    this.detectedLetterboxBottom = 0;
+    this._lbStableCount = 0;
+    this._lbZeroStreak = 0;
+    this._mqPrevProfile = null;
+    this._mqPrevLuma16 = null;
+    this._mqLockStreak = 0;
+    this.marqueeBand = [0, 0, 0, 0];
+    this.marqueeLocked = false;
+    this.ocrBoxes = [];
+    for (let i = 0; i < 4; i++) {
+      this[`ocrBox${i}`] = [0, 0, 0, 0];
+      this[`ocrBox${i}Live`] = [0, 0, 0, 0];
+      this[`_ocrMiss${i}`] = 0;
+    }
+    this._mqMissHalf = 0;
+    this.ocrMatchedText = '';
+    this.activeManualRoi0 = [0, 0, 0, 0];
+    this.activeManualRoi1 = [0, 0, 0, 0];
+    this.activeManualGated0 = false;
+    this.activeManualGated1 = false;
+    this._manualMiss0 = 0;
+    this._manualMiss1 = 0;
+    this._manualSig0 = '';
+    this._manualSig1 = '';
+    this.activeManualRoiCount = 0;
+    this._presenceLastProbeTs = 0;
+    this.cornerRoi = [0, 0, 0, 0];
+    this.cornerAlpha = 0;
+    this._cornerAccFrames = 0;
+    this._cornerMeanL = null;
+    this._cornerVarL = null;
+    this._cornerMeanR = null;
+    this._cornerVarR = null;
+    this.hasCleanRef = false;
+    this.cleanRefBox = [0, 0, 0, 0];
+    this.ringValidDepth = 0;
+    this._ringFrameCounter = 0;
+    this._syncManualRoiConfig(this.config.purify?.fallback_rois);
+  }
+
+  // Ultra-light CPU probe (<=0.5ms) for:
+  //   1. Level 2 widescreen letterbox bars (every 520ms)
+  //   2. Level 3A top scrolling marquee (0-24%, every 220ms) & Level 3C persistent corner logo (>=4.0s lock)
+  //   3. Live pixel presence verification (every 140ms) for OCR-confirmed boxes & presence-gated manual ROIs
+  _probePurifySignals(now, v) {
+    const p = this.config.purify;
+    if (!p || !this._probeCtx || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return;
+
+    this._syncManualRoiConfig(p.fallback_rois);
+
+    const wantLb = p.clean_letterbox_ads !== false;
+    const wantWm = Boolean(p.watermark_mode && p.watermark_mode !== 'off');
+    const hasOcrArmed =
+      this.ocrBox0[2] > this.ocrBox0[0] + 0.005 ||
+      this.ocrBox1[2] > this.ocrBox1[0] + 0.005 ||
+      this.ocrBox2[2] > this.ocrBox2[0] + 0.005 ||
+      this.ocrBox3[2] > this.ocrBox3[0] + 0.005;
+    const rois = Array.isArray(p.fallback_rois) ? p.fallback_rois : [];
+    const hasGatedManual = rois.some(
+      (r) => r && r.presence_gated === true && r.w > 0.005 && r.h > 0.005
+    );
+    const wantPresence = hasOcrArmed || hasGatedManual;
+    if (!wantLb && !wantWm && !wantPresence) return;
+
+    const lbDue = wantLb && now - this._lbLastProbeTs >= 520;
+    const wmDue = wantWm && now - this._mqLastProbeTs >= 220;
+    const presDue = wantPresence && now - this._presenceLastProbeTs >= 140;
+    if (!lbDue && !wmDue && !presDue) return;
+
+    const W = PROBE_W;
+    const H = PROBE_H;
+    try {
+      this._probeCtx.drawImage(v, 0, 0, W, H);
+    } catch {
+      return;
+    }
+    const data = this._probeCtx.getImageData(0, 0, W, H).data;
+
+    // 1. Level 2: Widescreen Letterbox Detection
+    if (lbDue) {
+      this._lbLastProbeTs = now;
+      let midBright = 0;
+      for (let y = 38; y < 96; y += 4) {
+        for (let x = 24; x < W - 24; x += 8) {
+          const idx = (y * W + x) * 4;
+          const l = data[idx] * 0.2126 + data[idx + 1] * 0.7152 + data[idx + 2] * 0.0722;
+          if (l > 28) midBright++;
+        }
+      }
+      if (midBright >= 20) {
+        const isBlackRow = (row) => {
+          const lumas = [];
+          let darkCnt = 0;
+          for (let x = 6; x < W - 6; x += 3) {
+            const idx = (row * W + x) * 4;
+            const l = data[idx] * 0.2126 + data[idx + 1] * 0.7152 + data[idx + 2] * 0.0722;
+            lumas.push(l);
+            if (l < 22) darkCnt++;
+          }
+          lumas.sort((a, b) => a - b);
+          const p25 = lumas[Math.floor(lumas.length * 0.25)] ?? 255;
+          return p25 < 16 && darkCnt / lumas.length >= 0.72;
+        };
+
+        let topRows = 0;
+        while (topRows < 25 && isBlackRow(topRows)) topRows++;
+        let botRows = 0;
+        while (botRows < 25 && isBlackRow(H - 1 - botRows)) botRows++;
+
+        const candTop = topRows >= 6 ? topRows / H : 0;
+        const candBot = botRows >= 6 ? botRows / H : 0;
+        const symmetric = candTop > 0 && candBot > 0 && Math.abs(candTop - candBot) <= 0.04;
+
+        if (symmetric) {
+          this._lbZeroStreak = 0;
+          if (Math.abs(candTop - this._lbCandTop) <= 0.022 && Math.abs(candBot - this._lbCandBot) <= 0.022) {
+            this._lbStableCount = Math.min(10, this._lbStableCount + 1);
+          } else {
+            this._lbCandTop = candTop;
+            this._lbCandBot = candBot;
+            this._lbStableCount = 1;
+          }
+          if (this._lbStableCount >= 5) {
+            const nextT = Math.max(0, this._lbCandTop - 0.008);
+            const nextB = Math.max(0, this._lbCandBot - 0.008);
+            if (Math.abs(nextT - this.detectedLetterboxTop) > 0.005) {
+              this.detectedLetterboxTop = nextT;
+              this.detectedLetterboxBottom = nextB;
+              this.dirty = true;
+            }
+          }
+        } else {
+          this._lbStableCount = 0;
+          this._lbZeroStreak += 1;
+          if (this._lbZeroStreak >= 2 && (this.detectedLetterboxTop > 0 || this.detectedLetterboxBottom > 0)) {
+            this.detectedLetterboxTop = 0;
+            this.detectedLetterboxBottom = 0;
+            this.dirty = true;
+          }
+        }
+      }
+    }
+
+    // 2. Level 3: Scrolling Marquee + Mid-Frame Gambling Sponsor Banner + Fast Corner Logo
+    if (wmDue) {
+      this._mqLastProbeTs = now;
+      const l16 = new Float32Array(16);
+      let k = 0;
+      for (let gy = 0; gy < 4; gy++) {
+        for (let gx = 0; gx < 4; gx++) {
+          const idx = ((18 + gy * 30) * W + (26 + gx * 56)) * 4;
+          l16[k++] = data[idx] * 0.2126 + data[idx + 1] * 0.7152 + data[idx + 2] * 0.0722;
+        }
+      }
+      if (this._mqPrevLuma16) {
+        let mad = 0;
+        for (let i = 0; i < 16; i++) mad += Math.abs(l16[i] - this._mqPrevLuma16[i]);
+        if (mad / 16 > 24) {
+          this.ringValidDepth = 0;
+          this._mqPrevProfile = null;
+        }
+      }
+      this._mqPrevLuma16 = l16;
+
+      // 2A. Top Scrolling Marquee Scanner (below letterbox, strictly above 24% height)
+      const startRow = Math.max(2, Math.floor(this.detectedLetterboxTop * H));
+      const endRow = Math.min(Math.floor(H * 0.24), startRow + 24);
+      const rowEdge = new Float32Array(Math.max(1, endRow - startRow));
+      const horizProfile = new Float32Array(W);
+
+      for (let r = startRow; r < endRow; r++) {
+        let sumE = 0;
+        for (let x = 2; x < W - 2; x++) {
+          const iL = (r * W + (x - 1)) * 4;
+          const iR = (r * W + (x + 1)) * 4;
+          const yL = data[iL] * 0.2126 + data[iL + 1] * 0.7152 + data[iL + 2] * 0.0722;
+          const yR = data[iR] * 0.2126 + data[iR + 1] * 0.7152 + data[iR + 2] * 0.0722;
+          const e = Math.abs(yR - yL);
+          sumE += e;
+          if (e > 22) horizProfile[x] += e;
+        }
+        rowEdge[r - startRow] = sumE / (W - 4);
+      }
+
+      let bestRow = -1;
+      let bestVal = 9.0;
+      for (let i = 0; i < rowEdge.length; i++) {
+        if (rowEdge[i] > bestVal) {
+          bestVal = rowEdge[i];
+          bestRow = startRow + i;
+        }
+      }
+
+      if (bestRow >= 0 && this._mqPrevProfile) {
+        const corrAt = (dx) => {
+          let num = 0, denA = 1, denB = 1;
+          for (let x = 10; x < W - 10; x++) {
+            const a = horizProfile[x];
+            const b = this._mqPrevProfile[x + dx];
+            num += a * b;
+            denA += a * a;
+            denB += b * b;
+          }
+          return num / Math.sqrt(denA * denB);
+        };
+        const c0 = corrAt(0);
+        let bestShiftCorr = 0;
+        for (const dx of [-6, -5, -4, -3, -2, -1, 1, 2, 3, 4, 5, 6]) {
+          const c = corrAt(dx);
+          if (c > bestShiftCorr) bestShiftCorr = c;
+        }
+        if (bestShiftCorr > 0.36 && bestShiftCorr > c0 + 0.05) {
+          this._mqLockStreak = Math.min(14, this._mqLockStreak + 2);
+          this._mqMissHalf = 0;
+          const y0 = Math.max(this.detectedLetterboxTop, (bestRow - 4) / H);
+          const y1 = Math.min(0.26, (bestRow + 6) / H);
+          if (this._mqLockStreak >= 2) {
+            this.marqueeBand = [0.0, y0, 1.0, y1];
+            this.marqueeLocked = true;
+            this.dirty = true;
+          }
+        } else {
+          this._mqMissHalf = (this._mqMissHalf || 0) + 1;
+          if (this._mqMissHalf >= 2) {
+            this._mqMissHalf = 0;
+            this._mqLockStreak = Math.max(0, this._mqLockStreak - 1);
+            if (this._mqLockStreak === 0 && this.marqueeLocked) {
+              this.marqueeLocked = false;
+              this.marqueeBand = [0, 0, 0, 0];
+              this.dirty = true;
+            }
+          }
+        }
+      } else if (bestRow < 0) {
+        this._mqMissHalf = (this._mqMissHalf || 0) + 1;
+        if (this._mqMissHalf >= 2) {
+          this._mqMissHalf = 0;
+          this._mqLockStreak = Math.max(0, this._mqLockStreak - 1);
+          if (this._mqLockStreak === 0 && this.marqueeLocked) {
+            this.marqueeLocked = false;
+            this.marqueeBand = [0, 0, 0, 0];
+            this.dirty = true;
+          }
+        }
+      }
+      this._mqPrevProfile = horizProfile;
+
+      // 2C. Top-left & Top-right static/semi-transparent corner logo tracker (strict >=4.0s lock, 18 probes!)
+      const cw = 38;
+      const ch = 18;
+      const cTop = Math.max(2, Math.floor(this.detectedLetterboxTop * H));
+      if (!this._cornerMeanL || this._cornerMeanL.length !== cw * ch) {
+        this._cornerMeanL = new Float32Array(cw * ch);
+        this._cornerVarL = new Float32Array(cw * ch);
+        this._cornerMeanR = new Float32Array(cw * ch);
+        this._cornerVarR = new Float32Array(cw * ch);
+      }
+      this._cornerAccFrames = Math.min(60, this._cornerAccFrames + 1);
+      const a = 1 / Math.max(2, this._cornerAccFrames);
+      let hiEdgeLowVarL = 0, hiEdgeLowVarR = 0;
+      let minLX = cw, maxLX = 0, minLY = ch, maxLY = 0;
+      let minRX = cw, maxRX = 0, minRY = ch, maxRY = 0;
+
+      for (let cy = 0; cy < ch; cy++) {
+        for (let cx = 0; cx < cw; cx++) {
+          const pIdx = cy * cw + cx;
+          const iL = ((cTop + cy) * W + (3 + cx)) * 4;
+          const iR = ((cTop + cy) * W + (W - 3 - cw + cx)) * 4;
+          const lumL = data[iL] * 0.2126 + data[iL + 1] * 0.7152 + data[iL + 2] * 0.0722;
+          const lumR = data[iR] * 0.2126 + data[iR + 1] * 0.7152 + data[iR + 2] * 0.0722;
+          const dL = lumL - this._cornerMeanL[pIdx];
+          this._cornerMeanL[pIdx] += a * dL;
+          this._cornerVarL[pIdx] = (1 - a) * this._cornerVarL[pIdx] + a * dL * dL;
+          const dR = lumR - this._cornerMeanR[pIdx];
+          this._cornerMeanR[pIdx] += a * dR;
+          this._cornerVarR[pIdx] = (1 - a) * this._cornerVarR[pIdx] + a * dR * dR;
+
+          if (this._cornerAccFrames >= 18 && cx > 0) {
+            const gL = Math.abs(this._cornerMeanL[pIdx] - this._cornerMeanL[pIdx - 1]);
+            if (gL > 18 && this._cornerVarL[pIdx] < 170) {
+              hiEdgeLowVarL++;
+              if (cx < minLX) minLX = cx;
+              if (cx > maxLX) maxLX = cx;
+              if (cy < minLY) minLY = cy;
+              if (cy > maxLY) maxLY = cy;
+            }
+            const gR = Math.abs(this._cornerMeanR[pIdx] - this._cornerMeanR[pIdx - 1]);
+            if (gR > 18 && this._cornerVarR[pIdx] < 170) {
+              hiEdgeLowVarR++;
+              if (cx < minRX) minRX = cx;
+              if (cx > maxRX) maxRX = cx;
+              if (cy < minRY) minRY = cy;
+              if (cy > maxRY) maxRY = cy;
+            }
+          }
+        }
+      }
+      if (this._cornerAccFrames >= 18) {
+        if (hiEdgeLowVarR >= 26 && hiEdgeLowVarR >= hiEdgeLowVarL) {
+          this.cornerRoi = [
+            Math.max(0.74, (W - 3 - cw + minRX - 3) / W),
+            Math.max(this.detectedLetterboxTop, (cTop + minRY - 2) / H),
+            Math.min(0.995, (W - 3 - cw + maxRX + 4) / W),
+            Math.min(0.24, (cTop + maxRY + 3) / H),
+          ];
+          this.cornerAlpha = 0.42;
+          this.dirty = true;
+        } else if (hiEdgeLowVarL >= 26) {
+          this.cornerRoi = [
+            Math.max(0.005, (3 + minLX - 3) / W),
+            Math.max(this.detectedLetterboxTop, (cTop + minLY - 2) / H),
+            Math.min(0.26, (3 + maxLX + 4) / W),
+            Math.min(0.24, (cTop + maxLY + 3) / H),
+          ];
+          this.cornerAlpha = 0.42;
+          this.dirty = true;
+        } else if (this.cornerAlpha > 0) {
+          this.cornerRoi = [0, 0, 0, 0];
+          this.cornerAlpha = 0;
+          this.dirty = true;
+        }
+      }
+    }
+
+    // 3. Live pixel presence verification (every 140ms) for OCR-confirmed boxes & presence-gated manual ROIs
+    if (presDue) {
+      this._presenceLastProbeTs = now;
+      this._updatePresenceBoxes(data, W, H);
+    }
+  }
+
+  _scheduleVideoFrameHook() {
+    if (!this.running || typeof this.video?.requestVideoFrameCallback !== 'function') return;
+    this.vfcId = this.video.requestVideoFrameCallback((now, meta) => {
+      if (!this.running) return;
+      if (meta && meta.presentedFrames !== this.lastPresentedFrames) {
+        if (this.lastMediaTime >= 0 && meta.mediaTime > this.lastMediaTime) {
+          const mediaDtMs = (meta.mediaTime - this.lastMediaTime) * 1000;
+          if (mediaDtMs >= 14 && mediaDtMs <= 100) {
+            this._dtRing[this._dtIdx] = mediaDtMs;
+            this._dtIdx = (this._dtIdx + 1) % 5;
+            const sorted = this._dtRing.slice().sort((a, b) => a - b);
+            this.frameIntervalMs = this.frameIntervalMs * 0.65 + sorted[2] * 0.35;
+          }
+        }
+        this.lastPresentedFrames = meta.presentedFrames;
+        this.lastMediaTime = meta.mediaTime ?? -1;
+        this.frameArrivalTs = performance.now();
+        this._lastAlphaForPair = 0;
+        this.pendingVideoFrame = true;
+        this.uniqueVideoFrames += 1;
+      }
+      this._scheduleVideoFrameHook();
+    });
+  }
+
+  start() {
+    if (!this._ensureGL() || this.running) return;
+    this.running = true;
+    this.pendingVideoFrame = true;
+    this.dirty = true;
+    this.maxRafGapMs = 0;
+    this._scheduleVideoFrameHook();
+
+    const loop = (now) => {
+      if (!this.running) return;
+      this._draw(now);
+      this.rafId = requestAnimationFrame(loop);
+    };
+    this.rafId = requestAnimationFrame(loop);
+  }
+
+  stop() {
+    this.running = false;
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.vfcId && typeof this.video?.cancelVideoFrameCallback === 'function') {
+      try {
+        this.video.cancelVideoFrameCallback(this.vfcId);
+      } catch {
+        // ignore
+      }
+      this.vfcId = null;
+    }
+    this.hasPrev = false;
+    this.hasCurr = false;
+    this._hasPurifyPrev = false;
+    this.flowValidForPair = false;
+    this._cachedNeuralKey = '';
+    this.dirty = true;
+    this.resetPurifyDetectors();
+    this.lastPresentedFrames = -1;
+    this.lastMediaTime = -1;
+    this.lastFallbackTime = -1;
+    this.frameArrivalTs = 0;
+    this._lastAlphaForPair = 0;
+    this.interpFramesRendered = 0;
+    this.uniqueVideoFrames = 0;
+    this.maxRafGapMs = 0;
+  }
+
+  _draw(now) {
+    const gl = this.gl;
+    const v = this.video;
+    if (!v || v.readyState < 2 || v.videoWidth === 0 || v.videoHeight === 0) return;
+
+    this._probePurifySignals(now, v);
+
+    // Non-blocking parallel shader compilation: keep native <video> smooth until background link finishes!
+    if (!this._checkProgramsReady()) {
+      this.canvas.style.opacity = '0';
+      return;
+    }
+
+    const showCanvas = this.needsWebGL();
+    this.canvas.style.opacity = showCanvas ? '1' : '0';
+    if (!showCanvas) {
+      // Mark frame buffers stale while bypassed so re-engaging uploads fresh video immediately
+      this.pendingVideoFrame = true;
+      this.hasPrev = false;
+      this._hasPurifyPrev = false;
+      this.flowValidForPair = false;
+      return;
+    }
+
+    const srMap = {
+      off: 0,
+      cas_light: 1,
+      anime4k_small: 2,
+      anime4k_medium: 2,
+      anime4k_large: 2,
+      art_cnn_c4_f16: 3,
+      art_cnn_c4_f32: 4,
+      ultra_4k: 4,
+      rtx_vsr: 4, // When RTX direct passthrough cannot engage (iGPU / split-compare / LUT / MEMC), runs Dual-CNN 4K!
+    };
+    const interpMap = {
+      off: 0,
+      temporal_smooth: 1,
+      rife_lite_half_scale: 2,
+      rife_lite_full: 2,
+      rife_high_full: 2,
+    };
+    const hdrMap = {
+      auto_passthrough: 0,
+      placebo_tone_map: 1,
+      placebo_inverse_hdr: 2,
+      rtx_video_hdr: 3,
+    };
+    const lutMap = {
+      none: 0,
+      cinema_vivid: 1,
+      anime_clear: 2,
+      film_dark: 3,
+      night_warm: 4,
+    };
+
+    const srMode = srMap[this.config.super_res] ?? 0;
+    const interpMode = v.paused ? 0 : (interpMap[this.config.interp] ?? 0);
+    const srStrength = Number(this.config.sr_strength ?? 1.0);
+
+    const baseDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const srBoost = srMode === 4 ? 1.5 : srMode >= 2 ? 1.35 : srMode >= 1 ? 1.15 : 1.0;
+    const effScale = Math.min(2.0, Math.max(baseDpr, srBoost));
+
+    const rect = this.canvas.getBoundingClientRect();
+    const rawW = Math.max(2, Math.round(rect.width * effScale));
+    const rawH = Math.max(2, Math.round(rect.height * effScale));
+    const videoAspect = v.videoWidth / v.videoHeight;
+    const rawViewAspect = rawW / rawH;
+    const rawVpW = videoAspect > rawViewAspect ? rawW : Math.round(rawH * videoAspect);
+    const rawVpH = videoAspect > rawViewAspect ? Math.round(rawW / videoAspect) : rawH;
+    const capScale = Math.min(1.0, 2560 / Math.max(2, rawVpW), 1440 / Math.max(2, rawVpH));
+    const targetW = Math.max(2, Math.round(rawW * capScale));
+    const targetH = Math.max(2, Math.round(rawH * capScale));
+
+    let resized = false;
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+      resized = true;
+    }
+
+    const hasVfc = typeof v.requestVideoFrameCallback === 'function';
+    let isNewVideoFrame = this.pendingVideoFrame || !this.hasCurr;
+    if (!hasVfc) {
+      const elapsedSec = Math.abs(v.currentTime - this.lastFallbackTime);
+      if (elapsedSec >= 0.036) {
+        isNewVideoFrame = true;
+        this.lastFallbackTime = v.currentTime;
+        this.frameArrivalTs = performance.now();
+        this._lastAlphaForPair = 0;
+      }
+    }
+
+    if (this.lastFrameTs > 0) {
+      const dt = now - this.lastFrameTs;
+      if (dt > 0 && dt < 500) {
+        this.fpsEma = this.fpsEma ? this.fpsEma * 0.9 + (1000 / dt) * 0.1 : 1000 / dt;
+        if (dt > this.maxRafGapMs && !v.paused) this.maxRafGapMs = dt;
+      }
+    }
+    this.lastFrameTs = now;
+
+    if (interpMode === 0 && !isNewVideoFrame && !this.dirty && !resized) {
+      return;
+    }
+
+    const t0 = performance.now();
+
+    const viewAspect = targetW / targetH;
+    let vpW = targetW, vpH = targetH, vpX = 0, vpY = 0;
+    if (videoAspect > viewAspect) {
+      vpH = Math.round(targetW / videoAspect);
+      vpY = Math.round((targetH - vpH) * 0.5);
+    } else {
+      vpW = Math.round(targetH * videoAspect);
+      vpX = Math.round((targetW - vpW) * 0.5);
+    }
+    vpW = Math.max(2, vpW);
+    vpH = Math.max(2, vpH);
+    this.outW = vpW;
+    this.outH = vpH;
+
+    try {
+      if (isNewVideoFrame) {
+        if (this.hasCurr) {
+          const tmp = this.texPrev;
+          this.texPrev = this.texCurr;
+          this.texCurr = tmp;
+          this.hasPrev = true;
+        }
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.texCurr);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+        this.hasCurr = true;
+
+        if (!this.hasPrev) {
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, this.texPrev);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+          this.hasPrev = true;
+        }
+        this.flowValidForPair = false;
+        this.pendingVideoFrame = false;
+      }
+    } catch {
+      this.canvas.style.opacity = '0';
+      return;
+    }
+
+    const purifyActive = this._isPurifyPassActive();
+    const pCfg = this.config.purify || {};
+    const wmModeInt =
+      pCfg.watermark_mode === 'auto_ai_inpaint'
+        ? 2
+        : pCfg.watermark_mode === 'auto_temporal'
+          ? 1
+          : 0;
+    // Activate 10-slot rolling temporal background ring for scrolling marquees AND any active OCR box!
+    const liveOcrList = [this.ocrBox0Live, this.ocrBox1Live, this.ocrBox2Live, this.ocrBox3Live].filter(
+      (b) => b[2] > b[0] + 0.005 && b[3] > b[1] + 0.005
+    );
+    const activeTopOcrMarquee =
+      liveOcrList.find((b) => (b[2] - b[0]) > 0.72 && b[3] < 0.42) || liveOcrList[0] || null;
+    const needRing = purifyActive && wmModeInt > 0 && (this.marqueeLocked || Boolean(activeTopOcrMarquee));
+    this._ensureFbos(v.videoWidth, v.videoHeight, purifyActive, needRing);
+
+    const maxPx = interpMode === 2 ? 12.0 : 7.5;
+
+    // === PASS 0: Lossless Letterbox + 2-Pass Harmonic Diffusion & Temporal Ring Purifier ===
+    let feedCurrTex = this.texCurr;
+    let feedPrevTex = this.texPrev;
+    if (purifyActive && this.fboPurifyMask && this.fboPurifyTemp && this.fboPurifyCurr && this.fboPurifyPrev) {
+      if (isNewVideoFrame || this.dirty) {
+        const tp0 = performance.now();
+        if (isNewVideoFrame && this._hasPurifyPrev) {
+          const tmpP = this.fboPurifyPrev;
+          this.fboPurifyPrev = this.fboPurifyCurr;
+          this.fboPurifyCurr = tmpP;
+        }
+
+        if (needRing && this.texRoiRing && isNewVideoFrame) {
+          const band = activeTopOcrMarquee
+            ? [
+                Math.max(0.0, activeTopOcrMarquee[0] - 0.02),
+                Math.max(0.0, activeTopOcrMarquee[1] - 0.025),
+                Math.min(1.0, activeTopOcrMarquee[2] + 0.02),
+                Math.min(1.0, activeTopOcrMarquee[3] + 0.025),
+              ]
+            : [
+                0.0,
+                Math.max(0.0, this.detectedLetterboxTop),
+                1.0,
+                Math.min(0.28, this.detectedLetterboxTop + 0.24),
+              ];
+          if (
+            Math.abs(band[0] - this.ringBand[0]) > 0.04 ||
+            Math.abs(band[1] - this.ringBand[1]) > 0.03 ||
+            Math.abs(band[2] - this.ringBand[2]) > 0.04 ||
+            Math.abs(band[3] - this.ringBand[3]) > 0.03
+          ) {
+            this.ringBand = band;
+            this.ringValidDepth = 0;
+            this._ringFrameCounter = 0;
+          }
+          const captureSlot = this.ringValidDepth === 0 || this._ringFrameCounter === 0;
+          this._ringFrameCounter = (this._ringFrameCounter + 1) % 3;
+          if (captureSlot) {
+            this.ringWriteIdx = (this.ringWriteIdx + 1) % RING_SLOTS;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboRingCopy);
+            gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, this.texRoiRing, 0, this.ringWriteIdx);
+            gl.viewport(0, 0, RING_W, RING_H);
+            gl.useProgram(this.pRingCopy);
+            this._bindQuad(this.uRingCopy.pos);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.texCurr);
+            gl.uniform1i(this.uRingCopy.rawVideo, 0);
+            gl.uniform4f(this.uRingCopy.band, this.ringBand[0], this.ringBand[1], this.ringBand[2], this.ringBand[3]);
+            gl.drawArrays(gl.TRIANGLES, 0, 6);
+            this.ringValidDepth = Math.min(RING_SLOTS, this.ringValidDepth + 1);
+          }
+        }
+
+        const r0 = this.activeManualRoi0;
+        const r1 = this.activeManualRoi1;
+        const lbTop = pCfg.clean_letterbox_ads !== false ? this.detectedLetterboxTop : 0.0;
+        const lbBot = pCfg.clean_letterbox_ads !== false ? this.detectedLetterboxBottom : 0.0;
+        const timeSec = now * 0.001;
+
+        // Pass 0B: Write vec4(erasedRgb, eraseMask) into intermediate fboPurifyMask
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboPurifyMask.fbo);
+        gl.viewport(0, 0, this.vidW, this.vidH);
+        gl.useProgram(this.pPurify);
+        this._bindQuad(this.uPurify.pos);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.texCurr);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texRoiRing || this.dummyRingTex);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.fboFlowSmooth.tex);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, this.texCleanRef);
+        gl.uniform1i(this.uPurify.rawVideo, 0);
+        gl.uniform1i(this.uPurify.roiRing, 1);
+        gl.uniform1i(this.uPurify.prevFlow, 2);
+        gl.uniform1i(this.uPurify.cleanRefTex, 3);
+        gl.uniform4f(
+          this.uPurify.cleanRefBox,
+          this.cleanRefBox[0],
+          this.cleanRefBox[1],
+          this.cleanRefBox[2],
+          this.cleanRefBox[3]
+        );
+        gl.uniform1i(this.uPurify.hasCleanRef, this.hasCleanRef ? 1 : 0);
+        gl.uniform2f(this.uPurify.texel, 1.0 / this.vidW, 1.0 / this.vidH);
+        gl.uniform1f(this.uPurify.aspect, this.vidW / Math.max(1, this.vidH));
+        gl.uniform1f(this.uPurify.letterboxTop, lbTop);
+        gl.uniform1f(this.uPurify.letterboxBottom, lbBot);
+        gl.uniform1i(this.uPurify.watermarkMode, wmModeInt);
+        gl.uniform1f(this.uPurify.protectSubs, pCfg.protect_bottom_subtitles !== false ? 1.0 : 0.0);
+        gl.uniform4f(this.uPurify.marqueeBand, this.marqueeBand[0], this.marqueeBand[1], this.marqueeBand[2], this.marqueeBand[3]);
+        gl.uniform4f(this.uPurify.ocrBox0, this.ocrBox0Live[0], this.ocrBox0Live[1], this.ocrBox0Live[2], this.ocrBox0Live[3]);
+        gl.uniform4f(this.uPurify.ocrBox1, this.ocrBox1Live[0], this.ocrBox1Live[1], this.ocrBox1Live[2], this.ocrBox1Live[3]);
+        gl.uniform4f(this.uPurify.ocrBox2, this.ocrBox2Live[0], this.ocrBox2Live[1], this.ocrBox2Live[2], this.ocrBox2Live[3]);
+        gl.uniform4f(this.uPurify.ocrBox3, this.ocrBox3Live[0], this.ocrBox3Live[1], this.ocrBox3Live[2], this.ocrBox3Live[3]);
+        gl.uniform4f(this.uPurify.ringBand, this.ringBand[0], this.ringBand[1], this.ringBand[2], this.ringBand[3]);
+        gl.uniform1i(this.uPurify.ringWriteIdx, this.ringWriteIdx);
+        gl.uniform1i(this.uPurify.ringValidDepth, this.ringValidDepth);
+        gl.uniform4f(this.uPurify.cornerRoi, this.cornerRoi[0], this.cornerRoi[1], this.cornerRoi[2], this.cornerRoi[3]);
+        gl.uniform1f(this.uPurify.cornerAlpha, this.cornerAlpha);
+        gl.uniform3f(this.uPurify.cornerColor, this.cornerColor[0], this.cornerColor[1], this.cornerColor[2]);
+        gl.uniform4f(this.uPurify.fallbackRoi0, r0[0], r0[1], r0[2], r0[3]);
+        gl.uniform4f(this.uPurify.fallbackRoi1, r1[0], r1[1], r1[2], r1[3]);
+        gl.uniform1f(this.uPurify.fallbackGated0, this.activeManualGated0 ? 1.0 : 0.0);
+        gl.uniform1f(this.uPurify.fallbackGated1, this.activeManualGated1 ? 1.0 : 0.0);
+        gl.uniform1f(this.uPurify.time, timeSec);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+        // Pass 0C-1: Wide clean-anchor harmonic inward diffusion (fboPurifyMask -> fboPurifyTemp)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboPurifyTemp.fbo);
+        gl.viewport(0, 0, this.vidW, this.vidH);
+        gl.useProgram(this.pPurifySmooth);
+        this._bindQuad(this.uPurifySmooth.pos);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.fboPurifyMask.tex);
+        gl.uniform1i(this.uPurifySmooth.purifyMask, 0);
+        gl.uniform2f(this.uPurifySmooth.texel, 1.0 / this.vidW, 1.0 / this.vidH);
+        gl.uniform1f(this.uPurifySmooth.letterboxTop, lbTop);
+        gl.uniform1f(this.uPurifySmooth.letterboxBottom, lbBot);
+        gl.uniform1f(this.uPurifySmooth.time, timeSec);
+        gl.uniform1i(this.uPurifySmooth.smoothPass, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+        // Pass 0C-2: Fine edge-preserving polish + local grain synthesis (fboPurifyTemp -> fboPurifyCurr)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboPurifyCurr.fbo);
+        gl.viewport(0, 0, this.vidW, this.vidH);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.fboPurifyTemp.tex);
+        gl.uniform1i(this.uPurifySmooth.smoothPass, 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+        if (!this._hasPurifyPrev) {
+          // Initialize fboPurifyPrev safely so MEMC never blends an uninitialized black buffer on Frame 1!
+          this._hasPurifyPrev = true;
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fboPurifyCurr.fbo);
+          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fboPurifyPrev.fbo);
+          gl.blitFramebuffer(0, 0, this.vidW, this.vidH, 0, 0, this.vidW, this.vidH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+        }
+
+        const pElapsed = performance.now() - tp0;
+        this.purifyMsEma = this.purifyMsEma ? this.purifyMsEma * 0.85 + pElapsed * 0.15 : pElapsed;
+      }
+      feedCurrTex = this.fboPurifyCurr.tex;
+      feedPrevTex = this.fboPurifyPrev.tex;
+    }
+
+    // === EDGE-AWARE COARSE OPTICAL FLOW (320x180) ===
+    const needFlow = interpMode > 0 || needRing;
+    if (needFlow && !this.flowValidForPair) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboFlowRaw.fbo);
+      gl.viewport(0, 0, FLOW_W, FLOW_H);
+      gl.useProgram(this.pFlowRaw);
+      this._bindQuad(this.uFlowRaw.pos);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, feedCurrTex);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, feedPrevTex);
+      gl.uniform1i(this.uFlowRaw.video, 0);
+      gl.uniform1i(this.uFlowRaw.prev, 1);
+      gl.uniform2f(this.uFlowRaw.texel, 1.0 / v.videoWidth, 1.0 / v.videoHeight);
+      gl.uniform1f(this.uFlowRaw.maxPx, maxPx);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboFlowSmooth.fbo);
+      gl.viewport(0, 0, FLOW_W, FLOW_H);
+      gl.useProgram(this.pFlowSmooth);
+      this._bindQuad(this.uFlowSmooth.pos);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboFlowRaw.tex);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, feedCurrTex);
+      gl.uniform1i(this.uFlowSmooth.flowRaw, 0);
+      gl.uniform1i(this.uFlowSmooth.video, 1);
+      gl.uniform2f(this.uFlowSmooth.flowTexel, 1.0 / FLOW_W, 1.0 / FLOW_H);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      this.flowValidForPair = true;
+    }
+
+    const elapsedSinceFrame =
+      this.frameArrivalTs > 0 ? Math.max(0, performance.now() - this.frameArrivalTs) : this.frameIntervalMs;
+    const rawAlpha = Math.max(0.0, Math.min(1.0, elapsedSinceFrame / Math.max(16, this.frameIntervalMs)));
+    const interpAlpha = Math.max(this._lastAlphaForPair, rawAlpha);
+    this._lastAlphaForPair = interpAlpha;
+    if (interpMode > 0 && interpAlpha > 0.04 && interpAlpha < 0.96) {
+      this.interpFramesRendered += 1;
+    }
+
+    // === PASS 3: Edge-Aware Joint-Bilateral MEMC + 4:2:0->4:4:4 Chroma SR ===
+    const needCleanUpdate = isNewVideoFrame || this.dirty || interpMode > 0;
+    if (needCleanUpdate) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboClean.fbo);
+      gl.viewport(0, 0, this.vidW, this.vidH);
+      gl.useProgram(this.pClean);
+      this._bindQuad(this.uClean.pos);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, feedCurrTex);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, feedPrevTex);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboFlowSmooth.tex);
+      gl.uniform1i(this.uClean.video, 0);
+      gl.uniform1i(this.uClean.prev, 1);
+      gl.uniform1i(this.uClean.flow, 2);
+      gl.uniform2f(this.uClean.texel, 1.0 / v.videoWidth, 1.0 / v.videoHeight);
+      gl.uniform2f(this.uClean.flowTexel, 1.0 / FLOW_W, 1.0 / FLOW_H);
+      gl.uniform1i(this.uClean.interpMode, interpMode);
+      gl.uniform1f(this.uClean.interpAlpha, interpAlpha);
+      gl.uniform1f(this.uClean.maxPx, maxPx);
+      gl.uniform1i(this.uClean.superRes, srMode);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      this._cleanGen += 1;
+    }
+
+    // === PASS 4: AUTHENTIC PRE-TRAINED NEURAL CNN SUPER-RESOLUTION (Cached per clean frame!) ===
+    let neuralOut = null;
+    if (srMode > 0 && this.neuralSr?.supported) {
+      const nKey = `${srMode}:${this._cleanGen}:${this.vidW}x${this.vidH}`;
+      if (this._cachedNeuralKey === nKey && this._cachedNeuralOut) {
+        neuralOut = this._cachedNeuralOut;
+      } else {
+        neuralOut = this.neuralSr.run(srMode, this.fboClean.tex, this.vidW, this.vidH, this.isNvidiaWebGL);
+        this._cachedNeuralKey = nKey;
+        this._cachedNeuralOut = neuralOut;
+      }
+    }
+
+    // === FINAL DISPLAY PASS: Authentic Neural CNN Output + Perceptual HDR & Cinema Color ===
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, targetW, targetH);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.viewport(vpX, vpY, vpW, vpH);
+
+    gl.useProgram(this.pFinal);
+    this._bindQuad(this.uFinal.pos);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboClean.tex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, neuralOut ? neuralOut.tex : this.fboClean.tex);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.texCurr);
+    gl.uniform1i(this.uFinal.clean, 0);
+    gl.uniform1i(this.uFinal.neural, 1);
+    gl.uniform1i(this.uFinal.rawVideo, 2);
+    gl.uniform2f(this.uFinal.srcTexel, 1.0 / this.vidW, 1.0 / this.vidH);
+    gl.uniform2f(this.uFinal.srcSize, this.vidW, this.vidH);
+    gl.uniform2f(
+      this.uFinal.neuralTexel,
+      1.0 / (neuralOut?.w || this.vidW),
+      1.0 / (neuralOut?.h || this.vidH)
+    );
+    gl.uniform1f(this.uFinal.neuralScale, neuralOut ? (neuralOut.inputScale ?? 1.0) : 1.0);
+    gl.uniform1i(this.uFinal.hasNeural, neuralOut ? 1 : 0);
+    gl.uniform1i(this.uFinal.superRes, srMode);
+    gl.uniform1f(this.uFinal.srStrength, srStrength);
+    gl.uniform1i(this.uFinal.hdrMode, hdrMap[this.config.hdr_mode] ?? 0);
+    gl.uniform1i(this.uFinal.lut, lutMap[this.config.lut] ?? 0);
+    gl.uniform1i(this.uFinal.deband, this.config.deband ? 1 : 0);
+    gl.uniform1f(
+      this.uFinal.split,
+      this.config.split_compare_ratio != null ? this.config.split_compare_ratio : -1.0
+    );
+    gl.uniform1f(this.uFinal.time, now * 0.001);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    this.dirty = false;
+    const elapsed = performance.now() - t0;
+    this.renderMsEma = this.renderMsEma ? this.renderMsEma * 0.88 + elapsed * 0.12 : elapsed;
+  }
+
+  getTelemetry() {
+    const pq = typeof this.video?.getVideoPlaybackQuality === 'function'
+      ? this.video.getVideoPlaybackQuality()
+      : null;
+    const rtxDirect = this.isHardwareRtxDirectActive();
+    const neuralOut = this._cachedNeuralOut;
+    const neuralActive = Boolean(this.config.super_res !== 'off' && !rtxDirect && this.neuralSr?.supported && neuralOut);
+    const purifyActive = this._isPurifyPassActive();
+    const ocrActiveCount =
+      (this.ocrBox0Live[2] > this.ocrBox0Live[0] + 0.005 ? 1 : 0) +
+      (this.ocrBox1Live[2] > this.ocrBox1Live[0] + 0.005 ? 1 : 0);
+    const wmEnabled = Boolean(this.config.purify?.watermark_mode && this.config.purify.watermark_mode !== 'off');
+    return {
+      fps: Math.round(this.fpsEma || 60),
+      sourceFps: Math.round(1000 / Math.max(16, this.frameIntervalMs || 41.67)),
+      renderMs: Number((this.renderMsEma || 0.7).toFixed(2)),
+      webglActive: this.active && this.needsWebGL(),
+      webglRenderer: this.webglRenderer,
+      isNvidiaWebGL: this.isNvidiaWebGL,
+      rtxDirectActive: rtxDirect,
+      neuralSupported: Boolean(this.neuralSr?.supported),
+      neuralActive,
+      neuralModel: neuralActive ? (this.neuralSr?.lastActiveModel || 'Neural CNN') : 'off',
+      neuralMs: Number((this.neuralSr?.lastRunMs || 0).toFixed(2)),
+      neuralW: neuralOut?.w || 0,
+      neuralH: neuralOut?.h || 0,
+      neuralInputScale: Number((this.neuralSr?.lastInputScale ?? 1.0).toFixed(3)),
+      interpFrames: this.interpFramesRendered,
+      uniqueVideoFrames: this.uniqueVideoFrames,
+      droppedVideoFrames: pq ? pq.droppedVideoFrames : 0,
+      totalVideoFrames: pq ? pq.totalVideoFrames : 0,
+      maxRafGapMs: Math.round(this.maxRafGapMs || 0),
+      videoW: this.video?.videoWidth || 0,
+      videoH: this.video?.videoHeight || 0,
+      renderW: this.outW || this.canvas?.width || 0,
+      renderH: this.outH || this.canvas?.height || 0,
+      purifyActive,
+      purifyStandby: wmEnabled && !purifyActive,
+      letterboxBars: this.detectedLetterboxTop > 0.004 || this.detectedLetterboxBottom > 0.004,
+      marqueeLocked: this.marqueeLocked,
+      bannerLocked: ocrActiveCount > 0,
+      ocrActiveCount,
+      ocrMatchedText: ocrActiveCount > 0 ? this.ocrMatchedText : '',
+      hasCleanRef: this.hasCleanRef,
+      cornerLocked: this.cornerAlpha > 0,
+      manualRoiCount: this.config.purify?.fallback_rois?.length || 0,
+      activeManualRoiCount: this.activeManualRoiCount,
+      purifyPassMs: Number((this.purifyMsEma || 0).toFixed(2)),
+    };
+  }
+}

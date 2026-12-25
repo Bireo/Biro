@@ -544,6 +544,15 @@ impl LiveCatalogCache {
             if page != 1 || sort != "hot" {
                 return Vec::new();
             }
+            if kind == "all" && sub == "全部" {
+                let (m_res, tv_res) = tokio::join!(
+                    self.fetch_douban_hot("movie", "热门", "movie", Some("华语电影"), Some("中国大陆"), 12),
+                    self.fetch_douban_hot("tv", "热门", "series", Some("国产剧"), Some("中国大陆"), 12),
+                );
+                let mut combined = m_res.unwrap_or_default();
+                combined.extend(tv_res.unwrap_or_default());
+                return combined;
+            }
             let req_pair: Option<(&str, &str, &str, Option<&str>, Option<&str>)> = match (kind, sub) {
                 ("movie", "全部") | ("movie", "华语电影") => {
                     Some(("movie", "华语", "movie", Some("华语电影"), Some("中国大陆")))
@@ -614,6 +623,31 @@ impl LiveCatalogCache {
             }
         }
 
+        // Resilient backfill from already-aggregated discover/item index whenever live VOD queries
+        // transiently rate-limit or return sparse results on page 1 (eliminates empty "0 items" screen!).
+        if page == 1 && cards.len() < 12 {
+            let mut pool: Vec<WebMediaCard> = Vec::new();
+            if let Some((_, disc)) = self.discover_cache.read().await.as_ref() {
+                pool.extend(disc.hot_all.iter().cloned());
+                pool.extend(disc.movies.iter().cloned());
+                pool.extend(disc.series.iter().cloned());
+                pool.extend(disc.anime.iter().cloned());
+                pool.extend(disc.variety.iter().cloned());
+            }
+            if pool.is_empty() {
+                pool.extend(self.item_index.read().await.values().cloned());
+            }
+            for c in pool {
+                if c.poster_url.is_none() {
+                    continue;
+                }
+                let k = format!("{}:{}", c.kind, vod::normalize_dedup_title(&c.title));
+                if seen.insert(k) {
+                    cards.push(c);
+                }
+            }
+        }
+
         // Apply fine-grained client-selected facet filters (kind, sub, region, year)
         cards.retain(|c| {
             if kind != "all" && c.kind != kind {
@@ -671,10 +705,13 @@ impl LiveCatalogCache {
             filtered_low_quality: filtered_total,
             sources_queried: queried_sources.len().max(1),
         };
-        self.catalog_page_cache
-            .write()
-            .await
-            .insert(cache_key, (Instant::now(), resp.clone()));
+        // Never cache empty transient responses for 300s (prevents sticky "0 items" after upstream hiccups!)
+        if !resp.items.is_empty() {
+            self.catalog_page_cache
+                .write()
+                .await
+                .insert(cache_key, (Instant::now(), resp.clone()));
+        }
         resp
     }
 

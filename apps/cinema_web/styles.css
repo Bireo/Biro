@@ -5190,13 +5190,18 @@ body.liquid-glass .p-pill {
   .library-continue-bleed {
     margin: 0 -28px 22px;
   }
+  .catalog-top-bar {
+    gap: 14px;
+  }
   .catalog-sub-strip {
+    flex: 1 1 auto;
+    min-width: 0;
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: none;
-    padding-right: 18px;
-    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 90%, transparent 100%);
-    mask-image: linear-gradient(to right, #000 0%, #000 90%, transparent 100%);
+    padding-right: 22px;
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 88%, transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 88%, transparent 100%);
   }
   .catalog-sub-strip::-webkit-scrollbar {
     display: none;

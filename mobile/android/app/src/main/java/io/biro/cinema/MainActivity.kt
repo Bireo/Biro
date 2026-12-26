@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -41,7 +42,7 @@ class MainActivity : AppCompatActivity() {
     private var isDarkTheme: Boolean = true
 
     companion object {
-        private const val ASSET_VERSION = "1.0.9-r1"
+        private const val ASSET_VERSION = "1.0.10-r1"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -138,6 +139,21 @@ class MainActivity : AppCompatActivity() {
         )
 
         bootRustServer()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::rootContainer.isInitialized && ::webView.isInitialized) {
+            rootContainer.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    pushSafeAreaInsets()
+                    webView.evaluateJavascript(
+                        "if(window.__biroRefreshPlatform)window.__biroRefreshPlatform();",
+                        null,
+                    )
+                }
+            }, 80)
+        }
     }
 
     override fun onUserLeaveHint() {
@@ -314,6 +330,8 @@ class MainActivity : AppCompatActivity() {
                 requestedOrientation = when (mode) {
                     "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    "lock" -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                    "auto" -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
                     else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
             }

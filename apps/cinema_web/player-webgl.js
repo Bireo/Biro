@@ -2974,9 +2974,12 @@ export class WebGLCinemaPipeline {
     const maxCapW = allow4kCanvas ? 3840 : deviceClass === 'phone' ? 1920 : 2560;
     const maxCapH = allow4kCanvas ? 2160 : deviceClass === 'phone' ? 1080 : 1440;
 
-    const baseDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const isMobile = deviceClass === 'phone' || deviceClass === 'ipad';
+    const isMobileCasCrisp = isMobile && srMode === 1 && v.videoWidth > 0 && v.videoWidth <= 1920;
+    const maxDpr = isMobileCasCrisp ? 2.2 : 2.0;
+    const baseDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     const srBoost = srMode === 4 ? 1.5 : (srMode >= 2 && srMode <= 3) ? 1.35 : srMode >= 1 ? 1.15 : 1.0;
-    const effScale = Math.min(2.0, Math.max(baseDpr, srBoost));
+    const effScale = Math.min(maxDpr, Math.max(baseDpr, srBoost));
 
     const rect = this.canvas.getBoundingClientRect();
     const rawW = Math.max(2, Math.round(rect.width * effScale));
@@ -3413,9 +3416,10 @@ export class WebGLCinemaPipeline {
     const pq = typeof this.video?.getVideoPlaybackQuality === 'function'
       ? this.video.getVideoPlaybackQuality()
       : null;
-    const rtxDirect = this.isHardwareRtxDirectActive();
-    const srKey = this.config.super_res || 'off';
     const deviceClass = this._getDeviceClass();
+    const isMobile = deviceClass === 'phone' || deviceClass === 'ipad';
+    const rtxDirect = !isMobile && this.isHardwareRtxDirectActive();
+    const srKey = this.config.super_res || 'off';
     const srTier = rtxDirect
       ? 'L3'
       : srKey === 'cas_light'
@@ -3423,9 +3427,42 @@ export class WebGLCinemaPipeline {
         : srKey !== 'off'
           ? 'L2'
           : 'off';
-    const mobileResCap = deviceClass === 'phone' ? '720p' : deviceClass === 'ipad' ? '900p' : '1080p';
+    const mobileResCap =
+      srKey === 'off' || rtxDirect
+        ? ''
+        : srKey === 'cas_light'
+          ? deviceClass === 'phone'
+            ? '1080p'
+            : deviceClass === 'ipad'
+              ? '1440p'
+              : ''
+          : deviceClass === 'phone'
+            ? '720p'
+            : deviceClass === 'ipad'
+              ? '900p'
+              : '1080p';
     const neuralOut = this._cachedNeuralOut;
     const neuralActive = Boolean(srKey !== 'off' && srKey !== 'cas_light' && !rtxDirect && this.neuralSr?.supported && neuralOut);
+    const rawNeuralModel = neuralActive ? (this.neuralSr?.lastActiveModel || 'Neural CNN') : 'off';
+    const neuralModel = !neuralActive
+      ? 'off'
+      : isMobile
+        ? srKey === 'anime4k_small' || /Anime4K/i.test(rawNeuralModel)
+          ? 'Anime4K Restore-CNN (S)'
+          : 'L2 移动神经超分'
+        : rawNeuralModel;
+    const srLabel =
+      srKey === 'off'
+        ? '原生直通'
+        : srKey === 'cas_light'
+          ? isMobile
+            ? 'L1 CAS 清晰锐化'
+            : 'L1 CAS'
+          : isMobile
+            ? `L2 轻超分 (${deviceClass === 'phone' ? '720p' : '900p'} CNN)`
+            : rtxDirect
+              ? 'L3 RTX 硬件直通'
+              : neuralModel;
     const purifyActive = this._isPurifyPassActive();
     const ocrActiveCount =
       (this.ocrBox0Live[2] > this.ocrBox0Live[0] + 0.005 ? 1 : 0) +
@@ -3444,11 +3481,12 @@ export class WebGLCinemaPipeline {
       isNvidiaWebGL: this.isNvidiaWebGL,
       rtxDirectActive: rtxDirect,
       srTier,
+      srLabel,
       mobileResCap,
       thermalFallbackCount: this.thermalFallbackCount,
       neuralSupported: Boolean(this.neuralSr?.supported),
       neuralActive,
-      neuralModel: neuralActive ? (this.neuralSr?.lastActiveModel || 'Neural CNN') : 'off',
+      neuralModel,
       neuralMs: Number((this.neuralSr?.lastRunMs || 0).toFixed(2)),
       neuralW: neuralOut?.w || 0,
       neuralH: neuralOut?.h || 0,

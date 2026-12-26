@@ -7,22 +7,47 @@ final class BiroOrientationManager {
     var orientationMask: UIInterfaceOrientationMask = UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
 
     func apply(mode: String) {
-        if UIDevice.current.userInterfaceIdiom == .pad {
+        let isPad = UIDevice.current.userInterfaceIdiom == .pad
+        let activeScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+
+        if mode == "lock" {
+            let current = activeScene?.interfaceOrientation ?? .portrait
+            switch current {
+            case .portrait:
+                orientationMask = .portrait
+            case .portraitUpsideDown:
+                orientationMask = .portraitUpsideDown
+            case .landscapeLeft:
+                orientationMask = .landscapeLeft
+            case .landscapeRight:
+                orientationMask = .landscapeRight
+            default:
+                orientationMask = isPad ? .all : .allButUpsideDown
+            }
+        } else if isPad {
             orientationMask = .all
-            return
+        } else {
+            switch mode {
+            case "landscape":
+                orientationMask = .landscape
+            case "portrait":
+                orientationMask = .portrait
+            case "auto":
+                orientationMask = .allButUpsideDown
+            default:
+                orientationMask = .allButUpsideDown
+            }
         }
-        switch mode {
-        case "landscape":
-            orientationMask = .landscape
-        case "portrait":
-            orientationMask = .portrait
-        default:
-            orientationMask = .allButUpsideDown
-        }
-        if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+
+        if let scene = activeScene {
             let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: orientationMask)
             scene.requestGeometryUpdate(prefs) { _ in }
-            scene.windows.first?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            for window in scene.windows {
+                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
         }
     }
 }
@@ -170,6 +195,8 @@ struct BiroRootView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .statusBarHidden(bridgeState.playerOpen)
+        .biroPersistentSystemOverlaysHidden(bridgeState.playerOpen)
         .animation(.spring(response: 0.30, dampingFraction: 0.82), value: showNativeTabBar)
         .animation(.spring(response: 0.28, dampingFraction: 0.82), value: showNativeSearchBtn)
         .animation(.spring(response: 0.30, dampingFraction: 0.82), value: showNativeIpadNav)
@@ -227,5 +254,20 @@ struct BiroRootView: View {
                 }
             }
         }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func biroPersistentSystemOverlaysHidden(_ hidden: Bool) -> some View {
+        #if compiler(>=5.9)
+        if #available(iOS 16.0, *) {
+            self.persistentSystemOverlays(hidden ? .hidden : .automatic)
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
     }
 }

@@ -21,6 +21,7 @@ import {
   resetMobilePlayerState,
   isMobilePlayerLocked,
   isMobilePopoverOpen,
+  revealMobileLockOverlay,
 } from './mobile-ui.js';
 import {
   fetchHubState,
@@ -7224,6 +7225,10 @@ function getActiveEpisodeStreams() {
 function resetHudTimeline() {
   $('#timeCurrent').textContent = '00:00';
   $('#timeTotal').textContent = '00:00';
+  const mc = $('#mTimeCurrent');
+  const mt = $('#mTimeTotal');
+  if (mc) mc.textContent = '00:00';
+  if (mt) mt.textContent = '00:00';
   $('#seekPlayed').style.width = '0%';
   $('#seekBuffered').style.width = '0%';
   $('#seekThumb').style.left = '0%';
@@ -7788,6 +7793,7 @@ function syncVolumeIcons({ expandControl = false, showOsd = false } = {}) {
   const osdPct = $('#volOsdPct');
   if (osdPct) osdPct.textContent = muted ? '静音' : `${pct}%`;
   syncPipWindowState();
+  if (isTouchPlayerShell()) refreshMobilePlayerUi();
 
   if (expandControl) {
     const grp = $('#volGroup');
@@ -10508,7 +10514,9 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
   syncGeekOsdVisibility();
 
   const s = state.settings;
-  const isPhone = isTouchPlayerShell();
+  const isTouch = isTouchPlayerShell();
+  const isPhoneOnly = document.body.classList.contains('biro-mobile');
+  const isIpadShell = document.body.classList.contains('biro-ipad');
   state.player.adCleanStats = { removed: 0, skippedSec: 0, circuitBroken: false, rawMode: false, toastedUrl: '' };
   exitRoiDrawMode();
   const savedSrStrength = Number.isFinite(Number(uiPrefs.srStrength))
@@ -10526,25 +10534,33 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
   const srVal = $('#srStrengthVal');
   if (srVal) srVal.textContent = `${Math.round(savedSrStrength * 100)}%`;
 
-  state.player.enhancement = {
-    super_res: isPhone
+  const resolvedTouchSr = isPhoneOnly
+    ? (!s.defaultSuperRes || s.defaultSuperRes === 'off'
+        ? 'off'
+        : s.defaultSuperRes === 'anime4k_small'
+          ? 'anime4k_small'
+          : 'cas_light')
+    : isIpadShell
       ? (!s.defaultSuperRes || s.defaultSuperRes === 'off'
           ? 'off'
-          : s.defaultSuperRes === 'anime4k_small'
-            ? 'anime4k_small'
-            : 'cas_light')
-      : (s.defaultSuperRes || 'off'),
+          : ['cas_light', 'anime4k_small', 'anime4k_medium', 'art_cnn_c4_f16'].includes(s.defaultSuperRes)
+            ? s.defaultSuperRes
+            : 'anime4k_medium')
+      : (s.defaultSuperRes || 'off');
+
+  state.player.enhancement = {
+    super_res: resolvedTouchSr,
     sr_strength: savedSrStrength,
-    hdr_mode: isPhone ? 'auto_passthrough' : (s.defaultHdr || 'auto_passthrough'),
+    hdr_mode: isTouch ? 'auto_passthrough' : (s.defaultHdr || 'auto_passthrough'),
     lut: s.defaultLut || 'none',
-    deband: isPhone ? false : Boolean(s.defaultDeband),
+    deband: isTouch ? false : Boolean(s.defaultDeband),
     interp: 'off',
-    audio_dsp: isPhone ? 'native' : (s.defaultAudioDsp || 'native'),
+    audio_dsp: s.defaultAudioDsp || 'native',
     split_compare_ratio: null,
     purify: {
       clean_hls_ads: s.scrubM3u8Ads !== false,
       clean_letterbox_ads: s.cleanLetterboxAds !== false,
-      watermark_mode: isPhone ? 'off' : (uiPrefs.watermarkMode || 'off'),
+      watermark_mode: isTouch ? 'off' : (uiPrefs.watermarkMode || 'off'),
       protect_bottom_subtitles: true,
       fallback_rois: [],
     },
@@ -10552,6 +10568,10 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
   applyEnhancementPipeline();
   if (detail?.item?.id) {
     loadPerSeriesPurifyProfile(detail.item.id);
+  }
+
+  if (isPhoneOnly && typeof window.__BIRO_NATIVE__?.setOrientation === 'function') {
+    try { window.__BIRO_NATIVE__.setOrientation('auto'); } catch {}
   }
 
   updatePlayerHeader();
@@ -10564,7 +10584,10 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
   syncDanmakuSettingsUi();
   syncMoreToolsUi();
   renderTheaterSidePanel();
-  applyTheaterSideState(Boolean(uiPrefs.theaterSideOpen) && !document.body.classList.contains('biro-mobile'));
+  const allowSideOpen = isIpadShell
+    ? Boolean(uiPrefs.theaterSideOpen) && (window.innerWidth || 0) >= 960
+    : Boolean(uiPrefs.theaterSideOpen) && !isPhoneOnly;
+  applyTheaterSideState(allowSideOpen);
 
   danmaku.load(detail.danmaku_samples || []);
   updateDanmakuSourceBadge('cinema_fallback', (detail.danmaku_samples || []).length, false);
@@ -12546,8 +12569,16 @@ async function closePlayer() {
   if (document.fullscreenElement) {
     document.exitFullscreen().catch(() => {});
   }
+  state.player.mobileLandscape = false;
+  document.body.classList.remove('player-landscape');
   if (typeof window.__BIRO_NATIVE__?.setOrientation === 'function') {
-    try { window.__BIRO_NATIVE__.setOrientation('portrait'); } catch {}
+    try {
+      if (document.body.classList.contains('biro-mobile')) {
+        window.__BIRO_NATIVE__.setOrientation('portrait');
+      } else if (document.body.classList.contains('biro-ipad')) {
+        window.__BIRO_NATIVE__.setOrientation('auto');
+      }
+    } catch {}
   } else if (isTouchMobileOrTablet()) {
     try { screen.orientation?.unlock?.(); } catch {}
   }
@@ -12669,26 +12700,63 @@ function toggleFullscreen() {
     bumpHud();
     return;
   }
-  if (typeof window.__BIRO_NATIVE__?.setOrientation === 'function' && document.body.classList.contains('platform-phone')) {
-    const nextLandscape = !state.player.mobileLandscape;
+  if (document.body.classList.contains('platform-phone')) {
+    const curLandscape = (window.innerWidth || 0) > (window.innerHeight || 0);
+    const nextLandscape = !curLandscape;
     state.player.mobileLandscape = nextLandscape;
-    try { window.__BIRO_NATIVE__.setOrientation(nextLandscape ? 'landscape' : 'portrait'); } catch {}
-    document.body.classList.toggle('player-landscape', nextLandscape);
+    if (typeof window.__BIRO_NATIVE__?.setOrientation === 'function') {
+      try { window.__BIRO_NATIVE__.setOrientation(nextLandscape ? 'landscape' : 'portrait'); } catch {}
+      document.body.classList.toggle('player-landscape', nextLandscape);
+    } else {
+      const stage = $('#playerStage');
+      if (nextLandscape) {
+        const req = stage?.requestFullscreen?.();
+        if (req && typeof req.then === 'function') {
+          req.then(() => {
+            try { screen.orientation?.lock?.('landscape')?.catch?.(() => {}); } catch {}
+          }).catch(() => {
+            try { screen.orientation?.lock?.('landscape')?.catch?.(() => {}); } catch {}
+          });
+        } else {
+          try { screen.orientation?.lock?.('landscape')?.catch?.(() => {}); } catch {}
+        }
+      } else {
+        try { screen.orientation?.lock?.('portrait')?.catch?.(() => {}); } catch {}
+        if (document.fullscreenElement) {
+          document.exitFullscreen?.().catch(() => {});
+        }
+      }
+    }
+    bumpHud();
+    return;
+  }
+  if (document.body.classList.contains('biro-ipad')) {
+    const stage = $('#playerStage');
+    const toggleIpadFit = () => {
+      const v = $('#cinemaVideo');
+      const nextCover = v?.style.objectFit !== 'cover';
+      const fit = nextCover ? 'cover' : 'contain';
+      if (v) v.style.objectFit = fit;
+      if (webglCanvas) webglCanvas.style.objectFit = fit;
+      const wc = $('#webcodecsCanvas');
+      if (wc) wc.style.objectFit = fit;
+      showGestureToast(nextCover ? '已切换满屏铺满' : '已切换比例适应', 1100);
+    };
+    if (!document.fullscreenElement && typeof stage?.requestFullscreen === 'function') {
+      stage.requestFullscreen().catch(() => toggleIpadFit());
+    } else if (document.fullscreenElement) {
+      document.exitFullscreen?.().catch(() => {});
+    } else {
+      toggleIpadFit();
+    }
     bumpHud();
     return;
   }
   const stage = $('#playerStage');
   if (!document.fullscreenElement) {
-    stage.requestFullscreen?.().then(() => {
-      if (document.body.classList.contains('platform-phone')) {
-        try { screen.orientation?.lock?.('landscape').catch(() => {}); } catch {}
-      }
-    }).catch(() => {});
+    stage.requestFullscreen?.().catch(() => {});
   } else {
     document.exitFullscreen?.().catch(() => {});
-    if (document.body.classList.contains('platform-phone')) {
-      try { screen.orientation?.unlock?.(); } catch {}
-    }
   }
   bumpHud();
 }
@@ -13309,10 +13377,12 @@ function bindMoreToolsPopover() {
 function applyTheaterSideState(open) {
   const ov = $('#playerOverlay');
   if (!ov) return;
-  const allow = !document.body.classList.contains('biro-mobile') && Boolean(open);
+  const isIpad = document.body.classList.contains('biro-ipad');
+  const allow = !document.body.classList.contains('biro-mobile') && (!isIpad || (window.innerWidth || 0) >= 960) && Boolean(open);
   ov.classList.toggle('side-open', allow);
   state.player.theaterSideOpen = allow;
   if (allow) renderTheaterSidePanel();
+  if (isIpad) refreshMobilePlayerUi();
 }
 
 function toggleTheaterSidePanel(force) {
@@ -13599,7 +13669,7 @@ function bindPlayerControls() {
     const dur = videoEl.duration || 0;
     $('#timeCurrent').textContent = formatTime(cur);
     $('#timeTotal').textContent = formatTime(dur);
-    if (document.body.classList.contains('biro-mobile')) {
+    if (isTouchPlayerShell()) {
       const mc = $('#mTimeCurrent');
       const mt = $('#mTimeTotal');
       if (mc) mc.textContent = formatTime(cur);
@@ -14334,7 +14404,10 @@ function bindPlayerControls() {
     const dur = getActivePlaybackDuration();
     if (dur > 0) {
       const targetSec = r * dur;
-      $('#timeCurrent').textContent = formatTime(targetSec);
+      const fmt = formatTime(targetSec);
+      $('#timeCurrent').textContent = fmt;
+      const mc = $('#mTimeCurrent');
+      if (mc) mc.textContent = fmt;
       if (isEmbeddedNativeActive()) {
         mpvRemote.seekAbsolute(targetSec).catch(() => {});
       } else {
@@ -14351,7 +14424,10 @@ function bindPlayerControls() {
     const dur = getActivePlaybackDuration();
     if (dur > 0) {
       const targetSec = r * dur;
-      $('#timeCurrent').textContent = formatTime(targetSec);
+      const fmt = formatTime(targetSec);
+      $('#timeCurrent').textContent = fmt;
+      const mc = $('#mTimeCurrent');
+      if (mc) mc.textContent = fmt;
       if (!isEmbeddedNativeActive()) {
         videoEl.currentTime = targetSec;
         webgl.dirty = true;
@@ -14521,7 +14597,13 @@ function bindPlayerControls() {
   };
 
   stage.addEventListener('pointerdown', (e) => {
-    if (state.player.roiDrawActive || isMobilePlayerLocked()) return;
+    if (state.player.roiDrawActive) return;
+    if (isMobilePlayerLocked()) {
+      if (!e.target?.closest?.('.m-player-lock-overlay')) {
+        revealMobileLockOverlay();
+      }
+      return;
+    }
     if (e.button !== 0 || isInsidePlayerChrome(e)) return;
     if (state.player.activePopover) return;
 
@@ -15687,12 +15769,12 @@ function detectPlatformCapabilities() {
   const params = new URLSearchParams(window.location.search);
   const forced = (params.get('platform') || '').toLowerCase();
   const ua = navigator.userAgent || '';
-  const vw = window.innerWidth || 1280;
   const isTouch = (navigator.maxTouchPoints || 0) > 0 || 'ontouchstart' in window;
 
   let isIos = false;
   let isIpad = false;
   let isAndroid = false;
+  let isPhone = false;
   let iosMajor = 0;
   let liquidGlass = false;
 
@@ -15708,41 +15790,42 @@ function detectPlatformCapabilities() {
     } else if (forced === 'android') {
       isAndroid = true;
     }
+    isPhone = !isIpad && (isIos || isAndroid);
   } else if (native && native.platform) {
     const np = String(native.platform).toLowerCase();
     isIos = np === 'ios' || np === 'ipados';
     isIpad = np === 'ipados' || Boolean(native.isIpad) || Boolean(native.isTablet);
     isAndroid = np === 'android';
+    isPhone = !isIpad && (isIos || isAndroid);
     iosMajor = Number(native.iosVersion || 0);
     liquidGlass = Boolean(native.liquidGlass || (isIos && iosMajor >= 26));
   } else {
     // Strictly isolate Windows / Linux / Desktop browsers from Mobile & iPad modes
-    // (even on touchscreen Windows laptops where navigator.maxTouchPoints > 0!)
+    // Orientation-invariant detection using shortSide so landscape phones NEVER drop biro-mobile!
+    const shortSide = Math.min(window.innerWidth || 1280, window.innerHeight || 720);
     const isWindowsUa = /Windows NT|Win64|Win32|WOW64/i.test(ua);
     const isCoarsePointer = Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
     isAndroid = /Android/i.test(ua);
     const uaIpad = /iPad/i.test(ua) || (/Macintosh/i.test(ua) && isTouch);
     const uaIphone = /iPhone|iPod/i.test(ua);
-    const uaMobile = /Mobile/i.test(ua);
     isIos = uaIpad || uaIphone;
-    isIpad = uaIpad || (isAndroid && vw >= 740);
+    isIpad =
+      uaIpad ||
+      (isAndroid && !/Mobile/i.test(ua) && shortSide >= 600) ||
+      (!isWindowsUa && !isIos && !isAndroid && isCoarsePointer && shortSide >= 600 && shortSide <= 1100);
     if (isIos) {
       const m = ua.match(/OS (\d+)[._]/i) || ua.match(/Version\/(\d+)[._]/i);
       iosMajor = m ? Number(m[1]) : 0;
       liquidGlass = iosMajor >= 26;
     }
-    if (!isWindowsUa && !isIos && !isAndroid && isCoarsePointer && vw >= 740 && vw <= 1366) {
-      isIpad = true;
-    }
+    isPhone =
+      !isWindowsDesktop() &&
+      !isIpad &&
+      (uaIphone ||
+        (isAndroid && (/Mobile/i.test(ua) || shortSide < 600)) ||
+        (!isWindowsUa && shortSide < 600 && (/Mobile/i.test(ua) || isCoarsePointer)));
   }
 
-  const isWindowsUaFinal = /Windows NT|Win64|Win32|WOW64/i.test(ua);
-  const isPhone =
-    !isWindowsDesktop() &&
-    !isIpad &&
-    ((isIos && !isIpad) ||
-      (isAndroid && vw < 740) ||
-      (!isWindowsUaFinal && vw <= 739 && (/Mobile/i.test(ua) || Boolean(window.matchMedia?.('(pointer: coarse)')?.matches))));
   return {
     isIos,
     isIpad,
@@ -15762,6 +15845,7 @@ function applyPlatformClasses() {
   const isTabletIpad = !isMobilePhone && cap.isIpad;
   const isNativeLiquidGlass = (isMobilePhone || isTabletIpad) && cap.liquidGlass;
   const isImitationGlass = (isMobilePhone || isTabletIpad) && !isNativeLiquidGlass;
+  const isLandscape = (window.innerWidth || 0) > (window.innerHeight || 0);
 
   // Strictly isolated UI mode classes — PC Desktop gets NONE of these!
   b.toggle('biro-mobile', isMobilePhone);
@@ -15770,6 +15854,8 @@ function applyPlatformClasses() {
   b.toggle('platform-ipad', isTabletIpad);
   b.toggle('platform-android', cap.isAndroid);
   b.toggle('platform-phone', isMobilePhone);
+  b.toggle('is-landscape', isLandscape);
+  b.toggle('is-portrait', !isLandscape);
   b.toggle('ios-26', cap.isIos && cap.iosMajor >= 26);
   b.toggle('liquid-glass', isNativeLiquidGlass);
   b.toggle('imitation-glass', isImitationGlass);
@@ -15778,6 +15864,9 @@ function applyPlatformClasses() {
   b.toggle('has-native-detail-back', Boolean(window.__BIRO_NATIVE__?.nativeDetailBack));
   b.toggle('has-native-search-btn', Boolean(window.__BIRO_NATIVE__?.nativeSearchBtn));
   b.toggle('has-native-ipad-nav', Boolean(window.__BIRO_NATIVE__?.nativeIpadNav));
+  if (isTabletIpad && state.player.open && (window.innerWidth || 0) < 960 && state.player.theaterSideOpen) {
+    applyTheaterSideState(false);
+  }
   syncMobileTabBar();
 }
 
@@ -15939,11 +16028,45 @@ function initPlatformBridge() {
     },
     seekBy: (sec) => seekBy(sec),
     togglePlayPause: (ripple) => togglePlayPause(ripple),
+    playNextEpisode: () => advanceToNextEpisode({ auto: false }),
+    toggleTheaterSide: () => {
+      toggleTheaterSidePanel();
+      refreshMobilePlayerUi();
+    },
+    toggleMute: () => {
+      $('#muteBtn')?.click();
+      refreshMobilePlayerUi();
+    },
+    setOrientation: (mode) => {
+      try { window.__BIRO_NATIVE__?.setOrientation?.(mode); } catch {}
+    },
+    toggleSplitCompare: (on) => {
+      const chk = $('#toggleSplitCompare');
+      if (chk) {
+        chk.checked = Boolean(on);
+        chk.dispatchEvent(new Event('change'));
+      } else {
+        state.player.enhancement.split_compare_ratio = on ? (state.player.splitRatio || 0.5) : null;
+        applyEnhancementPipeline();
+      }
+      refreshMobilePlayerUi();
+    },
     toggleFullscreen: () => toggleFullscreen(),
     bumpHud: () => bumpHud(),
     showGestureToast: (msg, ms) => showGestureToast(msg, ms),
   });
   applyPlatformClasses();
+
+  let platformResizeTimer = null;
+  const schedulePlatformClassSync = (delay = 60) => {
+    clearTimeout(platformResizeTimer);
+    platformResizeTimer = setTimeout(() => {
+      applyPlatformClasses();
+      if (state.player.open && isTouchPlayerShell()) refreshMobilePlayerUi();
+    }, delay);
+  };
+  window.addEventListener('resize', () => schedulePlatformClassSync(40), { passive: true });
+  window.addEventListener('orientationchange', () => schedulePlatformClassSync(60), { passive: true });
 
   window.__biroNavigate = (view) => {
     closeMobileSheet();

@@ -2364,6 +2364,63 @@ body.theme-light .m-pop-row {
 body.theme-light .m-pop-hint {
   color: rgba(17, 19, 24, 0.54);
 }
+.m-purify-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #34d399;
+  margin-left: 6px;
+  vertical-align: middle;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.85);
+}
+.m-purify-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #a7f3d0;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 0.5px solid rgba(52, 211, 153, 0.32);
+  margin-bottom: 8px;
+}
+body.theme-light .m-purify-tier-pill {
+  color: #047857;
+  background: rgba(16, 185, 129, 0.12);
+  border-color: rgba(16, 185, 129, 0.28);
+}
+.m-purify-status-card {
+  padding: 8px 10px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 0.5px solid rgba(255, 255, 255, 0.1);
+}
+body.theme-light .m-purify-status-card {
+  background: rgba(17, 19, 24, 0.04);
+  border-color: rgba(17, 19, 24, 0.08);
+}
+.m-purify-status-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.m-purify-status-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(245, 247, 250, 0.84);
+}
+.m-purify-status-pill.active {
+  color: #6ee7b7;
+}
+body.theme-light .m-purify-status-pill {
+  color: rgba(17, 19, 24, 0.82);
+}
+body.theme-light .m-purify-status-pill.active {
+  color: #059669;
+}
 .m-ep-grid {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -2553,4 +2610,45 @@ body.biro-mobile .native-mpv-bar {
   border-radius: 18px;
   gap: 8px;
   padding: 10px 12px;
+}
+
+/* Native Android Picture-in-Picture Clean Full-Bleed Video Window */
+body.native-pip-active .player-hud-top,
+body.native-pip-active .player-hud-bottom,
+body.native-pip-active .m-player-center,
+body.native-pip-active .m-player-lock-overlay,
+body.native-pip-active .skip-intro-wrap,
+body.native-pip-active .danmaku-layer,
+body.native-pip-active .m-popover,
+body.native-pip-active .m-popover-layer,
+body.native-pip-active .gesture-toast,
+body.native-pip-active .global-toast,
+body.native-pip-active .player-side-panel {
+  display: none !important;
+}
+
+/* Mobile & iPad Cast / Modal Overlays — Safe-Area Protected & Above Player Popovers */
+body.biro-mobile .overlay-backdrop,
+body.biro-ipad .overlay-backdrop {
+  z-index: 295 !important;
+  padding: calc(16px + var(--m-safe-top)) max(12px, var(--m-safe-right)) calc(16px + var(--m-safe-bot)) max(12px, var(--m-safe-left)) !important;
+  align-items: center;
+}
+body.biro-mobile .cast-modal,
+body.biro-mobile .modal-card,
+body.biro-ipad .cast-modal,
+body.biro-ipad .modal-card {
+  width: min(460px, 100%) !important;
+  max-height: calc(100dvh - 32px - var(--m-safe-top) - var(--m-safe-bot)) !important;
+  overflow-y: auto;
+  border-radius: 22px !important;
+}
+body.biro-mobile.is-landscape .cast-modal,
+body.biro-mobile.is-landscape .modal-card {
+  width: min(520px, 86vw) !important;
+  padding: 14px 16px !important;
+}
+body.biro-mobile .hub-modal-backdrop,
+body.biro-ipad .hub-modal-backdrop {
+  padding: calc(16px + var(--m-safe-top)) max(12px, var(--m-safe-right)) calc(16px + var(--m-safe-bot)) max(12px, var(--m-safe-left)) !important;
 }

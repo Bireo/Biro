@@ -181,10 +181,10 @@
       <!-- Secondary Fallback Manual ROI Drag-Select Layer (Only active when opened from secondary fold) -->
       <div class="roi-draw-layer hidden" id="roiDrawLayer" aria-label="手动水印区域框选">
         <div class="roi-draw-banner frosted-deep">
-          <span>在水印或跑马灯处按住左键拖拽框选（最多 2 处）</span>
+          <span>在水印处拖拽框选（支持鼠标 / 触控 / Pencil · 最多 2 处）</span>
           <span class="roi-banner-count" id="roiBannerCount">0 / 2</span>
-          <button class="roi-banner-btn primary" id="roiDoneBtn">完成</button>
-          <button class="roi-banner-btn" id="roiClearLiveBtn">清空</button>
+          <button class="roi-banner-btn primary" id="roiDoneBtn" type="button">完成</button>
+          <button class="roi-banner-btn" id="roiClearLiveBtn" type="button">清空</button>
         </div>
         <div class="roi-boxes-host" id="roiBoxesHost"></div>
         <div class="roi-preview-box hidden" id="roiPreviewBox"></div>
@@ -624,30 +624,56 @@
         </div>
 
         <div class="pop-section">
+          <div class="purify-tier-row">
+            <span class="purify-tier-pill" id="purifyTierBadge">PC 物理逆向去混合 · 120FPS</span>
+          </div>
           <div class="pop-label">
             <span>水印消除</span>
             <span class="pop-hint-val" id="purifyWmStatus">关闭</span>
           </div>
           <div class="seg-row" id="purifyWmSegRow">
-            <button class="seg-btn active" data-purify-wm="off">关闭</button>
-            <button class="seg-btn" data-purify-wm="auto_temporal">自动无痕</button>
-            <button class="seg-btn" data-purify-wm="auto_ai_inpaint" id="chipPurifyAi">AI 深度</button>
+            <button class="seg-btn active" data-purify-wm="off" type="button">关闭</button>
+            <button class="seg-btn" data-purify-wm="auto_temporal" type="button">无损去混合</button>
+            <button class="seg-btn" data-purify-wm="auto_ai_inpaint" id="chipPurifyAi" type="button">AI 深度</button>
+          </div>
+          <div class="purify-engine-card" id="purifyEngineCard">
+            <div class="purify-engine-head">
+              <span class="purify-stat-badge" id="purifyLookaheadStatus">物理逆向去混合 · 待命</span>
+              <button class="purify-raw-btn hidden" id="btnRecalibrateAlpha" type="button" title="清空当前片源水印模板并重新多帧校准">重校准</button>
+            </div>
+            <div class="purify-sub-hint" id="purifyEngineSub">多帧求解半透明水印 Alpha 遮罩，零伤原画并自动去色带护画质</div>
           </div>
         </div>
 
-        <div class="pop-section" style="padding-top:10px;border-top:0.5px solid var(--hairline)">
+        <div class="pop-section" id="purifyManualRoiSection" style="padding-top:10px;border-top:0.5px solid var(--hairline)">
           <div class="pop-label">
             <span>手动框选擦除</span>
             <span class="pop-hint-val" id="purifyRoiCount">0 / 2</span>
           </div>
           <div class="purify-roi-actions" style="margin-bottom:8px">
-            <button class="seg-btn" id="btnStartRoiDraw">拖拽框选</button>
-            <button class="seg-btn" id="btnClearRoiDraw">清空</button>
+            <button class="seg-btn" id="btnStartRoiDraw" type="button">拖拽框选</button>
+            <button class="seg-btn" id="btnClearRoiDraw" type="button">清空</button>
           </div>
           <label class="pop-switch-row" style="font-size:12.5px">
             <span>仅水印出现时擦除</span>
             <span class="ios-switch sm"><input type="checkbox" id="toggleManualPresenceGate" checked /><i></i></span>
           </label>
+        </div>
+
+        <div class="pop-section" id="purifyOfflineExportSection" style="padding-top:10px;border-top:0.5px solid var(--hairline)">
+          <div class="pop-label">
+            <span>离线电影级无痕导出</span>
+            <span class="pop-hint-val">PC 专属</span>
+          </div>
+          <div class="purify-roi-actions">
+            <button class="seg-btn purify-export-btn" id="btnPurifyOfflineExport" type="button">无痕导出成片 (MP4)</button>
+            <button class="seg-btn hidden" id="btnPurifyExportCancel" type="button">取消</button>
+            <button class="seg-btn hidden" id="btnPurifyExportOpenDir" type="button">打开目录</button>
+          </div>
+          <div class="purify-export-prog-wrap hidden" id="purifyExportProgWrap">
+            <div class="purify-export-prog-track"><div class="purify-export-prog-bar" id="purifyExportProgBar"></div></div>
+            <div class="purify-sub-hint" id="purifyExportProgMsg"></div>
+          </div>
         </div>
 
         <div class="pop-section" style="margin-bottom:0;padding-top:10px;border-top:0.5px solid var(--hairline)">

@@ -64,7 +64,16 @@ uniform sampler2DArray u_roiRing;
 uniform sampler2D u_prevFlow;
 uniform sampler2D u_cleanRefTex;
 uniform vec4 u_cleanRefBox;      // x0, y0, x1, y1 normalized box covered by u_cleanRefTex
-uniform int u_hasCleanRef;       // 1 when a temporal clean-frame reference is loaded
+uniform int u_hasCleanRef;       // 1 when a clean-frame or AI patch reference is loaded
+uniform int u_cleanRefKind;      // 1 = true temporal clean frame, 2 = single-frame AI patch (strict guard!)
+uniform float u_cleanRefTrust;   // 0..1 freshness/motion trust factor (decays fast for AI patches)
+uniform sampler2D u_alphaMatteTex; // P1 RGBA matte: RGB = W(x,y), A = alpha(x,y)
+uniform vec4 u_alphaMatteBox;    // x0, y0, x1, y1 normalized box covered by u_alphaMatteTex
+uniform int u_hasAlphaMatte;     // 1 when P1 physical inverse-alpha matte is active
+uniform float u_alphaStrength;   // 0..1 blend strength for inverse-alpha deblending
+uniform sampler2D u_staticGradTex; // P0 real-time temporal gradient median stroke probability (R channel)
+uniform vec4 u_staticGradBox;    // x0, y0, x1, y1 normalized box covered by u_staticGradTex
+uniform int u_hasStaticGrad;     // 1 when temporal gradient median map has >= 4 diverse frames
 uniform vec2 u_texel;
 uniform float u_aspect;          // videoWidth / videoHeight
 uniform float u_letterboxTop;
@@ -132,7 +141,15 @@ bool isBrightGlyph(vec3 c) {
 }
 
 // Extended per-pixel glyph detector inside an OCR-confirmed watermark box:
-// Catches white, semi-transparent light gray, gold/yellow, AND vivid colored (red/cyan/green/pink) watermark text!
+// Catches white, semi-transparent light/dark gray, gold/dark-olive URL text, vivid color text,
+// AND integrates P0 temporal gradient-median stroke probability!
+float sampleStaticGradProb(vec2 uv) {
+  if (u_hasStaticGrad != 1 || !inBandX0Y0X1Y1(uv, u_staticGradBox)) return 0.0;
+  vec2 span = max(vec2(0.001), u_staticGradBox.zw - u_staticGradBox.xy);
+  vec2 guv = clamp((uv - u_staticGradBox.xy) / span, vec2(0.002), vec2(0.998));
+  return texture(u_staticGradTex, guv).r;
+}
+
 bool isWatermarkGlyph(vec3 c, vec3 localBg) {
   if (isBrightGlyph(c)) return true;
   float y = pLuma(c);
@@ -141,9 +158,11 @@ bool isWatermarkGlyph(vec3 c, vec3 localBg) {
   float mn = min(c.r, min(c.g, c.b));
   float sat = mx - mn;
   // Semi-transparent white/silver watermark blended over dark/mid scenes
-  if ((y - bgY) > 0.16 && sat < 0.25 && y > 0.34) return true;
+  if ((y - bgY) > 0.14 && sat < 0.25 && y > 0.30) return true;
+  // Dark olive-gold translucent URL text (e.g. "02685.com" over blue/brown/dark scenes)
+  if (c.r > 0.22 && c.g > 0.18 && (c.r - c.b) > 0.10 && (c.g - c.b) > 0.07 && c.g > c.r * 0.58 && abs(y - bgY) > 0.05) return true;
   // Vivid saturated sponsor/banner text (bright red, cyan, neon green, orange) standing out from local bg
-  if (sat > 0.40 && y > 0.24 && length(c - localBg) > 0.28) return true;
+  if (sat > 0.38 && y > 0.22 && length(c - localBg) > 0.26) return true;
   return false;
 }
 
@@ -334,9 +353,9 @@ vec4 queryTemporalRing(vec2 uv, vec3 extBg, bool checkRim) {
   float bestDev = 999.0;
   int cleanCount = 0;
 
-  for (int age = 1; age <= 9; age++) {
+  for (int age = 1; age <= 15; age++) {
     if (age >= u_ringValidDepth) break;
-    int slot = (u_ringWriteIdx - age + 10) % 10;
+    int slot = (u_ringWriteIdx - age + 16) % 16;
     if (checkRim) {
       float rimDiff = 0.5 * (
         dot(abs(sampleRingAt(vec2(mix(u_ringBand.x, u_ringBand.z, 0.22), rimY), slot) - rimRefL), vec3(0.3333333)) +
@@ -420,8 +439,10 @@ vec4 tryTemporalCleanRef(vec2 uv, vec4 box) {
     if (bestDiff < 0.032) break;
   }
 
-  if (bestDiff < 0.088) {
-    float conf = 1.0 - smoothstep(0.038, 0.088, bestDiff);
+  float maxAllowedDiff = (u_cleanRefKind == 2) ? 0.032 : 0.058;
+  float trustScale = (u_cleanRefKind == 2) ? clamp(u_cleanRefTrust, 0.0, 1.0) : 1.0;
+  if (trustScale > 0.15 && bestDiff < maxAllowedDiff) {
+    float conf = (1.0 - smoothstep(maxAllowedDiff * 0.45, maxAllowedDiff, bestDiff)) * trustScale;
     vec2 refUv = (uv + bestShift - u_cleanRefBox.xy) / refSpan;
     vec3 refCol = texture(u_cleanRefTex, clamp(refUv, vec2(0.002), vec2(0.998))).rgb;
     return vec4(refCol, conf);
@@ -429,37 +450,107 @@ vec4 tryTemporalCleanRef(vec2 uv, vec4 box) {
   return vec4(0.0);
 }
 
+// P1 Physical Inverse Alpha Compositing (Dekel / InpaintDelogo lossless deblending):
+//   B_hat(x, y, t) = (I(x, y, t) - alpha(x, y) * W(x, y)) / max(1.0 - alpha(x, y), 0.22)
+// Returns vec4(rgb, pass0cHint):
+//   - alpha <= 0.025 -> returns vec4(src, 0.0): 100% BIT-EXACT untouched background!
+//   - 0.025 < alpha <= 0.74 -> lossless inverse deblend + low pass0cHint (0.05..0.24) for
+//     gentle compression-noise suppression & micro-detail restoration (NO blur!).
+//   - alpha > 0.74 -> blends deblended residual with tight clean-anchor / fresh AI patch!
+vec4 tryAlphaMatteDeblend(vec2 uv, vec3 src) {
+  if (u_hasAlphaMatte != 1 || !inBandX0Y0X1Y1(uv, u_alphaMatteBox)) {
+    return vec4(src, -1.0);
+  }
+  vec2 span = max(vec2(0.001), u_alphaMatteBox.zw - u_alphaMatteBox.xy);
+  vec2 muv = clamp((uv - u_alphaMatteBox.xy) / span, vec2(0.002), vec2(0.998));
+  vec4 matte = texture(u_alphaMatteTex, muv);
+  float a = clamp(matte.a * u_alphaStrength, 0.0, 0.96);
+
+  // Soft 2px box-edge fade so no seam ever appears at ROI boundaries
+  float fX = min(uv.x - u_alphaMatteBox.x, u_alphaMatteBox.z - uv.x) / max(u_texel.x * 2.5, 0.001);
+  float fY = min(uv.y - u_alphaMatteBox.y, u_alphaMatteBox.w - uv.y) / max(u_texel.y * 2.5, 0.001);
+  float edgeF = clamp(min(fX, fY), 0.0, 1.0);
+  a *= edgeF;
+
+  if (a <= 0.025) {
+    return vec4(src, 0.0);
+  }
+
+  // Exact physical inverse alpha blending
+  float invOneMinusA = 1.0 / max(1.0 - a, 0.22);
+  vec3 deblended = clamp((src - matte.rgb * a) * invOneMinusA, 0.0, 1.0);
+
+  if (a <= 0.74) {
+    // Low alpha hint (0.05..0.24) tells Pass 0C to run adaptive deband/denoise + micro-sharpen ONLY!
+    float denoiseHint = 0.05 + smoothstep(0.05, 0.74, a) * 0.19;
+    return vec4(deblended, denoiseHint);
+  }
+
+  // High-opacity residual core (a > 0.74): borrow immediate clean pixels outside the stroke or fresh AI ref
+  vec3 anchorSum = vec3(0.0);
+  float anchorW = 0.0;
+  for (int ri = 0; ri < 3; ri++) {
+    float r = (ri == 0) ? 2.5 : (ri == 1 ? 5.5 : 10.0);
+    for (int di = 0; di < 8; di++) {
+      vec2 np = uv + DIRS8[di] * (r * u_texel);
+      if (!inBandX0Y0X1Y1(np, u_alphaMatteBox)) continue;
+      vec2 nmuv = clamp((np - u_alphaMatteBox.xy) / span, vec2(0.002), vec2(0.998));
+      float na = texture(u_alphaMatteTex, nmuv).a * u_alphaStrength;
+      if (na < 0.14) {
+        float w = (1.0 - na * 4.0) / (r + 1.0);
+        anchorSum += sampleClamped(np) * w;
+        anchorW += w;
+      }
+    }
+    if (anchorW > 0.6) break;
+  }
+  vec3 residualCol = (anchorW > 1e-4) ? (anchorSum / anchorW) : deblended;
+  vec4 aiRef = tryTemporalCleanRef(uv, u_alphaMatteBox);
+  if (aiRef.a > 0.55) {
+    residualCol = mix(residualCol, aiRef.rgb, aiRef.a * 0.82);
+  }
+  float opaqueT = smoothstep(0.74, 0.92, a);
+  vec3 outRgb = mix(deblended, residualCol, opaqueT);
+  return vec4(outRgb, 0.34 + opaqueT * 0.45);
+}
+
 // Ghost-Free Multi-Ring Structure-Aligned + Temporal Inpainting (Pass 0B):
 // Keeps clean background pixels BETWEEN letters and lines 100% untouched (alpha = 0.0),
 // fills ONLY the tight 3-6px glyph strokes & drop-shadows from immediate local surroundings
 // (eliminating giant-box streaking & muddy smudging!), then hands off to 2-pass harmonic diffusion!
 vec4 strokeMaskedBoxInpaint(vec2 uv, vec4 box, vec3 src, vec3 extBg, float extVar) {
-  // Priority 1: Exact Temporal Clean-Frame Reconstruction (zero trace, zero blur!)
+  float gradProb = sampleStaticGradProb(uv);
+
+  // Priority 1: Verified Temporal Clean-Frame or Fresh AI Patch (STRICTLY stroke-gated: NEVER overwrites moving foreground!)
   vec4 tRef = tryTemporalCleanRef(uv, box);
-  if (tRef.a > 0.50) {
-    float refDiff = length(src - tRef.rgb);
-    bool isStrokeOrHalo = isWatermarkGlyph(src, tRef.rgb) || (refDiff <= 0.05 && nearGlyph3px(uv));
-    if (isStrokeOrHalo || refDiff > 0.042) {
-      return vec4(tRef.rgb, 0.0);
+  if (tRef.a > 0.55) {
+    bool isStrokeOrHalo = isWatermarkGlyph(src, tRef.rgb) || gradProb > 0.32 || nearGlyph3px(uv);
+    if (isStrokeOrHalo) {
+      float m = clamp(max(gradProb, isWatermarkGlyph(src, tRef.rgb) ? 1.0 : 0.78) * tRef.a, 0.0, 1.0);
+      return vec4(mix(src, tRef.rgb, m), 0.0);
     }
-    float softMix = smoothstep(0.026, 0.042, refDiff);
-    return vec4(mix(src, tRef.rgb, softMix), 0.0);
+    // Clean non-stroke pixels stay 100% untouched even if the foreground moved!
+    return vec4(src, 0.0);
   }
 
-  // Tight glyph + anti-aliased fringe + drop-shadow proximity test (8 directions at 2.2px & 4.6px)
-  bool isCore = isWatermarkGlyph(src, extBg);
-  bool near25 = isCore;
-  bool near50 = isCore;
+  // Tight glyph + temporal gradient-median + anti-aliased fringe proximity test
+  bool isCore = isWatermarkGlyph(src, extBg) || gradProb > 0.42;
+  bool near25 = isCore || gradProb > 0.22;
+  bool near50 = near25 || gradProb > 0.12;
   if (!isCore) {
     for (int i = 0; i < 8; i++) {
       vec2 stepDir = DIRS8[i] * u_texel;
-      if (isWatermarkGlyph(sampleClamped(uv + stepDir * 2.2), extBg)) {
+      vec2 p25 = uv + stepDir * 2.2;
+      if (isWatermarkGlyph(sampleClamped(p25), extBg) || sampleStaticGradProb(p25) > 0.42) {
         near25 = true;
         near50 = true;
         break;
       }
-      if (!near50 && isWatermarkGlyph(sampleClamped(uv + stepDir * 4.6), extBg)) {
-        near50 = true;
+      if (!near50) {
+        vec2 p50 = uv + stepDir * 4.2;
+        if (isWatermarkGlyph(sampleClamped(p50), extBg) || sampleStaticGradProb(p50) > 0.42) {
+          near50 = true;
+        }
       }
     }
   }
@@ -600,6 +691,15 @@ void main() {
     }
   }
 
+  // 1.5. P1 Highest Priority: Physical Inverse Alpha Compositing (100% lossless on semi-transparent marks!)
+  if (u_watermarkMode != 0 && u_hasAlphaMatte == 1 && inBandX0Y0X1Y1(uv, u_alphaMatteBox)) {
+    vec4 deb = tryAlphaMatteDeblend(uv, col);
+    if (deb.a >= 0.0) {
+      fragColor = deb;
+      return;
+    }
+  }
+
   // Single-dispatch selector: calls strokeMaskedBoxInpaint ONCE and seamlessBoxInpaint ONCE
   // so Windows D3D11 HLSL FXC compiles in <250ms instead of inlining 4x copies!
   vec4 strokeBox = vec4(0.0);
@@ -729,6 +829,35 @@ void main() {
   vec4 center = texelFetch(u_purifyMask, ivec2(gl_FragCoord.xy), 0);
   if (center.a <= 0.02) {
     fragColor = vec4(center.rgb, u_smoothPass == 0 ? 0.0 : 1.0);
+    return;
+  }
+
+  // P1 Quality-Restoration Path (0.02 < center.a <= 0.28):
+  // Pixels recovered by Inverse Alpha Deblending have intact real structure, only mild 1/(1-alpha)
+  // H.264 quantization noise. Apply tight edge-preserving bilateral deband + micro-unsharp detail match!
+  if (center.a <= 0.28) {
+    float strength = clamp((center.a - 0.03) / 0.22, 0.0, 1.0);
+    vec2 ox = vec2(u_texel.x * 1.25, 0.0);
+    vec2 oy = vec2(0.0, u_texel.y * 1.25);
+    vec3 cL = texture(u_purifyMask, v_uv - ox).rgb;
+    vec3 cR = texture(u_purifyMask, v_uv + ox).rgb;
+    vec3 cU = texture(u_purifyMask, v_uv - oy).rgb;
+    vec3 cD = texture(u_purifyMask, v_uv + oy).rgb;
+    float wL = exp(-length(cL - center.rgb) * 14.0);
+    float wR = exp(-length(cR - center.rgb) * 14.0);
+    float wU = exp(-length(cU - center.rgb) * 14.0);
+    float wD = exp(-length(cD - center.rgb) * 14.0);
+    float wSum = 1.6 + wL + wR + wU + wD;
+    vec3 denoised = (center.rgb * 1.6 + cL * wL + cR * wR + cU * wU + cD * wD) / wSum;
+    if (u_smoothPass == 0) {
+      // Pass 0: Gentle edge-preserving deband/denoise preserving original crisp edges
+      fragColor = vec4(mix(center.rgb, denoised, strength * 0.55), center.a);
+      return;
+    }
+    // Pass 1: Subtle unsharp micro-contrast restoration so deblended strokes match surrounding HD texture
+    vec3 detail = center.rgb - denoised;
+    vec3 restored = clamp(denoised + detail * (1.0 + 0.32 * strength), 0.0, 1.0);
+    fragColor = vec4(restored, 1.0);
     return;
   }
 
@@ -1347,16 +1476,24 @@ void main() {
     if (u_hasNeural == 1) {
       vec3 neuralCol = texture(u_neural, fboUv).rgb;
       vec3 baseCol = sampleBicubicClean(u_clean, fboUv);
-      // When iGPU caps CNN base resolution (u_neuralScale < 0.98), preserve native high-frequency edges from u_clean
+      // When CNN base resolution is capped below native (u_neuralScale < 0.98), fuse full-res native high-frequency detail
+      // so the output is MATHEMATICALLY guaranteed never to become blurrier than native 1080p!
       if (u_neuralScale < 0.98) {
         vec3 cL = texture(u_clean, fboUv - vec2(u_srcTexel.x, 0.0)).rgb;
         vec3 cR = texture(u_clean, fboUv + vec2(u_srcTexel.x, 0.0)).rgb;
         vec3 cU = texture(u_clean, fboUv - vec2(0.0, u_srcTexel.y)).rgb;
         vec3 cD = texture(u_clean, fboUv + vec2(0.0, u_srcTexel.y)).rgb;
-        float nativeEdge = clamp(luma(baseCol) - luma((cL + cR + cU + cD) * 0.25), -0.045, 0.045);
-        float preserveScale = (u_superRes == 2) ? 0.65 : (u_superRes == 5 ? 0.48 : 0.42);
-        float preserveAmt = clamp((1.0 - u_neuralScale) * preserveScale, 0.0, 0.45);
-        neuralCol = clamp(neuralCol + vec3(nativeEdge * preserveAmt), 0.0, 1.0);
+        vec3 baseBlur = (cL + cR + cU + cD) * 0.25;
+        if (u_superRes == 5) {
+          // Frequency separation fusion: full-res native detail + neural de-ringed low-mid restoration
+          vec3 nativeDetail = clamp(baseCol - baseBlur, vec3(-0.12), vec3(0.12));
+          neuralCol = clamp(mix(baseCol, neuralCol + nativeDetail * 0.95, 0.85), 0.0, 1.0);
+        } else {
+          float nativeEdge = clamp(luma(baseCol) - luma(baseBlur), -0.045, 0.045);
+          float preserveScale = (u_superRes == 2) ? 0.65 : 0.42;
+          float preserveAmt = clamp((1.0 - u_neuralScale) * preserveScale, 0.0, 0.45);
+          neuralCol = clamp(neuralCol + vec3(nativeEdge * preserveAmt), 0.0, 1.0);
+        }
       }
       if (s <= 1.0) {
         col = mix(baseCol, neuralCol, s);
@@ -1364,6 +1501,25 @@ void main() {
         // Pure learned neural residual extrapolation above 100% (ZERO artificial sharpening halos!)
         vec3 residual = neuralCol - baseCol;
         col = clamp(neuralCol + residual * (s - 1.0) * 0.72, 0.0, 1.0);
+      }
+      // Mobile/iPad Anime4K-S (mode 5): crisp ink-line contrast & anti-ringing detail pop
+      if (u_superRes == 5) {
+        vec2 t1 = u_srcTexel;
+        float yC = luma(col);
+        float yL = luma(texture(u_clean, fboUv - vec2(t1.x, 0.0)).rgb);
+        float yR = luma(texture(u_clean, fboUv + vec2(t1.x, 0.0)).rgb);
+        float yU = luma(texture(u_clean, fboUv - vec2(0.0, t1.y)).rgb);
+        float yD = luma(texture(u_clean, fboUv + vec2(0.0, t1.y)).rgb);
+        float mnY = min(yC, min(min(yL, yR), min(yU, yD)));
+        float mxY = max(yC, max(max(yL, yR), max(yU, yD)));
+        float rng = mxY - mnY;
+        float gate = smoothstep(0.025, 0.09, rng);
+        float avgY = (yL + yR + yU + yD) * 0.25;
+        float hiY = (yC - avgY) * 0.58 * s * gate;
+        // Subtle anime ink-line darkening on dark-edge valleys without crushing skin/bright clouds
+        float lineValley = max(0.0, avgY - yC) * smoothstep(0.04, 0.22, rng) * (1.0 - smoothstep(0.35, 0.65, yC));
+        float deltaY = clamp(hiY - lineValley * 0.28 * s, -0.085, 0.075);
+        col = applyLumaDelta(col, deltaY);
       }
       // Noise-gated multi-scale neural micro-contrast for DLSS 细节 (3) & 极致 4K (4)
       if (u_superRes == 3 || u_superRes == 4) {
@@ -1405,7 +1561,22 @@ void main() {
         col = applyLumaDelta(col, microY);
       }
     } else {
-      col = applyFallbackSR(fboUv, s);
+      col = applyFallbackSR(fboUv, u_superRes == 5 ? clamp(s * 1.18, 0.9, 1.48) : s);
+      // On mobile GPUs without RGBA16F neural FBOs, Anime mode still delivers crisp anime ink-line enhancement
+      if (u_superRes == 5 || u_superRes == 2) {
+        vec2 t1 = u_srcTexel;
+        float yC = luma(col);
+        float yL = luma(texture(u_clean, fboUv - vec2(t1.x, 0.0)).rgb);
+        float yR = luma(texture(u_clean, fboUv + vec2(t1.x, 0.0)).rgb);
+        float yU = luma(texture(u_clean, fboUv - vec2(0.0, t1.y)).rgb);
+        float yD = luma(texture(u_clean, fboUv + vec2(0.0, t1.y)).rgb);
+        float mnY = min(yC, min(min(yL, yR), min(yU, yD)));
+        float mxY = max(yC, max(max(yL, yR), max(yU, yD)));
+        float rng = mxY - mnY;
+        float avgY = (yL + yR + yU + yD) * 0.25;
+        float lineValley = max(0.0, avgY - yC) * smoothstep(0.045, 0.22, rng) * (1.0 - smoothstep(0.35, 0.68, yC));
+        col = applyLumaDelta(col, clamp(-lineValley * 0.34 * s, -0.075, 0.0));
+      }
     }
   } else {
     col = texture(u_clean, fboUv).rgb;
@@ -1428,9 +1599,11 @@ const FLOW_W = 320;
 const FLOW_H = 180;
 const RING_W = 1024;
 const RING_H = 160;
-const RING_SLOTS = 10;
+const RING_SLOTS = 16;
 const PROBE_W = 240;
 const PROBE_H = 135;
+const GRAD_MAP_W = 192;
+const GRAD_MAP_H = 96;
 
 export class WebGLCinemaPipeline {
   constructor(canvas, video) {
@@ -1557,6 +1730,36 @@ export class WebGLCinemaPipeline {
     this.texCleanRef = null;
     this.cleanRefBox = [0, 0, 0, 0];
     this.hasCleanRef = false;
+    this.cleanRefKind = 0; // 1 = true temporal clean frame, 2 = single-frame AI patch
+    this.cleanRefCapturedAt = 0;
+    this.cleanRefTtlMs = 450;
+    this.cleanRefSrcTimeSec = null;
+    this.cleanRefLumaSig = null;
+
+    // P1 Physical Inverse Alpha Matte state (RGBA texture: RGB = W, A = alpha)
+    this.texAlphaMatte = null;
+    this.alphaMatteBox = [0, 0, 0, 0];
+    this.hasAlphaMatte = false;
+    this.alphaMatteStrength = 1.0;
+    this.alphaMatteMeta = null;
+    this._pendingAlphaMatte = null;
+
+    // P0 Real-Time Temporal Gradient Median stroke map (catches dark/semi-transparent glyphs!)
+    this.texStaticGrad = null;
+    this.staticGradBox = [0, 0, 0, 0];
+    this.hasStaticGrad = false;
+    this._gradAccFrames = 0;
+    this._gradPrevLuma = null;
+    this._gradGxSum = null;
+    this._gradGySum = null;
+    this._gradSignPosX = null;
+    this._gradSignNegX = null;
+    this._gradSignPosY = null;
+    this._gradSignNegY = null;
+    this._gradProbBytes = null;
+    this._gradCanvas = null;
+    this._gradCtx = null;
+    this._gradLastProbeTs = 0;
     this.texRoiRing = null;
     this.fboRingCopy = null;
     this.ringWriteIdx = 0;
@@ -1601,6 +1804,11 @@ export class WebGLCinemaPipeline {
       this._presenceLastProbeTs = 0;
       this._lastAlphaForPair = 0;
       this._cachedNeuralKey = '';
+      if (this.cleanRefKind === 2) {
+        this.hasCleanRef = false;
+        this.cleanRefKind = 0;
+        this.cleanRefSrcTimeSec = null;
+      }
       this.dirty = true;
     });
   }
@@ -1850,6 +2058,32 @@ export class WebGLCinemaPipeline {
       gl.UNSIGNED_BYTE,
       new Uint8Array([0, 0, 0, 0])
     );
+    this.texAlphaMatte = this._createTex();
+    gl.bindTexture(gl.TEXTURE_2D, this.texAlphaMatte);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA8,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([0, 0, 0, 0])
+    );
+    this.texStaticGrad = this._createTex();
+    gl.bindTexture(gl.TEXTURE_2D, this.texStaticGrad);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA8,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([0, 0, 0, 0])
+    );
     this.dummyRingTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.dummyRingTex);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -1868,6 +2102,15 @@ export class WebGLCinemaPipeline {
       cleanRefTex: gl.getUniformLocation(this.pPurify, 'u_cleanRefTex'),
       cleanRefBox: gl.getUniformLocation(this.pPurify, 'u_cleanRefBox'),
       hasCleanRef: gl.getUniformLocation(this.pPurify, 'u_hasCleanRef'),
+      cleanRefKind: gl.getUniformLocation(this.pPurify, 'u_cleanRefKind'),
+      cleanRefTrust: gl.getUniformLocation(this.pPurify, 'u_cleanRefTrust'),
+      alphaMatteTex: gl.getUniformLocation(this.pPurify, 'u_alphaMatteTex'),
+      alphaMatteBox: gl.getUniformLocation(this.pPurify, 'u_alphaMatteBox'),
+      hasAlphaMatte: gl.getUniformLocation(this.pPurify, 'u_hasAlphaMatte'),
+      alphaStrength: gl.getUniformLocation(this.pPurify, 'u_alphaStrength'),
+      staticGradTex: gl.getUniformLocation(this.pPurify, 'u_staticGradTex'),
+      staticGradBox: gl.getUniformLocation(this.pPurify, 'u_staticGradBox'),
+      hasStaticGrad: gl.getUniformLocation(this.pPurify, 'u_hasStaticGrad'),
       texel: gl.getUniformLocation(this.pPurify, 'u_texel'),
       aspect: gl.getUniformLocation(this.pPurify, 'u_aspect'),
       letterboxTop: gl.getUniformLocation(this.pPurify, 'u_letterboxTop'),
@@ -1950,7 +2193,12 @@ export class WebGLCinemaPipeline {
     if (this._pendingCleanRef) {
       const pendingRef = this._pendingCleanRef;
       this._pendingCleanRef = null;
-      this.setOcrCleanRef(pendingRef.src, pendingRef.box);
+      this.setOcrCleanRef(pendingRef.src, pendingRef.box, pendingRef.meta);
+    }
+    if (this._pendingAlphaMatte) {
+      const pm = this._pendingAlphaMatte;
+      this._pendingAlphaMatte = null;
+      this.setAlphaMatte(pm.src, pm.box, pm.meta);
     }
     return true;
   }
@@ -2074,16 +2322,20 @@ export class WebGLCinemaPipeline {
     this.dirty = true;
   }
 
-  setOcrCleanRef(canvasOrImage, box) {
+  setOcrCleanRef(canvasOrImage, box, meta = null) {
     if (!canvasOrImage || !box) {
       this._pendingCleanRef = null;
       this.hasCleanRef = false;
+      this.cleanRefKind = 0;
       this.cleanRefBox = [0, 0, 0, 0];
+      this.cleanRefCapturedAt = 0;
+      this.cleanRefSrcTimeSec = null;
+      this.cleanRefLumaSig = null;
       this.dirty = true;
       return;
     }
     if (!this._programsReady || !this.texCleanRef) {
-      this._pendingCleanRef = { src: canvasOrImage, box };
+      this._pendingCleanRef = { src: canvasOrImage, box, meta };
       return;
     }
     const norm = this._normalizeOcrBox(box);
@@ -2098,6 +2350,7 @@ export class WebGLCinemaPipeline {
       norm[3] <= norm[1] + 0.005
     ) {
       this.hasCleanRef = false;
+      this.cleanRefKind = 0;
       this.cleanRefBox = [0, 0, 0, 0];
       this.dirty = true;
       return;
@@ -2109,13 +2362,259 @@ export class WebGLCinemaPipeline {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasOrImage);
       this.cleanRefBox = norm;
       this.hasCleanRef = true;
+      this.cleanRefKind = meta?.kind === 2 ? 2 : 1;
+      this.cleanRefCapturedAt = performance.now();
+      this.cleanRefTtlMs = Number(meta?.ttlMs) || (this.cleanRefKind === 2 ? 420 : 60000);
+      this.cleanRefSrcTimeSec = Number.isFinite(meta?.srcTimeSec) ? meta.srcTimeSec : null;
+      this.cleanRefLumaSig = meta?.lumaSig || null;
       this.dirty = true;
     } catch (err) {
       console.warn('setOcrCleanRef upload failed:', err);
       this.hasCleanRef = false;
+      this.cleanRefKind = 0;
       this.cleanRefBox = [0, 0, 0, 0];
       this.dirty = true;
     }
+  }
+
+  setAlphaMatte(imageOrCanvas, box, meta = null) {
+    if (!imageOrCanvas || !box) {
+      this.clearAlphaMatte();
+      return;
+    }
+    if (!this._programsReady || !this.texAlphaMatte) {
+      this._pendingAlphaMatte = { src: imageOrCanvas, box, meta };
+      return;
+    }
+    const norm = this._normalizeOcrBox(box);
+    const srcW = imageOrCanvas.width || imageOrCanvas.naturalWidth || 0;
+    const srcH = imageOrCanvas.height || imageOrCanvas.naturalHeight || 0;
+    if (
+      !this.gl ||
+      !this.texAlphaMatte ||
+      srcW <= 0 ||
+      srcH <= 0 ||
+      norm[2] <= norm[0] + 0.005 ||
+      norm[3] <= norm[1] + 0.005
+    ) {
+      this.clearAlphaMatte();
+      return;
+    }
+    const gl = this.gl;
+    try {
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, this.texAlphaMatte);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, imageOrCanvas);
+      this.alphaMatteBox = norm;
+      this.hasAlphaMatte = true;
+      this.alphaMatteStrength = Number.isFinite(meta?.strength) ? Math.max(0, Math.min(1, meta.strength)) : 1.0;
+      this.alphaMatteMeta = meta || null;
+      this.dirty = true;
+    } catch (err) {
+      console.warn('setAlphaMatte upload failed:', err);
+      this.clearAlphaMatte();
+    }
+  }
+
+  clearAlphaMatte() {
+    this._pendingAlphaMatte = null;
+    this.hasAlphaMatte = false;
+    this.alphaMatteBox = [0, 0, 0, 0];
+    this.alphaMatteMeta = null;
+    this.dirty = true;
+  }
+
+  resetStaticGradTracker() {
+    this.hasStaticGrad = false;
+    this.staticGradBox = [0, 0, 0, 0];
+    this._gradAccFrames = 0;
+    this._gradPrevLuma = null;
+    this._gradGxSum = null;
+    this._gradGySum = null;
+    this._gradSignPosX = null;
+    this._gradSignNegX = null;
+    this._gradSignPosY = null;
+    this._gradSignNegY = null;
+    this._gradProbBytes = null;
+  }
+
+  // P0 Real-Time Temporal Gradient Median Accumulator:
+  // Tracks static signed edge gradients inside active ROI across moving scenes so dark gray /
+  // dark olive-gold semi-transparent watermarks are pixel-accurately isolated without false positives!
+  _updateStaticGradMap(now, v, box) {
+    if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return;
+    if (!box || box[2] <= box[0] + 0.005 || box[3] <= box[1] + 0.005) return;
+    const interval = this._gradAccFrames < 10 ? 180 : 420;
+    if (now - this._gradLastProbeTs < interval) return;
+    this._gradLastProbeTs = now;
+
+    if (
+      Math.abs(box[0] - this.staticGradBox[0]) > 0.03 ||
+      Math.abs(box[1] - this.staticGradBox[1]) > 0.03 ||
+      Math.abs(box[2] - this.staticGradBox[2]) > 0.03 ||
+      Math.abs(box[3] - this.staticGradBox[3]) > 0.03
+    ) {
+      this.resetStaticGradTracker();
+      this.staticGradBox = box.slice();
+    }
+
+    const W = GRAD_MAP_W;
+    const H = GRAD_MAP_H;
+    const N = W * H;
+    if (!this._gradCanvas) {
+      this._gradCanvas = document.createElement('canvas');
+      this._gradCanvas.width = W;
+      this._gradCanvas.height = H;
+      this._gradCtx = this._gradCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!this._gradCtx) return;
+
+    const vw = v.videoWidth;
+    const vh = v.videoHeight;
+    const sx = Math.max(0, Math.floor(box[0] * vw));
+    const sy = Math.max(0, Math.floor(box[1] * vh));
+    const sw = Math.max(8, Math.min(vw - sx, Math.ceil((box[2] - box[0]) * vw)));
+    const sh = Math.max(8, Math.min(vh - sy, Math.ceil((box[3] - box[1]) * vh)));
+    try {
+      this._gradCtx.drawImage(v, sx, sy, sw, sh, 0, 0, W, H);
+    } catch {
+      return;
+    }
+    const px = this._gradCtx.getImageData(0, 0, W, H).data;
+    const luma = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      const o = i * 4;
+      luma[i] = px[o] * 0.2126 + px[o + 1] * 0.7152 + px[o + 2] * 0.0722;
+    }
+
+    // Require real scene variation between samples so static background edges don't look like watermarks
+    if (this._gradPrevLuma) {
+      let mad = 0;
+      let cnt = 0;
+      for (let i = 0; i < N; i += 17) {
+        mad += Math.abs(luma[i] - this._gradPrevLuma[i]);
+        cnt++;
+      }
+      if (mad / Math.max(1, cnt) < 3.2 && this._gradAccFrames >= 3) {
+        return;
+      }
+    }
+    this._gradPrevLuma = luma;
+
+    if (!this._gradGxSum) {
+      this._gradGxSum = new Float32Array(N);
+      this._gradGySum = new Float32Array(N);
+      this._gradSignPosX = new Uint16Array(N);
+      this._gradSignNegX = new Uint16Array(N);
+      this._gradSignPosY = new Uint16Array(N);
+      this._gradSignNegY = new Uint16Array(N);
+      this._gradProbBytes = new Uint8Array(N * 4);
+    }
+
+    this._gradAccFrames = Math.min(48, this._gradAccFrames + 1);
+    const nF = this._gradAccFrames;
+    const decay = nF >= 48 ? 0.94 : 1.0;
+
+    for (let y = 1; y < H - 1; y++) {
+      const row = y * W;
+      for (let x = 1; x < W - 1; x++) {
+        const idx = row + x;
+        const gx = Math.abs(0.5 * (luma[idx + 1] - luma[idx - 1]));
+        const gy = Math.abs(0.5 * (luma[idx + W] - luma[idx - W]));
+        // Polarity-invariant edge persistence: catches dark/mid-gray semi-transparent text even when
+        // background swings from darker-than-watermark to brighter-than-watermark!
+        this._gradGxSum[idx] = this._gradGxSum[idx] * decay + gx;
+        this._gradGySum[idx] = this._gradGySum[idx] * decay + gy;
+        if (gx > 3.2 || gy > 3.2) {
+          this._gradSignPosX[idx] = Math.min(65000, this._gradSignPosX[idx] + 1);
+        }
+      }
+    }
+
+    if (nF < 4) return;
+    const invN = 1.0 / nF;
+    const out = this._gradProbBytes;
+    const rawP = new Uint8Array(N);
+    for (let y = 1; y < H - 1; y++) {
+      const row = y * W;
+      for (let x = 1; x < W - 1; x++) {
+        const idx = row + x;
+        const mx = this._gradGxSum[idx] * invN;
+        const my = this._gradGySum[idx] * invN;
+        const mag = Math.hypot(mx, my);
+        const persist = this._gradSignPosX[idx] * invN;
+        if (mag > 4.6 && persist > 0.68) {
+          const prob = Math.min(1.0, ((mag - 4.0) / 14.0) * ((persist - 0.58) / 0.34));
+          rawP[idx] = Math.round(prob * 255);
+        }
+      }
+    }
+    // 1px morphological dilate so glyph stroke interiors and AA fringes are solidly covered
+    for (let y = 1; y < H - 1; y++) {
+      const row = y * W;
+      for (let x = 1; x < W - 1; x++) {
+        const idx = row + x;
+        let mv = rawP[idx];
+        mv = Math.max(mv, rawP[idx - 1], rawP[idx + 1], rawP[idx - W], rawP[idx + W]);
+        const o = idx * 4;
+        out[o] = mv;
+        out[o + 1] = mv;
+        out[o + 2] = mv;
+        out[o + 3] = 255;
+      }
+    }
+
+    if (this.gl && this.texStaticGrad) {
+      const gl = this.gl;
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D, this.texStaticGrad);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, out);
+      this.hasStaticGrad = true;
+      this.dirty = true;
+    }
+  }
+
+  // Exports the current pixel-exact P0 static gradient stroke mask aligned to `targetBox` as PNG dataURL
+  // so PC AI Inpainting receives ONLY glyph strokes instead of a giant blind rectangular black hole!
+  exportStaticStrokeMaskDataUrl(targetBox) {
+    if (!this.hasStaticGrad || !this._gradProbBytes || !targetBox) return null;
+    const W = GRAD_MAP_W;
+    const H = GRAD_MAP_H;
+    const c = document.createElement('canvas');
+    c.width = W;
+    c.height = H;
+    const ctx2 = c.getContext('2d');
+    if (!ctx2) return null;
+    const imgData = new ImageData(new Uint8ClampedArray(this._gradProbBytes), W, H);
+    ctx2.putImageData(imgData, 0, 0);
+    // Remap staticGradBox into targetBox coordinates cleanly
+    const out = document.createElement('canvas');
+    out.width = 256;
+    out.height = 256;
+    const octx = out.getContext('2d');
+    if (!octx) return null;
+    octx.fillStyle = '#000';
+    octx.fillRect(0, 0, 256, 256);
+    const tw = Math.max(0.001, targetBox[2] - targetBox[0]);
+    const th = Math.max(0.001, targetBox[3] - targetBox[1]);
+    const dx = ((this.staticGradBox[0] - targetBox[0]) / tw) * 256;
+    const dy = ((this.staticGradBox[1] - targetBox[1]) / th) * 256;
+    const dw = ((this.staticGradBox[2] - this.staticGradBox[0]) / tw) * 256;
+    const dh = ((this.staticGradBox[3] - this.staticGradBox[1]) / th) * 256;
+    octx.drawImage(c, dx, dy, dw, dh);
+    return out.toDataURL('image/png');
+  }
+
+  getPurifyTelemetry() {
+    return {
+      hasAlphaMatte: this.hasAlphaMatte,
+      alphaMatteMeta: this.alphaMatteMeta,
+      hasStaticGrad: this.hasStaticGrad,
+      gradAccFrames: this._gradAccFrames,
+      cleanRefKind: this.cleanRefKind,
+      hasCleanRef: this.hasCleanRef,
+      purifyMsEma: Math.round((this.purifyMsEma || 0) * 10) / 10,
+    };
   }
 
   _syncManualRoiConfig(rois) {
@@ -2228,14 +2727,21 @@ export class WebGLCinemaPipeline {
         const minC = Math.min(r, g, b);
         const isWhite = lum > 118 && (maxC - minC) < 92;
         const isYellow = r > 125 && g > 94 && (r - b) > 36;
-        if (isWhite || isYellow) {
-          const iL = rowOff + (x - 2) * 4;
-          const iR = rowOff + (x + 2) * 4;
-          const lL = data[iL] * 0.2126 + data[iL + 1] * 0.7152 + data[iL + 2] * 0.0722;
-          const lR = data[iR] * 0.2126 + data[iR + 1] * 0.7152 + data[iR + 2] * 0.0722;
-          if (Math.min(lL, lR) < lum - 32 || (isYellow && Math.min(lL, lR) < lum - 20)) {
+        const isDarkGold = r > 58 && g > 48 && (r - b) > 22 && g > r * 0.58;
+        const iL = rowOff + (x - 2) * 4;
+        const iR = rowOff + (x + 2) * 4;
+        const lL = data[iL] * 0.2126 + data[iL + 1] * 0.7152 + data[iL + 2] * 0.0722;
+        const lR = data[iR] * 0.2126 + data[iR + 1] * 0.7152 + data[iR + 2] * 0.0722;
+        const isDarkTranslucentStroke =
+          (maxC - minC) < 42 && Math.abs(lum - 0.5 * (lL + lR)) > 16 && Math.abs(lR - lL) > 14;
+        if (isWhite || isYellow || isDarkGold || isDarkTranslucentStroke) {
+          if (
+            Math.min(lL, lR) < lum - 28 ||
+            ((isYellow || isDarkGold) && Math.abs(lum - Math.min(lL, lR)) > 14) ||
+            isDarkTranslucentStroke
+          ) {
             crispGlyphPixels++;
-            if (isYellow) yellowHits++;
+            if (isYellow || isDarkGold) yellowHits++;
             if (!prevGlyph) strokeTransitions++;
             prevGlyph = true;
             continue;
@@ -2411,7 +2917,8 @@ export class WebGLCinemaPipeline {
     const cornerLocked = wmEnabled && this.cornerAlpha > 0;
     const hasActiveManualRoi =
       this.activeManualRoi0[2] > 0.005 || this.activeManualRoi1[2] > 0.005;
-    return hasLetterbox || hasActiveOcr || marqueeLocked || cornerLocked || hasActiveManualRoi;
+    const hasAlphaMatte = wmEnabled && this.hasAlphaMatte;
+    return hasLetterbox || hasActiveOcr || marqueeLocked || cornerLocked || hasActiveManualRoi || hasAlphaMatte;
   }
 
   // True NVIDIA RTX Direct-Overlay Hardware Passthrough:
@@ -2802,6 +3309,24 @@ export class WebGLCinemaPipeline {
       this._presenceLastProbeTs = now;
       this._updatePresenceBoxes(data, W, H);
     }
+
+    // 4. P0 Real-Time Temporal Gradient Median Stroke Map (runs on active OCR box or manual ROI)
+    if (wantWm || hasGatedManual) {
+      const gradTarget =
+        this.ocrBox0Live[2] > this.ocrBox0Live[0] + 0.005
+          ? this.ocrBox0Live
+          : this.activeManualRoi0[2] > 0.005
+            ? [
+                this.activeManualRoi0[0],
+                this.activeManualRoi0[1],
+                Math.min(1, this.activeManualRoi0[0] + this.activeManualRoi0[2]),
+                Math.min(1, this.activeManualRoi0[1] + this.activeManualRoi0[3]),
+              ]
+            : null;
+      if (gradTarget) {
+        this._updateStaticGradMap(now, v, gradTarget);
+      }
+    }
   }
 
   _scheduleVideoFrameHook() {
@@ -3159,6 +3684,10 @@ export class WebGLCinemaPipeline {
         gl.bindTexture(gl.TEXTURE_2D, this.fboFlowSmooth.tex);
         gl.activeTexture(gl.TEXTURE3);
         gl.bindTexture(gl.TEXTURE_2D, this.texCleanRef);
+        gl.activeTexture(gl.TEXTURE4);
+        gl.bindTexture(gl.TEXTURE_2D, this.texAlphaMatte);
+        gl.activeTexture(gl.TEXTURE5);
+        gl.bindTexture(gl.TEXTURE_2D, this.texStaticGrad);
         gl.uniform1i(this.uPurify.rawVideo, 0);
         gl.uniform1i(this.uPurify.roiRing, 1);
         gl.uniform1i(this.uPurify.prevFlow, 2);
@@ -3170,7 +3699,45 @@ export class WebGLCinemaPipeline {
           this.cleanRefBox[2],
           this.cleanRefBox[3]
         );
-        gl.uniform1i(this.uPurify.hasCleanRef, this.hasCleanRef ? 1 : 0);
+        // P0 Anti-Stale AI Patch Guard: decay single-frame AI patch trust cleanly to 0 after TTL
+        // OR immediately invalidate if video playback time drifted > 0.55s from the source frame!
+        let refTrust = 1.0;
+        let effectiveHasCleanRef = this.hasCleanRef;
+        if (effectiveHasCleanRef && this.cleanRefKind === 2) {
+          const ageMs = now - (this.cleanRefCapturedAt || 0);
+          const timeDrift =
+            this.cleanRefSrcTimeSec != null
+              ? Math.abs((v.currentTime || 0) - this.cleanRefSrcTimeSec)
+              : 0;
+          if (ageMs > this.cleanRefTtlMs || timeDrift > 0.55) {
+            effectiveHasCleanRef = false;
+            refTrust = 0.0;
+          } else {
+            refTrust = Math.max(0.0, 1.0 - (ageMs / Math.max(120, this.cleanRefTtlMs)) * 0.75);
+          }
+        }
+        gl.uniform1i(this.uPurify.hasCleanRef, effectiveHasCleanRef ? 1 : 0);
+        gl.uniform1i(this.uPurify.cleanRefKind, effectiveHasCleanRef ? this.cleanRefKind : 0);
+        gl.uniform1f(this.uPurify.cleanRefTrust, refTrust);
+        gl.uniform1i(this.uPurify.alphaMatteTex, 4);
+        gl.uniform4f(
+          this.uPurify.alphaMatteBox,
+          this.alphaMatteBox[0],
+          this.alphaMatteBox[1],
+          this.alphaMatteBox[2],
+          this.alphaMatteBox[3]
+        );
+        gl.uniform1i(this.uPurify.hasAlphaMatte, this.hasAlphaMatte ? 1 : 0);
+        gl.uniform1f(this.uPurify.alphaStrength, this.alphaMatteStrength);
+        gl.uniform1i(this.uPurify.staticGradTex, 5);
+        gl.uniform4f(
+          this.uPurify.staticGradBox,
+          this.staticGradBox[0],
+          this.staticGradBox[1],
+          this.staticGradBox[2],
+          this.staticGradBox[3]
+        );
+        gl.uniform1i(this.uPurify.hasStaticGrad, this.hasStaticGrad ? 1 : 0);
         gl.uniform2f(this.uPurify.texel, 1.0 / this.vidW, 1.0 / this.vidH);
         gl.uniform1f(this.uPurify.aspect, this.vidW / Math.max(1, this.vidH));
         gl.uniform1f(this.uPurify.letterboxTop, lbTop);

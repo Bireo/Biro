@@ -20,14 +20,19 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Biro"
-        CFBundleShortVersionString: "1.0.10"
-        CFBundleVersion: "11000"
+        CFBundleShortVersionString: "1.0.11"
+        CFBundleVersion: "11100"
         LSRequiresIPhoneOS: true
         UIViewControllerBasedStatusBarAppearance: true
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: "Biro 使用本地网络运行内置影视核心与局域网投屏/私有片库连接。"
+        NSBonjourServices:
+          - _airplay._tcp
+          - _raop._tcp
+          - _googlecast._tcp
+          - _ssdp._udp
         UIBackgroundModes:
           - audio
         UIApplicationSceneManifest:
@@ -47,8 +52,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.biro.cinema
         PRODUCT_NAME: Biro
-        MARKETING_VERSION: "1.0.10"
-        CURRENT_PROJECT_VERSION: "11000"
+        MARKETING_VERSION: "1.0.11"
+        CURRENT_PROJECT_VERSION: "11100"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"

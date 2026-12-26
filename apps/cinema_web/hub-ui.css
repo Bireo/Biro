@@ -667,14 +667,14 @@ body.biro-mobile .biro-policy-seg {
    iPad Isolated Layout (body.biro-ipad)
    ========================================================================== */
 body.biro-ipad .profile-page-shell {
-  padding: calc(74px + env(safe-area-inset-top, 0px)) 24px 64px;
+  padding: calc(74px + var(--m-safe-top, env(safe-area-inset-top, 0px))) 24px 64px;
 }
 
 /* ==========================================================================
    Phone Isolated Layout (body.biro-mobile) — Native iOS Settings Craft
    ========================================================================== */
 body.biro-mobile .profile-page-shell {
-  padding: calc(62px + env(safe-area-inset-top, 0px)) 14px calc(108px + env(safe-area-inset-bottom, 0px));
+  padding: calc(62px + var(--m-safe-top, env(safe-area-inset-top, 0px))) 14px calc(108px + var(--m-safe-bot, env(safe-area-inset-bottom, 0px)));
 }
 
 body.biro-mobile .me-header {
@@ -1018,7 +1018,7 @@ body.biro-mobile .update-pill-banner {
   right: auto;
   left: 50%;
   transform: translateX(-50%);
-  bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(74px + var(--m-safe-bot, env(safe-area-inset-bottom, 0px)));
   max-width: calc(100vw - 24px);
 }
 
@@ -1027,7 +1027,7 @@ body.biro-mobile .update-pill-banner:hover {
 }
 
 body.biro-mobile.has-native-tabbar .update-pill-banner {
-  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  bottom: calc(18px + var(--m-safe-bot, env(safe-area-inset-bottom, 0px)));
 }
 
 .update-card-head-main {

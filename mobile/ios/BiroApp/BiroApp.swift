@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 import BiroMobileFFI
 
 final class BiroOrientationManager {
@@ -53,6 +54,21 @@ final class BiroOrientationManager {
 }
 
 final class BiroAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Required by iOS/iPadOS AVFoundation for WKWebView Picture-in-Picture & AirPlay background playback
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .moviePlayback, options: [])
+            try session.setActive(true)
+        } catch {
+            // Non-fatal
+        }
+        return true
+    }
+
     func application(
         _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?

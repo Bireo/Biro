@@ -53,6 +53,7 @@ pub struct LamaInpaintResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InpaintKind {
+    SlbrBlindDecomp,
     MiganFloat32Single,
     MiganUint8,
     LamaFloat32,
@@ -61,6 +62,7 @@ enum InpaintKind {
 impl InpaintKind {
     fn engine_name(self) -> &'static str {
         match self {
+            Self::SlbrBlindDecomp => "slbr",
             Self::MiganFloat32Single | Self::MiganUint8 => "migan",
             Self::LamaFloat32 => "lama",
         }
@@ -81,8 +83,11 @@ struct LoadedInpaint {
 #[derive(Debug, Clone, Default)]
 pub struct AiStatusInputs {
     pub dll_path: Option<PathBuf>,
+    pub slbr_path: Option<PathBuf>,
     pub migan_path: Option<PathBuf>,
     pub lama_path: Option<PathBuf>,
+    pub tspan_path: Option<PathBuf>,
+    pub propainter_dir: Option<PathBuf>,
     pub mpv_path: Option<PathBuf>,
     pub rife_script: Option<PathBuf>,
     pub shaders_installed: bool,
@@ -116,11 +121,19 @@ fn compute_migan_dims(orig_w: u32, orig_h: u32) -> (u32, u32) {
 }
 
 fn detect_model_signature(session: &Session, model_path: &Path) -> (InpaintKind, String, String) {
+    let fname = model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let inputs = session.inputs();
     if inputs.len() == 1 {
         let inp = &inputs[0];
         let name = inp.name().to_string();
         if inp.dtype().tensor_type() == Some(TensorElementType::Float32) {
+            if fname.contains("slbr") || fname.contains("denet") || fname.contains("decomp") {
+                return (InpaintKind::SlbrBlindDecomp, name, String::new());
+            }
             return (InpaintKind::MiganFloat32Single, name, String::new());
         }
     }
@@ -176,14 +189,322 @@ fn map_f32_channel_to_u8(val: f32, sample_min: f32, sample_max: f32) -> u8 {
     }
 }
 
+/// Builds a pixel-exact binary hole mask (`true` = watermark stroke to inpaint, `false` = keep clean).
+/// P0 Anti-Hallucination Guard:
+/// 1. Prefers an explicit pixel-level `mask_b64` (from Temporal Gradient Median / P1 matte).
+/// 2. Otherwise, unless `opaque_box == true`, extracts ONLY high-gradient / local-outlier stroke
+///    pixels inside `mask_boxes` so inter-character background stays 100% intact instead of feeding
+///    MI-GAN/LaMa a giant blind black rectangle!
+fn build_stroke_hole_mask(
+    rgb_resized: &RgbImage,
+    mask_boxes: &[NormalizedMaskBox],
+    mask_b64: Option<&str>,
+    dilate_px: u32,
+    opaque_box: bool,
+) -> Vec<bool> {
+    let (tw, th) = rgb_resized.dimensions();
+    let twu = tw as usize;
+    let thu = th as usize;
+    let plane = twu * thu;
+    let mut hole = vec![false; plane];
+
+    // Path 1: Explicit pixel-exact stroke mask PNG supplied by frontend / P1 solver
+    if let Some(mb64) = mask_b64.filter(|s| !s.trim().is_empty()) {
+        let payload = mb64.split_once(',').map(|(_, rhs)| rhs).unwrap_or(mb64).trim();
+        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(payload) {
+            if let Ok(dyn_m) = image::load_from_memory(&raw) {
+                let gray = dyn_m.to_luma8();
+                let resized_m = if gray.dimensions() == (tw, th) {
+                    gray
+                } else {
+                    image::imageops::resize(&gray, tw, th, FilterType::Triangle)
+                };
+                let mut hits = 0usize;
+                for y in 0..thu {
+                    for x in 0..twu {
+                        if resized_m.get_pixel(x as u32, y as u32)[0] >= 48 {
+                            hole[y * twu + x] = true;
+                            hits += 1;
+                        }
+                    }
+                }
+                if hits >= 8 {
+                    let pad = dilate_px.min(4) as i32;
+                    return dilate_bool_mask(&hole, twu, thu, pad);
+                }
+            }
+        }
+    }
+
+    // Path 2: Box-scoped mask. If `opaque_box` is false, refine to crisp stroke edges + local outliers
+    // so clean background between characters is preserved as anchor texture!
+    let box_pad = if opaque_box { dilate_px.min(12) as i32 } else { 2 };
+    let mut in_box = vec![false; plane];
+    for b in mask_boxes {
+        let x0 = ((b.x0.clamp(0.0, 1.0) * tw as f32) as i32 - box_pad).max(0) as usize;
+        let y0 = ((b.y0.clamp(0.0, 1.0) * th as f32) as i32 - box_pad).max(0) as usize;
+        let x1 = ((b.x1.clamp(0.0, 1.0) * tw as f32) as i32 + box_pad).min(tw as i32) as usize;
+        let y1 = ((b.y1.clamp(0.0, 1.0) * th as f32) as i32 + box_pad).min(th as i32) as usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                in_box[y * twu + x] = true;
+            }
+        }
+    }
+
+    if opaque_box {
+        return in_box;
+    }
+
+    // Compute luminance plane for tight gradient + local-contrast stroke extraction inside `in_box`
+    let mut luma = vec![0.0f32; plane];
+    for y in 0..thu {
+        for x in 0..twu {
+            let p = rgb_resized.get_pixel(x as u32, y as u32);
+            luma[y * twu + x] = 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
+        }
+    }
+
+    let mut stroke_hits = 0usize;
+    let mut box_pixels = 0usize;
+    for y in 2..(thu.saturating_sub(2)) {
+        for x in 2..(twu.saturating_sub(2)) {
+            let idx = y * twu + x;
+            if !in_box[idx] {
+                continue;
+            }
+            box_pixels += 1;
+            let gx = (luma[idx + 1] - luma[idx - 1]).abs();
+            let gy = (luma[idx + twu] - luma[idx - twu]).abs();
+            let grad = gx + gy;
+            let local_avg = 0.25
+                * (luma[idx - 2] + luma[idx + 2] + luma[idx - 2 * twu] + luma[idx + 2 * twu]);
+            let dev = (luma[idx] - local_avg).abs();
+            let p = rgb_resized.get_pixel(x as u32, y as u32);
+            // Catches bright white, dark translucent gray outline, and dark olive-gold URL strokes
+            let is_gold = p[0] > 90 && p[1] > 72 && (p[0] as i32 - p[2] as i32) > 26;
+            if grad > 22.0 || dev > 16.0 || (is_gold && grad > 11.0) {
+                hole[idx] = true;
+                stroke_hits += 1;
+            }
+        }
+    }
+
+    // Only fall back to full box if box is tiny (<600 px) or stroke extraction found almost nothing
+    if stroke_hits < 12 || box_pixels < 600 {
+        return in_box;
+    }
+    let stroke_pad = dilate_px.clamp(2, 4) as i32;
+    dilate_bool_mask(&hole, twu, thu, stroke_pad)
+}
+
+fn dilate_bool_mask(src: &[bool], w: usize, h: usize, rad: i32) -> Vec<bool> {
+    if rad <= 0 {
+        return src.to_vec();
+    }
+    let mut dst = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if src[y * w + x] {
+                let y0 = (y as i32 - rad).max(0) as usize;
+                let y1 = (y as i32 + rad).min(h as i32 - 1) as usize;
+                let x0 = (x as i32 - rad).max(0) as usize;
+                let x1 = (x as i32 + rad).min(w as i32 - 1) as usize;
+                for yy in y0..=y1 {
+                    let row = yy * w;
+                    for xx in x0..=x1 {
+                        dst[row + xx] = true;
+                    }
+                }
+            }
+        }
+    }
+    dst
+}
+
+/// P0 Soft Feathered & Color-Matched Compositing:
+/// Keeps unmasked pixels 100% BIT-EXACT original, matches collar color bias to prevent rectangular
+/// seams, and smoothly feathers a narrow `feather_px` transition around every stroke edge.
+fn soft_feathered_composite(
+    orig: &RgbImage,
+    pred_full: &RgbImage,
+    hole_orig: &[bool],
+    feather_px: u32,
+) -> RgbImage {
+    let (w, h) = orig.dimensions();
+    let wu = w as usize;
+    let hu = h as usize;
+    let n = wu * hu;
+    let fpx = feather_px.clamp(1, 10) as i32;
+
+    // 2-pass Manhattan distance transform from hole pixels (0 inside hole, increases outward)
+    let inf = 999i32;
+    let mut dist = vec![inf; n];
+    for i in 0..n {
+        if hole_orig[i] {
+            dist[i] = 0;
+        }
+    }
+    for y in 0..hu {
+        for x in 0..wu {
+            let idx = y * wu + x;
+            let mut d = dist[idx];
+            if x > 0 {
+                d = d.min(dist[idx - 1] + 1);
+            }
+            if y > 0 {
+                d = d.min(dist[idx - wu] + 1);
+            }
+            dist[idx] = d;
+        }
+    }
+    for y in (0..hu).rev() {
+        for x in (0..wu).rev() {
+            let idx = y * wu + x;
+            let mut d = dist[idx];
+            if x + 1 < wu {
+                d = d.min(dist[idx + 1] + 1);
+            }
+            if y + 1 < hu {
+                d = d.min(dist[idx + wu] + 1);
+            }
+            dist[idx] = d;
+        }
+    }
+
+    // Measure color bias along the 1..=3px clean collar ring just outside the hole (soft Poisson match)
+    let mut bias = [0.0f32; 3];
+    let mut collar_cnt = 0usize;
+    for y in 0..hu {
+        for x in 0..wu {
+            let d = dist[y * wu + x];
+            if (1..=3).contains(&d) {
+                let o = orig.get_pixel(x as u32, y as u32);
+                let p = pred_full.get_pixel(x as u32, y as u32);
+                for c in 0..3 {
+                    bias[c] += o[c] as f32 - p[c] as f32;
+                }
+                collar_cnt += 1;
+            }
+        }
+    }
+    if collar_cnt >= 8 {
+        for c in 0..3 {
+            bias[c] = (bias[c] / collar_cnt as f32).clamp(-22.0, 22.0);
+        }
+    }
+
+    let mut out = orig.clone();
+    for y in 0..hu {
+        for x in 0..wu {
+            let d = dist[y * wu + x];
+            if d > fpx {
+                continue; // 100% BIT-EXACT original pixel outside feathered collar!
+            }
+            let alpha = if d == 0 {
+                1.0f32
+            } else {
+                let t = 1.0 - (d as f32 / (fpx as f32 + 1.0));
+                t * t * (3.0 - 2.0 * t)
+            };
+            let o = orig.get_pixel(x as u32, y as u32);
+            let p = pred_full.get_pixel(x as u32, y as u32);
+            let blend = |oc: u8, pc: u8, bc: f32| -> u8 {
+                let adj = (pc as f32 + bc).clamp(0.0, 255.0);
+                (oc as f32 * (1.0 - alpha) + adj * alpha)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            out.put_pixel(
+                x as u32,
+                y as u32,
+                Rgb([
+                    blend(o[0], p[0], bias[0]),
+                    blend(o[1], p[1], bias[1]),
+                    blend(o[2], p[2], bias[2]),
+                ]),
+            );
+        }
+    }
+    out
+}
+
+/// P2: Runs SLBR / DENet Blind Visible Watermark Decomposition (`[1, 3, H, W]` -> `[1, 3, H, W]`).
+/// Sees through semi-transparent watermarks WITHOUT punching a black hole, preserving original textures!
+fn run_slbr_blind_decomp(
+    sess: &mut Session,
+    input_name: &str,
+    rgb_orig: &RgbImage,
+    hole_orig: &[bool],
+    feather_px: u32,
+) -> Result<RgbImage, String> {
+    let (orig_w, orig_h) = rgb_orig.dimensions();
+    let side = 256u32;
+    let resized = image::imageops::resize(rgb_orig, side, side, FilterType::Triangle);
+    let side_u = side as usize;
+    let plane = side_u * side_u;
+
+    let mut img_vec = vec![0.0f32; plane * 3];
+    for y in 0..side_u {
+        for x in 0..side_u {
+            let p = resized.get_pixel(x as u32, y as u32);
+            let idx = y * side_u + x;
+            img_vec[idx] = p[0] as f32 / 255.0;
+            img_vec[plane + idx] = p[1] as f32 / 255.0;
+            img_vec[plane * 2 + idx] = p[2] as f32 / 255.0;
+        }
+    }
+
+    let tensor = Tensor::from_array(([1usize, 3, side_u, side_u], img_vec))
+        .map_err(|e| format!("构造 SLBR 张量失败: {e}"))?;
+    let outputs = sess
+        .run(ort::inputs![input_name => tensor])
+        .map_err(|e| format!("SLBR 盲分解推理失败: {e}"))?;
+    let (_shape, out_f32) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| format!("提取 SLBR 输出张量失败: {e}"))?;
+    if out_f32.len() < plane * 3 {
+        return Err(format!("SLBR 输出维度异常 ({})", out_f32.len()));
+    }
+
+    let mut sample_min = f32::INFINITY;
+    let mut sample_max = f32::NEG_INFINITY;
+    for &v in out_f32.iter().step_by(64) {
+        sample_min = sample_min.min(v);
+        sample_max = sample_max.max(v);
+    }
+    let mut pred_256 = RgbImage::new(side, side);
+    for y in 0..side_u {
+        for x in 0..side_u {
+            let idx = y * side_u + x;
+            pred_256.put_pixel(
+                x as u32,
+                y as u32,
+                Rgb([
+                    map_f32_channel_to_u8(out_f32[idx], sample_min, sample_max),
+                    map_f32_channel_to_u8(out_f32[plane + idx], sample_min, sample_max),
+                    map_f32_channel_to_u8(out_f32[plane * 2 + idx], sample_min, sample_max),
+                ]),
+            );
+        }
+    }
+    let pred_full = image::imageops::resize(&pred_256, orig_w, orig_h, FilterType::CatmullRom);
+    Ok(soft_feathered_composite(
+        rgb_orig, &pred_full, hole_orig, feather_px,
+    ))
+}
+
 /// Runs pure 1-input 4-channel float32 MI-GAN (`[1, 4, 512, 512]` -> `[1, 3, 512, 512]`).
-/// Channel 0 = `mask - 0.5` (`1.0` known, `0.0` hole); channels 1..3 = `(rgb / 127.5 - 1.0) * mask`.
+/// Uses pixel-exact stroke mask + soft feathered compositing so clean background is NEVER damaged.
 fn run_migan_f32_single(
     sess: &mut Session,
     input_name: &str,
     rgb_orig: &RgbImage,
     mask_boxes: &[NormalizedMaskBox],
+    mask_b64: Option<&str>,
     dilate_px: u32,
+    feather_px: u32,
+    opaque_box: bool,
 ) -> Result<RgbImage, String> {
     let (orig_w, orig_h) = rgb_orig.dimensions();
     let resized = if orig_w == LAMA_SIZE && orig_h == LAMA_SIZE {
@@ -194,27 +515,13 @@ fn run_migan_f32_single(
 
     let side = LAMA_SIZE as usize;
     let plane = side * side;
-    let mut mask_f = vec![1.0f32; plane];
-    let pad = dilate_px.min(36) as i32;
-    for b in mask_boxes {
-        let x0 = ((b.x0.clamp(0.0, 1.0) * LAMA_SIZE as f32) as i32 - pad).max(0) as usize;
-        let y0 = ((b.y0.clamp(0.0, 1.0) * LAMA_SIZE as f32) as i32 - pad).max(0) as usize;
-        let x1 = ((b.x1.clamp(0.0, 1.0) * LAMA_SIZE as f32) as i32 + pad)
-            .min(LAMA_SIZE as i32) as usize;
-        let y1 = ((b.y1.clamp(0.0, 1.0) * LAMA_SIZE as f32) as i32 + pad)
-            .min(LAMA_SIZE as i32) as usize;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                mask_f[y * side + x] = 0.0;
-            }
-        }
-    }
+    let hole_512 = build_stroke_hole_mask(&resized, mask_boxes, mask_b64, dilate_px, opaque_box);
 
     let mut input_vec = vec![0.0f32; plane * 4];
     for y in 0..side {
         for x in 0..side {
             let idx = y * side + x;
-            let m = mask_f[idx];
+            let m = if hole_512[idx] { 0.0f32 } else { 1.0f32 };
             let p = resized.get_pixel(x as u32, y as u32);
             input_vec[idx] = m - 0.5;
             input_vec[plane + idx] = (p[0] as f32 / 127.5 - 1.0) * m;
@@ -242,32 +549,26 @@ fn run_migan_f32_single(
         sample_max = sample_max.max(v);
     }
 
-    // Composite prediction inside hole while keeping original background pixels untouched
-    let mut out_512 = RgbImage::new(LAMA_SIZE, LAMA_SIZE);
+    let mut pred_512 = RgbImage::new(LAMA_SIZE, LAMA_SIZE);
     for y in 0..side {
         for x in 0..side {
             let idx = y * side + x;
-            if mask_f[idx] > 0.5 {
-                out_512.put_pixel(x as u32, y as u32, *resized.get_pixel(x as u32, y as u32));
-            } else {
-                let r = map_f32_channel_to_u8(out_f32[idx], sample_min, sample_max);
-                let g = map_f32_channel_to_u8(out_f32[plane + idx], sample_min, sample_max);
-                let b = map_f32_channel_to_u8(out_f32[plane * 2 + idx], sample_min, sample_max);
-                out_512.put_pixel(x as u32, y as u32, Rgb([r, g, b]));
-            }
+            let r = map_f32_channel_to_u8(out_f32[idx], sample_min, sample_max);
+            let g = map_f32_channel_to_u8(out_f32[plane + idx], sample_min, sample_max);
+            let b = map_f32_channel_to_u8(out_f32[plane * 2 + idx], sample_min, sample_max);
+            pred_512.put_pixel(x as u32, y as u32, Rgb([r, g, b]));
         }
     }
 
-    if orig_w == LAMA_SIZE && orig_h == LAMA_SIZE {
-        Ok(out_512)
+    let pred_full = if orig_w == LAMA_SIZE && orig_h == LAMA_SIZE {
+        pred_512
     } else {
-        Ok(image::imageops::resize(
-            &out_512,
-            orig_w,
-            orig_h,
-            FilterType::CatmullRom,
-        ))
-    }
+        image::imageops::resize(&pred_512, orig_w, orig_h, FilterType::CatmullRom)
+    };
+    let hole_orig = build_stroke_hole_mask(rgb_orig, mask_boxes, mask_b64, dilate_px, opaque_box);
+    Ok(soft_feathered_composite(
+        rgb_orig, &pred_full, &hole_orig, feather_px,
+    ))
 }
 
 fn run_migan_uint8(
@@ -276,7 +577,10 @@ fn run_migan_uint8(
     mask_input: &str,
     rgb_orig: &RgbImage,
     mask_boxes: &[NormalizedMaskBox],
+    mask_b64: Option<&str>,
     dilate_px: u32,
+    feather_px: u32,
+    opaque_box: bool,
 ) -> Result<RgbImage, String> {
     let (orig_w, orig_h) = rgb_orig.dimensions();
     let (tw, th) = compute_migan_dims(orig_w, orig_h);
@@ -290,7 +594,6 @@ fn run_migan_uint8(
     let th_usize = th as usize;
     let plane = tw_usize * th_usize;
 
-    // NCHW uint8 [1, 3, H, W] in 0..=255
     let mut img_vec = vec![0u8; plane * 3];
     for y in 0..th_usize {
         for x in 0..tw_usize {
@@ -302,20 +605,8 @@ fn run_migan_uint8(
         }
     }
 
-    // MI-GAN mask convention: 255 = keep original pixel, 0 = hole to inpaint
-    let mut mask_vec = vec![255u8; plane];
-    let pad = dilate_px.min(36) as i32;
-    for b in mask_boxes {
-        let x0 = ((b.x0.clamp(0.0, 1.0) * tw as f32) as i32 - pad).max(0) as usize;
-        let y0 = ((b.y0.clamp(0.0, 1.0) * th as f32) as i32 - pad).max(0) as usize;
-        let x1 = ((b.x1.clamp(0.0, 1.0) * tw as f32) as i32 + pad).min(tw as i32) as usize;
-        let y1 = ((b.y1.clamp(0.0, 1.0) * th as f32) as i32 + pad).min(th as i32) as usize;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                mask_vec[y * tw_usize + x] = 0;
-            }
-        }
-    }
+    let hole_tw = build_stroke_hole_mask(&resized, mask_boxes, mask_b64, dilate_px, opaque_box);
+    let mask_vec: Vec<u8> = hole_tw.iter().map(|&h| if h { 0 } else { 255 }).collect();
 
     let img_in = Tensor::from_array(([1usize, 3, th_usize, tw_usize], img_vec))
         .map_err(|e| format!("构造 MI-GAN 图像张量失败: {e}"))?;
@@ -363,16 +654,15 @@ fn run_migan_uint8(
         }
     }
 
-    if orig_w == tw && orig_h == th {
-        Ok(out_img)
+    let pred_full = if orig_w == tw && orig_h == th {
+        out_img
     } else {
-        Ok(image::imageops::resize(
-            &out_img,
-            orig_w,
-            orig_h,
-            FilterType::CatmullRom,
-        ))
-    }
+        image::imageops::resize(&out_img, orig_w, orig_h, FilterType::CatmullRom)
+    };
+    let hole_orig = build_stroke_hole_mask(rgb_orig, mask_boxes, mask_b64, dilate_px, opaque_box);
+    Ok(soft_feathered_composite(
+        rgb_orig, &pred_full, &hole_orig, feather_px,
+    ))
 }
 
 fn run_lama_f32(
@@ -381,10 +671,12 @@ fn run_lama_f32(
     mask_input: &str,
     rgb_orig: &RgbImage,
     mask_boxes: &[NormalizedMaskBox],
+    mask_b64: Option<&str>,
     dilate_px: u32,
+    feather_px: u32,
+    opaque_box: bool,
 ) -> Result<RgbImage, String> {
     let (orig_w, orig_h) = rgb_orig.dimensions();
-    // Resize crop to LaMa's exact 512x512 input resolution (NCHW float32 [0..1])
     let resized = image::imageops::resize(rgb_orig, LAMA_SIZE, LAMA_SIZE, FilterType::Triangle);
     let plane = (LAMA_SIZE * LAMA_SIZE) as usize;
     let mut img_vec = vec![0.0f32; plane * 3];
@@ -398,22 +690,8 @@ fn run_lama_f32(
         }
     }
 
-    // LaMa mask convention: 1.0 = hole to inpaint, 0.0 = keep original pixel
-    let mut mask_vec = vec![0.0f32; plane];
-    let pad = dilate_px.min(36) as i32;
-    for b in mask_boxes {
-        let x0 = ((b.x0.clamp(0.0, 1.0) * LAMA_SIZE as f32) as i32 - pad).max(0) as usize;
-        let y0 = ((b.y0.clamp(0.0, 1.0) * LAMA_SIZE as f32) as i32 - pad).max(0) as usize;
-        let x1 = ((b.x1.clamp(0.0, 1.0) * LAMA_SIZE as f32) as i32 + pad)
-            .min(LAMA_SIZE as i32) as usize;
-        let y1 = ((b.y1.clamp(0.0, 1.0) * LAMA_SIZE as f32) as i32 + pad)
-            .min(LAMA_SIZE as i32) as usize;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                mask_vec[y * (LAMA_SIZE as usize) + x] = 1.0;
-            }
-        }
-    }
+    let hole_512 = build_stroke_hole_mask(&resized, mask_boxes, mask_b64, dilate_px, opaque_box);
+    let mask_vec: Vec<f32> = hole_512.iter().map(|&h| if h { 1.0 } else { 0.0 }).collect();
 
     let img_in = Tensor::from_array(([1usize, 3, LAMA_SIZE as usize, LAMA_SIZE as usize], img_vec))
         .map_err(|e| format!("构造图像张量失败: {e}"))?;
@@ -430,7 +708,6 @@ fn run_lama_f32(
         return Err(format!("LaMa 输出维度异常 ({})", out_data.len()));
     }
 
-    // Auto-detect output scale: Carve/LaMa-ONNX outputs [0..255], some exports output [0..1]
     let mut sample_max: f32 = 0.0;
     for i in (0..plane.min(4096)).step_by(16) {
         sample_max = sample_max.max(out_data[i].abs());
@@ -448,16 +725,15 @@ fn run_lama_f32(
         }
     }
 
-    if orig_w == LAMA_SIZE && orig_h == LAMA_SIZE {
-        Ok(out_512)
+    let pred_full = if orig_w == LAMA_SIZE && orig_h == LAMA_SIZE {
+        out_512
     } else {
-        Ok(image::imageops::resize(
-            &out_512,
-            orig_w,
-            orig_h,
-            FilterType::CatmullRom,
-        ))
-    }
+        image::imageops::resize(&out_512, orig_w, orig_h, FilterType::CatmullRom)
+    };
+    let hole_orig = build_stroke_hole_mask(rgb_orig, mask_boxes, mask_b64, dilate_px, opaque_box);
+    Ok(soft_feathered_composite(
+        rgb_orig, &pred_full, &hole_orig, feather_px,
+    ))
 }
 
 impl AiGpuEngine {
@@ -474,23 +750,31 @@ impl AiGpuEngine {
         // DXGI reports ~5994 MB for 6GB dGPUs (e.g. RTX 3060 Laptop) due to WDDM reservation.
         let l4_hw_eligible = inputs.is_discrete_gpu && inputs.vram_mb >= 5600;
         let l4_rife_concurrent_ok = inputs.vram_mb >= 10_240;
+        let slbr_ready = inputs.slbr_path.is_some();
         let migan_ready = inputs.migan_path.is_some();
         let lama_ready = inputs.lama_path.is_some();
-        let inpaint_ready = inputs.dll_path.is_some() && (migan_ready || lama_ready);
-        let inpaint_engine = if migan_ready {
-            "migan"
+        let inpaint_ready = inputs.dll_path.is_some() && (slbr_ready || migan_ready || lama_ready);
+        let inpaint_engine = if slbr_ready {
+            "slbr"
         } else if lama_ready {
             "lama"
+        } else if migan_ready {
+            "migan"
         } else {
             "none"
         };
         json!({
             "directml_dll_ready": inputs.dll_path.is_some(),
             "directml_dll_path": inputs.dll_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "alpha_deblend_ready": true,
+            "slbr_model_ready": slbr_ready,
             "migan_model_ready": migan_ready,
             "inpaint_ready": inpaint_ready,
             "inpaint_engine": inpaint_engine,
             "lama_model_ready": lama_ready,
+            "tspan_model_ready": inputs.tspan_path.is_some(),
+            "propainter_ready": inputs.propainter_dir.is_some(),
+            "offline_export_ready": inputs.ffmpeg_path.is_some(),
             "lama_loaded": loaded.is_some(),
             "lama_provider": loaded.map(|l| l.provider.as_str()).unwrap_or("unloaded"),
             "lama_last_ms": loaded.map(|l| l.last_ms).unwrap_or(0),
@@ -566,39 +850,58 @@ impl AiGpuEngine {
         res.clone()
     }
 
-    /// Auto-selects the best installed GPU neural inpainting model (MI-GAN DirectML preferred
-    /// unless `preferred_engine == Some("lama")` and LaMa is installed).
+    /// Auto-selects the best installed GPU neural model:
+    /// SLBR/DENet blind decomposition (preserves semi-transparent pixels!) > LaMa > MI-GAN.
     #[allow(clippy::too_many_arguments)]
     pub fn inpaint_auto_blocking(
         &self,
         dll_path: &Path,
+        slbr_path: Option<&Path>,
         migan_path: Option<&Path>,
         lama_path: Option<&Path>,
         preferred_engine: Option<&str>,
         image_b64: &str,
         mask_boxes: &[NormalizedMaskBox],
+        mask_b64: Option<&str>,
         dilate_px: u32,
+        feather_px: u32,
+        opaque_box: bool,
     ) -> Result<LamaInpaintResult, String> {
         let chosen = match preferred_engine
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("lama") => lama_path.or(migan_path),
-            _ => migan_path.or(lama_path),
+            Some("slbr") => slbr_path.or(lama_path).or(migan_path),
+            Some("lama") => lama_path.or(slbr_path).or(migan_path),
+            Some("migan") => migan_path.or(slbr_path).or(lama_path),
+            _ => slbr_path.or(lama_path).or(migan_path),
         }
-        .ok_or_else(|| "尚未安装可用的 AI 去水印模型（MI-GAN 或 LaMa）".to_string())?;
-        self.inpaint_roi_blocking(dll_path, chosen, image_b64, mask_boxes, dilate_px)
+        .ok_or_else(|| "尚未安装可用的 AI 去水印模型（SLBR / LaMa / MI-GAN）".to_string())?;
+        self.inpaint_roi_blocking(
+            dll_path,
+            chosen,
+            image_b64,
+            mask_boxes,
+            mask_b64,
+            dilate_px,
+            feather_px,
+            opaque_box,
+        )
     }
 
-    /// Runs REAL GPU neural inpainting (auto-detecting MI-GAN uint8 or LaMa f32 tensor signature)
-    /// on a cropped ROI patch + normalized mask boxes inside that patch.
+    /// Runs REAL GPU neural inpainting / blind decomposition on a cropped ROI patch + pixel-exact
+    /// stroke mask with soft feathered compositing (zero damage outside strokes!).
+    #[allow(clippy::too_many_arguments)]
     pub fn inpaint_roi_blocking(
         &self,
         dll_path: &Path,
         model_path: &Path,
         image_b64: &str,
         mask_boxes: &[NormalizedMaskBox],
+        mask_b64: Option<&str>,
         dilate_px: u32,
+        feather_px: u32,
+        opaque_box: bool,
     ) -> Result<LamaInpaintResult, String> {
         if mask_boxes.is_empty() {
             return Err("未提供需要修复的水印区域坐标".into());
@@ -710,15 +1013,43 @@ impl AiGpuEngine {
                        mask_name: &str|
          -> Result<RgbImage, String> {
             match kind {
-                InpaintKind::MiganFloat32Single => {
-                    run_migan_f32_single(sess, img_name, &rgb_orig, mask_boxes, dilate_px)
+                InpaintKind::SlbrBlindDecomp => {
+                    let hole_orig =
+                        build_stroke_hole_mask(&rgb_orig, mask_boxes, mask_b64, dilate_px, opaque_box);
+                    run_slbr_blind_decomp(sess, img_name, &rgb_orig, &hole_orig, feather_px)
                 }
-                InpaintKind::MiganUint8 => {
-                    run_migan_uint8(sess, img_name, mask_name, &rgb_orig, mask_boxes, dilate_px)
-                }
-                InpaintKind::LamaFloat32 => {
-                    run_lama_f32(sess, img_name, mask_name, &rgb_orig, mask_boxes, dilate_px)
-                }
+                InpaintKind::MiganFloat32Single => run_migan_f32_single(
+                    sess,
+                    img_name,
+                    &rgb_orig,
+                    mask_boxes,
+                    mask_b64,
+                    dilate_px,
+                    feather_px,
+                    opaque_box,
+                ),
+                InpaintKind::MiganUint8 => run_migan_uint8(
+                    sess,
+                    img_name,
+                    mask_name,
+                    &rgb_orig,
+                    mask_boxes,
+                    mask_b64,
+                    dilate_px,
+                    feather_px,
+                    opaque_box,
+                ),
+                InpaintKind::LamaFloat32 => run_lama_f32(
+                    sess,
+                    img_name,
+                    mask_name,
+                    &rgb_orig,
+                    mask_boxes,
+                    mask_b64,
+                    dilate_px,
+                    feather_px,
+                    opaque_box,
+                ),
             }
         };
 
@@ -795,7 +1126,8 @@ mod tests {
         assert_eq!(s_both["migan_model_ready"], true);
         assert_eq!(s_both["lama_model_ready"], true);
         assert_eq!(s_both["inpaint_ready"], true);
-        assert_eq!(s_both["inpaint_engine"], "migan");
+        assert_eq!(s_both["inpaint_engine"], "lama");
+        assert_eq!(s_both["alpha_deblend_ready"], true);
 
         let s_lama = engine.status_json(AiStatusInputs {
             dll_path: dll,
@@ -859,7 +1191,7 @@ mod tests {
         let mut last = None;
         for i in 0..4 {
             let res = engine
-                .inpaint_roi_blocking(&dll, &migan, &b64, &boxes, 4)
+                .inpaint_roi_blocking(&dll, &migan, &b64, &boxes, None, 4, 4, true)
                 .expect("DirectML inpaint should succeed");
             println!(
                 "iter#{i}: provider={} engine={} elapsed_ms={} size={}x{}",
@@ -887,5 +1219,22 @@ mod tests {
         assert!((center[0] as i32 - 200).abs() < 25, "red channel restored: {:?}", center);
         assert!((center[1] as i32 - 60).abs() < 25, "green channel restored: {:?}", center);
         assert!((center[2] as i32 - 40).abs() < 25, "blue channel restored: {:?}", center);
+    }
+
+    #[test]
+    fn soft_feathered_composite_preserves_outer_pixels_bit_exact() {
+        let orig = RgbImage::from_pixel(64, 64, Rgb([40, 80, 120]));
+        let pred = RgbImage::from_pixel(64, 64, Rgb([200, 150, 100]));
+        let mut hole = vec![false; 64 * 64];
+        for y in 26..38 {
+            for x in 26..38 {
+                hole[y * 64 + x] = true;
+            }
+        }
+        let out = soft_feathered_composite(&orig, &pred, &hole, 4);
+        assert_eq!(*out.get_pixel(4, 4), Rgb([40, 80, 120]));
+        assert_eq!(*out.get_pixel(60, 60), Rgb([40, 80, 120]));
+        let c = out.get_pixel(32, 32);
+        assert!(c[0] > 150, "center inside hole should receive prediction: {c:?}");
     }
 }

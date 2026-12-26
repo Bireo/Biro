@@ -2,11 +2,13 @@ package io.biro.cinema
 
 import android.annotation.SuppressLint
 import android.app.PictureInPictureParams
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -40,9 +42,10 @@ class MainActivity : AppCompatActivity() {
     private var lastBackTapMs: Long = 0
     private var isPlayerOpen: Boolean = false
     private var isDarkTheme: Boolean = true
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     companion object {
-        private const val ASSET_VERSION = "1.0.10-r1"
+        private const val ASSET_VERSION = "1.0.11-r1"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -139,6 +142,51 @@ class MainActivity : AppCompatActivity() {
         )
 
         bootRustServer()
+        acquireMulticastLock()
+    }
+
+    private fun acquireMulticastLock() {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val lock = wm.createMulticastLock("BiroDLNALock").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            multicastLock = lock
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            multicastLock?.takeIf { it.isHeld }?.release()
+        } catch (_: Throwable) {
+        }
+        super.onDestroy()
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (::webView.isInitialized) {
+            webView.evaluateJavascript(
+                "window.__biroNativePipChanged && window.__biroNativePipChanged(${if (isInPictureInPictureMode) "true" else "false"});",
+                null,
+            )
+            if (!isInPictureInPictureMode) {
+                rootContainer.postDelayed({
+                    if (!isFinishing && !isDestroyed) {
+                        pushSafeAreaInsets()
+                        webView.evaluateJavascript(
+                            "if(window.__biroRefreshPlatform)window.__biroRefreshPlatform();",
+                            null,
+                        )
+                    }
+                }, 80)
+            }
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -247,6 +295,12 @@ class MainActivity : AppCompatActivity() {
                 setOrientation: function(mode) {
                   try { BiroAndroidBridge.setOrientation(mode || 'auto'); } catch (e) {}
                 },
+                enterPip: function(w, h) {
+                  try { return Boolean(BiroAndroidBridge.enterPip(Number(w || 16), Number(h || 9))); } catch (e) { return false; }
+                },
+                openSystemCast: function() {
+                  try { return Boolean(BiroAndroidBridge.openSystemCast()); } catch (e) { return false; }
+                },
                 installApk: function(localPath) {
                   try { return Boolean(BiroAndroidBridge.installApk(String(localPath || ''))); } catch (e) { return false; }
                 },
@@ -335,6 +389,51 @@ class MainActivity : AppCompatActivity() {
                     else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                 }
             }
+        }
+
+        @JavascriptInterface
+        fun enterPip(aspectW: Int, aspectH: Int): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+            val safeW = if (aspectW > 0) aspectW else 16
+            val safeH = if (aspectH > 0) aspectH else 9
+            // Android PictureInPictureParams requires aspect ratio between 1:2.39 and 2.39:1
+            val ratio = safeW.toFloat() / safeH.toFloat()
+            val clamped = when {
+                ratio > 2.35f -> Rational(235, 100)
+                ratio < 0.43f -> Rational(43, 100)
+                else -> Rational(safeW, safeH)
+            }
+            runOnUiThread {
+                try {
+                    val params = PictureInPictureParams.Builder()
+                        .setAspectRatio(clamped)
+                        .build()
+                    enterPictureInPictureMode(params)
+                } catch (_: Throwable) {
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun openSystemCast(): Boolean {
+            runOnUiThread {
+                try {
+                    val intent = Intent(Settings.ACTION_CAST_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                } catch (_: Throwable) {
+                    try {
+                        val fallback = Intent(Settings.ACTION_WIRELESS_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(fallback)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            return true
         }
 
         @JavascriptInterface

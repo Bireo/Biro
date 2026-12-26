@@ -308,6 +308,39 @@ impl PackManager {
         find_file_recursive(&base, "onnxruntime.dll", 5)
     }
 
+    pub fn find_slbr_model(&self) -> Option<PathBuf> {
+        let models = self.enhancer_dir().join("models");
+        for name in ["slbr_decomp.onnx", "denet_decomp.onnx", "slbr_v1.onnx"] {
+            let p = models.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    pub fn find_tspan_model(&self) -> Option<PathBuf> {
+        let models = self.enhancer_dir().join("models");
+        for name in ["tspan_x2_fp16.onnx", "tspan_x2.onnx"] {
+            let p = models.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    pub fn find_propainter_dir(&self) -> Option<PathBuf> {
+        let enh = self.enhancer_dir();
+        for sub in ["propainter", "alpha-aware-watermark"] {
+            let d = enh.join(sub);
+            if d.is_dir() && (d.join("inference_propainter.py").is_file() || d.join("cli.py").is_file()) {
+                return Some(d);
+            }
+        }
+        None
+    }
+
     pub fn find_lama_model(&self) -> Option<PathBuf> {
         let p = self.enhancer_dir().join("models").join("lama_roi_fp16.onnx");
         if p.is_file() { Some(p) } else { None }

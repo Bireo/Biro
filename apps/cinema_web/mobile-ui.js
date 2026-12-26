@@ -726,8 +726,18 @@ function buildMorePopoverHtml() {
   const s = ctx.state;
   const enh = s.player.enhancement || {};
   const pur = enh.purify || {};
-  const wmActive = (pur.watermark_mode || 'off') !== 'off';
-  const canOcr = hasNativeMobileOcr();
+  const wmMode = pur.watermark_mode || 'off';
+  const wmActive = wmMode !== 'off';
+  const roiCnt = pur.fallback_rois?.length || 0;
+  const purifySummary = wmActive
+    ? isIpadShell()
+      ? '无损去混合'
+      : '极速无痕'
+    : roiCnt > 0
+      ? `手动框选(${roiCnt})`
+      : pur.clean_hls_ads !== false
+        ? '守护中'
+        : '关闭';
   const dInfo = ctx?.getDecodeRouteInfo?.() || {};
   const decodeSummary = getDecodeShortLabel(dInfo);
 
@@ -776,6 +786,10 @@ function buildMorePopoverHtml() {
       }
 
       <div class="m-settings-group">
+        <button class="m-nav-row" type="button" data-m-open-purify="1">
+          <span class="m-nav-row-title">画面净化${wmActive || roiCnt > 0 ? '<span class="m-purify-dot"></span>' : ''}</span>
+          <span class="m-nav-row-val">${esc(purifySummary)} ›</span>
+        </button>
         <button class="m-nav-row" type="button" data-m-open-decode="1">
           <span class="m-nav-row-title">解码与引擎</span>
           <span class="m-nav-row-val">${esc(decodeSummary)} ›</span>
@@ -820,32 +834,6 @@ function buildMorePopoverHtml() {
 
         <div class="m-pop-row">
           <div>
-            <div>去插播广告</div>
-            <div class="m-pop-hint">切片层剔除 · 零耗电</div>
-          </div>
-          <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_hls" ${pur.clean_hls_ads !== false ? 'checked' : ''} /><i></i></label>
-        </div>
-
-        ${
-          canOcr
-            ? `<div class="m-pop-row">
-                <div>
-                  <div>智能去水印</div>
-                  <div class="m-pop-hint">Vision 引擎 · 与画质增强互斥</div>
-                </div>
-                <label class="ios-switch sm"><input type="checkbox" data-m-toggle="mobile_wm" ${wmActive ? 'checked' : ''} /><i></i></label>
-              </div>`
-            : `<div class="m-pop-row">
-                <div>
-                  <div>黑边净化</div>
-                  <div class="m-pop-hint">宽屏黑边硬字无损清零</div>
-                </div>
-                <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_lb" ${pur.clean_letterbox_ads !== false ? 'checked' : ''} /><i></i></label>
-              </div>`
-        }
-
-        <div class="m-pop-row">
-          <div>
             <div>弹幕源</div>
             <div class="m-pop-hint">${esc(dmBadgeText)}</div>
           </div>
@@ -854,6 +842,111 @@ function buildMorePopoverHtml() {
       </div>
     </div>
   `;
+}
+
+function buildPurifyPopoverHtml() {
+  if (!ctx) return '';
+  const isIpad = isIpadShell();
+  const s = ctx.state;
+  const enh = s.player.enhancement || {};
+  const pur = enh.purify || {};
+  const wmMode = pur.watermark_mode || 'off';
+  const wmActive = wmMode !== 'off';
+  const splitOn = enh.split_compare_ratio != null;
+  const rois = pur.fallback_rois || [];
+  const tier = ctx.getPurifyTierInfo?.() || {
+    label: isIpad ? 'iPad 物理去混合' : '手机轻量无痕',
+    badge: isIpad ? '60FPS · 触控框选' : '逆混合 · 零发热',
+    allowManualRoi: isIpad,
+  };
+  const sum = ctx.getPurifyEngineSummary?.() || {
+    active: wmActive,
+    pill: wmActive ? '✦ 逆向去混合运行中' : '待命',
+    detail: '自动分离半透明水印，不伤原画并护画质',
+  };
+
+  return `
+    <div class="m-pop-scroll">
+      <div class="m-pop-top-bar">
+        ${
+          popoverBackTarget === 'more'
+            ? `<button class="m-pop-back-btn" type="button" data-m-pop-back="more">‹ 返回</button>`
+            : ''
+        }
+        <span class="m-pop-title">画面净化</span>
+        <label class="m-pop-inline-switch">
+          <span>对比</span>
+          <span class="ios-switch sm"><input type="checkbox" data-m-toggle="split_compare" ${splitOn ? 'checked' : ''} /><i></i></span>
+        </label>
+      </div>
+
+      <div class="m-purify-tier-pill">${esc(tier.label)} · ${esc(tier.badge)}</div>
+
+      <div class="m-pop-label"><span>水印消除</span><span class="m-nav-row-val">${wmActive ? (isIpad ? '无损去混合' : '极速无痕') : '关闭'}</span></div>
+      <div class="m-pop-chips" style="margin-bottom:8px">
+        <button class="m-chip ${!wmActive ? 'active' : ''}" type="button" data-m-wm-mode="off">关闭</button>
+        <button class="m-chip ${wmActive ? 'active' : ''}" type="button" data-m-wm-mode="auto_temporal">${isIpad ? '无损去混合' : '极速无痕'}</button>
+      </div>
+
+      <div class="m-purify-status-card">
+        <div class="m-purify-status-head">
+          <span class="m-purify-status-pill ${sum.active ? 'active' : ''}">${esc(sum.pill)}</span>
+          ${wmActive ? `<button class="m-chip" type="button" data-m-recal-alpha="1" style="padding:3px 8px;font-size:10.5px">重校准</button>` : ''}
+        </div>
+        <div class="m-pop-hint" style="margin-top:4px">${esc(sum.detail)}</div>
+      </div>
+
+      ${
+        isIpad
+          ? `<div class="m-settings-group" style="margin-top:8px">
+              <div class="m-pop-row">
+                <div>
+                  <div>触控框选擦除 (${rois.length}/2)</div>
+                  <div class="m-pop-hint">支持手指 / Pencil 精准框选水印</div>
+                </div>
+                <div style="display:flex;gap:6px">
+                  <button class="m-chip" type="button" data-m-roi-draw="1">框选</button>
+                  ${rois.length > 0 ? `<button class="m-chip" type="button" data-m-roi-clear="1">清空</button>` : ''}
+                </div>
+              </div>
+              <div class="m-pop-row">
+                <div>
+                  <div>仅水印出现时擦除</div>
+                  <div class="m-pop-hint">水印消失自动停用 · 防误伤正片</div>
+                </div>
+                <label class="ios-switch sm"><input type="checkbox" data-m-toggle="manual_gate" ${s.player.manualPresenceGate !== false ? 'checked' : ''} /><i></i></label>
+              </div>
+            </div>`
+          : ''
+      }
+
+      <div class="m-settings-group" style="margin-top:8px">
+        <div class="m-pop-row">
+          <div>
+            <div>自动去插播广告</div>
+            <div class="m-pop-hint">切片层无感跳过 · 零耗电</div>
+          </div>
+          <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_hls" ${pur.clean_hls_ads !== false ? 'checked' : ''} /><i></i></label>
+        </div>
+        <div class="m-pop-row">
+          <div>
+            <div>宽屏黑边净化</div>
+            <div class="m-pop-hint">上下黑边硬字无损清零</div>
+          </div>
+          <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_lb" ${pur.clean_letterbox_ads !== false ? 'checked' : ''} /><i></i></label>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderPurifyPopover(anchorEl, { fromMore = false, replace = false } = {}) {
+  popoverBackTarget = fromMore ? 'more' : null;
+  openFloatingPopover('purify', anchorEl, buildPurifyPopoverHtml(), {
+    width: isIpadShell() ? 318 : 268,
+    prefer: 'below',
+    replace,
+  });
 }
 
 function renderMorePopover(anchorEl, { replace = false } = {}) {
@@ -1071,6 +1164,8 @@ function refreshActivePopover() {
     pop.innerHTML = buildQualityPopoverHtml();
   } else if (activePopoverKind === 'more') {
     pop.innerHTML = buildMorePopoverHtml();
+  } else if (activePopoverKind === 'purify') {
+    pop.innerHTML = buildPurifyPopoverHtml();
   } else if (activePopoverKind === 'decode') {
     pop.innerHTML = buildDecodePopoverHtml();
   } else if (activePopoverKind === 'tracks') {
@@ -1301,6 +1396,51 @@ function handlePopoverClick(e) {
     return;
   }
 
+  const openPurifyBtn = e.target.closest?.('[data-m-open-purify]');
+  if (openPurifyBtn) {
+    haptic('light');
+    renderPurifyPopover(activeAnchorEl || $('#mPlayerMoreBtn'), { fromMore: true, replace: true });
+    return;
+  }
+
+  const wmModeBtn = e.target.closest?.('[data-m-wm-mode]');
+  if (wmModeBtn) {
+    haptic('light');
+    const targetMode = wmModeBtn.dataset.mWmMode || 'off';
+    // Phone thermal guard: disable heavy super-res only on phones (iPad allows concurrent SR + P1 deblend!)
+    if (targetMode !== 'off' && !isIpadShell() && ctx.state.player.enhancement?.super_res !== 'off') {
+      ctx.setEnhancementField('super_res', 'off');
+      ctx.showGestureToast('手机端防发热自动切回原画以运行极速无痕去水印', 1800);
+    }
+    ctx.setWatermarkMode(targetMode);
+    refreshActivePopover();
+    return;
+  }
+
+  const recalBtn = e.target.closest?.('[data-m-recal-alpha]');
+  if (recalBtn) {
+    haptic('light');
+    ctx.recalibrateAlphaMatte?.();
+    refreshActivePopover();
+    return;
+  }
+
+  const roiDrawBtn = e.target.closest?.('[data-m-roi-draw]');
+  if (roiDrawBtn) {
+    haptic('medium');
+    closeMobileSheet();
+    ctx.enterManualRoiDraw?.();
+    return;
+  }
+
+  const roiClearBtn = e.target.closest?.('[data-m-roi-clear]');
+  if (roiClearBtn) {
+    haptic('light');
+    ctx.clearManualRois?.();
+    refreshActivePopover();
+    return;
+  }
+
   const openDecodeBtn = e.target.closest?.('[data-m-open-decode]');
   if (openDecodeBtn) {
     haptic('light');
@@ -1406,6 +1546,9 @@ function handlePopoverChange(e) {
     } else {
       ctx.setWatermarkMode('off');
     }
+    refreshActivePopover();
+  } else if (key === 'manual_gate') {
+    ctx.toggleManualPresenceGate?.(input.checked);
     refreshActivePopover();
   } else if (key === 'purify_hls') {
     const el = $('#togglePurifyHls');

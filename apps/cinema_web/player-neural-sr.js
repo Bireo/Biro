@@ -335,16 +335,18 @@ export class WebGLNeuralSR {
     let maxW = 1920;
     let maxH = 1080;
     if (mode === 5) {
+      // Never downscale crisp 1080p anime into blurry 720p!
+      // Keep full native resolution up to 1080p (1920x1080) and only scale down gently if thermal watchdog trips.
       if (deviceClass === 'phone') {
-        maxW = 1280;
-        maxH = 720;
+        maxW = 1920;
+        maxH = 1080;
       } else if (deviceClass === 'ipad') {
-        maxW = 1600;
-        maxH = 900;
+        maxW = 1920;
+        maxH = 1080;
       }
       if (isTouchDevice || !isNvidia) {
-        maxW = Math.max(320, Math.round(maxW * this.adaptiveCapScale));
-        maxH = Math.max(180, Math.round(maxH * this.adaptiveCapScale));
+        maxW = Math.max(960, Math.round(maxW * this.adaptiveCapScale));
+        maxH = Math.max(540, Math.round(maxH * this.adaptiveCapScale));
       }
     } else if (!isNvidia) {
       if (mode === 2) {

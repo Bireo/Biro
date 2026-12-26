@@ -4820,12 +4820,70 @@ body.theme-light .ctx-item:hover:not(:disabled) {
 .purify-raw-btn:active { transform: scale(0.94); }
 .purify-raw-btn.is-raw { background: rgba(245, 158, 11, 0.22); border-color: rgba(245, 158, 11, 0.55); color: #fde68a; }
 .purify-roi-actions { display: flex; gap: 8px; }
+.purify-tier-row {
+  display: flex;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.purify-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #a7f3d0;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.14);
+  border: 0.5px solid rgba(52, 211, 153, 0.32);
+  letter-spacing: 0.01em;
+}
+.purify-engine-card {
+  margin-top: 9px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 0.5px solid rgba(255, 255, 255, 0.09);
+}
+.purify-engine-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.purify-export-btn {
+  flex: 1;
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.22), rgba(56, 189, 248, 0.18));
+  border-color: rgba(52, 211, 153, 0.36);
+  color: #ecfdf5;
+}
+.purify-export-btn:hover {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.32), rgba(56, 189, 248, 0.26));
+}
+.purify-export-prog-wrap {
+  margin-top: 8px;
+}
+.purify-export-prog-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+  margin-bottom: 5px;
+}
+.purify-export-prog-bar {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #34d399, #38bdf8);
+  transition: width 0.25s ease;
+}
 
 .roi-draw-layer {
   position: absolute;
   inset: 0;
   z-index: 16;
   cursor: crosshair;
+  touch-action: none;
   background: rgba(5, 6, 10, 0.18);
 }
 .roi-draw-banner {

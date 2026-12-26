@@ -4,6 +4,7 @@
 //! + real Rust core-hw DXGI 1.6 probe, SQLite watch progress, Local/SMB/WebDAV/Alist/Jellyfin/Stremio, and DLNA/Handoff.
 
 mod ai_engine;
+mod alpha_deblend;
 mod catalog;
 mod danmaku;
 mod media_prefetch;
@@ -118,8 +119,10 @@ struct AppState {
     hls_seg_cache: Arc<RwLock<HashMap<String, (String, Vec<u8>, Instant)>>>,
     /// Unified 4K zero-watermark multi-channel hub (PanSou + Cloud Temp Transfer, Stremio + rqbit, Emby/Jellyfin).
     hub: Arc<premium_sources::PremiumHubManager>,
-    /// Real DirectML GPU ONNX neural inpainting engine (LaMa FFC).
+    /// Real DirectML GPU ONNX neural inpainting / blind decomposition engine (SLBR / LaMa / MI-GAN).
     ai_gpu: ai_engine::AiGpuEngine,
+    /// PC-only offline cinema-grade clean export job manager (P1 stroke mask + FFmpeg / ProPainter).
+    purify_export: alpha_deblend::PurifyExportManager,
     /// Real Native mpv GPU-Next (libplacebo / Vulkan / RTX VSR / VapourSynth RIFE) launcher & IPC controller.
     native_mpv: native_mpv::NativeMpvController,
     /// Multi-thread 2 MiB aligned HTTP Range prefetch & bounded LRU ring-buffer engine.
@@ -372,6 +375,7 @@ pub async fn start_embedded_server(
         hls_seg_cache: Arc::new(RwLock::new(HashMap::new())),
         hub: hub_mgr,
         ai_gpu: ai_engine::AiGpuEngine::new(),
+        purify_export: alpha_deblend::PurifyExportManager::new(),
         native_mpv: native_mpv::NativeMpvController::new(),
         media_prefetch: Arc::new(media_prefetch::MediaPrefetchEngine::new()),
         updater: updater::UpdateManager::new(data_dir.join("updates")),
@@ -518,6 +522,20 @@ pub async fn start_embedded_server(
             "/api/purify/classify-lines",
             post(api_purify_classify_lines),
         )
+        // P1 Multi-Frame Alpha Matte Inverse Deblending Solver & Cache
+        .route(
+            "/api/purify/alpha-solve",
+            post(api_purify_alpha_solve)
+                .layer(axum::extract::DefaultBodyLimit::max(28 * 1024 * 1024)),
+        )
+        .route(
+            "/api/purify/alpha-cache/{key}",
+            get(api_purify_alpha_cache_get).delete(api_purify_alpha_cache_delete),
+        )
+        // P2 PC-Only Offline Clean Export Pipeline
+        .route("/api/purify/export-clean", post(api_purify_export_clean))
+        .route("/api/purify/export-status", get(api_purify_export_status))
+        .route("/api/purify/export-cancel", post(api_purify_export_cancel))
         // Optional Modular Resource Packs & Multi-Mirror Developer Config
         .route("/api/packs", get(api_packs_list))
         .route("/api/packs/config", post(api_packs_save_config))
@@ -4153,8 +4171,11 @@ fn build_ai_status_value(state: &AppState) -> Value {
         .unwrap_or_default();
     state.ai_gpu.status_json(ai_engine::AiStatusInputs {
         dll_path: state.packs.find_onnxruntime_dll(),
+        slbr_path: state.packs.find_slbr_model(),
         migan_path: state.packs.find_migan_model(),
         lama_path: state.packs.find_lama_model(),
+        tspan_path: state.packs.find_tspan_model(),
+        propainter_dir: state.packs.find_propainter_dir(),
         mpv_path: state.packs.find_mpv_exe(),
         rife_script: state.packs.find_rife_script(),
         shaders_installed,
@@ -4181,14 +4202,24 @@ async fn api_ai_status(State(state): State<AppState>) -> Json<Value> {
 struct LamaInpaintReq {
     image_b64: String,
     boxes: Vec<ai_engine::NormalizedMaskBox>,
+    #[serde(default)]
+    mask_b64: Option<String>,
     #[serde(default = "default_lama_dilate")]
     dilate_px: u32,
+    #[serde(default = "default_lama_feather")]
+    feather_px: u32,
+    #[serde(default)]
+    opaque_box: bool,
     #[serde(default)]
     engine: Option<String>,
 }
 
 fn default_lama_dilate() -> u32 {
-    10
+    3
+}
+
+fn default_lama_feather() -> u32 {
+    4
 }
 
 async fn api_ai_lama_inpaint(
@@ -4199,29 +4230,35 @@ async fn api_ai_lama_inpaint(
         return Json(json!({
             "ok": false,
             "need_pack": "migan-roi-onnx",
-            "error": "尚未安装 AI 去水印引擎包，推荐在扩展包中下载「极速 GPU AI 消除引擎包 (MI-GAN DirectML · 约 40MB)」",
+            "error": "尚未安装 AI 去水印引擎包，推荐在扩展包中下载「极速 GPU AI 消除引擎包 (MI-GAN DirectML · 约 52MB)」或「LaMa 深度包」",
         }));
     };
+    let slbr = state.packs.find_slbr_model();
     let migan = state.packs.find_migan_model();
     let lama = state.packs.find_lama_model();
-    if migan.is_none() && lama.is_none() {
+    if slbr.is_none() && migan.is_none() && lama.is_none() {
         return Json(json!({
             "ok": false,
             "need_pack": "migan-roi-onnx",
-            "error": "缺少 AI 去水印模型文件，请在扩展包中下载「极速 GPU AI 消除引擎包 (MI-GAN)」或「LaMa 深度包」",
+            "error": "缺少 AI 去水印模型文件，请在扩展包中下载「LaMa 深度包」或「MI-GAN 极速包」",
         }));
     }
     let engine = state.ai_gpu.clone();
     let pref = req.engine.clone();
+    let mask_b64 = req.mask_b64.clone();
     let res = tokio::task::spawn_blocking(move || {
         engine.inpaint_auto_blocking(
             &dll,
+            slbr.as_deref(),
             migan.as_deref(),
             lama.as_deref(),
             pref.as_deref(),
             &req.image_b64,
             &req.boxes,
+            mask_b64.as_deref(),
             req.dilate_px,
+            req.feather_px,
+            req.opaque_box,
         )
     })
     .await;
@@ -4870,6 +4907,92 @@ async fn api_purify_classify_lines(
     Json(req): Json<ocr_purify::ClassifyLinesRequest>,
 ) -> Json<ocr_purify::OcrProbeResponse> {
     Json(ocr_purify::classify_external_lines(req))
+}
+
+async fn api_purify_alpha_solve(
+    State(state): State<AppState>,
+    Json(req): Json<alpha_deblend::AlphaSolveRequest>,
+) -> Json<alpha_deblend::AlphaSolveResponse> {
+    let data_dir = state.active_data_root.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        alpha_deblend::solve_alpha_matte_blocking(&data_dir, &req)
+    })
+    .await;
+    match res {
+        Ok(resp) => Json(resp),
+        Err(e) => Json(alpha_deblend::AlphaSolveResponse {
+            ok: false,
+            cache_key: String::new(),
+            cached: false,
+            roi: [0.0; 4],
+            width: 0,
+            height: 0,
+            matte_b64: String::new(),
+            stroke_mask_b64: String::new(),
+            mean_alpha: 0.0,
+            coverage_ratio: 0.0,
+            confidence: 0.0,
+            frames_used: 0,
+            strategy: "empty".into(),
+            elapsed_ms: 0,
+            error: Some(format!("Alpha Matte 求解任务中断: {e}")),
+        }),
+    }
+}
+
+async fn api_purify_alpha_cache_get(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Json<Value> {
+    match alpha_deblend::load_cached_matte(&state.active_data_root, &key) {
+        Some(hit) => Json(json!(hit)),
+        None => Json(json!({ "ok": false, "cached": false })),
+    }
+}
+
+async fn api_purify_alpha_cache_delete(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+) -> Json<Value> {
+    let deleted = alpha_deblend::delete_cached_matte(&state.active_data_root, &key);
+    Json(json!({ "ok": true, "deleted": deleted }))
+}
+
+async fn api_purify_export_clean(
+    State(state): State<AppState>,
+    Json(mut req): Json<alpha_deblend::PurifyExportRequest>,
+) -> Json<Value> {
+    let Some(ffmpeg_path) = find_ffmpeg_exe(&state) else {
+        return Json(json!({
+            "ok": false,
+            "need_pack": "ffmpeg-core",
+            "error": "离线无痕导出需要 FFmpeg 内核，请在扩展包中一键下载「全能解码与无损转封装包 (FFmpeg GPL)」",
+        }));
+    };
+    if req.stream_url.starts_with('/') {
+        let port = if state.server_port > 0 { state.server_port } else { 8789 };
+        req.stream_url = format!("http://127.0.0.1:{port}{}", req.stream_url);
+    }
+    let hw_encoders = detect_ffmpeg_hw_encoders(&ffmpeg_path);
+    let propainter_dir = state.packs.find_propainter_dir();
+    match state.purify_export.start_export(
+        state.active_data_root.clone(),
+        ffmpeg_path,
+        hw_encoders,
+        propainter_dir,
+        req,
+    ) {
+        Ok(st) => Json(json!({ "ok": true, "status": st })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_purify_export_status(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "ok": true, "status": state.purify_export.get_status() }))
+}
+
+async fn api_purify_export_cancel(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "ok": true, "status": state.purify_export.cancel() }))
 }
 
 // ======================== Auto-Updater API ========================

@@ -395,14 +395,6 @@ fn push_native_host_state(webview: &wry::WebView, info: &NativeHostInfo) {
     }
 }
 
-fn opaque_webview_bg(dark: bool) -> (u8, u8, u8, u8) {
-    if dark {
-        (10, 11, 14, 255)
-    } else {
-        (245, 245, 247, 255)
-    }
-}
-
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter("cinema_server=info,cinema_desktop=info,warn")
@@ -457,10 +449,18 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     {
-        wb = wb.with_undecorated_shadow(true);
+        // Per wry/tao Windows transparent-window requirement: build with undecorated shadow OFF
+        // and WS_EX_NOREDIRECTIONBITMAP ON so no opaque/white/garbled GDI redirection bitmap
+        // can ever occlude HWND_VIDEO (mpv) behind transparent WebView2 DirectComposition.
+        wb = wb
+            .with_undecorated_shadow(false)
+            .with_no_redirection_bitmap(true);
     }
 
     let window = wb.build(&event_loop).expect("failed to build Windows window");
+
+    #[cfg(target_os = "windows")]
+    window.set_undecorated_shadow(true);
 
     // Center window gracefully on primary monitor before showing
     if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
@@ -492,7 +492,6 @@ fn main() {
     let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&app_url)
         .with_transparent(true)
-        .with_background_color(opaque_webview_bg(true))
         .with_autoplay(true)
         .with_clipboard(true)
         .with_devtools(cfg!(debug_assertions))
@@ -604,7 +603,10 @@ fn main() {
                         let max = window.is_maximized();
                         let rounded = !max && !is_fullscreen;
                         #[cfg(target_os = "windows")]
-                        apply_dwm_chrome(&window, is_dark, rounded);
+                        {
+                            window.set_undecorated_shadow(rounded);
+                            apply_dwm_chrome(&window, is_dark, rounded);
+                        }
                         native_host.set_rounded(rounded);
                         native_host.sync_geometry();
                         push_window_state(&webview, max, is_pinned, is_fullscreen, is_mini_pip);
@@ -631,9 +633,13 @@ fn main() {
                         let want = msg.enabled.unwrap_or(!is_fullscreen);
                         is_fullscreen = want;
                         if want {
+                            #[cfg(target_os = "windows")]
+                            window.set_undecorated_shadow(false);
                             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                         } else {
                             window.set_fullscreen(None);
+                            #[cfg(target_os = "windows")]
+                            window.set_undecorated_shadow(!window.is_maximized());
                         }
                         let rounded = !window.is_maximized() && !is_fullscreen;
                         #[cfg(target_os = "windows")]
@@ -721,9 +727,6 @@ fn main() {
                         #[cfg(target_os = "windows")]
                         apply_dwm_chrome(&window, is_dark, rounded);
                         native_host.set_rounded(rounded);
-                        if !native_host.is_active() {
-                            let _ = webview.set_background_color(opaque_webview_bg(is_dark));
-                        }
                     }
                     "query_native_host" => {
                         let info = native_host.info();
@@ -734,13 +737,11 @@ fn main() {
                         if info.supported && info.active {
                             let rounded = !window.is_maximized() && !is_fullscreen;
                             native_host.set_rounded(rounded);
-                            let _ = webview.set_background_color((0, 0, 0, 0));
                         }
                         push_native_host_state(&webview, &info);
                     }
                     "exit_native_video" => {
                         let info = native_host.exit_video();
-                        let _ = webview.set_background_color(opaque_webview_bg(is_dark));
                         push_native_host_state(&webview, &info);
                     }
                     "pick_folder" => {

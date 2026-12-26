@@ -6498,22 +6498,11 @@ function hasActiveWebGLWatermarkPurify(enh = state.player.enhancement) {
   );
 }
 
-function shouldAutoUseEmbeddedNative(enh = state.player.enhancement) {
-  if (!isWindowsDesktop() || isTouchPlayerShell()) return false;
-  const host = getNativeHostInfo();
-  if (!host.supported || !(Number(host.wid) > 0)) return false;
-  if (!state.aiStatus?.mpv_gpu_ready) return false;
-  if (hasActiveWebGLWatermarkPurify(enh)) return false;
-  const sr = enh?.super_res || 'off';
-  const interp = enh?.interp || 'off';
-  const nativeSr =
-    isL4SuperRes(sr) ||
-    sr === 'art_cnn_c4_f32' ||
-    sr === 'art_cnn_c4_f16' ||
-    sr === 'anime4k_medium' ||
-    sr === 'anime4k_large';
-  const nativeInterp = interp === 'rife_lite_half_scale' || interp === 'temporal_smooth';
-  return nativeSr || nativeInterp;
+function shouldAutoUseEmbeddedNative() {
+  // Keep super-res, motion interpolation, HDR, and color switching 100% seamless & zero-black-screen
+  // inside the in-process WebGL2 / Zero-Copy <video> GPU pipeline! Native mpv runs only when the user
+  // explicitly selects it in "解码与引擎" (or for incompatible Dolby Vision / raw MKV streams).
+  return false;
 }
 
 let embeddedHudRafId = null;
@@ -8869,16 +8858,14 @@ async function setDecodeRoute(nextRoute, { applyNow = true } = {}) {
 
   const curSec = Math.max(0, getActivePlaybackTime());
   if (isMpvOpt) {
-    const hwdecOverride = target === 'mpv_sw' ? 'sw' : target === 'mpv_d3d11' ? 'd3d11' : 'vulkan';
+    const hwdecOverride = target === 'mpv_sw' ? 'sw' : 'd3d11';
     const ok = await launchNativeGpuPlayback({ hwdecOverride });
     if (ok) {
       state.player.activeDecodeBackend = target;
       state.player.activeDecodeReason =
         target === 'mpv_sw'
           ? '原生 mpv 多线程 CPU 软解 (--hwdec=no)'
-          : target === 'mpv_d3d11'
-            ? '原生 mpv D3D11VA 零拷贝独显硬解'
-            : '原生 mpv Vulkan 通用硬解';
+          : '原生 mpv D3D11VA 零拷贝独显硬解 (libplacebo)';
       syncDecodeRouteUi();
     }
     return ok;
@@ -8991,6 +8978,7 @@ async function launchNativeGpuPlayback({
       lut: enh.lut || 'none',
       clean_letterbox: enh.purify?.clean_letterbox_ads !== false,
       split_compare: enh.split_compare_ratio != null ? enh.split_compare_ratio : null,
+      audio_dsp: enh.audio_dsp || 'native',
     });
     if (!state.player.open) {
       if (canEmbed) exitEmbeddedNativeHost({ stopMpv: true, suppressResume: true });
@@ -10099,7 +10087,9 @@ function syncEnhancementUi() {
   if (srLbl) srLbl.textContent = SR_LABELS[enh.super_res] || '关闭';
   const srStrengthRow = $('#srStrengthRow');
   if (srStrengthRow) {
-    srStrengthRow.classList.toggle('hidden', enh.super_res === 'off' || webgl.isHardwareRtxDirectActive());
+    // Keep row in layout (dimmed/disabled instead of display:none) so #popoverAi height never jumps!
+    srStrengthRow.classList.remove('hidden');
+    srStrengthRow.classList.toggle('is-disabled', enh.super_res === 'off' || enh.super_res === 'rtx_vsr' || webgl.isHardwareRtxDirectActive());
   }
   const srRange = $('#srStrengthRange');
   const srVal = $('#srStrengthVal');
@@ -10153,10 +10143,17 @@ function applyEnhancementPipeline() {
   const enh = state.player.enhancement;
   // Silently enable deband on desktop/iPad whenever any visual enhancement is active
   if (!isTouchPlayerShell()) {
+    const pureRtxOnly =
+      (enh.super_res === 'off' || enh.super_res === 'rtx_vsr') &&
+      (enh.hdr_mode === 'auto_passthrough' || enh.hdr_mode === 'rtx_video_hdr') &&
+      enh.lut === 'none' &&
+      enh.interp === 'off' &&
+      enh.split_compare_ratio == null;
     enh.deband =
-      enh.super_res !== 'off' ||
-      enh.lut !== 'none' ||
-      enh.hdr_mode !== 'auto_passthrough';
+      !pureRtxOnly &&
+      (enh.super_res !== 'off' ||
+        enh.lut !== 'none' ||
+        enh.hdr_mode !== 'auto_passthrough');
   }
 
   // If embedded native mpv is running: hot-update over IPC (or seamlessly return to WebGL2 for OCR/LaMa watermark erasure)
@@ -10189,6 +10186,7 @@ function applyEnhancementPipeline() {
         lut: enh.lut || 'none',
         clean_letterbox: enh.purify?.clean_letterbox_ads !== false,
         split_compare: enh.split_compare_ratio != null ? enh.split_compare_ratio : null,
+        audio_dsp: enh.audio_dsp || 'native',
       })
       .then((res) => {
         if (mySeq !== nativeHotUpdateSeq || !state.player.open || !isEmbeddedNativeActive()) return;
@@ -11371,7 +11369,7 @@ async function loadActiveStream(
   if (effectiveRoute === 'mpv_d3d11' || effectiveRoute === 'mpv_vulkan' || effectiveRoute === 'mpv_sw') {
     if (canUseEmbeddedNativeMpv()) {
       setSeekPreviewSource(proxyUrl, isHls, stream.url, wantRaw);
-      const hwdecOverride = effectiveRoute === 'mpv_sw' ? 'sw' : effectiveRoute === 'mpv_d3d11' ? 'd3d11' : 'vulkan';
+      const hwdecOverride = effectiveRoute === 'mpv_sw' ? 'sw' : 'd3d11';
       if (userRoute === 'auto' && !wantsAutoEmbeddedSr) {
         showGestureToast(`✦ 最优解码分配：已启用窗内原生 GPU 引擎 (${DECODE_ROUTE_LABELS[effectiveRoute]})`, 2200);
       }
@@ -13333,7 +13331,7 @@ function renderTheaterSidePanel() {
             const eIdx = Math.min(ordered.length - 1, sIdx + PAGE - 1);
             const a = ordered[sIdx]?.ep?.episode ?? sIdx + 1;
             const b = ordered[eIdx]?.ep?.episode ?? eIdx + 1;
-            return `<button class="ep-range-btn ${pi === page ? 'active' : ''}" data-side-ep-page="${pi}" type="button">${a}-${b}</button>`;
+            return `<button class="side-ep-range-pill ${pi === page ? 'active' : ''}" data-side-ep-page="${pi}" aria-selected="${pi === page ? 'true' : 'false'}" type="button">${a}-${b}</button>`;
           }).join('');
           $$('[data-side-ep-page]', rangesEl).forEach((b) => {
             b.addEventListener('click', (e) => {
@@ -13342,6 +13340,12 @@ function renderTheaterSidePanel() {
               renderTheaterSidePanel();
             });
           });
+          const activeRangeBtn = rangesEl.querySelector('.side-ep-range-pill.active');
+          if (activeRangeBtn) {
+            requestAnimationFrame(() => {
+              activeRangeBtn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+            });
+          }
         } else {
           rangesEl.classList.add('hidden');
           rangesEl.innerHTML = '';
@@ -13790,31 +13794,26 @@ function bindPlayerControls() {
     });
   });
 
-  // Intent-based AI Super-Res (auto-picks strongest tier for device/hardware)
+  // Intent-based AI Super-Res (100% seamless 1-frame live switch, ZERO black screen or reload!)
   $$('#srIntentRow [data-sr-intent]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', () => {
       const intent = btn.dataset.srIntent;
-      if (!state.aiStatus) await fetchAiStatus();
       const targetMode = resolveSrIntentToMode(intent);
       state.player.enhancement.super_res = targetMode;
-      updateSettings({ defaultSuperRes: targetMode }, true);
-      if (!isEmbeddedNativeActive() && shouldAutoUseEmbeddedNative(state.player.enhancement)) {
-        const ok = await launchNativeGpuPlayback();
-        if (ok) return;
-      }
       applyEnhancementPipeline();
+      updateSettings({ defaultSuperRes: targetMode }, true);
       const labelMap = {
         off: 'AI 超分已关闭',
-        sharpen: '已开启锐化（L1 纯 GPU CAS · 零神经开销）',
-        anime: `已开启动漫增强（当前引擎：${SR_LABELS[targetMode] || targetMode}）`,
-        cinema: `已开启实拍超清（当前引擎：${SR_LABELS[targetMode] || targetMode}）`,
-        rtx: '已开启 RTX 硬件超分',
+        sharpen: '已开启锐化（无感实时生效）',
+        anime: `已开启动漫超分（${SR_LABELS[targetMode] || targetMode} · 无感生效）`,
+        cinema: `已开启实拍超清（${SR_LABELS[targetMode] || targetMode} · 无感生效）`,
+        rtx: '已开启 RTX 硬件超分（无感直通）',
       };
-      showGestureToast(labelMap[intent] || `已开启 ${SR_LABELS[targetMode] || targetMode}`, 2000);
+      showGestureToast(labelMap[intent] || `已开启 ${SR_LABELS[targetMode] || targetMode}`, 1600);
     });
   });
 
-  // Single-Toggle HDR (auto-selects RTX HDR on NVIDIA, else Zhencai HDR)
+  // Single-Toggle HDR (100% seamless live toggle)
   $('#toggleHdrSimple')?.addEventListener('change', (e) => {
     const on = Boolean(e.target.checked);
     const hasNvidiaRtx = Boolean(webgl.isNvidiaWebGL || state.hardware?.supports_rtx_video);
@@ -13825,53 +13824,19 @@ function bindPlayerControls() {
     showGestureToast(on ? `HDR 增强已开启（${HDR_LABELS[mode] || '臻彩 HDR'}）` : 'HDR 增强已关闭', 1400);
   });
 
-  // Independent Motion Interp + Color LUT + Audio DSP inside unified #popoverAi
+  // Independent Motion Interp + Color LUT + Audio DSP inside unified #popoverAi (all 100% instant seamless!)
   $$('#popoverAi .seg-row[data-field]').forEach((row) => {
     const field = row.dataset.field;
     $$('.seg-btn', row).forEach((btn) => {
-      btn.addEventListener('click', async () => {
+      btn.addEventListener('click', () => {
         const val = btn.dataset.val;
-        if (field === 'interp' && val !== 'off') {
-          if (canUseEmbeddedNativeMpv()) {
-            await fetchAiStatus();
-            const ai = state.aiStatus || {};
-            if (val === 'rife_lite_half_scale' && !ai.rife_gpu_ready) {
-              // Fall back cleanly to built-in WebGL2 optical-flow interpolation inside the player!
-              state.player.enhancement.interp = val;
-              applyEnhancementPipeline();
-              updateSettings({ defaultInterp: val }, true);
-              showGestureToast('已启用内置 WebGL2 60 帧光流补帧（安装 RIFE 包可升级窗内 AI 补帧）', 2200);
-              return;
-            }
-            if (
-              val === 'rife_lite_half_scale' &&
-              isL4SuperRes(state.player.enhancement.super_res) &&
-              !ai.l4_rife_concurrent_ok
-            ) {
-              state.player.enhancement.super_res = 'art_cnn_c4_f32';
-              showGestureToast('为防显存溢出，已将 L4 超分切至 L3 旗舰 4K 以配合 60 帧补帧', 2800);
-            }
-            state.player.enhancement.interp = val;
-            applyEnhancementPipeline();
-            await launchNativeGpuPlayback({ interpOverride: val });
-            return;
-          }
-          // Browser / non-embedded mode: run built-in WebGL2 optical-flow interpolation right inside Biro!
-          state.player.enhancement.interp = val;
-          applyEnhancementPipeline();
-          updateSettings({ defaultInterp: val }, true);
-          showGestureToast(
-            val === 'rife_lite_half_scale'
-              ? '已开启内置 WebGL2 高帧光流补帧（单窗口直出）'
-              : '已开启内置 WebGL2 影院平滑补帧（单窗口直出）',
-            1800
-          );
-          return;
+        if (field === 'audio_dsp') {
+          audioDsp.resume();
         }
-
         state.player.enhancement[field] = val;
         applyEnhancementPipeline();
         const settingFieldMap = {
+          interp: 'defaultInterp',
           lut: 'defaultLut',
           audio_dsp: 'defaultAudioDsp',
         };
@@ -13879,11 +13844,16 @@ function bindPlayerControls() {
           updateSettings({ [settingFieldMap[field]]: val }, true);
         }
         const toastMap = {
-          interp: '运动补帧已关闭',
+          interp:
+            val === 'off'
+              ? '运动补帧已关闭'
+              : val === 'rife_lite_half_scale'
+                ? '已开启 60 帧高帧补帧（无感生效）'
+                : '已开启影院平滑补帧（无感生效）',
           lut: val === 'none' ? '已恢复原色' : `色彩风格：${LUT_LABELS[val] || val}`,
           audio_dsp: `影院音效：${AUDIO_LABELS[val] || val}`,
         };
-        if (toastMap[field]) showGestureToast(toastMap[field], 1600);
+        if (toastMap[field]) showGestureToast(toastMap[field], 1500);
       });
     });
   });

@@ -24,7 +24,9 @@ mod imp {
         DwmFlush, DwmIsCompositionEnabled, DwmSetWindowAttribute, DWMWCP_DONOTROUND, DWMWCP_ROUND,
         DWMWA_WINDOW_CORNER_PREFERENCE,
     };
-    use windows::Win32::Graphics::Gdi::{ClientToScreen, GetStockObject, BLACK_BRUSH, HBRUSH};
+    use windows::Win32::Graphics::Gdi::{
+        ClientToScreen, FillRect, GetStockObject, BLACK_BRUSH, HBRUSH, HDC,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -32,9 +34,10 @@ mod imp {
         EndDeferWindowPos, GetClientRect, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible,
         RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
         HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SW_HIDE, WM_ACTIVATE, WM_EXITSIZEMOVE, WM_MOVE, WM_NCDESTROY, WM_SHOWWINDOW, WM_SIZE,
-        WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        SW_HIDE, WM_ACTIVATE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_NCACTIVATE,
+        WM_NCDESTROY, WM_NCPAINT, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const SUBCLASS_ID: usize = 0xB180_0001;
@@ -194,6 +197,16 @@ mod imp {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_ERASEBKGND {
+            unsafe {
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() {
+                    let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                    let _ = FillRect(HDC(wparam.0 as *mut _), &rc, brush);
+                }
+                return LRESULT(1);
+            }
+        }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
@@ -221,6 +234,22 @@ mod imp {
                     }
                 }
                 return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+        }
+
+        // Strictly suppress native Win32 non-client titlebar/frame painting in every state
+        // (windowed, maximized, fullscreen, focus/blur) so classic Windows caption bars never appear.
+        if msg == WM_NCPAINT {
+            return LRESULT(0);
+        }
+        if msg == WM_NCACTIVATE {
+            return LRESULT(1);
+        }
+
+        if msg == WM_ERASEBKGND && !state_ptr.is_null() {
+            let state = unsafe { &*state_ptr };
+            if state.active.load(Ordering::Acquire) {
+                return LRESULT(1);
             }
         }
 
@@ -379,13 +408,6 @@ mod imp {
                     active: false,
                 },
             }
-        }
-
-        pub fn is_active(&self) -> bool {
-            self.inner
-                .as_ref()
-                .map(|i| i.active.load(Ordering::Acquire) && !i.destroyed.load(Ordering::Acquire))
-                .unwrap_or(false)
         }
 
         pub fn enter_video(&self) -> NativeHostInfo {

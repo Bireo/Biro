@@ -69,6 +69,9 @@ pub struct NativeLaunchReq {
     /// Optional split-screen compare hairline position (`0.05..0.95`).
     #[serde(default)]
     pub split_compare: Option<f64>,
+    /// `"native" | "spatial_hrtf" | "night_dialogue_boost" | "spatial_night_combo"`
+    #[serde(default)]
+    pub audio_dsp: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,6 +93,8 @@ pub struct NativeHotUpdateReq {
     #[serde(default)]
     pub split_compare: Option<Option<f64>>,
     #[serde(default)]
+    pub audio_dsp: Option<String>,
+    #[serde(default)]
     pub speed: Option<f64>,
     #[serde(default)]
     pub volume: Option<f64>,
@@ -106,7 +111,22 @@ fn default_hwdec_mode() -> String {
 }
 
 /// Maps Biro color LUT preset names to `(contrast, saturation, gamma, brightness)` mpv eq values.
-pub fn lut_eq_params(lut: &str) -> (i32, i32, i32, i32) {
+pub fn audio_dsp_af_filter(mode: &str) -> Option<&'static str> {
+    match mode {
+        "spatial_hrtf" => Some(
+            "lavfi=[extrastereo=m=1.85,aecho=0.8:0.78:28|44:0.24|0.16,bass=g=4:f=95]",
+        ),
+        "night_dialogue_boost" => Some(
+            "lavfi=[highpass=f=110,equalizer=f=2400:t=q:w=1.0:g=7.5,equalizer=f=3800:t=q:w=1.4:g=4.0,acompressor=threshold=-22dB:ratio=6:attack=8:release=180,volume=3dB]",
+        ),
+        "spatial_night_combo" => Some(
+            "lavfi=[highpass=f=85,extrastereo=m=1.5,equalizer=f=2400:t=q:w=1.1:g=5.5,acompressor=threshold=-22dB:ratio=5:attack=8:release=180,volume=2dB]",
+        ),
+        _ => None,
+    }
+}
+
+fn lut_eq_params(lut: &str) -> (i32, i32, i32, i32) {
     match lut {
         "cinema_vivid" => (8, 14, 4, 2),
         "anime_clear" => (6, 18, 2, 2),
@@ -161,6 +181,7 @@ pub struct NativePlayerSessionInfo {
     pub rtx_hdr: bool,
     pub deband: bool,
     pub lut: String,
+    pub audio_dsp: String,
     pub active_shaders: Vec<String>,
     pub backend: String,
     pub warnings: Vec<String>,
@@ -313,7 +334,6 @@ pub fn resolve_native_launch_plan(
     let mut args = vec![
         "--vo=gpu-next".to_string(),
         format!("--input-ipc-server={PIPE_PATH}"),
-        "--force-window=immediate".to_string(),
         "--keep-open=yes".to_string(),
         "--cache=yes".to_string(),
         "--demuxer-max-bytes=180MiB".to_string(),
@@ -330,9 +350,11 @@ pub fn resolve_native_launch_plan(
         args.push("--input-vo-keyboard=no".to_string());
         args.push("--input-cursor=no".to_string());
         args.push("--no-border".to_string());
+        args.push("--media-controls=no".to_string());
         args.push("--background-color=#000000".to_string());
         args.push("--idle=yes".to_string());
     } else {
+        args.push("--force-window=immediate".to_string());
         args.push("--osc=yes".to_string());
         args.push(format!(
             "--title=Biro 原生 GPU · {}",
@@ -378,21 +400,31 @@ pub fn resolve_native_launch_plan(
     if let Some(sp) = req.split_compare.filter(|v| v.is_finite()) {
         args.push(format!("--glsl-shader-opts=split_pos={:.3}", sp.clamp(0.05, 0.95)));
     }
+    if let Some(af) = audio_dsp_af_filter(req.audio_dsp.as_str()) {
+        args.push(format!("--af={af}"));
+    }
 
-    let wants_d3d11 = hwdec_req == "d3d11"
-        || (hwdec_req != "sw" && hwdec_req != "vulkan" && (effective_super_res == "rtx_vsr" || req.rtx_hdr));
+    // On Windows, native D3D11 + DXGI Flip-Model + d3d11va avoids hybrid-GPU Vulkan init latency
+    // and CUDA->Vulkan stride corruption on non-mod16 streams while keeping full libplacebo/GLSL shader support.
+    let wants_vulkan = hwdec_req == "vulkan" && effective_super_res != "rtx_vsr" && !req.rtx_hdr;
     let gpu_api: String;
     let effective_hwdec: String;
     if hwdec_req == "sw" {
-        gpu_api = "vulkan".to_string();
-        args.push("--gpu-api=vulkan".to_string());
+        gpu_api = "d3d11".to_string();
+        args.push("--gpu-api=d3d11".to_string());
         args.push("--hwdec=no".to_string());
         args.push("--vd-lavc-threads=0".to_string());
         effective_hwdec = "no (多线程 CPU 软解)".to_string();
-    } else if wants_d3d11 {
+    } else if wants_vulkan {
+        gpu_api = "vulkan".to_string();
+        args.push("--gpu-api=vulkan".to_string());
+        args.push("--hwdec=d3d11va-copy".to_string());
+        effective_hwdec = "d3d11va-copy (Vulkan 通用硬解)".to_string();
+    } else {
         gpu_api = "d3d11".to_string();
         args.push("--gpu-api=d3d11".to_string());
         args.push("--hwdec=d3d11va".to_string());
+        args.push("--d3d11-flip=yes".to_string());
         effective_hwdec = "d3d11va (D3D11 零拷贝硬解)".to_string();
         let mut opts = Vec::new();
         if effective_super_res == "rtx_vsr" {
@@ -404,16 +436,6 @@ pub fn resolve_native_launch_plan(
         if !opts.is_empty() {
             args.push(format!("--vf=d3d11vpp={}", opts.join(":")));
         }
-    } else if hwdec_req == "vulkan" {
-        gpu_api = "vulkan".to_string();
-        args.push("--gpu-api=vulkan".to_string());
-        args.push("--hwdec=d3d11va-copy".to_string());
-        effective_hwdec = "d3d11va-copy (Vulkan 通用硬解)".to_string();
-    } else {
-        gpu_api = "vulkan".to_string();
-        args.push("--gpu-api=vulkan".to_string());
-        args.push("--hwdec=auto-safe".to_string());
-        effective_hwdec = "auto-safe (硬解优先·自动软解兜底)".to_string();
     }
 
     let mut vs_env_dir: Option<PathBuf> = None;
@@ -433,6 +455,8 @@ pub fn resolve_native_launch_plan(
         }
         if req.rtx_hdr {
             "mpv gpu-next (D3D11 + L4 ONNX DirectML + RTX HDR)".to_string()
+        } else if gpu_api == "d3d11" {
+            "mpv gpu-next (D3D11 + L4 ONNX DirectML)".to_string()
         } else {
             "mpv gpu-next (Vulkan + L4 ONNX DirectML)".to_string()
         }
@@ -457,6 +481,8 @@ pub fn resolve_native_launch_plan(
         }
         if req.rtx_hdr {
             "mpv gpu-next (D3D11 + libplacebo + RTX HDR)".to_string()
+        } else if gpu_api == "d3d11" {
+            "mpv gpu-next (D3D11 libplacebo)".to_string()
         } else {
             "mpv gpu-next (Vulkan libplacebo)".to_string()
         }
@@ -534,8 +560,8 @@ impl NativeMpvController {
             Ok(g) => g,
             Err(_) => return false,
         };
+        let _ = send_mpv_ipc_json(&json!({ "command": ["quit"] }));
         if let Some(mut run) = guard.take() {
-            let _ = send_mpv_ipc_json(&json!({ "command": ["quit"] }));
             let _ = run.child.kill();
             let _ = run.child.wait();
             return true;
@@ -601,6 +627,7 @@ impl NativeMpvController {
             rtx_hdr: req.rtx_hdr,
             deband: req.deband,
             lut: req.lut.clone(),
+            audio_dsp: req.audio_dsp.clone(),
             active_shaders: plan.active_shaders,
             backend: plan.backend,
             warnings: plan.warnings,
@@ -647,6 +674,7 @@ impl NativeMpvController {
         let next_lut = upd.lut.clone().unwrap_or_else(|| cur.lut.clone());
         let next_lb = upd.clean_letterbox.unwrap_or(false);
         let next_split = upd.split_compare.flatten();
+        let next_audio_dsp = upd.audio_dsp.clone().unwrap_or_else(|| cur.audio_dsp.clone());
 
         let probe_req = NativeLaunchReq {
             stream_url: String::new(),
@@ -664,13 +692,14 @@ impl NativeMpvController {
             lut: next_lut.clone(),
             clean_letterbox: next_lb,
             split_compare: next_split,
+            audio_dsp: next_audio_dsp.clone(),
         };
         let plan = resolve_native_launch_plan(env, &probe_req)?;
 
+        // Never restart mpv for super-res / RTX VSR / RTX HDR / LUT / audio DSP / display-resample changes!
+        // Only relaunch when GPU API, VapourSynth filter graph, or hardware decode backend changes.
         let structural_change = plan.gpu_api != cur.gpu_api
             || plan.uses_vapoursynth != cur.uses_vapoursynth
-            || next_rtx_hdr != cur.rtx_hdr
-            || (plan.effective_super_res == "rtx_vsr") != (cur.effective_super_res == "rtx_vsr")
             || next_hwdec != cur.hwdec_mode;
         if structural_change {
             return Ok(json!({
@@ -681,6 +710,23 @@ impl NativeMpvController {
             }));
         }
 
+        // Apply live D3D11VPP (RTX VSR / RTX HDR) filter chain without restarting mpv
+        if (upd.super_res.is_some() || upd.rtx_hdr.is_some()) && plan.gpu_api == "d3d11" {
+            let mut opts = Vec::new();
+            if plan.effective_super_res == "rtx_vsr" {
+                opts.push("scaling-mode=nvidia");
+            }
+            if next_rtx_hdr {
+                opts.push("nvidia-true-hdr");
+            }
+            let vf_str = if opts.is_empty() {
+                String::new()
+            } else {
+                format!("d3d11vpp={}", opts.join(":"))
+            };
+            let _ = self.send_command(json!(["set_property", "vf", vf_str]));
+        }
+
         // Apply live GLSL shader chain update if SR / letterbox / split changed
         if upd.super_res.is_some() || upd.clean_letterbox.is_some() || upd.split_compare.is_some() {
             let shader_list: Vec<String> = plan
@@ -689,6 +735,10 @@ impl NativeMpvController {
                 .map(|p| p.to_string_lossy().to_string())
                 .collect();
             let _ = self.send_command(json!(["set_property", "glsl-shaders", shader_list]));
+        }
+        if upd.audio_dsp.is_some() {
+            let af_val = audio_dsp_af_filter(next_audio_dsp.as_str()).unwrap_or("");
+            let _ = self.send_command(json!(["set_property", "af", af_val]));
         }
         if let Some(Some(sp)) = upd.split_compare {
             let _ = self.send_command(json!([
@@ -733,8 +783,10 @@ impl NativeMpvController {
                 run.info.effective_super_res = plan.effective_super_res;
                 run.info.interp = next_interp;
                 run.info.effective_interp = plan.effective_interp;
+                run.info.rtx_hdr = next_rtx_hdr;
                 run.info.deband = next_deband;
                 run.info.lut = next_lut;
+                run.info.audio_dsp = next_audio_dsp;
                 run.info.active_shaders = plan.active_shaders;
                 run.info.warnings = plan.warnings;
                 Some(run.info.clone())
@@ -931,6 +983,7 @@ mod tests {
             lut: String::new(),
             clean_letterbox: false,
             split_compare: None,
+            audio_dsp: String::new(),
         }
     }
 

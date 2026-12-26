@@ -7,6 +7,7 @@ export class CinemaAudioDsp {
     this.ctx = null;
     this.source = null;
     this.profile = 'native';
+    this.volumeBoost = 1.0;
     this.nodes = {};
   }
 
@@ -89,42 +90,55 @@ export class CinemaAudioDsp {
     return buf;
   }
 
+  setVolumeBoost(boost) {
+    const factor = typeof boost === 'boolean' ? (boost ? 1.5 : 1.0) : Number(boost) || 1.0;
+    this.volumeBoost = Math.max(1.0, Math.min(2.0, factor));
+    if (this.volumeBoost <= 1.01 && this.profile === 'native' && !this.ctx) return;
+    this.setProfile(this.profile);
+  }
+
   setProfile(profile) {
     this.profile = profile;
-    if (profile === 'native' && !this.ctx) return;
+    const boosted = this.volumeBoost > 1.01;
+    if (profile === 'native' && !boosted && !this.ctx) return;
     if (!this._ensureInit()) return;
 
     const { voiceEq, lowShelf, comp, dryGain, wetGain, masterGain } = this.nodes;
     const now = this.ctx.currentTime;
+    const mult = this.volumeBoost;
 
     if (profile === 'native' || profile === 'bitstream_passthrough') {
       lowShelf.frequency.setTargetAtTime(20, now, 0.05);
       voiceEq.gain.setTargetAtTime(0, now, 0.05);
-      comp.ratio.setTargetAtTime(1, now, 0.05);
+      comp.threshold.setTargetAtTime(boosted ? -14 : -24, now, 0.05);
+      comp.ratio.setTargetAtTime(boosted ? 4.5 : 1, now, 0.05);
       dryGain.gain.setTargetAtTime(1.0, now, 0.05);
       wetGain.gain.setTargetAtTime(0.0, now, 0.05);
-      masterGain.gain.setTargetAtTime(1.0, now, 0.05);
+      masterGain.gain.setTargetAtTime(1.0 * mult, now, 0.05);
     } else if (profile === 'spatial_hrtf') {
       lowShelf.frequency.setTargetAtTime(28, now, 0.05);
-      voiceEq.gain.setTargetAtTime(1.5, now, 0.05);
-      comp.ratio.setTargetAtTime(2.0, now, 0.05);
+      voiceEq.gain.setTargetAtTime(2.2, now, 0.05);
+      comp.threshold.setTargetAtTime(boosted ? -14 : -22, now, 0.05);
+      comp.ratio.setTargetAtTime(boosted ? 5.0 : 2.2, now, 0.05);
       dryGain.gain.setTargetAtTime(0.84, now, 0.05);
-      wetGain.gain.setTargetAtTime(0.42, now, 0.05);
-      masterGain.gain.setTargetAtTime(1.08, now, 0.05);
+      wetGain.gain.setTargetAtTime(0.40, now, 0.05);
+      masterGain.gain.setTargetAtTime(1.08 * mult, now, 0.05);
     } else if (profile === 'night_dialogue_boost') {
       lowShelf.frequency.setTargetAtTime(85, now, 0.05);
       voiceEq.gain.setTargetAtTime(5.2, now, 0.05);
+      comp.threshold.setTargetAtTime(-20, now, 0.05);
       comp.ratio.setTargetAtTime(6.5, now, 0.05);
       dryGain.gain.setTargetAtTime(1.0, now, 0.05);
       wetGain.gain.setTargetAtTime(0.0, now, 0.05);
-      masterGain.gain.setTargetAtTime(1.18, now, 0.05);
+      masterGain.gain.setTargetAtTime(1.16 * mult, now, 0.05);
     } else if (profile === 'spatial_night_combo') {
       lowShelf.frequency.setTargetAtTime(75, now, 0.05);
       voiceEq.gain.setTargetAtTime(4.5, now, 0.05);
+      comp.threshold.setTargetAtTime(-20, now, 0.05);
       comp.ratio.setTargetAtTime(5.5, now, 0.05);
       dryGain.gain.setTargetAtTime(0.86, now, 0.05);
       wetGain.gain.setTargetAtTime(0.32, now, 0.05);
-      masterGain.gain.setTargetAtTime(1.15, now, 0.05);
+      masterGain.gain.setTargetAtTime(1.14 * mult, now, 0.05);
     }
   }
 }

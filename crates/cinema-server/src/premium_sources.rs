@@ -6,6 +6,7 @@
 
 use crate::catalog::{WebMediaCard, WebPlayableStream};
 use crate::vod::VodSourceConfig;
+use base64::Engine as _;
 use core_domain::{DynamicRange, MediaKind};
 use core_metadata::parser::parse_media_filename;
 use core_sources::stremio::StremioAddonClient;
@@ -119,6 +120,12 @@ pub struct StremioMagnetConfig {
     pub allow_mobile_p2p: bool,
     #[serde(default = "default_true")]
     pub auto_delete_on_stop: bool,
+    /// Optional MediaFlow Proxy base URL (e.g. `https://mediaflow.example.com`) for wrapping external Stremio HTTP streams.
+    #[serde(default)]
+    pub mediaflow_proxy_url: String,
+    /// Optional MediaFlow Proxy `api_password` query secret.
+    #[serde(default)]
+    pub mediaflow_api_password: String,
 }
 
 impl Default for StremioMagnetConfig {
@@ -129,6 +136,8 @@ impl Default for StremioMagnetConfig {
             rqbit_url: default_rqbit_url(),
             allow_mobile_p2p: false,
             auto_delete_on_stop: true,
+            mediaflow_proxy_url: String::new(),
+            mediaflow_api_password: String::new(),
         }
     }
 }
@@ -326,14 +335,19 @@ pub struct ResolvedMediaMeta {
 /// Manages persistence and live queries for Biro's A+B+C 4K Zero-Watermark Hub.
 pub struct PremiumHubManager {
     config_path: PathBuf,
+    torrent_cache_dir: Arc<RwLock<PathBuf>>,
     http: Client,
     config: RwLock<HubConfig>,
     temp_transfers: RwLock<Vec<TempTransferRecord>>,
     active_torrents: RwLock<Vec<(String, u64)>>, // (rqbit_url, torrent_id)
     pansou_cache: RwLock<HashMap<String, (Instant, PanSouSearchResult)>>,
+    detail_premium_cache: RwLock<HashMap<String, (Instant, Vec<WebPlayableStream>, Vec<PanSouHit>, Vec<PremiumStreamItem>)>>,
+    pansou_cooldown_until: RwLock<Option<Instant>>,
+    pansou_consecutive_fails: std::sync::atomic::AtomicU32,
     imdb_cache: RwLock<HashMap<String, (Instant, Option<String>)>>,
     meta_cache: RwLock<HashMap<String, (Instant, Option<ScrapedMediaMeta>)>>,
     share_files_cache: RwLock<HashMap<String, (Instant, Value)>>,
+    dead_share_cache: RwLock<HashMap<String, Instant>>,
 }
 
 impl PremiumHubManager {
@@ -351,15 +365,64 @@ impl PremiumHubManager {
             .unwrap_or_else(|_| Client::new());
         Arc::new(Self {
             config_path,
+            torrent_cache_dir: Arc::new(RwLock::new(data_dir.join("torrents"))),
             http,
             config: RwLock::new(loaded),
             temp_transfers: RwLock::new(Vec::new()),
             active_torrents: RwLock::new(Vec::new()),
             pansou_cache: RwLock::new(HashMap::new()),
+            detail_premium_cache: RwLock::new(HashMap::new()),
+            pansou_cooldown_until: RwLock::new(None),
+            pansou_consecutive_fails: std::sync::atomic::AtomicU32::new(0),
             imdb_cache: RwLock::new(HashMap::new()),
             meta_cache: RwLock::new(HashMap::new()),
             share_files_cache: RwLock::new(HashMap::new()),
+            dead_share_cache: RwLock::new(HashMap::new()),
         })
+    }
+
+    pub fn torrent_cache_dir(&self) -> PathBuf {
+        self.torrent_cache_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| std::env::temp_dir().join("biro_rqbit_stream"))
+    }
+
+    pub fn set_torrent_cache_dir(&self, dir: PathBuf) {
+        if let Ok(mut g) = self.torrent_cache_dir.write() {
+            *g = dir;
+        }
+    }
+
+    fn is_share_dead(&self, share_url: &str) -> bool {
+        let key = share_url.trim().to_string();
+        if key.is_empty() {
+            return false;
+        }
+        self.dead_share_cache
+            .read()
+            .ok()
+            .and_then(|m| m.get(&key).map(|ts| ts.elapsed() < Duration::from_secs(1800)))
+            .unwrap_or(false)
+    }
+
+    fn mark_share_dead(&self, share_url: &str) {
+        let key = share_url.trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        if let Ok(mut m) = self.dead_share_cache.write() {
+            if m.len() > 512 {
+                m.retain(|_, ts| ts.elapsed() < Duration::from_secs(1800));
+            }
+            m.insert(key.clone(), Instant::now());
+        }
+        // Also prune the dead share out of warm pansou_cache entries immediately
+        if let Ok(mut cache) = self.pansou_cache.write() {
+            for (_, (_, res)) in cache.iter_mut() {
+                res.hits.retain(|h| h.share_url.trim() != key);
+            }
+        }
     }
 
     pub fn snapshot(&self) -> HubConfig {
@@ -433,6 +496,10 @@ impl PremiumHubManager {
                 "rqbit_url": cfg.stremio_magnet.rqbit_url,
                 "allow_mobile_p2p": cfg.stremio_magnet.allow_mobile_p2p,
                 "auto_delete_on_stop": cfg.stremio_magnet.auto_delete_on_stop,
+                "mediaflow_proxy_url": cfg.stremio_magnet.mediaflow_proxy_url,
+                "has_mediaflow_password": !cfg.stremio_magnet.mediaflow_api_password.trim().is_empty(),
+                "mediaflow_api_password_masked": mask_secret(&cfg.stremio_magnet.mediaflow_api_password),
+                "presets": curated_stremio_presets(),
                 "active_torrents": active_p2p,
             },
             "emby_servers": emby_servers,
@@ -646,6 +713,8 @@ impl PremiumHubManager {
         rqbit_url: String,
         allow_mobile_p2p: bool,
         auto_delete_on_stop: bool,
+        mediaflow_proxy_url: Option<String>,
+        mediaflow_api_password: Option<String>,
     ) -> Result<HubConfig, String> {
         let mut guard = self.config.write().map_err(|_| "hub lock poisoned".to_string())?;
         guard.stremio_magnet.rqbit_enabled = enabled;
@@ -655,6 +724,24 @@ impl PremiumHubManager {
         }
         guard.stremio_magnet.allow_mobile_p2p = allow_mobile_p2p;
         guard.stremio_magnet.auto_delete_on_stop = auto_delete_on_stop;
+        if let Some(mf_url) = mediaflow_proxy_url {
+            let trimmed = mf_url.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                guard.stremio_magnet.mediaflow_proxy_url.clear();
+            } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                guard.stremio_magnet.mediaflow_proxy_url = trimmed.to_string();
+            } else {
+                return Err("MediaFlow 代理地址必须以 http:// 或 https:// 开头".to_string());
+            }
+        }
+        if let Some(mf_pw) = mediaflow_api_password {
+            let trimmed = mf_pw.trim();
+            if !trimmed.is_empty() {
+                guard.stremio_magnet.mediaflow_api_password = trimmed.to_string();
+            } else if guard.stremio_magnet.mediaflow_proxy_url.is_empty() {
+                guard.stremio_magnet.mediaflow_api_password.clear();
+            }
+        }
         self.persist_locked(&guard)?;
         Ok(guard.clone())
     }
@@ -833,8 +920,14 @@ impl PremiumHubManager {
         Ok(self.search_pansou_with_stats(keyword, true).await?.hits)
     }
 
-    /// Probes a Quark or UC public share link (`code == 0 && stoken != ""`) in ~80ms without needing cookies.
+    /// Deep liveness probe for Quark / UC public share links:
+    /// 1) Verifies `/share/sharepage/token` returns valid `stoken`, AND
+    /// 2) Verifies `/share/sharepage/detail` actually contains playable video files (or non-empty subfolder),
+    /// eliminating copyright-deleted empty shares & empty decoy folders BEFORE they reach Search/Player!
     async fn probe_quark_uc_share_alive(&self, provider: &str, share_url: &str, passcode: &str) -> bool {
+        if self.is_share_dead(share_url) {
+            return false;
+        }
         let Some(pwd_id) = extract_quark_uc_pwd_id(share_url) else {
             return false;
         };
@@ -851,7 +944,7 @@ impl PremiumHubManager {
             .post(format!("{api_base}/share/sharepage/token?pr=ucpro&fr=pc"))
             .header("Origin", origin)
             .header("Referer", &referer)
-            .timeout(Duration::from_millis(2800))
+            .timeout(Duration::from_millis(2400))
             .json(&json!({ "pwd_id": pwd_id, "passcode": passcode.trim() }))
             .send()
             .await;
@@ -861,11 +954,82 @@ impl PremiumHubManager {
         let Ok(v) = r.json::<Value>().await else {
             return false;
         };
-        v.get("code").and_then(|c| c.as_i64()) == Some(0)
-            && v.pointer("/data/stoken")
-                .and_then(|s| s.as_str())
-                .map(|s| !s.is_empty())
-                .unwrap_or(false)
+        if v.get("code").and_then(|c| c.as_i64()) != Some(0) {
+            return false;
+        }
+        let Some(stoken) = v
+            .pointer("/data/stoken")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+
+        // Step 2: Check root directory actually has playable videos or non-empty video subfolders!
+        let check_dir = |pdir_fid: String| {
+            let http = self.http.clone();
+            let url = format!(
+                "{api_base}/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id={}&stoken={}&pdir_fid={}&force=0&_page=1&_size=30",
+                urlencoding_simple(&pwd_id),
+                urlencoding_simple(stoken),
+                urlencoding_simple(&pdir_fid),
+            );
+            let orig = origin.to_string();
+            let rf = referer.clone();
+            async move {
+                let r = http
+                    .get(&url)
+                    .header("Origin", orig)
+                    .header("Referer", rf)
+                    .timeout(Duration::from_millis(2400))
+                    .send()
+                    .await
+                    .ok()?;
+                let v: Value = r.json().await.ok()?;
+                if v.get("code").and_then(|c| c.as_i64()) != Some(0) {
+                    return None;
+                }
+                v.pointer("/data/list").and_then(|x| x.as_array()).cloned()
+            }
+        };
+
+        let Some(root_list) = check_dir("0".to_string()).await else {
+            return false;
+        };
+        if root_list.is_empty() {
+            return false;
+        }
+        if root_list.iter().any(is_playable_video_item) {
+            return true;
+        }
+        // Only folders at root: inspect up to 2 subfolders to confirm they are NOT empty copyright-wiped folders
+        let sub_fids: Vec<String> = root_list
+            .iter()
+            .filter(|f| is_dir_item(f))
+            .filter_map(|f| f.get("fid").and_then(|v| v.as_str()).map(ToString::to_string))
+            .take(2)
+            .collect();
+        for sfid in sub_fids {
+            if let Some(sub_list) = check_dir(sfid).await {
+                if sub_list.iter().any(is_playable_video_item) {
+                    return true;
+                }
+                // One more hop for 2-level season folders (e.g. Root -> Show -> Season 1 -> E01.mkv)
+                if let Some(deep_fid) = sub_list
+                    .iter()
+                    .filter(|f| is_dir_item(f))
+                    .filter_map(|f| f.get("fid").and_then(|v| v.as_str()))
+                    .next()
+                {
+                    if let Some(deep_list) = check_dir(deep_fid.to_string()).await {
+                        if deep_list.iter().any(|f| is_playable_video_item(f) || is_dir_item(f)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub async fn search_pansou_with_stats(
@@ -900,6 +1064,7 @@ impl PremiumHubManager {
             if let Some((ts, cached)) = cache.get(&cache_key) {
                 if ts.elapsed() < Duration::from_secs(1800) {
                     let mut res = cached.clone();
+                    res.hits.retain(|h| !self.is_share_dead(&h.share_url));
                     for h in res.hits.iter_mut() {
                         h.can_direct_play = is_provider_direct_ready(&h.provider, &enabled_drives);
                     }
@@ -963,22 +1128,29 @@ impl PremiumHubManager {
                     others.push(h);
                 }
             }
-            let sem = Arc::new(tokio::sync::Semaphore::new(8));
-            let probe_slice: Vec<PanSouHit> = verifiable.into_iter().take(28).collect();
-            let futs = probe_slice.into_iter().map(|mut h| {
+            let sem = Arc::new(tokio::sync::Semaphore::new(10));
+            let probe_slice: Vec<PanSouHit> = verifiable.into_iter().take(16).collect();
+            let mut futs = futures_util::stream::FuturesUnordered::new();
+            for mut h in probe_slice {
                 let sem_c = sem.clone();
-                async move {
+                futs.push(async move {
                     let _permit = sem_c.acquire().await.ok();
-                    let alive = self
-                        .probe_quark_uc_share_alive(&h.provider, &h.share_url, &h.passcode)
-                        .await;
+                    let alive = tokio::time::timeout(
+                        Duration::from_millis(2800),
+                        self.probe_quark_uc_share_alive(&h.provider, &h.share_url, &h.passcode),
+                    )
+                    .await
+                    .unwrap_or(false);
                     h.verified_alive = alive;
                     (alive, h)
-                }
-            });
-            let probed = futures_util::future::join_all(futs).await;
+                });
+            }
             let mut alive_hits = Vec::new();
-            for (alive, h) in probed {
+            let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(4500);
+            use futures_util::StreamExt;
+            while let Ok(Some((alive, h))) =
+                tokio::time::timeout_at(probe_deadline, futs.next()).await
+            {
                 if alive {
                     alive_hits.push(h);
                 } else {
@@ -1245,7 +1417,7 @@ impl PremiumHubManager {
             .ok_or_else(|| format!("尚未绑定 {}，请前往「我的 → 网盘 4K 直链」绑定后即可一键播放", provider_cn_name(&prov)))?
             .clone();
 
-        match prov.as_str() {
+        let res = match prov.as_str() {
             "quark" | "uc" => {
                 self.resolve_quark_uc_temp_transfer(&drive, &cfg.temp_folder_name, share_url, passcode, title, episode, &ov)
                     .await
@@ -1273,7 +1445,18 @@ impl PremiumHubManager {
                 "{} 分享链接已匹配；当前自动免囤片直链原生支持 夸克 / UC / 阿里云盘 / 百度网盘 / 123云盘，其他网盘可一键复制或通过 OpenList 挂载直连",
                 provider_cn_name(&prov)
             )),
+        };
+        if let Err(ref err_msg) = res {
+            if err_msg.contains("未找到可播放视频")
+                || err_msg.contains("分享已失效")
+                || err_msg.contains("已过期")
+                || err_msg.contains("不存在")
+                || err_msg.contains("提取码错误")
+            {
+                self.mark_share_dead(share_url);
+            }
         }
+        res
     }
 
     async fn resolve_aliyun_temp_transfer(
@@ -1542,16 +1725,23 @@ impl PremiumHubManager {
 
         let audio_risk = is_audio_risk_filename(&file_name);
         let prefer_safe_hls = audio_risk || ov.client_mode.as_deref() == Some("mobile");
-        let (chosen_url, is_hls) = if prefer_safe_hls && hls_url.is_some() {
-            (hls_url.clone().unwrap(), true)
+        let hls_is_m3u8 = hls_url
+            .as_deref()
+            .map(|u| {
+                let l = u.to_ascii_lowercase();
+                l.contains(".m3u8") || l.contains("m3u8")
+            })
+            .unwrap_or(false);
+        let (chosen_url, is_hls, browser_compat) = if prefer_safe_hls && hls_url.is_some() {
+            (hls_url.clone().unwrap(), hls_is_m3u8, true)
         } else if let Some(du) = direct_url.clone() {
-            (du, false)
+            (du, false, false)
         } else if let Some(hu) = hls_url.clone() {
-            (hu, true)
+            (hu, hls_is_m3u8, true)
         } else {
             return Err("阿里云盘未返回有效直链".to_string());
         };
-        let needs_native_audio = !is_hls && audio_risk;
+        let needs_native_audio = !browser_compat && !is_hls && audio_risk;
 
         Ok(json!({
             "ok": true,
@@ -1563,6 +1753,7 @@ impl PremiumHubManager {
             "hls_url": hls_url,
             "hls_resolution": hls_res_label,
             "is_hls": is_hls,
+            "browser_compat": browser_compat,
             "needs_native_audio": needs_native_audio,
             "headers": {
                 "Referer": "https://www.alipan.com/",
@@ -1584,44 +1775,79 @@ impl PremiumHubManager {
         let surl_raw = extract_share_segment(share_url)
             .ok_or_else(|| "无法从百度网盘链接提取分享码".to_string())?;
         let surl = surl_raw.strip_prefix('1').unwrap_or(&surl_raw).to_string();
+        let share_referer = format!("https://pan.baidu.com/s/1{surl}");
+        let effective_pwd = if passcode.trim().is_empty() {
+            extract_share_passcode_from_url(share_url).unwrap_or_default()
+        } else {
+            passcode.trim().to_string()
+        };
         let cookie = drive.credential.trim().to_string();
         let mut combined_cookie = cookie.clone();
 
-        if !passcode.trim().is_empty() {
+        if !effective_pwd.is_empty() {
             if let Ok(v_resp) = self
                 .http
                 .post(format!(
                     "https://pan.baidu.com/share/verify?surl={}&web=1&channel=chunlei&clienttype=0",
                     urlencoding_simple(&surl)
                 ))
+                .header("User-Agent", USER_AGENT)
                 .header("Cookie", &cookie)
-                .header("Referer", "https://pan.baidu.com/")
-                .form(&[("pwd", passcode.trim()), ("vcode", ""), ("vcode_str", "")])
+                .header("Origin", "https://pan.baidu.com")
+                .header("Referer", &share_referer)
+                .form(&[("pwd", effective_pwd.as_str()), ("vcode", ""), ("vcode_str", "")])
                 .send()
                 .await
             {
-                if let Ok(vj) = v_resp.json::<Value>().await {
-                    if let Some(randsk) = vj.get("randsk").and_then(|v| v.as_str()) {
-                        combined_cookie = format!("{cookie}; BDCLND={randsk}");
+                let mut bdclnd_from_header: Option<String> = None;
+                for hdr in v_resp.headers().get_all(reqwest::header::SET_COOKIE) {
+                    if let Ok(raw_sc) = hdr.to_str() {
+                        if let Some(val) = extract_cookie_value(raw_sc, "BDCLND") {
+                            bdclnd_from_header = Some(val);
+                            break;
+                        }
                     }
+                }
+                let v_text = v_resp.text().await.unwrap_or_default();
+                let bdclnd_from_json = serde_json::from_str::<Value>(&v_text)
+                    .ok()
+                    .and_then(|vj| {
+                        let errno = vj.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if errno != 0 {
+                            return None;
+                        }
+                        vj.get("randsk")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| normalize_baidu_bdclnd(s))
+                    });
+                if let Some(bdclnd) = bdclnd_from_header.or(bdclnd_from_json) {
+                    combined_cookie = upsert_cookie_pair(&cookie, "BDCLND", &bdclnd);
                 }
             }
         }
 
-        let list_resp: Value = self
+        let list_text = self
             .http
             .get(format!(
                 "https://pan.baidu.com/share/list?web=1&channel=chunlei&clienttype=0&root=1&shorturl={}&page=1&num=100",
                 urlencoding_simple(&surl)
             ))
+            .header("User-Agent", USER_AGENT)
             .header("Cookie", &combined_cookie)
-            .header("Referer", share_url)
+            .header("Referer", &share_referer)
             .send()
             .await
             .map_err(|e| format!("拉取百度网盘分享目录失败: {e}"))?
-            .json()
+            .text()
             .await
+            .map_err(|e| format!("读取百度网盘分享目录响应失败: {e}"))?;
+        let list_resp: Value = serde_json::from_str(&list_text)
             .map_err(|e| format!("百度网盘分享目录解析失败: {e}"))?;
+        let list_errno = list_resp.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+        if list_errno != 0 {
+            return Err(baidu_errno_message(list_errno, "读取分享目录"));
+        }
 
         let shareid = list_resp
             .get("share_id")
@@ -1633,7 +1859,7 @@ impl PremiumHubManager {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         let mut videos: Vec<(String, Value)> = Vec::new();
-        let mut sub_dirs: Vec<String> = Vec::new();
+        let mut current_dirs: Vec<String> = Vec::new();
         for f in list_resp.get("list").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
             let is_dir = f.get("isdir").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
             let name = f.get("server_filename").and_then(|v| v.as_str()).unwrap_or("");
@@ -1641,41 +1867,68 @@ impl PremiumHubManager {
             norm["file_name"] = json!(name);
             if is_dir {
                 if let Some(path) = f.get("path").and_then(|v| v.as_str()) {
-                    sub_dirs.push(path.to_string());
+                    current_dirs.push(path.to_string());
                 }
             } else if is_playable_video_item(&norm) {
                 videos.push(("root".to_string(), norm));
             }
         }
-        if videos.is_empty() && shareid > 0 && uk > 0 {
-            for dir_path in sub_dirs.into_iter().take(3) {
-                if let Ok(sr) = self
-                    .http
-                    .get(format!(
-                        "https://pan.baidu.com/share/list?web=1&channel=chunlei&clienttype=0&shareid={}&uk={}&dir={}&page=1&num=100",
-                        shareid,
-                        uk,
-                        urlencoding_simple(&dir_path)
-                    ))
-                    .header("Cookie", &combined_cookie)
-                    .header("Referer", share_url)
-                    .send()
-                    .await
-                {
-                    if let Ok(sj) = sr.json::<Value>().await {
-                        for f in sj.get("list").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
-                            let name = f.get("server_filename").and_then(|v| v.as_str()).unwrap_or("");
-                            let mut norm = f.clone();
-                            norm["file_name"] = json!(name);
-                            if is_playable_video_item(&norm) {
-                                videos.push((dir_path.clone(), norm));
+        let needs_more_baidu = |vids: &[(String, Value)]| -> bool {
+            if vids.is_empty() {
+                return true;
+            }
+            match episode.filter(|&e| e > 0) {
+                Some(ep) => !has_exact_episode_match(vids, ep),
+                None => false,
+            }
+        };
+        if needs_more_baidu(&videos) && shareid > 0 && uk > 0 {
+            for _depth in 0..3 {
+                if current_dirs.is_empty() || !needs_more_baidu(&videos) {
+                    break;
+                }
+                let mut next_dirs: Vec<String> = Vec::new();
+                for dir_path in current_dirs.into_iter().take(6) {
+                    if let Ok(sr) = self
+                        .http
+                        .get(format!(
+                            "https://pan.baidu.com/share/list?web=1&channel=chunlei&clienttype=0&shareid={}&uk={}&dir={}&page=1&num=100",
+                            shareid,
+                            uk,
+                            urlencoding_simple(&dir_path)
+                        ))
+                        .header("User-Agent", USER_AGENT)
+                        .header("Cookie", &combined_cookie)
+                        .header("Referer", &share_referer)
+                        .send()
+                        .await
+                    {
+                        if let Ok(stxt) = sr.text().await {
+                            if let Ok(sj) = serde_json::from_str::<Value>(&stxt) {
+                                if sj.get("errno").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
+                                    continue;
+                                }
+                                for f in sj.get("list").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                                    let is_dir = f.get("isdir").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
+                                    let name = f.get("server_filename").and_then(|v| v.as_str()).unwrap_or("");
+                                    let mut norm = f.clone();
+                                    norm["file_name"] = json!(name);
+                                    if is_dir {
+                                        if let Some(path) = f.get("path").and_then(|v| v.as_str()) {
+                                            next_dirs.push(path.to_string());
+                                        }
+                                    } else if is_playable_video_item(&norm) {
+                                        videos.push((dir_path.clone(), norm));
+                                    }
+                                }
                             }
                         }
                     }
+                    if !needs_more_baidu(&videos) {
+                        break;
+                    }
                 }
-                if !videos.is_empty() {
-                    break;
-                }
+                current_dirs = next_dirs;
             }
         }
 
@@ -1691,23 +1944,57 @@ impl PremiumHubManager {
             return Err("百度网盘分享缺少转存参数，请确认 Cookie 含 BDUSS 与 STOKEN".to_string());
         }
 
+        // Fetch bdstoken so /api/create and /share/transfer pass Baidu's CSRF validation.
+        let mut bdstoken: Option<String> = None;
+        if let Ok(tok_resp) = self
+            .http
+            .get("https://pan.baidu.com/api/gettemplatevariable?fields=%5B%22bdstoken%22%5D")
+            .header("User-Agent", USER_AGENT)
+            .header("Cookie", &cookie)
+            .header("Referer", "https://pan.baidu.com/disk/main")
+            .send()
+            .await
+        {
+            if let Ok(tok_txt) = tok_resp.text().await {
+                if let Ok(tv) = serde_json::from_str::<Value>(&tok_txt) {
+                    if let Some(tok) = tv
+                        .pointer("/result/bdstoken")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        bdstoken = Some(tok.to_string());
+                    }
+                }
+            }
+        }
+        let bds_qs = bdstoken
+            .as_deref()
+            .map(|t| format!("&bdstoken={}", urlencoding_simple(t)))
+            .unwrap_or_default();
+
         let target_dir = format!("/{}", temp_folder_name.trim_matches('/'));
         let _ = self
             .http
-            .post("https://pan.baidu.com/api/create?a=commit&channel=chunlei&web=1&clienttype=0")
+            .post(format!(
+                "https://pan.baidu.com/api/create?a=commit&channel=chunlei&web=1&clienttype=0{bds_qs}"
+            ))
+            .header("User-Agent", USER_AGENT)
             .header("Cookie", &cookie)
             .header("Referer", "https://pan.baidu.com/disk/main")
             .form(&[("path", target_dir.as_str()), ("isdir", "1"), ("block_list", "[]")])
             .send()
             .await;
 
-        let tr_resp: Value = self
+        let tr_text = self
             .http
             .post(format!(
-                "https://pan.baidu.com/share/transfer?shareid={shareid}&from={uk}&ondup=newcopy&async=0&channel=chunlei&web=1&clienttype=0"
+                "https://pan.baidu.com/share/transfer?shareid={shareid}&from={uk}&ondup=newcopy&async=0&channel=chunlei&web=1&clienttype=0{bds_qs}"
             ))
+            .header("User-Agent", USER_AGENT)
             .header("Cookie", &combined_cookie)
-            .header("Referer", share_url)
+            .header("Origin", "https://pan.baidu.com")
+            .header("Referer", &share_referer)
             .form(&[
                 ("fsidlist", format!("[{fs_id}]")),
                 ("path", target_dir.clone()),
@@ -1715,9 +2002,15 @@ impl PremiumHubManager {
             .send()
             .await
             .map_err(|e| format!("百度网盘临时转存失败: {e}"))?
-            .json()
+            .text()
             .await
+            .map_err(|e| format!("读取百度网盘转存响应失败: {e}"))?;
+        let tr_resp: Value = serde_json::from_str(&tr_text)
             .map_err(|e| format!("百度网盘转存响应解析失败: {e}"))?;
+        let tr_errno = tr_resp.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+        if tr_errno != 0 {
+            return Err(baidu_errno_message(tr_errno, "临时转存"));
+        }
 
         let saved_path = tr_resp
             .pointer("/extra/list/0/to")
@@ -1740,30 +2033,69 @@ impl PremiumHubManager {
             });
         }
 
-        let meta_url = if saved_fsid > 0 {
-            format!("https://pan.baidu.com/api/filemetas?dlink=1&target=[{}]", saved_fsid)
+        let target_param = if saved_fsid > 0 {
+            format!("[{saved_fsid}]")
         } else {
-            format!(
-                "https://pan.baidu.com/api/filemetas?dlink=1&target={}",
-                urlencoding_simple(&json!([saved_path]).to_string())
-            )
+            urlencoding_simple(&json!([saved_path]).to_string())
         };
-        let meta_resp: Value = self
+        let meta_url_1 = format!("https://pan.baidu.com/api/filemetas?dlink=1&target={target_param}");
+        let mut dlink: Option<String> = None;
+        if let Ok(mr) = self
             .http
-            .get(&meta_url)
+            .get(&meta_url_1)
             .header("Cookie", &cookie)
             .header("User-Agent", "netdisk;P2SP;3.0.0.8")
+            .header("Referer", "https://pan.baidu.com/disk/main")
             .send()
             .await
-            .map_err(|e| format!("获取百度网盘直链失败: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("百度网盘直链解析失败: {e}"))?;
-        let dlink = meta_resp
-            .pointer("/info/0/dlink")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "百度网盘未返回直链（请确认 Cookie 含有效 BDUSS/STOKEN 且空间充足）".to_string())?
-            .to_string();
+        {
+            if let Ok(mtxt) = mr.text().await {
+                if let Ok(mv) = serde_json::from_str::<Value>(&mtxt) {
+                    dlink = mv
+                        .pointer("/info/0/dlink")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                }
+            }
+        }
+        if dlink.is_none() {
+            let meta_url_2 = format!(
+                "https://pan.baidu.com/api/filemetas?dlink=1&thumb=0&extra=0&target={target_param}"
+            );
+            let retry_txt = self
+                .http
+                .get(&meta_url_2)
+                .header("Cookie", &cookie)
+                .header("User-Agent", "netdisk;P2SP;3.0.0.8")
+                .header("Referer", "https://pan.baidu.com/disk/main")
+                .send()
+                .await
+                .map_err(|e| format!("获取百度网盘直链失败: {e}"))?
+                .text()
+                .await
+                .map_err(|e| format!("读取百度网盘直链响应失败: {e}"))?;
+            let meta_resp: Value = serde_json::from_str(&retry_txt)
+                .map_err(|e| format!("百度网盘直链解析失败: {e}"))?;
+            let meta_errno = meta_resp.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+            if meta_errno != 0 {
+                return Err(baidu_errno_message(meta_errno, "获取直链"));
+            }
+            dlink = meta_resp
+                .pointer("/info/0/dlink")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+        }
+        let dlink = dlink
+            .ok_or_else(|| "百度网盘未返回直链（请确认 Cookie 含有效 BDUSS/STOKEN 且空间充足）".to_string())?;
+
+        let (is_mkv, is_dolby_vision, _is_hevc_10bit, is_ddp_or_mkv, browser_compat) =
+            analyze_media_compat(&file_name);
+        let needs_remux = !browser_compat;
+        let needs_native_audio = !browser_compat && is_ddp_or_mkv;
 
         Ok(json!({
             "ok": true,
@@ -1771,6 +2103,13 @@ impl PremiumHubManager {
             "file_name": file_name,
             "temp_file_id": saved_path,
             "stream_url": dlink,
+            "raw_download_url": dlink,
+            "is_hls": false,
+            "is_mkv": is_mkv,
+            "is_dolby_vision": is_dolby_vision,
+            "browser_compat": browser_compat,
+            "needs_remux": needs_remux,
+            "needs_native_audio": needs_native_audio,
             "headers": {
                 "Cookie": cookie,
                 "User-Agent": "netdisk;P2SP;3.0.0.8",
@@ -1778,6 +2117,75 @@ impl PremiumHubManager {
             },
             "auto_clean_scheduled": true
         }))
+    }
+
+    async fn fetch_123pan_json(
+        &self,
+        origins: &[String],
+        path_and_query: &str,
+        post_body: Option<&Value>,
+        drive: Option<&CloudDriveAccount>,
+    ) -> Result<(String, Value), String> {
+        let mut last_err = String::new();
+        for origin in origins {
+            let url = format!("{origin}{path_and_query}");
+            let mut req = match post_body {
+                Some(body) => self.http.post(&url).json(body),
+                None => self.http.get(&url),
+            }
+            .header("User-Agent", USER_AGENT)
+            .header("Origin", origin.as_str())
+            .header("Referer", format!("{origin}/"));
+            if let Some(d) = drive {
+                if !d.credential.trim().is_empty() {
+                    req = req.header("Authorization", format!("Bearer {}", d.credential.trim()));
+                }
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_err = format!("{origin} 请求失败: {e}");
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    last_err = format!("{origin} 读取响应失败: {e}");
+                    continue;
+                }
+            };
+            if !status.is_success() {
+                let snippet: String = text.trim().chars().take(80).collect();
+                last_err = format!("{origin} 返回 HTTP {} ({snippet})", status.as_u16());
+                continue;
+            }
+            match serde_json::from_str::<Value>(&text) {
+                Ok(val) => {
+                    let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if code == 0 {
+                        return Ok((origin.clone(), val));
+                    }
+                    let msg = val
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("接口返回异常");
+                    // Valid JSON business error from a reachable 123Pan node: stop immediately
+                    // instead of trying fallback domains that may mask it with HTTP 404 HTML.
+                    return Err(pan123_business_error(code, msg));
+                }
+                Err(_) => {
+                    let snippet: String = text.trim().chars().take(80).collect();
+                    last_err = format!("{origin} 返回非 JSON 响应（可能域名变更或触发风控）: {snippet}");
+                }
+            }
+        }
+        Err(if last_err.is_empty() {
+            "123 云盘所有节点均请求失败".to_string()
+        } else {
+            last_err
+        })
     }
 
     async fn resolve_123pan_direct(
@@ -1790,79 +2198,156 @@ impl PremiumHubManager {
     ) -> Result<Value, String> {
         let share_key = extract_share_segment(share_url)
             .ok_or_else(|| "无法从 123 云盘链接提取分享码".to_string())?;
-        let mut req = self
-            .http
-            .get(format!(
-                "https://www.123pan.com/b/api/share/get?limit=100&next=1&orderBy=file_name&orderDirection=asc&shareKey={}&SharePwd={}&ParentFileId=0&Page=1",
-                urlencoding_simple(&share_key),
-                urlencoding_simple(passcode.trim()),
-            ))
-            .header("Referer", "https://www.123pan.com/");
-        if let Some(d) = drive {
-            if !d.credential.trim().is_empty() {
-                req = req.header("Authorization", format!("Bearer {}", d.credential.trim()));
-            }
-        }
-        let list_resp: Value = req
-            .send()
+        let effective_pwd = if passcode.trim().is_empty() {
+            extract_share_passcode_from_url(share_url).unwrap_or_default()
+        } else {
+            passcode.trim().to_string()
+        };
+        let origins = extract_123pan_candidate_origins(share_url);
+        let root_path = format!(
+            "/b/api/share/get?limit=100&next=1&orderBy=file_name&orderDirection=asc&shareKey={}&SharePwd={}&ParentFileId=0&Page=1",
+            urlencoding_simple(&share_key),
+            urlencoding_simple(&effective_pwd),
+        );
+        let (working_origin, list_resp) = self
+            .fetch_123pan_json(&origins, &root_path, None, drive)
             .await
-            .map_err(|e| format!("拉取 123 云盘目录失败: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("123 云盘目录解析失败: {e}"))?;
+            .map_err(|e| format!("拉取 123 云盘目录失败: {e}"))?;
+
         let mut videos: Vec<(String, Value)> = Vec::new();
+        let mut current_folders: Vec<u64> = Vec::new();
         for f in list_resp
             .pointer("/data/InfoList")
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default()
         {
+            let is_folder = f.get("Type").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
             let name = f.get("FileName").and_then(|v| v.as_str()).unwrap_or("");
             let mut norm = f.clone();
             norm["file_name"] = json!(name);
             norm["size"] = f.get("Size").cloned().unwrap_or(json!(0));
-            if is_playable_video_item(&norm) {
+            if is_folder {
+                if let Some(fid) = f.get("FileId").and_then(|v| v.as_u64()) {
+                    current_folders.push(fid);
+                }
+            } else if is_playable_video_item(&norm) {
                 videos.push(("0".to_string(), norm));
             }
         }
+
+        let needs_more_123 = |vids: &[(String, Value)]| -> bool {
+            if vids.is_empty() {
+                return true;
+            }
+            match episode.filter(|&e| e > 0) {
+                Some(ep) => !has_exact_episode_match(vids, ep),
+                None => false,
+            }
+        };
+        if needs_more_123(&videos) {
+            let sub_origins = vec![working_origin.clone()];
+            for _depth in 0..2 {
+                if current_folders.is_empty() || !needs_more_123(&videos) {
+                    break;
+                }
+                let mut next_folders: Vec<u64> = Vec::new();
+                for parent_fid in current_folders.into_iter().take(6) {
+                    let sub_path = format!(
+                        "/b/api/share/get?limit=100&next=1&orderBy=file_name&orderDirection=asc&shareKey={}&SharePwd={}&ParentFileId={}&Page=1",
+                        urlencoding_simple(&share_key),
+                        urlencoding_simple(&effective_pwd),
+                        parent_fid,
+                    );
+                    if let Ok((_, sub_resp)) =
+                        self.fetch_123pan_json(&sub_origins, &sub_path, None, drive).await
+                    {
+                        for f in sub_resp
+                            .pointer("/data/InfoList")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                        {
+                            let is_folder = f.get("Type").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
+                            let name = f.get("FileName").and_then(|v| v.as_str()).unwrap_or("");
+                            let mut norm = f.clone();
+                            norm["file_name"] = json!(name);
+                            norm["size"] = f.get("Size").cloned().unwrap_or(json!(0));
+                            if is_folder {
+                                if let Some(fid) = f.get("FileId").and_then(|v| v.as_u64()) {
+                                    next_folders.push(fid);
+                                }
+                            } else if is_playable_video_item(&norm) {
+                                videos.push((parent_fid.to_string(), norm));
+                            }
+                        }
+                    }
+                    if !needs_more_123(&videos) {
+                        break;
+                    }
+                }
+                current_folders = next_folders;
+            }
+        }
+
         let (_, picked) = pick_best_video_for_episode(&videos, episode)
-            .ok_or_else(|| "123 云盘该分享暂未直接发现视频文件".to_string())?;
+            .ok_or_else(|| "123 云盘该分享暂未发现可播放视频文件（可能已失效、需提取码或为压缩包）".to_string())?;
         let file_id = picked.get("FileId").and_then(|v| v.as_u64()).unwrap_or(0);
-        let s3_key = picked.get("S3KeyFlag").and_then(|v| v.as_str()).unwrap_or("");
+        let s3_key = picked
+            .get("S3KeyFlag")
+            .or_else(|| picked.get("S3keyFlag"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let etag = picked.get("Etag").and_then(|v| v.as_str()).unwrap_or("");
         let size = picked.get("Size").and_then(|v| v.as_u64()).unwrap_or(0);
         let file_name = picked.get("FileName").and_then(|v| v.as_str()).unwrap_or(title).to_string();
 
-        let dl_resp: Value = self
-            .http
-            .post("https://www.123pan.com/b/api/share/download/info")
-            .header("Referer", "https://www.123pan.com/")
-            .json(&json!({
-                "ShareKey": share_key,
-                "FileID": file_id,
-                "S3KeyFlag": s3_key,
-                "Size": size,
-                "Etag": etag
-            }))
-            .send()
+        let dl_origins = {
+            let mut list = vec![working_origin.clone()];
+            for o in &origins {
+                if !list.contains(o) {
+                    list.push(o.clone());
+                }
+            }
+            list
+        };
+        let dl_body = json!({
+            "ShareKey": share_key,
+            "FileID": file_id,
+            "S3keyFlag": s3_key,
+            "Size": size,
+            "Etag": etag
+        });
+        let (dl_origin, dl_resp) = self
+            .fetch_123pan_json(&dl_origins, "/b/api/share/download/info", Some(&dl_body), drive)
             .await
-            .map_err(|e| format!("获取 123 云盘直链失败: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("123 云盘直链解析失败: {e}"))?;
-        let direct_url = dl_resp
+            .map_err(|e| format!("获取 123 云盘直链失败: {e}"))?;
+        let raw_dl_url = dl_resp
             .pointer("/data/DownloadURL")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "123 云盘未返回直链（大文件可能需要登录 Token 或限流）".to_string())?
-            .to_string();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "123 云盘未返回直链（大文件可能需要登录 Token 或限流）".to_string())?;
+        let direct_url = decode_123pan_download_url(raw_dl_url);
+        let (is_mkv, is_dolby_vision, _is_hevc_10bit, is_ddp_or_mkv, browser_compat) =
+            analyze_media_compat(&file_name);
+        let needs_remux = !browser_compat;
+        let needs_native_audio = !browser_compat && is_ddp_or_mkv;
 
         Ok(json!({
             "ok": true,
             "provider": "123",
             "file_name": file_name,
             "stream_url": direct_url,
+            "raw_download_url": direct_url,
+            "is_hls": false,
+            "is_mkv": is_mkv,
+            "is_dolby_vision": is_dolby_vision,
+            "browser_compat": browser_compat,
+            "needs_remux": needs_remux,
+            "needs_native_audio": needs_native_audio,
             "headers": {
-                "Referer": "https://www.123pan.com/",
+                "Referer": format!("{dl_origin}/"),
                 "User-Agent": USER_AGENT
             },
             "auto_clean_scheduled": false
@@ -1880,7 +2365,7 @@ impl PremiumHubManager {
         pdir_fid: &str,
     ) -> Result<Vec<Value>, String> {
         let mut all_items = Vec::new();
-        for page in 1..=3 {
+        for page in 1..=2 {
             let detail_resp: Value = self
                 .http
                 .get(format!(
@@ -1892,6 +2377,7 @@ impl PremiumHubManager {
                 .header("Cookie", cookie)
                 .header("Origin", origin)
                 .header("Referer", referer)
+                .timeout(Duration::from_secs(4))
                 .send()
                 .await
                 .map_err(|e| format!("拉取分享目录失败: {e}"))?
@@ -1956,92 +2442,83 @@ impl PremiumHubManager {
             })?
             .to_string();
 
-        // Step 2: Recursively inspect root + up to 3 subfolder levels to find exact episode or largest 4K video
-        let mut videos: Vec<(String, Value)> = Vec::new();
-        let mut dirs_l1: Vec<(String, String)> = Vec::new();
-        let root_items = self
-            .fetch_quark_uc_share_dir(api_base, origin, &referer, &drive.credential, &pwd_id, &stoken, "0")
-            .await?;
-        for f in root_items {
-            if is_playable_video_item(&f) {
-                videos.push(("0".to_string(), f));
-            } else if is_dir_item(&f) {
-                if let Some(fid) = f.get("fid").and_then(|v| v.as_str()) {
-                    let name = f.get("file_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    dirs_l1.push((fid.to_string(), name));
-                }
-            }
-        }
-        let sort_dirs_priority = |dirs: &mut Vec<(String, String)>| {
-            dirs.sort_by_key(|(_, name)| {
-                let low = name.to_ascii_lowercase();
-                if low.contains("剧场") || low.contains("合集") || low.contains("彩蛋") || low.contains("花絮") || low.contains("特辑") || low.contains("pv") || low.contains("ova") {
-                    2u8
-                } else if low.contains("4k") || low.contains("2160") || low.contains("正片") || low.contains("臻彩") {
-                    0u8
-                } else {
-                    1u8
-                }
-            });
-        };
-        let done_scanning = |vids: &[(String, Value)]| -> bool {
-            if vids.is_empty() {
-                return false;
-            }
-            match episode.filter(|&e| e > 0) {
-                Some(ep) => has_exact_episode_match(vids, ep),
-                None => true,
-            }
-        };
-        if !done_scanning(&videos) {
-            sort_dirs_priority(&mut dirs_l1);
-            let mut dirs_l2: Vec<(String, String)> = Vec::new();
-            for (dir_fid, _) in dirs_l1.into_iter().take(10) {
-                if let Ok(sub) = self
-                    .fetch_quark_uc_share_dir(api_base, origin, &referer, &drive.credential, &pwd_id, &stoken, &dir_fid)
+        // Step 2: When user selected a specific file from the Cloud Directory Browser, fetch its parent folder ONCE
+        // with the fresh `stoken` so `share_fid_token` always passes Quark/UC's cryptographic token validation!
+        let (parent_dir_fid, share_fid, share_fid_token, file_name, episodes_found) =
+            if let Some(ov_fid) = ov.file_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let pdir = ov
+                    .parent_dir_fid
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("0")
+                    .to_string();
+                let dir_items = self
+                    .fetch_quark_uc_share_dir(api_base, origin, &referer, &drive.credential, &pwd_id, &stoken, &pdir)
                     .await
-                {
-                    for f in sub {
-                        if is_playable_video_item(&f) {
-                            videos.push((dir_fid.clone(), f));
-                        } else if is_dir_item(&f) {
-                            if let Some(fid) = f.get("fid").and_then(|v| v.as_str()) {
-                                let name = f.get("file_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                dirs_l2.push((fid.to_string(), name));
-                            }
+                    .unwrap_or_default();
+                let fresh_item = dir_items
+                    .iter()
+                    .find(|f| f.get("fid").and_then(|v| v.as_str()) == Some(ov_fid.trim()));
+                let fresh_token = fresh_item
+                    .and_then(|f| f.get("share_fid_token").and_then(|v| v.as_str()))
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| ov.file_token.clone().unwrap_or_default());
+                let resolved_name = fresh_item
+                    .and_then(|f| f.get("file_name").and_then(|v| v.as_str()))
+                    .map(ToString::to_string)
+                    .or_else(|| ov.file_name.as_deref().filter(|s| !s.trim().is_empty()).map(ToString::to_string))
+                    .unwrap_or_else(|| title.to_string());
+                (pdir, ov_fid.trim().to_string(), fresh_token, resolved_name, dir_items.len().max(1))
+            } else {
+                // Recursively inspect root + up to 3 subfolder levels with a hard 5.5s scan budget so giant mega-shares never stall playback!
+                let scan_started = Instant::now();
+                let scan_budget = Duration::from_millis(5500);
+                let mut videos: Vec<(String, Value)> = Vec::new();
+                let mut dirs_l1: Vec<(String, String)> = Vec::new();
+                let root_items = self
+                    .fetch_quark_uc_share_dir(api_base, origin, &referer, &drive.credential, &pwd_id, &stoken, "0")
+                    .await?;
+                for f in root_items {
+                    if is_playable_video_item(&f) {
+                        videos.push(("0".to_string(), f));
+                    } else if is_dir_item(&f) {
+                        if let Some(fid) = f.get("fid").and_then(|v| v.as_str()) {
+                            let name = f.get("file_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                            dirs_l1.push((fid.to_string(), name));
                         }
                     }
                 }
-                if done_scanning(&videos) {
-                    break;
-                }
-            }
-            if !done_scanning(&videos) {
-                sort_dirs_priority(&mut dirs_l2);
-                let mut dirs_l3: Vec<(String, String)> = Vec::new();
-                for (dir_fid, _) in dirs_l2.into_iter().take(8) {
-                    if let Ok(sub) = self
-                        .fetch_quark_uc_share_dir(api_base, origin, &referer, &drive.credential, &pwd_id, &stoken, &dir_fid)
-                        .await
-                    {
-                        for f in sub {
-                            if is_playable_video_item(&f) {
-                                videos.push((dir_fid.clone(), f));
-                            } else if is_dir_item(&f) {
-                                if let Some(fid) = f.get("fid").and_then(|v| v.as_str()) {
-                                    let name = f.get("file_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    dirs_l3.push((fid.to_string(), name));
-                                }
-                            }
+                let sort_dirs_priority = |dirs: &mut Vec<(String, String)>| {
+                    dirs.sort_by_key(|(_, name)| {
+                        let low = name.to_ascii_lowercase();
+                        if low.contains("剧场") || low.contains("合集") || low.contains("彩蛋") || low.contains("花絮") || low.contains("特辑") || low.contains("pv") || low.contains("ova") {
+                            2u8
+                        } else if low.contains("4k") || low.contains("2160") || low.contains("正片") || low.contains("臻彩") {
+                            0u8
+                        } else {
+                            1u8
                         }
+                    });
+                };
+                let done_scanning = |vids: &[(String, Value)]| -> bool {
+                    if !vids.is_empty() && scan_started.elapsed() >= scan_budget {
+                        return true;
                     }
-                    if done_scanning(&videos) {
-                        break;
+                    if vids.is_empty() {
+                        return false;
                     }
-                }
+                    match episode.filter(|&e| e > 0) {
+                        Some(ep) => has_exact_episode_match(vids, ep),
+                        None => true,
+                    }
+                };
                 if !done_scanning(&videos) {
-                    sort_dirs_priority(&mut dirs_l3);
-                    for (dir_fid, _) in dirs_l3.into_iter().take(6) {
+                    sort_dirs_priority(&mut dirs_l1);
+                    let mut dirs_l2: Vec<(String, String)> = Vec::new();
+                    for (dir_fid, _) in dirs_l1.into_iter().take(6) {
+                        if scan_started.elapsed() >= scan_budget && !videos.is_empty() {
+                            break;
+                        }
                         if let Ok(sub) = self
                             .fetch_quark_uc_share_dir(api_base, origin, &referer, &drive.credential, &pwd_id, &stoken, &dir_fid)
                             .await
@@ -2049,6 +2526,11 @@ impl PremiumHubManager {
                             for f in sub {
                                 if is_playable_video_item(&f) {
                                     videos.push((dir_fid.clone(), f));
+                                } else if is_dir_item(&f) {
+                                    if let Some(fid) = f.get("fid").and_then(|v| v.as_str()) {
+                                        let name = f.get("file_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                        dirs_l2.push((fid.to_string(), name));
+                                    }
                                 }
                             }
                         }
@@ -2056,28 +2538,56 @@ impl PremiumHubManager {
                             break;
                         }
                     }
+                    if !done_scanning(&videos) {
+                        sort_dirs_priority(&mut dirs_l2);
+                        let mut dirs_l3: Vec<(String, String)> = Vec::new();
+                        for (dir_fid, _) in dirs_l2.into_iter().take(5) {
+                            if scan_started.elapsed() >= scan_budget && !videos.is_empty() {
+                                break;
+                            }
+                            if let Ok(sub) = self
+                                .fetch_quark_uc_share_dir(api_base, origin, &referer, &drive.credential, &pwd_id, &stoken, &dir_fid)
+                                .await
+                            {
+                                for f in sub {
+                                    if is_playable_video_item(&f) {
+                                        videos.push((dir_fid.clone(), f));
+                                    } else if is_dir_item(&f) {
+                                        if let Some(fid) = f.get("fid").and_then(|v| v.as_str()) {
+                                            let name = f.get("file_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                            dirs_l3.push((fid.to_string(), name));
+                                        }
+                                    }
+                                }
+                            }
+                            if done_scanning(&videos) {
+                                break;
+                            }
+                        }
+                        if !done_scanning(&videos) {
+                            sort_dirs_priority(&mut dirs_l3);
+                            for (dir_fid, _) in dirs_l3.into_iter().take(4) {
+                                if scan_started.elapsed() >= scan_budget && !videos.is_empty() {
+                                    break;
+                                }
+                                if let Ok(sub) = self
+                                    .fetch_quark_uc_share_dir(api_base, origin, &referer, &drive.credential, &pwd_id, &stoken, &dir_fid)
+                                    .await
+                                {
+                                    for f in sub {
+                                        if is_playable_video_item(&f) {
+                                            videos.push((dir_fid.clone(), f));
+                                        }
+                                    }
+                                }
+                                if done_scanning(&videos) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-        }
 
-        let (parent_dir_fid, share_fid, share_fid_token, file_name, episodes_found) =
-            if let Some(ov_fid) = ov.file_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                (
-                    ov.parent_dir_fid
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("0")
-                        .to_string(),
-                    ov_fid.trim().to_string(),
-                    ov.file_token.clone().unwrap_or_default(),
-                    ov.file_name
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or(title)
-                        .to_string(),
-                    1usize,
-                )
-            } else {
                 let (pdir, video_item) = pick_best_video_for_episode(&videos, episode)
                     .ok_or_else(|| "该网盘分享中未找到可播放视频文件（可能为压缩包或空目录）".to_string())?;
                 (
@@ -2104,6 +2614,76 @@ impl PremiumHubManager {
         let temp_dir_fid = self
             .ensure_quark_uc_temp_folder(api_base, origin, &referer, &drive.credential, temp_folder_name)
             .await?;
+
+        // Step 3.5: Pre-prune old temp files in `Biro临时直链` when >= 3 exist (keeping the 1 most recent)
+        // so free 10GB accounts don't silently fail with quota full!
+        if let Ok(list_r) = self
+            .http
+            .get(format!(
+                "{api_base}/file/sort?pr=ucpro&fr=pc&pdir_fid={temp_dir_fid}&_page=1&_size=100&_sort=file_type:asc,updated_at:desc"
+            ))
+            .header("Cookie", &drive.credential)
+            .header("Origin", origin)
+            .header("Referer", &referer)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            if let Ok(lv) = list_r.json::<Value>().await {
+                if let Some(items) = lv.pointer("/data/list").and_then(|v| v.as_array()) {
+                    if items.len() >= 3 {
+                        let mut dated: Vec<(u64, String)> = items
+                            .iter()
+                            .filter_map(|it| {
+                                let fid = it.get("fid").and_then(|v| v.as_str())?.trim();
+                                if fid.is_empty() {
+                                    return None;
+                                }
+                                let ts = it
+                                    .get("updated_at")
+                                    .or_else(|| it.get("l_updated_at"))
+                                    .or_else(|| it.get("created_at"))
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                Some((ts, fid.to_string()))
+                            })
+                            .collect();
+                        if dated.len() >= 3 {
+                            dated.sort_by_key(|(ts, _)| *ts);
+                            let remove_count = dated.len().saturating_sub(1);
+                            let oldest_fids: Vec<String> = dated
+                                .into_iter()
+                                .take(remove_count)
+                                .map(|(_, fid)| fid)
+                                .collect();
+                            if !oldest_fids.is_empty() {
+                                let http_cl = self.http.clone();
+                                let del_url = format!("{api_base}/file/delete?pr=ucpro&fr=pc");
+                                let cred = drive.credential.clone();
+                                let orig = origin.to_string();
+                                let refr = referer.clone();
+                                let handle = tokio::spawn(async move {
+                                    let _ = http_cl
+                                        .post(&del_url)
+                                        .header("Cookie", &cred)
+                                        .header("Origin", &orig)
+                                        .header("Referer", &refr)
+                                        .json(&json!({
+                                            "action_type": 2,
+                                            "filelist": oldest_fids,
+                                            "exclude_fids": []
+                                        }))
+                                        .timeout(Duration::from_secs(5))
+                                        .send()
+                                        .await;
+                                });
+                                let _ = tokio::time::timeout(Duration::from_millis(1800), handle).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Step 4: Save file into temporary folder
         let save_resp: Value = self
@@ -2189,6 +2769,16 @@ impl PremiumHubManager {
             });
         }
 
+        let (is_mkv, is_dolby_vision, _is_hevc_10bit, is_ddp_or_mkv, direct_browser_compat) =
+            analyze_media_compat(&file_name);
+        let is_browser_risky = !direct_browser_compat;
+        let is_desktop = ov.client_mode.as_deref() == Some("desktop");
+        // Quark v2/play defaults to fmp4 whenever fmp4 is included in supports; request pure m3u8
+        // first for web/mobile or browser-risky files, then fall back to fmp4,m3u8 if empty.
+        let request_m3u8_first = !is_desktop || is_browser_risky;
+        let prefer_m3u8_entry = !is_desktop && is_browser_risky;
+        let v2_supports = if request_m3u8_first { "m3u8" } else { "fmp4,m3u8" };
+
         // Step 5: Concurrently fetch BOTH raw lossless download URL (using QUARK_PC_UA to bypass 100MB web limit!)
         // AND browser-safe 4K HLS v2/play stream!
         let dl_fut = self
@@ -2211,7 +2801,7 @@ impl PremiumHubManager {
             .json(&json!({
                 "fid": saved_fid,
                 "resolutions": "normal,low,high,super,2k,4k",
-                "supports": "fmp4,m3u8"
+                "supports": v2_supports
             }))
             .send();
 
@@ -2231,58 +2821,66 @@ impl PremiumHubManager {
 
         let mut hls_url: Option<String> = None;
         let mut hls_res_label = String::new();
+        let mut hls_is_m3u8 = false;
+        let mut hls_is_browser_compat = false;
         if let Ok(r) = hls_res {
             if let Ok(v) = r.json::<Value>().await {
                 if let Some(list) = v.pointer("/data/video_list").and_then(|x| x.as_array()) {
-                    let rank = |res_name: &str| -> i32 {
-                        match res_name.to_ascii_lowercase().as_str() {
-                            "4k" => 60,
-                            "2k" => 50,
-                            "super" => 40,
-                            "high" => 30,
-                            "low" => 20,
-                            "normal" => 10,
-                            _ => 5,
-                        }
-                    };
-                    let mut best: Option<(i32, String, String)> = None;
-                    for item in list {
-                        let url = item
-                            .pointer("/video_info/url")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("")
-                            .trim();
-                        if url.is_empty() {
-                            continue;
-                        }
-                        let rname = item
-                            .get("resolution")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or("high");
-                        let sc = rank(rname);
-                        if best.as_ref().map(|(b, _, _)| sc > *b).unwrap_or(true) {
-                            best = Some((sc, rname.to_string(), url.to_string()));
-                        }
-                    }
-                    if let Some((_, rlbl, u)) = best {
+                    if let Some((rlbl, u, is_m3u8, is_compat)) =
+                        select_best_quark_v2_play_stream_detailed(
+                            list,
+                            prefer_m3u8_entry || request_m3u8_first,
+                        )
+                    {
                         hls_res_label = rlbl;
                         hls_url = Some(u);
+                        hls_is_m3u8 = is_m3u8;
+                        hls_is_browser_compat = is_compat;
+                    }
+                }
+            }
+        }
+        if hls_url.is_none() && request_m3u8_first {
+            if let Ok(r) = self
+                .http
+                .post(format!("{api_base}/file/v2/play?pr=ucpro&fr=pc"))
+                .header("User-Agent", QUARK_PC_UA)
+                .header("Cookie", &drive.credential)
+                .header("Origin", origin)
+                .header("Referer", &referer)
+                .json(&json!({
+                    "fid": saved_fid,
+                    "resolutions": "normal,low,high,super,2k,4k",
+                    "supports": "fmp4,m3u8"
+                }))
+                .send()
+                .await
+            {
+                if let Ok(v) = r.json::<Value>().await {
+                    if let Some(list) = v.pointer("/data/video_list").and_then(|x| x.as_array()) {
+                        if let Some((rlbl, u, is_m3u8, is_compat)) =
+                            select_best_quark_v2_play_stream_detailed(list, true)
+                        {
+                            hls_res_label = rlbl;
+                            hls_url = Some(u);
+                            hls_is_m3u8 = is_m3u8;
+                            hls_is_browser_compat = is_compat;
+                        }
                     }
                 }
             }
         }
 
-        let lower_name = file_name.to_ascii_lowercase();
-        let is_browser_native_mp4 = lower_name.ends_with(".mp4") || lower_name.ends_with(".m4v") || lower_name.ends_with(".webm");
-        let is_ddp_or_mkv = is_audio_risk_filename(&file_name);
-        let prefer_safe_hls = !is_browser_native_mp4 || is_ddp_or_mkv || ov.client_mode.as_deref() == Some("mobile");
+        let prefer_safe_hls =
+            !is_desktop && (is_browser_risky || ov.client_mode.as_deref() == Some("mobile"));
+        let v2_browser_compat = hls_is_m3u8 || hls_is_browser_compat;
 
-        let (chosen_url, is_hls) = if prefer_safe_hls && hls_url.is_some() {
-            (hls_url.clone().unwrap(), true)
+        let (chosen_url, is_hls, browser_compat) = if prefer_safe_hls && hls_url.is_some() {
+            (hls_url.clone().unwrap(), hls_is_m3u8, v2_browser_compat)
         } else if let Some(du) = direct_url.clone() {
-            (du, false)
+            (du, false, direct_browser_compat)
         } else if let Some(hu) = hls_url.clone() {
-            (hu, true)
+            (hu, hls_is_m3u8, v2_browser_compat)
         } else {
             return Err(if dl_err_msg.is_empty() {
                 "获取网盘播放直链失败（Cookie 可能已过期，请重新复制网盘 Cookie）".to_string()
@@ -2290,7 +2888,8 @@ impl PremiumHubManager {
                 format!("获取网盘播放直链失败: {dl_err_msg}")
             });
         };
-        let needs_native_audio = !is_hls && is_ddp_or_mkv;
+        let needs_native_audio = !browser_compat && !is_hls && is_ddp_or_mkv;
+        let needs_remux = !browser_compat && !is_hls;
 
         Ok(json!({
             "ok": true,
@@ -2300,8 +2899,13 @@ impl PremiumHubManager {
             "stream_url": chosen_url,
             "raw_download_url": direct_url,
             "hls_url": hls_url,
+            "hls_is_m3u8": hls_is_m3u8,
             "hls_resolution": hls_res_label,
             "is_hls": is_hls,
+            "is_mkv": is_mkv,
+            "browser_compat": browser_compat,
+            "is_dolby_vision": is_dolby_vision,
+            "needs_remux": needs_remux,
             "needs_native_audio": needs_native_audio,
             "episodes_found": episodes_found,
             "headers": {
@@ -2472,13 +3076,14 @@ impl PremiumHubManager {
     // ======================== Route B: Stremio Addons & Local rqbit Magnet Streaming ========================
 
     pub async fn query_stremio_streams(&self, media_kind: &str, item_id: &str) -> Vec<PremiumStreamItem> {
-        let addons: Vec<SavedStremioAddon> = self
-            .snapshot()
-            .stremio_magnet
+        let stremio_cfg = self.snapshot().stremio_magnet;
+        let addons: Vec<SavedStremioAddon> = stremio_cfg
             .addons
             .into_iter()
             .filter(|a| a.enabled)
             .collect();
+        let mf_proxy_url = stremio_cfg.mediaflow_proxy_url;
+        let mf_api_password = stremio_cfg.mediaflow_api_password;
         if addons.is_empty() || item_id.trim().is_empty() {
             return Vec::new();
         }
@@ -2490,6 +3095,8 @@ impl PremiumHubManager {
         for addon in addons {
             let mt = stremio_type.to_string();
             let iid = item_id.to_string();
+            let proxy_url = mf_proxy_url.clone();
+            let proxy_pw = mf_api_password.clone();
             futs.push(async move {
                 let mut out = Vec::new();
                 let Ok(client) = StremioAddonClient::from_manifest_url(&addon.manifest_url) else {
@@ -2505,11 +3112,16 @@ impl PremiumHubManager {
                         continue;
                     }
                     let (q_tag, q_score) = classify_quality_tag(&c.label);
+                    let final_url = if is_http {
+                        wrap_mediaflow_stream_url(&c.url, &proxy_url, &proxy_pw)
+                    } else {
+                        format!("biro-hub://magnet?magnet={}", urlencoding_simple(&c.url))
+                    };
                     out.push(PremiumStreamItem {
                         channel: if is_http { "stremio".into() } else { "magnet".into() },
                         label: format!("{} · {}", addon.name, c.label.chars().take(36).collect::<String>()),
                         quality: format!("{q_tag} · 无水印"),
-                        url: if is_http { c.url.clone() } else { String::new() },
+                        url: final_url,
                         playable_immediately: is_http,
                         share_url: None,
                         passcode: None,
@@ -2616,12 +3228,16 @@ impl PremiumHubManager {
             .find(|p| p.components().count() == 1 || p.is_file())
             .ok_or_else(|| "未检测到本机 rqbit 引擎，请在「我的 → 扩展源与磁力」配置 rqbit".to_string())?;
 
-        let cache_dir = std::env::temp_dir().join("biro_rqbit_stream");
+        let cache_dir = self.torrent_cache_dir();
         let _ = std::fs::create_dir_all(&cache_dir);
 
         let mut cmd = std::process::Command::new(&bin);
         cmd.arg("--http-api-listen-addr")
             .arg(&listen_addr)
+            .arg("--peer-connect-timeout")
+            .arg("3s")
+            .arg("--peer-read-write-timeout")
+            .arg("5s")
             .arg("server")
             .arg("start")
             .arg("--disable-persistence")
@@ -2655,7 +3271,15 @@ impl PremiumHubManager {
     }
 
     /// Starts streaming a magnet link through local `rqbit` HTTP Range streaming server (PC Desktop).
-    pub async fn start_rqbit_magnet_stream(&self, magnet_url: &str) -> Result<Value, String> {
+    pub async fn start_rqbit_magnet_stream(
+        &self,
+        magnet_url: &str,
+        episode: Option<u32>,
+    ) -> Result<Value, String> {
+        let trimmed_magnet = magnet_url.trim();
+        let info_hash = extract_magnet_btih(trimmed_magnet)
+            .ok_or_else(|| "无效的磁力链接（需以 magnet:?xt=urn:btih: 开头）".to_string())?;
+
         let cfg = self.snapshot().stremio_magnet;
         if !cfg.rqbit_enabled {
             return Err("尚未启用本地 rqbit 磁力边下边播引擎，请前往「我的 → 扩展源与磁力」开启".to_string());
@@ -2663,55 +3287,157 @@ impl PremiumHubManager {
         let base = cfg.rqbit_url.trim_end_matches('/');
         self.ensure_rqbit_running(base).await?;
 
-        // Enrich bare magnet links with public trackers so rqbit resolves metadata in 1-3s instead of waiting on cold DHT
-        let mut enriched_magnet = magnet_url.trim().to_string();
-        if enriched_magnet.starts_with("magnet:?") && !enriched_magnet.contains("&tr=") {
-            for tr in [
-                "udp://tracker.opentrackr.org:1337/announce",
-                "udp://open.stealth.si:80/announce",
-                "udp://tracker.torrent.eu.org:451/announce",
-                "udp://exodus.desync.com:6969/announce",
-                "http://tracker.opentrackr.org:1337/announce",
-            ] {
+        // Enrich bare magnet links with fast HTTP + UDP public trackers (HTTP trackers bypass ISP UDP throttling!)
+        let mut enriched_magnet = trimmed_magnet.to_string();
+        for tr in [
+            "http://tracker.opentrackr.org:1337/announce",
+            "http://open.acgnxtracker.com:80/announce",
+            "http://t.nyaatracker.com/announce",
+            "http://tracker.gbitt.info:80/announce",
+            "http://tracker.bt4g.com:2095/announce",
+            "udp://tracker.opentrackr.org:1337/announce",
+            "udp://open.stealth.si:80/announce",
+            "udp://tracker.torrent.eu.org:451/announce",
+            "udp://exodus.desync.com:6969/announce",
+            "udp://tracker.dler.org:6969/announce",
+            "udp://open.demonii.com:1337/announce",
+            "udp://tracker.moeking.me:6969/announce",
+        ] {
+            let enc = urlencoding_simple(tr);
+            if !enriched_magnet.contains(&enc) {
                 enriched_magnet.push_str("&tr=");
-                enriched_magnet.push_str(&urlencoding_simple(tr));
+                enriched_magnet.push_str(&enc);
             }
         }
 
-        let add_resp: Value = self
+        // Fast Step 1: Resolve torrent file list with `list_only=true` (ZERO disk allocation for 200GB+ season packs!)
+        // so we can pass `&only_files={file_idx}` directly on add and skip multi-episode disk hashing completely!
+        let mut preselected_only_files: Option<(usize, String, u64)> = None;
+        if let Ok(lo_resp) = self
             .http
-            .post(format!("{base}/torrents?overwrite=true"))
-            .timeout(Duration::from_secs(28))
+            .post(format!("{base}/torrents?list_only=true"))
+            .timeout(Duration::from_secs(8))
+            .body(enriched_magnet.clone())
+            .send()
+            .await
+        {
+            if lo_resp.status().is_success() {
+                if let Ok(lo_val) = lo_resp.json::<Value>().await {
+                    let lo_files = lo_val
+                        .pointer("/details/files")
+                        .or_else(|| lo_val.get("files"))
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if !lo_files.is_empty() {
+                        let mut lo_videos: Vec<(String, Value)> = Vec::new();
+                        for (i, f) in lo_files.iter().enumerate() {
+                            let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let size = f.get("length").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let item = json!({ "idx": i, "file_name": name, "size": size });
+                            if is_playable_video_item(&item) || name.to_ascii_lowercase().ends_with(".avi") {
+                                lo_videos.push((i.to_string(), item));
+                            }
+                        }
+                        if let Some((_, picked)) = pick_best_video_for_episode(&lo_videos, episode) {
+                            preselected_only_files = Some((
+                                picked.get("idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                                picked.get("file_name").and_then(|v| v.as_str()).unwrap_or("video").to_string(),
+                                picked.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let add_url = match &preselected_only_files {
+            Some((idx, _, _)) => format!("{base}/torrents?overwrite=true&only_files={idx}"),
+            None => format!("{base}/torrents?overwrite=true"),
+        };
+
+        let add_http_resp = self
+            .http
+            .post(&add_url)
+            .timeout(Duration::from_secs(10))
             .body(enriched_magnet)
             .send()
             .await
             .map_err(|e| {
                 if e.is_timeout() {
-                    "该磁力种子元数据获取超时（做种人数偏少或网络受限），已自动尝试切换其他 4K 线路".to_string()
+                    "该磁力做种节点不足或元数据超时，建议切换其他磁力或网盘线路".to_string()
                 } else {
                     format!("提交磁力任务到 rqbit 失败: {e}")
                 }
-            })?
-            .error_for_status()
-            .map_err(|e| format!("rqbit 拒绝该磁力链接: {e}"))?
-            .json()
-            .await
-            .map_err(|e| format!("解析 rqbit 任务失败: {e}"))?;
+            })?;
 
-        let torrent_id = add_resp
-            .get("id")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| "rqbit 未返回任务 ID".to_string())?;
+        let add_status = add_http_resp.status();
+        let add_text = add_http_resp.text().await.unwrap_or_default();
+        let (torrent_id, mut files): (u64, Vec<Value>) = if add_status.is_success() {
+            let add_resp: Value = serde_json::from_str(&add_text)
+                .map_err(|e| format!("解析 rqbit 任务失败: {e}"))?;
+            let tid = add_resp
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| "rqbit 未返回任务 ID".to_string())?;
+            let initial_files = add_resp
+                .pointer("/details/files")
+                .or_else(|| add_resp.get("files"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            (tid, initial_files)
+        } else if add_status.as_u16() == 400 || add_status.as_u16() == 409 {
+            // Torrent may already exist in rqbit — locate existing torrent ID by info_hash and reuse it!
+            let mut reused_id: Option<u64> = None;
+            if let Ok(list_r) = self
+                .http
+                .get(format!("{base}/torrents"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
+                if let Ok(lv) = list_r.json::<Value>().await {
+                    let arr = lv
+                        .get("torrents")
+                        .and_then(|x| x.as_array())
+                        .or_else(|| lv.as_array());
+                    if let Some(torrents) = arr {
+                        for t in torrents {
+                            let thash = t
+                                .get("info_hash")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if !thash.is_empty() && thash.eq_ignore_ascii_case(&info_hash) {
+                                reused_id = t.get("id").and_then(|v| v.as_u64());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            match reused_id {
+                Some(tid) => (tid, Vec::new()),
+                None => {
+                    let snippet: String = add_text.trim().chars().take(160).collect();
+                    return Err(format!(
+                        "rqbit 拒绝该磁力链接 (HTTP {}): {snippet}",
+                        add_status.as_u16()
+                    ));
+                }
+            }
+        } else {
+            let snippet: String = add_text.trim().chars().take(160).collect();
+            return Err(format!(
+                "rqbit 返回异常状态 (HTTP {}): {snippet}",
+                add_status.as_u16()
+            ));
+        };
 
-        // Find largest video file inside torrent (poll briefly if magnet metadata is still resolving)
-        let mut files = add_resp
-            .pointer("/details/files")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        // Poll GET /torrents/{torrent_id} up to 8 × 400ms (3.2s) until files metadata resolves.
         if files.is_empty() {
-            for _ in 0..10 {
-                tokio::time::sleep(Duration::from_millis(500)).await;
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
                 if let Ok(r) = self
                     .http
                     .get(format!("{base}/torrents/{torrent_id}"))
@@ -2720,9 +3446,13 @@ impl PremiumHubManager {
                     .await
                 {
                     if let Ok(v) = r.json::<Value>().await {
-                        if let Some(arr) = v.get("files").and_then(|x| x.as_array()) {
-                            if !arr.is_empty() {
-                                files = arr.clone();
+                        let arr = v
+                            .get("files")
+                            .and_then(|x| x.as_array())
+                            .or_else(|| v.pointer("/details/files").and_then(|x| x.as_array()));
+                        if let Some(found) = arr {
+                            if !found.is_empty() {
+                                files = found.clone();
                                 break;
                             }
                         }
@@ -2730,20 +3460,186 @@ impl PremiumHubManager {
                 }
             }
         }
-        let (file_idx, file_name) = files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| {
-                let n = f.get("name").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
-                n.ends_with(".mp4") || n.ends_with(".mkv") || n.ends_with(".webm") || n.ends_with(".mov") || n.ends_with(".ts")
-            })
-            .max_by_key(|(_, f)| f.get("length").and_then(|v| v.as_u64()).unwrap_or(0))
-            .map(|(i, f)| (i, f.get("name").and_then(|v| v.as_str()).unwrap_or("video").to_string()))
-            .unwrap_or((0, "video".to_string()));
+
+        if files.is_empty() {
+            let _ = self
+                .http
+                .post(format!("{base}/torrents/{torrent_id}/delete"))
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await;
+            return Err(
+                "该磁力做种节点不足或元数据超时，建议切换其他磁力或网盘线路".to_string(),
+            );
+        }
+
+        // Pick the exact requested episode inside season packs (falling back to largest playable file).
+        let mut video_entries: Vec<(String, Value)> = Vec::new();
+        for (i, f) in files.iter().enumerate() {
+            let name = f.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let size = f.get("length").and_then(|v| v.as_u64()).unwrap_or(0);
+            let item = json!({
+                "idx": i,
+                "file_name": name,
+                "size": size,
+            });
+            if is_playable_video_item(&item) || name.to_ascii_lowercase().ends_with(".avi") {
+                video_entries.push((i.to_string(), item));
+            }
+        }
+        let (file_idx, file_name, file_size) = if let Some(pre) = preselected_only_files.clone() {
+            pre
+        } else if let Some((_, picked)) = pick_best_video_for_episode(&video_entries, episode) {
+            (
+                picked.get("idx").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                picked
+                    .get("file_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("video")
+                    .to_string(),
+                picked.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+            )
+        } else {
+            files
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, f)| f.get("length").and_then(|v| v.as_u64()).unwrap_or(0))
+                .map(|(i, f)| {
+                    (
+                        i,
+                        f.get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("video")
+                            .to_string(),
+                        f.get("length").and_then(|v| v.as_u64()).unwrap_or(0),
+                    )
+                })
+                .ok_or_else(|| "磁力种子中未包含可播放文件".to_string())?
+        };
+
+        // Dead-swarm fast-fail readiness gate (max 7s, 450ms cadence):
+        // IMPORTANT: During `state == "initializing"`, rqbit reports disk hash-check bytes in `progress_bytes`
+        // with `live: null`! Only evaluate real download readiness once `state == "live"` (or `live` is present)!
+        let gate_start = Instant::now();
+        let max_gate = Duration::from_millis(7000);
+        let mut live_peers: u64 = 0;
+        let mut torrent_state = String::from("initializing");
+        let mut ready = false;
+        let mut first_poll = true;
+        let mut only_files_applied = preselected_only_files.is_some();
+
+        while gate_start.elapsed() < max_gate {
+            if !first_poll {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            }
+            first_poll = false;
+            if let Ok(sr) = self
+                .http
+                .get(format!("{base}/torrents/{torrent_id}/stats/v1"))
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await
+            {
+                if let Ok(sv) = sr.json::<Value>().await {
+                    if let Some(st) = sv.get("state").and_then(|v| v.as_str()) {
+                        torrent_state = st.to_string();
+                    }
+                    let is_live = torrent_state == "live" && sv.get("live").is_some_and(|v| !v.is_null());
+                    let finished = sv
+                        .get("finished")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        && torrent_state != "initializing";
+                    let progress_bytes = if is_live || finished {
+                        sv.get("progress_bytes")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if is_live && !only_files_applied {
+                        only_files_applied = true;
+                        let _ = self
+                            .http
+                            .post(format!("{base}/torrents/{torrent_id}/update_only_files"))
+                            .timeout(Duration::from_secs(3))
+                            .json(&json!({ "only_files": [file_idx] }))
+                            .send()
+                            .await;
+                    }
+                    live_peers = sv
+                        .pointer("/live/snapshot/peer_stats/live")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let connecting = sv
+                        .pointer("/live/snapshot/peer_stats/connecting")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let queued = sv
+                        .pointer("/live/snapshot/peer_stats/queued")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let seen = sv
+                        .pointer("/live/snapshot/peer_stats/seen")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let speed_mbps = sv
+                        .pointer("/live/download_speed/mbps")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0);
+
+                    if finished
+                        || (is_live
+                            && (progress_bytes >= 128 * 1024
+                                || (live_peers > 0 && speed_mbps > 0.01)))
+                    {
+                        ready = true;
+                        break;
+                    }
+                    if is_live
+                        && gate_start.elapsed() >= Duration::from_millis(2400)
+                        && seen >= 8
+                        && live_peers == 0
+                        && connecting == 0
+                        && queued == 0
+                        && progress_bytes == 0
+                    {
+                        let _ = self
+                            .http
+                            .post(format!("{base}/torrents/{torrent_id}/delete"))
+                            .timeout(Duration::from_secs(3))
+                            .send()
+                            .await;
+                        return Err(format!(
+                            "该磁力暂无可用活跃做种节点（已探测 {seen} 个节点均离线），已自动切换极速线路"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !ready {
+            let _ = self
+                .http
+                .post(format!("{base}/torrents/{torrent_id}/delete"))
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await;
+            return Err(
+                "该磁力当前无有效下载速度（做种不足或节点拥堵），已自动切换极速线路".to_string(),
+            );
+        }
 
         if let Ok(mut list) = self.active_torrents.write() {
-            list.push((base.to_string(), torrent_id));
+            if !list.iter().any(|(b, id)| b == base && *id == torrent_id) {
+                list.push((base.to_string(), torrent_id));
+            }
         }
+
+        let (is_mkv, is_dolby_vision, _is_hevc_10bit, is_ddp_or_mkv, browser_compat) =
+            analyze_media_compat(&file_name);
+        let needs_remux = !browser_compat;
+        let needs_native_audio = !browser_compat && is_ddp_or_mkv;
 
         let stream_url = format!("{base}/torrents/{torrent_id}/stream/{file_idx}");
         Ok(json!({
@@ -2751,7 +3647,16 @@ impl PremiumHubManager {
             "torrent_id": torrent_id,
             "file_idx": file_idx,
             "file_name": file_name,
+            "file_size": file_size,
+            "is_mkv": is_mkv,
+            "is_dolby_vision": is_dolby_vision,
+            "browser_compat": browser_compat,
+            "needs_remux": needs_remux,
+            "needs_native_audio": needs_native_audio,
+            "live_peers": live_peers,
+            "torrent_state": torrent_state,
             "stream_url": stream_url,
+            "raw_download_url": stream_url,
             "is_hls": false,
         }))
     }
@@ -2846,6 +3751,51 @@ impl PremiumHubManager {
             }
         }
 
+        let is_unexpected_sequel = |query: &str, title: &str| -> bool {
+            let ql = query.to_ascii_lowercase();
+            let tl = title.to_ascii_lowercase();
+            let q_has_seq = ["第二季", "第三季", "第四季", "第2季", "第3季", "第2期", "第3期", "season 2", "season 3", "2nd season", "part 2", "特别版", "剧场版"]
+                .iter()
+                .any(|k| ql.contains(k));
+            if q_has_seq {
+                return false;
+            }
+            ["第二季", "第三季", "第四季", "第2季", "第3季", "第2期", "第3期", "season 2", "season 3", "2nd season", "特别版"]
+                .iter()
+                .any(|k| tl.contains(k))
+        };
+        let cinemeta_title_relevant = |query: &str, candidate: &str| -> bool {
+            let norm = |s: &str| -> Vec<String> {
+                s.to_ascii_lowercase()
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|w| w.len() >= 2 && !matches!(*w, "the" | "and" | "of" | "to" | "in" | "on" | "at" | "for" | "no" | "wa" | "ga"))
+                    .map(ToString::to_string)
+                    .collect()
+            };
+            let q_has_cjk = query.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            if q_has_cjk {
+                return true;
+            }
+            let qw = norm(query);
+            let cw = norm(candidate);
+            if qw.is_empty() || cw.is_empty() {
+                return false;
+            }
+            let matched: Vec<&String> = qw.iter().filter(|w| cw.contains(*w)).collect();
+            let ratio = matched.len() as f32 / qw.len() as f32;
+            if ratio >= 0.75 {
+                return true;
+            }
+            // Allow Japanese romaji -> English localized titles when sharing a distinctive proper noun (e.g. "Sousou no Frieren" -> "Frieren: Beyond Journey's End")
+            matched.iter().any(|w| {
+                w.len() >= 7
+                    && !matches!(
+                        w.as_str(),
+                        "family" | "holiday" | "wedding" | "birthday" | "summer" | "winter" | "morning" | "evening" | "special" | "episode" | "project" | "company" | "journey" | "stories" | "history" | "picture" | "footage" | "private" | "capture" | "america" | "english" | "chinese"
+                    )
+            })
+        };
+
         let enc = urlencoding_simple(&clean);
         let douban_fut = async {
             let url = format!("https://movie.douban.com/j/subject_suggest?q={enc}");
@@ -2861,7 +3811,15 @@ impl PremiumHubManager {
                 return None;
             }
             let arr: Value = resp.json().await.ok()?;
-            let first = arr.as_array()?.first()?.clone();
+            let items = arr.as_array()?;
+            let first = items
+                .iter()
+                .find(|it| {
+                    let t = it.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    !t.is_empty() && !is_unexpected_sequel(&clean, t)
+                })
+                .or_else(|| items.first())?
+                .clone();
             let title = first.get("title").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
             let img = first
                 .get("img")
@@ -2889,7 +3847,7 @@ impl PremiumHubManager {
 
         // Bangumi excels at resolving English/Romaji anime & donghua scene filenames (e.g. "Renegade Immortal" -> "仙逆")
         let bangumi_fut = async {
-            let url = format!("https://api.bgm.tv/search/subject/{enc}?responseGroup=small&max_results=3");
+            let url = format!("https://api.bgm.tv/search/subject/{enc}?responseGroup=small&max_results=5");
             let resp = self
                 .http
                 .get(&url)
@@ -2903,13 +3861,20 @@ impl PremiumHubManager {
             }
             let v: Value = resp.json().await.ok()?;
             let list = v.get("list")?.as_array()?;
-            let picked = list
+            // Strictly accept video subjects only (type 2 = anime, type 6 = live-action); never books/music/games!
+            let video_items: Vec<&Value> = list
                 .iter()
+                .filter(|it| matches!(it.get("type").and_then(|x| x.as_u64()), Some(2 | 6)))
+                .collect();
+            let picked = video_items
+                .iter()
+                .copied()
                 .find(|it| {
-                    let t = it.get("type").and_then(|x| x.as_u64()).unwrap_or(0);
-                    t == 2 || t == 6
+                    let cn = it.get("name_cn").and_then(|x| x.as_str()).unwrap_or("");
+                    let orig = it.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                    !is_unexpected_sequel(&clean, cn) && !is_unexpected_sequel(&clean, orig)
                 })
-                .or_else(|| list.first())?;
+                .or_else(|| video_items.first().copied())?;
             let name_cn = picked.get("name_cn").and_then(|x| x.as_str()).unwrap_or("").trim();
             let name_orig = picked.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
             let title = if !name_cn.is_empty() {
@@ -2948,7 +3913,12 @@ impl PremiumHubManager {
                 let Ok(v) = resp.json::<Value>().await else {
                     continue;
                 };
-                let Some(first) = v.get("metas").and_then(|m| m.as_array()).and_then(|a| a.first()) else {
+                let Some(first) = v.get("metas").and_then(|m| m.as_array()).and_then(|a| {
+                    a.iter().take(3).find(|m| {
+                        let name = m.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        cinemeta_title_relevant(&clean, name)
+                    })
+                }) else {
                     continue;
                 };
                 let title = first.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
@@ -3339,7 +4309,10 @@ impl PremiumHubManager {
             .map(|i| results[i].poster_url.is_none() || results[i].overview.trim().is_empty())
             .unwrap_or(true);
         let query_scraped = if need_query_scrape && !q_clean.is_empty() {
-            self.scrape_title_metadata(&q_clean).await
+            tokio::time::timeout(Duration::from_millis(2600), self.scrape_title_metadata(&q_clean))
+                .await
+                .ok()
+                .flatten()
         } else {
             None
         };
@@ -3366,7 +4339,13 @@ impl PremiumHubManager {
         let mut extra_map: HashMap<String, ScrapedMediaMeta> = HashMap::new();
         if !extra_titles.is_empty() {
             let futs = extra_titles.into_iter().map(|t| async move {
-                let meta = self.scrape_title_metadata(&t).await;
+                let meta = tokio::time::timeout(
+                    Duration::from_millis(2600),
+                    self.scrape_title_metadata(&t),
+                )
+                .await
+                .ok()
+                .flatten();
                 (t.to_ascii_lowercase(), meta)
             });
             for (k, m) in futures_util::future::join_all(futs).await {
@@ -3506,6 +4485,24 @@ impl PremiumHubManager {
             has_magnet = !arr.is_empty();
             for (idx, item) in arr.iter_mut().enumerate() {
                 if let Some(obj) = item.as_object_mut() {
+                    let url_empty = obj
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(true);
+                    if url_empty {
+                        if let Some(mag) = obj
+                            .get("magnet")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            obj.insert(
+                                "url".to_string(),
+                                json!(format!("biro-hub://magnet?magnet={}", urlencoding_simple(mag))),
+                            );
+                        }
+                    }
                     let raw = obj.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     let qtag = obj.get("quality").and_then(|v| v.as_str()).unwrap_or("4K 原盘").to_string();
                     let fb = format!("Stremio {} 零水印原盘流 · 自动唤醒本机 rqbit 边下边播，停播自动清理。", qtag);
@@ -3558,27 +4555,41 @@ impl PremiumHubManager {
 
         let emby_fut = async {
             if has_emby {
-                self.search_emby_streams(kw).await
+                tokio::time::timeout(Duration::from_millis(3500), self.search_emby_streams(kw))
+                    .await
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             }
         };
         let pansou_fut = async {
             if has_pansou {
-                self.search_pansou(kw).await.unwrap_or_default()
+                tokio::time::timeout(Duration::from_millis(5500), self.search_pansou(kw))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             }
         };
         let stremio_fut = async {
             if has_stremio {
-                if let Some(imdb) = self.resolve_imdb_id_for_title(kw, "movie").await {
-                    self.query_stremio_streams("movie", &imdb).await
-                } else if let Some(imdb) = self.resolve_imdb_id_for_title(kw, "series").await {
-                    self.query_stremio_streams("series", &format!("{imdb}:1:1")).await
-                } else {
-                    Vec::new()
-                }
+                tokio::time::timeout(Duration::from_millis(4200), async {
+                    let (m_id, s_id) = tokio::join!(
+                        self.resolve_imdb_id_for_title(kw, "movie"),
+                        self.resolve_imdb_id_for_title(kw, "series"),
+                    );
+                    if let Some(imdb) = s_id {
+                        self.query_stremio_streams("series", &format!("{imdb}:1:1")).await
+                    } else if let Some(imdb) = m_id {
+                        self.query_stremio_streams("movie", &imdb).await
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .await
+                .unwrap_or_default()
             } else {
                 Vec::new()
             }
@@ -3603,31 +4614,91 @@ impl PremiumHubManager {
         imdb_id: Option<&str>,
     ) -> (Vec<WebPlayableStream>, Vec<PanSouHit>, Vec<PremiumStreamItem>) {
         let cfg = self.snapshot();
+        let has_emby = cfg.emby_servers.iter().any(|s| s.enabled && !s.base_url.trim().is_empty());
         let has_stremio = cfg.stremio_magnet.addons.iter().any(|a| a.enabled);
-        let emby_fut = self.search_emby_streams(title);
+        let has_pansou = cfg.pansou.enabled && !cfg.pansou.api_url.trim().is_empty();
+        if !has_emby && !has_stremio && !has_pansou {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+
+        let cache_key = format!(
+            "{}|{}|{}|{}|{}|{}",
+            title.trim().to_ascii_lowercase(),
+            kind,
+            cfg.priority_policy,
+            cfg.pansou.api_url.trim(),
+            cfg.stremio_magnet.addons.iter().filter(|a| a.enabled).count(),
+            cfg.emby_servers.iter().filter(|s| s.enabled).count(),
+        );
+        if let Ok(cache) = self.detail_premium_cache.read() {
+            if let Some((ts, playable, pansou_top, magnets_top)) = cache.get(&cache_key) {
+                if ts.elapsed() < Duration::from_secs(300) {
+                    return (playable.clone(), pansou_top.clone(), magnets_top.clone());
+                }
+            }
+        }
+
+        let emby_fut = async {
+            if !has_emby {
+                return Vec::new();
+            }
+            tokio::time::timeout(Duration::from_millis(2400), self.search_emby_streams(title))
+                .await
+                .unwrap_or_default()
+        };
         let stremio_fut = async {
             if !has_stremio {
                 return Vec::new();
             }
-            let resolved_imdb = match imdb_id.filter(|s| s.starts_with("tt")) {
-                Some(id) => Some(id.to_string()),
-                None => self.resolve_imdb_id_for_title(title, kind).await,
-            };
-            if let Some(imdb) = resolved_imdb {
-                let query_id = match kind {
-                    "series" | "anime" | "variety" => format!("{imdb}:1:1"),
-                    _ => imdb,
+            tokio::time::timeout(Duration::from_millis(2800), async {
+                let resolved_imdb = match imdb_id.filter(|s| s.starts_with("tt")) {
+                    Some(id) => Some(id.to_string()),
+                    None => self.resolve_imdb_id_for_title(title, kind).await,
                 };
-                self.query_stremio_streams(kind, &query_id).await
-            } else {
-                Vec::new()
-            }
+                if let Some(imdb) = resolved_imdb {
+                    let query_id = match kind {
+                        "series" | "anime" | "variety" => format!("{imdb}:1:1"),
+                        _ => imdb,
+                    };
+                    self.query_stremio_streams(kind, &query_id).await
+                } else {
+                    Vec::new()
+                }
+            })
+            .await
+            .unwrap_or_default()
         };
+        let pansou_in_cooldown = self
+            .pansou_cooldown_until
+            .read()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|until| Instant::now() < until);
         let pansou_fut = async {
-            if cfg.pansou.enabled && !cfg.pansou.api_url.trim().is_empty() {
-                self.search_pansou(title).await.unwrap_or_default()
-            } else {
-                Vec::new()
+            if !has_pansou || pansou_in_cooldown {
+                return Vec::new();
+            }
+            match tokio::time::timeout(Duration::from_millis(2400), self.search_pansou(title)).await {
+                Ok(Ok(hits)) => {
+                    self.pansou_consecutive_fails
+                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut cd) = self.pansou_cooldown_until.write() {
+                        *cd = None;
+                    }
+                    hits
+                }
+                _ => {
+                    let fails = self
+                        .pansou_consecutive_fails
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        + 1;
+                    if fails >= 2 {
+                        if let Ok(mut cd) = self.pansou_cooldown_until.write() {
+                            *cd = Some(Instant::now() + Duration::from_secs(90));
+                        }
+                    }
+                    Vec::new()
+                }
             }
         };
 
@@ -3727,6 +4798,16 @@ impl PremiumHubManager {
             }
         }
 
+        if let Ok(mut cache) = self.detail_premium_cache.write() {
+            if cache.len() > 160 {
+                cache.clear();
+            }
+            cache.insert(
+                cache_key,
+                (Instant::now(), playable.clone(), pansou_top.clone(), magnets_top.clone()),
+            );
+        }
+
         (playable, pansou_top, magnets_top)
     }
 }
@@ -3741,6 +4822,300 @@ fn is_audio_risk_filename(name: &str) -> bool {
         || low.contains("dts")
         || low.contains("truehd")
         || low.contains("atmos")
+}
+
+fn is_dolby_vision_filename(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    if low.contains("dovi")
+        || low.contains("dolby.vision")
+        || low.contains("dolby vision")
+        || low.contains("dolbyvision")
+        || low.contains("杜比视界")
+    {
+        return true;
+    }
+    low.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "dv")
+}
+
+fn is_hevc_or_10bit_filename(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("hevc")
+        || low.contains("h265")
+        || low.contains("h.265")
+        || low.contains("x265")
+        || low.contains("10bit")
+        || low.contains("10-bit")
+        || low.contains("10 bit")
+        || low.contains("main10")
+        || low.contains("hi10p")
+}
+
+fn analyze_media_compat(file_name: &str) -> (bool, bool, bool, bool, bool) {
+    let lower_name = file_name.to_ascii_lowercase();
+    let is_mkv = lower_name.ends_with(".mkv");
+    let is_browser_native_mp4 =
+        lower_name.ends_with(".mp4") || lower_name.ends_with(".m4v") || lower_name.ends_with(".webm");
+    let is_dolby_vision = is_dolby_vision_filename(file_name);
+    let is_hevc_10bit = is_hevc_or_10bit_filename(file_name);
+    let is_ddp_or_mkv = is_audio_risk_filename(file_name);
+    let direct_browser_compat =
+        is_browser_native_mp4 && !is_dolby_vision && !is_hevc_10bit && !is_ddp_or_mkv;
+    (
+        is_mkv,
+        is_dolby_vision,
+        is_hevc_10bit,
+        is_ddp_or_mkv,
+        direct_browser_compat,
+    )
+}
+
+fn pan123_business_error(code: i64, msg: &str) -> String {
+    match code {
+        5112 => "123 云盘该分享方免登录流量已耗尽，请切换夸克/其他线路或配置 123 云盘 Token".to_string(),
+        5103 => format!("123 云盘分享已失效或不存在 (code=5103): {msg}"),
+        5104 => format!("123 云盘提取码错误 (code=5104): {msg}"),
+        _ => format!("123 云盘返回错误 (code={code}): {msg}"),
+    }
+}
+
+fn is_quark_v2_item_hevc(item: &Value) -> bool {
+    for ptr in [
+        "/video_info/video_codec",
+        "/video_info/codec",
+        "/video_info/vcodec",
+    ] {
+        if let Some(s) = item.pointer(ptr).and_then(|v| v.as_str()) {
+            let low = s.to_ascii_lowercase();
+            if low.contains("h265")
+                || low.contains("hevc")
+                || low.contains("hvc1")
+                || low.contains("hev1")
+                || low.contains("265")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn select_best_quark_v2_play_stream(
+    list: &[Value],
+    prefer_m3u8: bool,
+) -> Option<(String, String, bool)> {
+    select_best_quark_v2_play_stream_detailed(list, prefer_m3u8)
+        .map(|(rlbl, u, is_m3u8, _)| (rlbl, u, is_m3u8))
+}
+
+fn select_best_quark_v2_play_stream_detailed(
+    list: &[Value],
+    prefer_m3u8: bool,
+) -> Option<(String, String, bool, bool)> {
+    let rank = |res_name: &str| -> i32 {
+        match res_name.to_ascii_lowercase().as_str() {
+            "4k" => 60,
+            "2k" => 50,
+            "super" => 40,
+            "high" => 30,
+            "low" => 20,
+            "normal" => 10,
+            _ => 5,
+        }
+    };
+    let mut best: Option<(i32, String, String, bool, bool)> = None;
+    for item in list {
+        let url = item
+            .pointer("/video_info/url")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim();
+        if url.is_empty() {
+            continue;
+        }
+        let rname = item
+            .get("resolution")
+            .and_then(|s| s.as_str())
+            .unwrap_or("high");
+        let fmt = item
+            .pointer("/video_info/format")
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        let is_m3u8 = url.to_ascii_lowercase().contains(".m3u8")
+            || fmt.eq_ignore_ascii_case("hls")
+            || fmt.eq_ignore_ascii_case("m3u8");
+        let is_hevc = is_quark_v2_item_hevc(item);
+        let is_browser_compat = is_m3u8 || !is_hevc;
+        let sc = rank(rname)
+            + if prefer_m3u8 && is_m3u8 { 1000 } else { 0 }
+            + if prefer_m3u8 && !is_hevc { 200 } else { 0 };
+        if best.as_ref().map(|(b, _, _, _, _)| sc > *b).unwrap_or(true) {
+            best = Some((sc, rname.to_string(), url.to_string(), is_m3u8, is_browser_compat));
+        }
+    }
+    best.map(|(_, rlbl, u, is_m3u8, is_compat)| (rlbl, u, is_m3u8, is_compat))
+}
+
+fn extract_share_passcode_from_url(share_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(share_url.trim()).ok()?;
+    for (k, v) in parsed.query_pairs() {
+        let kl = k.to_ascii_lowercase();
+        if matches!(kl.as_str(), "pwd" | "passcode" | "sharepwd" | "code") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(frag) = parsed.fragment() {
+        let f = frag.trim();
+        for part in f.split('&') {
+            if let Some((k, v)) = part.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                if matches!(kl.as_str(), "pwd" | "passcode" | "sharepwd" | "code") {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        if (4..=8).contains(&f.len()) && f.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Some(f.to_string());
+        }
+    }
+    None
+}
+
+fn extract_123pan_candidate_origins(share_url: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(parsed) = url::Url::parse(share_url.trim()) {
+        if matches!(parsed.scheme(), "http" | "https") {
+            if let Some(host) = parsed.host_str() {
+                let host_low = host.to_ascii_lowercase();
+                // Bare 123pan domains fail TLS certificate validation (RemoteCertificateNameMismatch).
+                let (scheme, normalized_host) = match host_low.as_str() {
+                    "123684.com" | "123865.com" | "123912.com" | "123pan.cn" | "123pan.com" => {
+                        ("https", format!("www.{host_low}"))
+                    }
+                    _ => (parsed.scheme(), host_low),
+                };
+                let origin = match parsed.port() {
+                    Some(p) => format!("{scheme}://{normalized_host}:{p}"),
+                    None => format!("{scheme}://{normalized_host}"),
+                };
+                out.push(origin);
+            }
+        }
+    }
+    for fallback in [
+        "https://www.123684.com",
+        "https://www.123865.com",
+        "https://www.123912.com",
+        "https://www.123pan.cn",
+        "https://www.123pan.com",
+    ] {
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(fallback)) {
+            out.push(fallback.to_string());
+        }
+    }
+    out
+}
+
+fn decode_123pan_download_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("params") {
+                let candidate = v.trim();
+                for engine_res in [
+                    base64::engine::general_purpose::STANDARD.decode(candidate),
+                    base64::engine::general_purpose::STANDARD_NO_PAD.decode(candidate),
+                    base64::engine::general_purpose::URL_SAFE.decode(candidate),
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(candidate),
+                ] {
+                    if let Ok(bytes) = engine_res {
+                        if let Ok(decoded) = String::from_utf8(bytes) {
+                            let d = decoded.trim();
+                            if d.starts_with("http://") || d.starts_with("https://") {
+                                return d.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn extract_cookie_value(set_cookie: &str, name: &str) -> Option<String> {
+    let first_pair = set_cookie.split(';').next()?.trim();
+    let (k, v) = first_pair.split_once('=')?;
+    if k.trim().eq_ignore_ascii_case(name) {
+        let val = v.trim();
+        if !val.is_empty() {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn normalize_baidu_bdclnd(randsk: &str) -> String {
+    let s = randsk.trim();
+    if s.contains('%') {
+        s.to_string()
+    } else if s.contains('+') || s.contains('/') || s.contains('=') {
+        urlencoding_simple(s)
+    } else {
+        s.to_string()
+    }
+}
+
+fn upsert_cookie_pair(cookie: &str, name: &str, value: &str) -> String {
+    let mut parts: Vec<String> = cookie
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            p.split_once('=')
+                .map(|(k, _)| !k.trim().eq_ignore_ascii_case(name))
+                .unwrap_or(true)
+        })
+        .map(ToString::to_string)
+        .collect();
+    parts.push(format!("{name}={value}"));
+    parts.join("; ")
+}
+
+fn baidu_errno_message(errno: i64, ctx: &str) -> String {
+    match errno {
+        -9 | -7 | 105 => "百度网盘分享已失效或已被取消".to_string(),
+        -6 => "百度网盘 Cookie 未登录或已过期，请重新获取完整 Cookie（含 BDUSS 与 STOKEN）".to_string(),
+        -12 => "百度网盘分享提取码错误或缺少提取码".to_string(),
+        12 | -30 | -32 => "百度网盘目标目录已存在同名文件或网盘空间不足".to_string(),
+        2 | 111 => "百度网盘参数或安全令牌校验失败，请重试".to_string(),
+        _ => format!("百度网盘{ctx}失败（errno={errno}）"),
+    }
+}
+
+fn extract_magnet_btih(magnet_url: &str) -> Option<String> {
+    let trimmed = magnet_url.trim();
+    let low = trimmed.to_ascii_lowercase();
+    let prefix = "magnet:?xt=urn:btih:";
+    if !low.starts_with(prefix) {
+        return None;
+    }
+    let rest = &trimmed[prefix.len()..];
+    let hash: String = rest
+        .chars()
+        .take_while(|c| *c != '&' && !c.is_whitespace())
+        .collect();
+    if hash.len() >= 16 && hash.chars().all(|c| c.is_ascii_alphanumeric()) {
+        Some(hash.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 pub fn parse_pansou_node_urls(raw: &str) -> Vec<String> {
@@ -4003,12 +5378,16 @@ pub fn infer_source_label(source_kind: &str, provider: &str, id: &str, url: &str
     let ul = url.trim().to_ascii_lowercase();
     if p == "quark" || idl.contains("quark") || ul.contains("quark.cn") {
         "夸克".into()
-    } else if p == "uc" || idl.contains("pansou:uc") || ul.contains("drive.uc.cn") {
+    } else if p == "uc" || idl.contains("pansou:uc") || idl.contains("drive.uc.cn") || ul.contains("drive.uc.cn") {
         "UC".into()
-    } else if p == "115" || ul.contains("115.com") || ul.contains("115cdn") {
+    } else if p == "115" || idl.contains("115.com") || idl.contains("115cdn") || ul.contains("115.com") || ul.contains("115cdn") {
         "115".into()
-    } else if p == "aliyun" || p == "alipan" || ul.contains("alipan") || ul.contains("aliyundrive") {
+    } else if p == "aliyun" || p == "alipan" || idl.contains("alipan") || idl.contains("aliyundrive") || ul.contains("alipan") || ul.contains("aliyundrive") {
         "阿里云盘".into()
+    } else if p == "baidu" || idl.contains("pan.baidu.com") || ul.contains("pan.baidu.com") {
+        "百度".into()
+    } else if p == "123" || idl.contains("123pan") || idl.contains("123684") || ul.contains("123pan") || ul.contains("123684") {
+        "123云盘".into()
     } else if p == "openlist" || sk == "alist" || sk == "webdav" {
         "WebDAV".into()
     } else if sk == "emby" || idl.starts_with("emby:") {
@@ -4378,6 +5757,54 @@ pub fn parse_vod_subscription_json(raw_json: &str) -> Result<Vec<VodSourceConfig
     Ok(out)
 }
 
+/// Curated one-click GitHub open-source 4K Stremio addon presets.
+pub fn curated_stremio_presets() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "preset.mediafusion.4k",
+            "name": "MediaFusion 4K",
+            "manifest_url": "https://mediafusion.elfhosted.com/manifest.json",
+            "tag": "4K HDR / Debrid / 开源",
+            "description": "开源全能 Stremio 4K 聚合插件（支持 Real-Debrid / TorBox / 直连与 MediaFlow 代理）",
+        }),
+        json!({
+            "id": "preset.torrentio.4k",
+            "name": "Torrentio 4K",
+            "manifest_url": "https://torrentio.strem.fun/manifest.json",
+            "tag": "4K Remux / 磁力 / Debrid",
+            "description": "经典高码率 4K Remux / 杜比视界资源聚合（配合 Debrid 或本地 rqbit 极速起播）",
+        }),
+        json!({
+            "id": "preset.comet.4k",
+            "name": "Comet 4K",
+            "manifest_url": "https://comet.elfhosted.com/manifest.json",
+            "tag": "4K 极速检索 / 开源",
+            "description": "高速低延迟 Stremio 4K 资源索引器（支持多 Debrid 服务与 MediaFlow 代理转发）",
+        }),
+    ]
+}
+
+/// Wraps an external HTTP/HTTPS Stremio stream URL via a configured MediaFlow Proxy instance.
+pub fn wrap_mediaflow_stream_url(raw_url: &str, proxy_base: &str, api_password: &str) -> String {
+    let base = proxy_base.trim().trim_end_matches('/');
+    if base.is_empty()
+        || (!base.starts_with("http://") && !base.starts_with("https://"))
+        || (!raw_url.starts_with("http://") && !raw_url.starts_with("https://"))
+    {
+        return raw_url.to_string();
+    }
+    if raw_url.starts_with(base) && raw_url.contains("/proxy/stream") {
+        return raw_url.to_string();
+    }
+    let mut out = format!("{base}/proxy/stream?d={}", urlencoding_simple(raw_url));
+    let pw = api_password.trim();
+    if !pw.is_empty() {
+        out.push_str("&api_password=");
+        out.push_str(&urlencoding_simple(pw));
+    }
+    out
+}
+
 fn urlencoding_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {
@@ -4501,5 +5928,205 @@ mod tests {
         );
         assert_eq!(qt, "4K");
         assert_eq!(badges, vec!["夸克", "4K", "10bit"]);
+    }
+
+    #[test]
+    fn stremio_presets_and_mediaflow_proxy_wrapping_work() {
+        let presets = curated_stremio_presets();
+        assert_eq!(presets.len(), 3);
+        assert_eq!(presets[0]["name"], "MediaFusion 4K");
+        assert_eq!(
+            presets[0]["manifest_url"],
+            "https://mediafusion.elfhosted.com/manifest.json"
+        );
+        assert_eq!(presets[1]["name"], "Torrentio 4K");
+        assert_eq!(
+            presets[1]["manifest_url"],
+            "https://torrentio.strem.fun/manifest.json"
+        );
+        assert_eq!(presets[2]["name"], "Comet 4K");
+        assert_eq!(
+            presets[2]["manifest_url"],
+            "https://comet.elfhosted.com/manifest.json"
+        );
+
+        let raw = "https://cdn.example.com/4k/movie.mkv?token=a&b=1";
+        assert_eq!(wrap_mediaflow_stream_url(raw, "", ""), raw);
+        let wrapped = wrap_mediaflow_stream_url(raw, "https://mf.myhost.dev/", "s3cr3t!");
+        assert!(wrapped.starts_with("https://mf.myhost.dev/proxy/stream?d=https%3A%2F%2Fcdn.example.com"));
+        assert!(wrapped.ends_with("&api_password=s3cr3t%21"));
+        // Avoid double-wrapping
+        assert_eq!(
+            wrap_mediaflow_stream_url(&wrapped, "https://mf.myhost.dev", "s3cr3t!"),
+            wrapped
+        );
+        // Magnet URLs stay untouched
+        let mag = "magnet:?xt=urn:btih:0123456789abcdef";
+        assert_eq!(wrap_mediaflow_stream_url(mag, "https://mf.myhost.dev", "pw"), mag);
+
+        // Legacy config JSON without mediaflow_* fields deserializes cleanly.
+        let legacy: StremioMagnetConfig =
+            serde_json::from_str(r#"{"rqbit_enabled":true,"rqbit_url":"http://127.0.0.1:3030"}"#)
+                .unwrap();
+        assert!(legacy.mediaflow_proxy_url.is_empty());
+        assert!(legacy.mediaflow_api_password.is_empty());
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "biro_mf_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mgr = PremiumHubManager::new(&tmp_dir);
+        mgr.save_rqbit_settings(
+            false,
+            "http://127.0.0.1:3030".into(),
+            false,
+            true,
+            Some("https://mf.myhost.dev/".into()),
+            Some("my_secret_pw_999".into()),
+        )
+        .unwrap();
+        let summary = mgr.ui_summary_json();
+        assert_eq!(
+            summary["stremio_magnet"]["mediaflow_proxy_url"],
+            "https://mf.myhost.dev"
+        );
+        assert_eq!(summary["stremio_magnet"]["has_mediaflow_password"], true);
+        assert!(!summary["stremio_magnet"]["mediaflow_api_password_masked"]
+            .as_str()
+            .unwrap()
+            .contains("secret_pw"));
+        assert_eq!(summary["stremio_magnet"]["presets"].as_array().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn torrent_cache_dir_is_configurable_and_defaults_to_data_torrents() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "biro_tcache_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mgr = PremiumHubManager::new(&tmp_dir);
+        assert_eq!(mgr.torrent_cache_dir(), tmp_dir.join("torrents"));
+
+        let custom = tmp_dir.join("custom_p2p");
+        mgr.set_torrent_cache_dir(custom.clone());
+        assert_eq!(mgr.torrent_cache_dir(), custom);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn pan123_baidu_quark_and_magnet_helpers_handle_edge_cases() {
+        // 123pan bare-domain TLS normalization, business error mapping, pwd extraction, and base64 params decoding
+        let bare_origins = extract_123pan_candidate_origins("https://123684.com/s/abcd-1234");
+        assert_eq!(bare_origins[0], "https://www.123684.com");
+        assert_eq!(
+            bare_origins.iter().filter(|o| o.as_str() == "https://www.123684.com").count(),
+            1
+        );
+        assert_eq!(
+            extract_123pan_candidate_origins("http://123pan.cn/s/xyz")[0],
+            "https://www.123pan.cn"
+        );
+        assert!(pan123_business_error(5112, "分享方提取流量包不足").contains("免登录流量已耗尽"));
+        assert!(pan123_business_error(5103, "not found").contains("分享已失效"));
+        assert!(pan123_business_error(5104, "bad pwd").contains("提取码错误"));
+
+        let origins = extract_123pan_candidate_origins("https://www.123865.com/s/abcd-1234?pwd=Xy99");
+        assert_eq!(origins[0], "https://www.123865.com");
+        assert!(origins.iter().any(|o| o == "https://www.123684.com"));
+        assert!(origins.iter().any(|o| o == "https://www.123pan.cn"));
+        assert_eq!(
+            extract_share_passcode_from_url("https://www.123865.com/s/abcd-1234?pwd=Xy99").as_deref(),
+            Some("Xy99")
+        );
+        assert_eq!(
+            extract_share_passcode_from_url("https://www.123pan.com/s/abcd-1234#aB12").as_deref(),
+            Some("aB12")
+        );
+        let target_dl = "https://download-cdn.123pan.cn/file/movie.mp4?auth=ok";
+        let encoded_params = base64::engine::general_purpose::STANDARD.encode(target_dl);
+        let redirect_url = format!(
+            "https://www.123684.com/redirect?params={}",
+            urlencoding_simple(&encoded_params)
+        );
+        assert_eq!(decode_123pan_download_url(&redirect_url), target_dl);
+        assert_eq!(decode_123pan_download_url(target_dl), target_dl);
+
+        // Media compat helper consistency across Quark / 123Pan / Baidu
+        let (is_mkv, is_dv, is_hevc10, is_ddp, compat) =
+            analyze_media_compat("Ne.Zha.2.2025.60FPS.2160p.WEB-DL.H265.10bit.DV.DDP5.1.Atmos.mp4");
+        assert!(!is_mkv);
+        assert!(is_dv);
+        assert!(is_hevc10);
+        assert!(is_ddp);
+        assert!(!compat);
+        let (mkv_flag, _, _, _, mkv_compat) = analyze_media_compat("Movie.1080p.mkv");
+        assert!(mkv_flag);
+        assert!(!mkv_compat);
+        let (_, _, _, _, safe_compat) = analyze_media_compat("Movie.1080p.H264.AAC.mp4");
+        assert!(safe_compat);
+
+        // Quark v2/play H.264 fmp4 vs HEVC fmp4 preference when m3u8 absent
+        let fmp4_list = vec![
+            json!({"resolution": "4k", "video_info": {"url": "https://cdn/4k.fmp4", "format": "fmp4", "video_codec": "hevc"}}),
+            json!({"resolution": "2k", "video_info": {"url": "https://cdn/2k.fmp4", "format": "fmp4", "video_codec": "h264"}}),
+        ];
+        let (_, chosen_fmp4, fmp4_is_m3u8, fmp4_compat) =
+            select_best_quark_v2_play_stream_detailed(&fmp4_list, true).unwrap();
+        assert_eq!(chosen_fmp4, "https://cdn/2k.fmp4");
+        assert!(!fmp4_is_m3u8);
+        assert!(fmp4_compat);
+
+        // Baidu BDCLND cookie extraction & errno messages
+        assert_eq!(
+            extract_cookie_value("BDCLND=abc%2B123; path=/; domain=.baidu.com", "BDCLND").as_deref(),
+            Some("abc%2B123")
+        );
+        assert_eq!(normalize_baidu_bdclnd("abc+123/=="), "abc%2B123%2F%3D%3D");
+        assert_eq!(
+            upsert_cookie_pair("BDUSS=111; BDCLND=old; STOKEN=222", "BDCLND", "newval"),
+            "BDUSS=111; STOKEN=222; BDCLND=newval"
+        );
+        assert!(baidu_errno_message(-9, "读取").contains("失效"));
+        assert!(baidu_errno_message(-6, "读取").contains("Cookie"));
+        assert!(baidu_errno_message(12, "转存").contains("空间不足"));
+
+        // Quark DV/HEVC-10bit detection & m3u8 preference for web/mobile
+        assert!(is_dolby_vision_filename("Dune.Part.Two.2160p.DV.HDR.MP4"));
+        assert!(is_dolby_vision_filename("Movie.DoVi.2160p.mkv"));
+        assert!(!is_dolby_vision_filename("Adventure.Time.1080p.mp4"));
+        assert!(is_hevc_or_10bit_filename("Movie.2160p.HEVC.10bit.mp4"));
+        let v2_list = vec![
+            json!({"resolution": "4k", "video_info": {"url": "https://cdn/raw.fmp4", "format": "fmp4"}}),
+            json!({"resolution": "2k", "video_info": {"url": "https://cdn/safe.m3u8", "format": "m3u8"}}),
+        ];
+        let (_, chosen_web, web_is_m3u8) = select_best_quark_v2_play_stream(&v2_list, true).unwrap();
+        assert_eq!(chosen_web, "https://cdn/safe.m3u8");
+        assert!(web_is_m3u8);
+        let (_, chosen_desk, desk_is_m3u8) = select_best_quark_v2_play_stream(&v2_list, false).unwrap();
+        assert_eq!(chosen_desk, "https://cdn/raw.fmp4");
+        assert!(!desk_is_m3u8);
+
+        // Magnet validation, btih extraction & season-pack single-episode picking
+        assert_eq!(
+            extract_magnet_btih("  magnet:?xt=urn:btih:0123456789ABCDEF0123456789ABCDEF01234567&dn=test  ").as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert!(extract_magnet_btih("http://example.com/a.torrent").is_none());
+        assert!(extract_magnet_btih("magnet:?dn=nohash").is_none());
+        let pack_entries = vec![
+            (
+                "0".to_string(),
+                json!({"idx": 0, "file_name": "Renegade.Immortal.S01E01.2160p.WEB-DL.HEVC.mkv", "size": 1_200_000_000u64}),
+            ),
+            (
+                "1".to_string(),
+                json!({"idx": 1, "file_name": "Renegade.Immortal.S01E99.2160p.WEB-DL.HEVC.mkv", "size": 2_500_000_000u64}),
+            ),
+        ];
+        let (_, ep1) = pick_best_video_for_episode(&pack_entries, Some(1)).unwrap();
+        assert_eq!(ep1.get("idx").and_then(|v| v.as_u64()), Some(0));
     }
 }

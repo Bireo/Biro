@@ -5,10 +5,14 @@
 
 mod ai_engine;
 mod catalog;
+mod danmaku;
+mod media_prefetch;
 mod native_mpv;
 mod ocr_purify;
 mod packs;
 mod premium_sources;
+pub mod storage_config;
+mod subtitles;
 mod vod;
 
 use axum::body::Body;
@@ -47,10 +51,42 @@ struct CachedManifest {
     inserted_at: Instant,
 }
 
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+struct CachePolicyConfig {
+    #[serde(default = "default_cache_quota_mb")]
+    quota_mb: u64,
+    #[serde(default)]
+    auto_clear_enabled: bool,
+    #[serde(default = "default_auto_clear_days")]
+    auto_clear_interval_days: u32,
+    #[serde(default)]
+    last_auto_clear_ms: i64,
+}
+
+fn default_cache_quota_mb() -> u64 {
+    DEFAULT_CACHE_QUOTA_BYTES / (1024 * 1024)
+}
+
+fn default_auto_clear_days() -> u32 {
+    7
+}
+
+impl Default for CachePolicyConfig {
+    fn default() -> Self {
+        Self {
+            quota_mb: default_cache_quota_mb(),
+            auto_clear_enabled: false,
+            auto_clear_interval_days: default_auto_clear_days(),
+            last_auto_clear_ms: 0,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     core: Arc<CinemaCore>,
     img_cache: Arc<Mutex<LruCacheManager>>,
+    cache_policy: Arc<RwLock<CachePolicyConfig>>,
     catalog: Arc<LiveCatalogCache>,
     http: Client,
     img_http: Client,
@@ -85,6 +121,12 @@ struct AppState {
     ai_gpu: ai_engine::AiGpuEngine,
     /// Real Native mpv GPU-Next (libplacebo / Vulkan / RTX VSR / VapourSynth RIFE) launcher & IPC controller.
     native_mpv: native_mpv::NativeMpvController,
+    /// Multi-thread 2 MiB aligned HTTP Range prefetch & bounded LRU ring-buffer engine.
+    media_prefetch: Arc<media_prefetch::MediaPrefetchEngine>,
+    /// Active server data root (DB & core settings live here during this process lifetime).
+    active_data_root: PathBuf,
+    /// Persistent user storage location config (unified data root + optional cache/packs/torrent overrides).
+    storage_cfg: Arc<RwLock<storage_config::StoragePathsConfig>>,
     /// Bound HTTP port of this embedded server (for passing local proxied streams to native mpv).
     server_port: u16,
 }
@@ -93,6 +135,46 @@ struct AppState {
 struct ProxiedTarget {
     url_or_path: String,
     headers: HashMap<String, String>,
+    created_at: Instant,
+}
+
+fn register_media_token(
+    state: &AppState,
+    url_or_path: String,
+    headers: HashMap<String, String>,
+) -> String {
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    if let Ok(mut map) = state.media_tokens.write() {
+        // Evict only the oldest 25% when full (NEVER clear active playing tokens!)
+        if map.len() >= 256 {
+            let mut entries: Vec<(String, Instant)> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.created_at))
+                .collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            for (old_k, _) in entries.into_iter().take(64) {
+                map.remove(&old_k);
+            }
+        }
+        map.insert(
+            token.clone(),
+            ProxiedTarget {
+                url_or_path,
+                headers,
+                created_at: Instant::now(),
+            },
+        );
+    }
+    token
+}
+
+/// Cleanly stops any active native mpv process launched by the embedded server.
+pub fn stop_native_mpv() -> bool {
+    native_mpv::stop_global_native_mpv()
 }
 
 /// Starts the embedded Personal Cinema Axum server on `127.0.0.1:<port>` (pass `0` for ephemeral port)
@@ -104,17 +186,39 @@ pub async fn start_embedded_server(
     device_id: &str,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), String> {
     let _ = std::fs::create_dir_all(&data_dir);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("bind {addr} failed: {e}"))?;
+    let bound_addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?;
 
     let core = Arc::new(
         CinemaCore::init(&data_dir, device_id)
             .map_err(|e| format!("failed to init CinemaCore: {e}"))?,
     );
+    let saved_cache_policy: CachePolicyConfig = core
+        .get_setting("cache_policy")
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let initial_quota_bytes = saved_cache_policy.quota_mb.clamp(64, 8192) * 1024 * 1024;
+    let storage_cfg_initial = storage_config::load_storage_config();
+    let eff_storage = storage_config::resolve_effective_paths(&data_dir, &storage_cfg_initial);
+    let _ = std::fs::create_dir_all(&eff_storage.cache_dir);
+    let _ = std::fs::create_dir_all(&eff_storage.packs_dir);
+    let _ = std::fs::create_dir_all(&eff_storage.torrent_dir);
+
     let db = LocalDatabase::open(data_dir.join("cinema.db"))
         .map_err(|e| format!("failed to open cinema.db: {e}"))?;
-    let img_cache = Arc::new(Mutex::new(
-        LruCacheManager::new(data_dir.join("cache"), db, DEFAULT_CACHE_QUOTA_BYTES)
-            .map_err(|e| format!("failed to open lru cache: {e}"))?,
-    ));
+    let cache_mgr = LruCacheManager::new(&eff_storage.cache_dir, db, initial_quota_bytes)
+        .map_err(|e| format!("failed to open lru cache: {e}"))?;
+    let _ = cache_mgr.reconcile_disk_entries();
+    let _ = cache_mgr.enforce_quota();
+    let img_cache = Arc::new(Mutex::new(cache_mgr));
+    let cache_policy = Arc::new(RwLock::new(saved_cache_policy));
 
     let http = Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -181,7 +285,7 @@ pub async fn start_embedded_server(
         .ok()
         .flatten()
         .and_then(|v| serde_json::from_value(v).ok());
-    let packs_mgr = packs::PackManager::new(data_dir.clone(), saved_packs_cfg);
+    let packs_mgr = packs::PackManager::new(eff_storage.packs_dir.clone(), saved_packs_cfg);
 
     // Restore persisted Stage 1 / Stage 2 player backend selection (or auto-enable Stage 2 if mpv is installed)
     let enhancer_has_assets = packs_mgr.has_vapoursynth_runtime()
@@ -221,10 +325,12 @@ pub async fn start_embedded_server(
     }
 
     let hub_mgr = premium_sources::PremiumHubManager::new(&data_dir);
+    hub_mgr.set_torrent_cache_dir(eff_storage.torrent_dir.clone());
 
     let state = AppState {
         core,
         img_cache,
+        cache_policy,
         catalog: Arc::new(LiveCatalogCache::new(saved_vod)),
         http,
         img_http,
@@ -253,14 +359,28 @@ pub async fn start_embedded_server(
         hub: hub_mgr,
         ai_gpu: ai_engine::AiGpuEngine::new(),
         native_mpv: native_mpv::NativeMpvController::new(),
-        server_port: port,
+        media_prefetch: Arc::new(media_prefetch::MediaPrefetchEngine::new()),
+        active_data_root: data_dir,
+        storage_cfg: Arc::new(RwLock::new(storage_cfg_initial)),
+        server_port: bound_addr.port(),
     };
+    native_mpv::register_global_controller(state.native_mpv.clone());
 
     // Start LAN Handoff HTTP receiver automatically.
     let _ = state
         .core
         .start_lan_handoff_receiver(SocketAddr::from(([0, 0, 0, 0], 0)), "Personal Cinema Web Host")
         .await;
+
+    // Background cache janitor: enforces oldest-to-newest quota AND optional scheduled full-cache clearing.
+    let janitor_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1800));
+        loop {
+            ticker.tick().await;
+            run_cache_janitor_tick(&janitor_state);
+        }
+    });
 
     // Warm up live catalog AND top hero/poster keys matching exact browser imgProxy parameters for instant RAM-HIT!
     let warm_state = state.clone();
@@ -293,15 +413,18 @@ pub async fn start_embedded_server(
     });
 
     let app = Router::new()
-        // Static Web App
+        // Static Web App & Liveness
         .route("/", get(serve_index))
         .route("/assets/{*path}", get(serve_static))
+        .route("/api/health", get(api_health))
         // Live Catalog, Faceted Full-Library Browse, Personalized Reco, Search, Calendar & Detail
         .route("/api/discover", get(api_discover))
         .route("/api/catalog", get(api_catalog))
         .route("/api/recommend", post(api_recommend))
         .route("/api/search", get(api_search))
         .route("/api/detail/{kind}/{id}", get(api_detail))
+        .route("/api/detail/enrich", post(api_detail_enrich))
+        .route("/api/play/health", post(api_play_health))
         // Multi-source MacCMS VOD Manager & ziyuanzhan Sync
         .route("/api/vod/sources", get(api_list_vod_sources))
         .route("/api/vod/sources/toggle", post(api_toggle_vod_source))
@@ -322,6 +445,7 @@ pub async fn start_embedded_server(
         .route("/api/hub/emby/probe", post(api_hub_emby_probe))
         .route("/api/hub/stremio/install", post(api_hub_stremio_install))
         .route("/api/hub/stremio/remove", post(api_hub_stremio_remove))
+        .route("/api/hub/stremio/config", post(api_hub_rqbit_config))
         .route("/api/hub/rqbit/config", post(api_hub_rqbit_config))
         .route("/api/hub/rqbit/probe", get(api_hub_rqbit_probe))
         .route("/api/hub/rqbit/stream", post(api_hub_rqbit_stream))
@@ -336,7 +460,27 @@ pub async fn start_embedded_server(
         .route("/api/play/register", post(api_register_stream))
         .route("/api/play/fastest", post(api_fastest_stream))
         .route("/api/media/{token}", get(api_media_proxy).head(api_media_proxy))
+        .route("/api/media/{token}/stats", get(api_media_stats))
+        .route("/api/media/{token}/remux", get(api_media_remux))
+        .route("/api/media/{token}/transcode", get(api_media_transcode))
+        .route("/api/media/{token}/tracks", get(api_media_tracks))
+        .route(
+            "/api/media/{token}/subtitle/{idx}",
+            get(api_media_extract_subtitle),
+        )
         .route("/api/hls-proxy", get(api_hls_proxy))
+        // Real Danmaku & Multi-format Subtitle Conversion
+        .route("/api/danmaku", get(api_danmaku_fetch))
+        .route(
+            "/api/danmaku/parse-xml",
+            post(api_danmaku_parse_xml)
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route(
+            "/api/subtitles/convert",
+            post(api_subtitles_convert)
+                .layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
         // Hardware DXGI, Player Plan, Hints, Watchdog & Watch Progress
         .route("/api/hardware", get(api_hardware))
         .route("/api/player/plan", post(api_player_plan))
@@ -375,7 +519,9 @@ pub async fn start_embedded_server(
                 .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
         .route("/api/native-player/status", get(api_native_player_status))
+        .route("/api/native-player/live", get(api_native_player_live))
         .route("/api/native-player/launch", post(api_native_player_launch))
+        .route("/api/native-player/hot-update", post(api_native_player_hot_update))
         .route("/api/native-player/command", post(api_native_player_command))
         .route("/api/native-player/stop", post(api_native_player_stop))
         // Persisted User Settings
@@ -389,18 +535,19 @@ pub async fn start_embedded_server(
         .route("/api/cast/dlna", get(api_discover_dlna))
         .route("/api/cast/push", post(api_cast_push))
         .route("/api/cast/control", post(api_cast_control))
+        .route("/api/cast/handoff/pending", get(api_cast_handoff_pending))
         .route("/api/cache", get(api_cache_usage))
         .route("/api/cache/quota", post(api_cache_quota))
+        .route("/api/cache/policy", post(api_cache_policy))
         .route("/api/cache/clear", post(api_cache_clear))
+        .route(
+            "/api/storage/paths",
+            get(api_storage_paths).post(api_storage_paths_save),
+        )
+        .route("/api/storage/pick-folder", post(api_storage_pick_folder))
+        .route("/api/storage/open-folder", post(api_storage_open_folder))
         .with_state(state);
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("bind {addr} failed: {e}"))?;
-    let bound_addr = listener
-        .local_addr()
-        .map_err(|e| format!("local_addr failed: {e}"))?;
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -546,9 +693,93 @@ async fn api_search(State(state): State<AppState>, Query(q): Query<SearchQuery>)
     }))
 }
 
+#[derive(Deserialize)]
+struct DetailEnrichReq {
+    kind: String,
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+async fn api_detail_enrich(
+    State(state): State<AppState>,
+    Json(req): Json<DetailEnrichReq>,
+) -> Response {
+    match state
+        .catalog
+        .force_enrich_detail_with_title(&req.kind, &req.id, req.title.as_deref())
+        .await
+    {
+        Some(mut detail) => {
+            let imdb_hint = if req.id.starts_with("tt") {
+                Some(req.id.as_str())
+            } else {
+                None
+            };
+            let (premium_streams, pansou_hits, magnet_hits) = state
+                .hub
+                .resolve_premium_for_detail(&detail.item.title, &detail.item.kind, imdb_hint)
+                .await;
+            let policy = state.hub.snapshot().priority_policy;
+            if !premium_streams.is_empty() {
+                if policy == "free_fast" {
+                    detail.streams.extend(premium_streams.clone());
+                } else {
+                    let mut merged = premium_streams.clone();
+                    merged.extend(detail.streams);
+                    detail.streams = merged;
+                }
+            }
+            Json(json!({
+                "ok": true,
+                "detail": detail,
+                "hub_streams": premium_streams,
+                "pansou_hits": pansou_hits,
+                "magnet_hits": magnet_hits,
+            }))
+            .into_response()
+        }
+        None => (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "未找到影片" }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PlayHealthReq {
+    source_id: String,
+    ok: bool,
+    #[serde(default)]
+    latency_ms: Option<u32>,
+}
+
+async fn api_health(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "port": state.server_port,
+        "status": "healthy"
+    }))
+}
+
+async fn api_play_health(
+    State(state): State<AppState>,
+    Json(req): Json<PlayHealthReq>,
+) -> Json<Value> {
+    state
+        .catalog
+        .record_source_health(&req.source_id, req.ok, req.latency_ms)
+        .await;
+    Json(json!({ "ok": true }))
+}
+
+#[derive(Deserialize, Default)]
+struct DetailQuery {
+    #[serde(default)]
+    title: Option<String>,
+}
+
 async fn api_detail(
     State(state): State<AppState>,
     Path((kind, id)): Path<(String, String)>,
+    Query(q): Query<DetailQuery>,
 ) -> Response {
     // Check local mounted library first if ID matches.
     if let Ok(local) = state.core.list_library(None, 300) {
@@ -579,7 +810,11 @@ async fn api_detail(
         }
     }
 
-    match state.catalog.get_detail(&kind, &id).await {
+    match state
+        .catalog
+        .get_detail_with_title(&kind, &id, q.title.as_deref())
+        .await
+    {
         Some(mut detail) => {
             let imdb_hint = if id.starts_with("tt") {
                 Some(id.as_str())
@@ -928,24 +1163,8 @@ async fn api_hub_pansou_resolve(
                         }
                     }
                 }
-                let token = format!(
-                    "{}{}",
-                    uuid::Uuid::new_v4().simple(),
-                    uuid::Uuid::new_v4().simple()
-                );
                 let stream_url_is_hls = stream_url.to_ascii_lowercase().contains(".m3u8");
-                if let Ok(mut map) = state.media_tokens.write() {
-                    if map.len() > 64 {
-                        map.clear();
-                    }
-                    map.insert(
-                        token.clone(),
-                        ProxiedTarget {
-                            url_or_path: stream_url,
-                            headers: hdrs.clone(),
-                        },
-                    );
-                }
+                let token = register_media_token(&state, stream_url, hdrs.clone());
                 if let Some(obj) = res.as_object_mut() {
                     obj.insert("proxy_url".into(), json!(format!("/api/media/{token}")));
                     if !obj.contains_key("is_hls") {
@@ -957,20 +1176,7 @@ async fn api_hub_pansou_resolve(
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string)
                 {
-                    let raw_tok = format!(
-                        "{}{}",
-                        uuid::Uuid::new_v4().simple(),
-                        uuid::Uuid::new_v4().simple()
-                    );
-                    if let Ok(mut map) = state.media_tokens.write() {
-                        map.insert(
-                            raw_tok.clone(),
-                            ProxiedTarget {
-                                url_or_path: raw_url,
-                                headers: hdrs.clone(),
-                            },
-                        );
-                    }
+                    let raw_tok = register_media_token(&state, raw_url, hdrs.clone());
                     if let Some(obj) = res.as_object_mut() {
                         obj.insert("raw_proxy_url".into(), json!(format!("/api/media/{raw_tok}")));
                     }
@@ -980,20 +1186,7 @@ async fn api_hub_pansou_resolve(
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string)
                 {
-                    let hls_tok = format!(
-                        "{}{}",
-                        uuid::Uuid::new_v4().simple(),
-                        uuid::Uuid::new_v4().simple()
-                    );
-                    if let Ok(mut map) = state.media_tokens.write() {
-                        map.insert(
-                            hls_tok.clone(),
-                            ProxiedTarget {
-                                url_or_path: hls_u,
-                                headers: hdrs,
-                            },
-                        );
-                    }
+                    let hls_tok = register_media_token(&state, hls_u, hdrs);
                     if let Some(obj) = res.as_object_mut() {
                         obj.insert("hls_proxy_url".into(), json!(format!("/api/media/{hls_tok}")));
                     }
@@ -1150,6 +1343,10 @@ struct HubRqbitConfigReq {
     allow_mobile_p2p: bool,
     #[serde(default = "hub_default_true")]
     auto_delete_on_stop: bool,
+    #[serde(default)]
+    mediaflow_proxy_url: Option<String>,
+    #[serde(default)]
+    mediaflow_api_password: Option<String>,
 }
 
 async fn api_hub_rqbit_config(
@@ -1161,6 +1358,8 @@ async fn api_hub_rqbit_config(
         req.rqbit_url,
         req.allow_mobile_p2p,
         req.auto_delete_on_stop,
+        req.mediaflow_proxy_url,
+        req.mediaflow_api_password,
     ) {
         Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
@@ -1183,32 +1382,22 @@ async fn api_hub_rqbit_probe(
 #[derive(Deserialize)]
 struct HubRqbitStreamReq {
     magnet: String,
+    #[serde(default)]
+    episode: Option<u32>,
 }
 
 async fn api_hub_rqbit_stream(
     State(state): State<AppState>,
     Json(req): Json<HubRqbitStreamReq>,
 ) -> Json<Value> {
-    match state.hub.start_rqbit_magnet_stream(&req.magnet).await {
+    match state
+        .hub
+        .start_rqbit_magnet_stream(&req.magnet, req.episode)
+        .await
+    {
         Ok(mut res) => {
             if let Some(stream_url) = res.get("stream_url").and_then(|v| v.as_str()) {
-                let token = format!(
-                    "{}{}",
-                    uuid::Uuid::new_v4().simple(),
-                    uuid::Uuid::new_v4().simple()
-                );
-                if let Ok(mut map) = state.media_tokens.write() {
-                    if map.len() > 64 {
-                        map.clear();
-                    }
-                    map.insert(
-                        token.clone(),
-                        ProxiedTarget {
-                            url_or_path: stream_url.to_string(),
-                            headers: HashMap::new(),
-                        },
-                    );
-                }
+                let token = register_media_token(&state, stream_url.to_string(), HashMap::new());
                 if let Some(obj) = res.as_object_mut() {
                     obj.insert("proxy_url".into(), json!(format!("/api/media/{token}")));
                 }
@@ -1696,24 +1885,8 @@ async fn api_register_stream(
     State(state): State<AppState>,
     Json(req): Json<RegisterStreamReq>,
 ) -> Json<Value> {
-    let token = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
     let is_hls = req.url.to_ascii_lowercase().contains(".m3u8");
-    if let Ok(mut map) = state.media_tokens.write() {
-        if map.len() > 64 {
-            map.clear();
-        }
-        map.insert(
-            token.clone(),
-            ProxiedTarget {
-                url_or_path: req.url.clone(),
-                headers: req.headers,
-            },
-        );
-    }
+    let token = register_media_token(&state, req.url.clone(), req.headers);
 
     let proxy_url = if is_hls && (req.url.starts_with("http://") || req.url.starts_with("https://")) {
         let enc = url::form_urlencoded::byte_serialize(req.url.as_bytes()).collect::<String>();
@@ -1777,6 +1950,583 @@ fn rewrite_auth_m3u8_for_media_token(token: &str, base: &Url, playlist: &str) ->
     out
 }
 
+#[derive(Deserialize)]
+struct MediaRemuxQuery {
+    #[serde(default)]
+    start: f64,
+    #[serde(default)]
+    audio_idx: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct MediaTranscodeQuery {
+    #[serde(default)]
+    start: f64,
+    #[serde(default = "default_transcode_max_h")]
+    max_h: u32,
+    #[serde(default)]
+    audio_idx: Option<usize>,
+}
+
+fn default_transcode_max_h() -> u32 {
+    1080
+}
+
+fn detect_ffmpeg_hw_encoders(ffmpeg_exe: &std::path::Path) -> Vec<String> {
+    static CACHED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut cmd = std::process::Command::new(ffmpeg_exe);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let Ok(out) = cmd.args(["-hide_banner", "-encoders"]).output() else {
+                return Vec::new();
+            };
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut found = Vec::new();
+            for enc in ["h264_nvenc", "h264_amf", "h264_qsv"] {
+                if txt.contains(enc) {
+                    found.push(enc.to_string());
+                }
+            }
+            found
+        })
+        .clone()
+}
+
+fn find_ffmpeg_exe(state: &AppState) -> Option<PathBuf> {
+    static CACHED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    if let Some(pack_ffmpeg) = state.packs.find_ffmpeg_exe() {
+        return Some(pack_ffmpeg);
+    }
+    let mpv_dir = state.packs.find_mpv_exe().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    if let Some(dir) = mpv_dir {
+        let local_name = if cfg!(target_os = "windows") { "ffmpeg.exe" } else { "ffmpeg" };
+        let cand = dir.join(local_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    CACHED
+        .get_or_init(|| {
+            let exe_name = if cfg!(target_os = "windows") { "ffmpeg.exe" } else { "ffmpeg" };
+            let path_env = std::env::var_os("PATH")?;
+            for dir in std::env::split_paths(&path_env) {
+                let p = dir.join(exe_name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        })
+        .clone()
+}
+
+fn pipe_child_stdout(
+    mut child: std::process::Child,
+    mut stdout: std::process::ChildStdout,
+    tx: &tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>,
+) {
+    use std::io::Read;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                let _ = tx.blocking_send(Err(e));
+                break;
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn build_transcode_command(
+    ffmpeg_exe: &std::path::Path,
+    target: &ProxiedTarget,
+    start: f64,
+    max_h: u32,
+    audio_map: &str,
+    hw_encoder: Option<&str>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(ffmpeg_exe);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if !target.headers.is_empty()
+        && (target.url_or_path.starts_with("http://") || target.url_or_path.starts_with("https://"))
+    {
+        let mut hdr = String::new();
+        for (k, v) in &target.headers {
+            hdr.push_str(k);
+            hdr.push_str(": ");
+            hdr.push_str(v);
+            hdr.push_str("\r\n");
+        }
+        cmd.args(["-headers", &hdr]);
+    }
+    if start.is_finite() && start > 1.0 {
+        cmd.args(["-ss", &format!("{start:.1}")]);
+    }
+    let scale_vf = format!("scale=-2:'min(ih,{max_h})',format=yuv420p");
+    cmd.args([
+        "-i",
+        &target.url_or_path,
+        "-map",
+        "0:v:0",
+        "-map",
+        audio_map,
+        "-vf",
+        &scale_vf,
+    ]);
+    match hw_encoder {
+        Some("h264_nvenc") => {
+            cmd.args(["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "22", "-g", "48"]);
+        }
+        Some("h264_amf") => {
+            cmd.args([
+                "-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "22", "-qp_p",
+                "22", "-g", "48",
+            ]);
+        }
+        Some("h264_qsv") => {
+            cmd.args([
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                "veryfast",
+                "-global_quality",
+                "22",
+                "-g",
+                "48",
+            ]);
+        }
+        _ => {
+            cmd.args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-tune",
+                "zerolatency",
+                "-crf",
+                "21",
+                "-g",
+                "48",
+            ]);
+        }
+    }
+    cmd.args([
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ac",
+        "2",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "-f",
+        "mp4",
+        "pipe:1",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    cmd
+}
+
+/// Lightweight live container remux (video `-c:v copy` lossless passthrough + audio `-c:a aac`)
+/// so Web/Mobile browsers can play MKV/DDP/DTS 4K streams with zero video transcoding overhead.
+async fn api_media_remux(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Query(q): Query<MediaRemuxQuery>,
+) -> Response {
+    let Some(ffmpeg_exe) = find_ffmpeg_exe(&state) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "本机未检测到 ffmpeg，无法启用轻量转封装" })),
+        )
+            .into_response();
+    };
+    let target = state
+        .media_tokens
+        .read()
+        .ok()
+        .and_then(|m| m.get(&token).cloned());
+    let Some(target) = target else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let mut cmd = std::process::Command::new(&ffmpeg_exe);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if !target.headers.is_empty()
+        && (target.url_or_path.starts_with("http://") || target.url_or_path.starts_with("https://"))
+    {
+        let mut hdr = String::new();
+        for (k, v) in &target.headers {
+            hdr.push_str(k);
+            hdr.push_str(": ");
+            hdr.push_str(v);
+            hdr.push_str("\r\n");
+        }
+        cmd.args(["-headers", &hdr]);
+    }
+    if q.start.is_finite() && q.start > 1.0 {
+        cmd.args(["-ss", &format!("{:.1}", q.start)]);
+    }
+    let audio_map = match q.audio_idx {
+        Some(idx) => format!("0:{idx}?"),
+        None => "0:a:0?".to_string(),
+    };
+    cmd.args([
+        "-i",
+        &target.url_or_path,
+        "-map",
+        "0:v:0",
+        "-map",
+        &audio_map,
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ac",
+        "2",
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "-f",
+        "mp4",
+        "pipe:1",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": format!("启动 ffmpeg 轻量转封装失败: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
+    std::thread::spawn(move || {
+        pipe_child_stdout(child, stdout, &tx);
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_CINEMA_HEADERS)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Universal live GPU hardware / software transcode fallback (`H.264 8-bit yuv420p + AAC` fragmented MP4)
+/// trying detected GPU encoder (`h264_nvenc` / `h264_amf` / `h264_qsv`) first and transparently falling
+/// back to `libx264` inside the same HTTP stream if hardware encoding fails to emit initial bytes.
+async fn api_media_transcode(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Query(q): Query<MediaTranscodeQuery>,
+) -> Response {
+    let Some(ffmpeg_exe) = find_ffmpeg_exe(&state) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "本机未检测到 ffmpeg，无法启用全能软解转码" })),
+        )
+            .into_response();
+    };
+    let target = state
+        .media_tokens
+        .read()
+        .ok()
+        .and_then(|m| m.get(&token).cloned());
+    let Some(target) = target else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let max_h = q.max_h.clamp(720, 2160);
+    let start_sec = q.start;
+    let audio_map = match q.audio_idx {
+        Some(idx) => format!("0:{idx}?"),
+        None => "0:a:0?".to_string(),
+    };
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
+    std::thread::spawn(move || {
+        let hw_enc = detect_ffmpeg_hw_encoders(&ffmpeg_exe).into_iter().next();
+        let mut hw_streamed = false;
+
+        if let Some(enc) = hw_enc {
+            let mut hw_cmd = build_transcode_command(
+                &ffmpeg_exe,
+                &target,
+                start_sec,
+                max_h,
+                &audio_map,
+                Some(&enc),
+            );
+            if let Ok(mut hw_child) = hw_cmd.spawn() {
+                if let Some(mut hw_stdout) = hw_child.stdout.take() {
+                    let (first_tx, first_rx) = std::sync::mpsc::sync_channel(1);
+                    std::thread::spawn(move || {
+                        use std::io::Read;
+                        let mut buf = vec![0u8; 64 * 1024];
+                        let res = hw_stdout.read(&mut buf);
+                        let _ = first_tx.send((hw_stdout, buf, res));
+                    });
+                    // Wait up to 2.5s for first chunk from GPU encoder; fall back transparently on 0-byte exit/timeout.
+                    match first_rx.recv_timeout(Duration::from_millis(2500)) {
+                        Ok((hw_stdout, buf, Ok(n))) if n > 0 => {
+                            hw_streamed = true;
+                            if tx.blocking_send(Ok(buf[..n].to_vec())).is_ok() {
+                                pipe_child_stdout(hw_child, hw_stdout, &tx);
+                            } else {
+                                let _ = hw_child.kill();
+                                let _ = hw_child.wait();
+                            }
+                        }
+                        _ => {
+                            let _ = hw_child.kill();
+                            let _ = hw_child.wait();
+                        }
+                    }
+                } else {
+                    let _ = hw_child.kill();
+                    let _ = hw_child.wait();
+                }
+            }
+        }
+
+        if !hw_streamed && !tx.is_closed() {
+            let mut sw_cmd = build_transcode_command(
+                &ffmpeg_exe,
+                &target,
+                start_sec,
+                max_h,
+                &audio_map,
+                None,
+            );
+            match sw_cmd.spawn() {
+                Ok(mut sw_child) => {
+                    if let Some(sw_stdout) = sw_child.stdout.take() {
+                        pipe_child_stdout(sw_child, sw_stdout, &tx);
+                    } else {
+                        let _ = sw_child.kill();
+                        let _ = sw_child.wait();
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                }
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_CINEMA_HEADERS)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn api_media_tracks(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Json<Value> {
+    let target = state
+        .media_tokens
+        .read()
+        .ok()
+        .and_then(|m| m.get(&token).cloned());
+    let Some(target) = target else {
+        return Json(json!({
+            "ok": false,
+            "error": "media token not found",
+            "audio_tracks": [],
+            "subtitle_tracks": [],
+        }));
+    };
+    let Some(ffmpeg_exe) = find_ffmpeg_exe(&state) else {
+        return Json(json!({
+            "ok": true,
+            "ffmpeg_ready": false,
+            "audio_tracks": [],
+            "subtitle_tracks": [],
+        }));
+    };
+    let headers: Vec<(String, String)> = target.headers.into_iter().collect();
+    let source_url = target.url_or_path;
+    match tokio::task::spawn_blocking(move || {
+        subtitles::probe_media_tracks(&ffmpeg_exe, &source_url, &headers)
+    })
+    .await
+    {
+        Ok(probe) => Json(json!({
+            "ok": true,
+            "ffmpeg_ready": true,
+            "audio_tracks": probe.audio_tracks,
+            "subtitle_tracks": probe.subtitle_tracks,
+        })),
+        Err(e) => Json(json!({
+            "ok": false,
+            "error": format!("media track probe task failed: {e}"),
+            "audio_tracks": [],
+            "subtitle_tracks": [],
+        })),
+    }
+}
+
+async fn api_media_extract_subtitle(
+    State(state): State<AppState>,
+    Path((token, idx)): Path<(String, usize)>,
+) -> Response {
+    let target = state
+        .media_tokens
+        .read()
+        .ok()
+        .and_then(|m| m.get(&token).cloned());
+    let Some(target) = target else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(ffmpeg_exe) = find_ffmpeg_exe(&state) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "本机未检测到 ffmpeg，无法提取内封字幕" })),
+        )
+            .into_response();
+    };
+    let headers: Vec<(String, String)> = target.headers.into_iter().collect();
+    let source_url = target.url_or_path;
+    let res = tokio::task::spawn_blocking(move || {
+        subtitles::extract_embedded_subtitle_vtt(&ffmpeg_exe, &source_url, &headers, idx)
+    })
+    .await;
+    match res {
+        Ok(Ok(vtt)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/vtt; charset=utf-8")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_CINEMA_HEADERS)
+            .header(header::CACHE_CONTROL, "private, max-age=3600")
+            .body(Body::from(vtt))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Ok(Err(e)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("subtitle extract task failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DanmakuQuery {
+    title: String,
+    #[serde(default)]
+    ep: Option<u32>,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+async fn api_danmaku_fetch(
+    State(state): State<AppState>,
+    Query(q): Query<DanmakuQuery>,
+) -> Json<Value> {
+    let res = danmaku::fetch_real_danmaku(
+        &state.media_http,
+        &q.title,
+        q.ep,
+        q.kind.as_deref().unwrap_or("movie"),
+    )
+    .await;
+    Json(json!({
+        "ok": true,
+        "source": res.source,
+        "episode_id": res.episode_id,
+        "is_real": res.is_real,
+        "comments": res.comments,
+    }))
+}
+
+#[derive(Deserialize)]
+struct DanmakuParseXmlReq {
+    xml: String,
+}
+
+async fn api_danmaku_parse_xml(Json(req): Json<DanmakuParseXmlReq>) -> Json<Value> {
+    let comments = danmaku::parse_bilibili_xml(&req.xml);
+    Json(json!({
+        "ok": true,
+        "source": "local_xml",
+        "is_real": true,
+        "comments": comments,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SubtitlesConvertReq {
+    content: String,
+    #[serde(default)]
+    ext: Option<String>,
+}
+
+async fn api_subtitles_convert(Json(req): Json<SubtitlesConvertReq>) -> Json<Value> {
+    let vtt = subtitles::convert_subtitle_to_vtt(
+        &req.content,
+        req.ext.as_deref().unwrap_or("srt"),
+    );
+    Json(json!({
+        "ok": true,
+        "vtt": vtt,
+    }))
+}
+
 /// Proxies local/NAS files, upstream MP4s, OR authenticated HLS playlists (e.g. Quark/UC v2/play)
 /// with full HTTP 206 Range + preserved auth headers and same-origin CORS headers for WebGL2.
 async fn api_media_proxy(
@@ -1805,11 +2555,25 @@ async fn api_media_proxy(
         let lower = fetch_url.to_ascii_lowercase();
         let looks_m3u8 = method == Method::GET && lower.contains(".m3u8");
         if looks_m3u8 {
-            let mut req = state.media_http.get(fetch_url);
-            for (k, v) in &target.headers {
-                req = req.header(k, v);
+            let mut resp_opt = None;
+            for attempt in 0..2 {
+                let mut req = state.media_http.get(fetch_url);
+                for (k, v) in &target.headers {
+                    req = req.header(k, v);
+                }
+                match req.send().await {
+                    Ok(r) if r.status().is_success() || attempt == 1 => {
+                        resp_opt = Some(r);
+                        break;
+                    }
+                    Ok(_) | Err(_) => {
+                        if attempt == 0 {
+                            tokio::time::sleep(Duration::from_millis(180)).await;
+                        }
+                    }
+                }
             }
-            let Ok(resp) = req.send().await else {
+            let Some(resp) = resp_opt else {
                 return StatusCode::BAD_GATEWAY.into_response();
             };
             let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
@@ -1830,17 +2594,40 @@ async fn api_media_proxy(
                 .body(Body::from(rewritten))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
+        if method == Method::GET && q.sub.is_none() {
+            if let Some(resp) = state
+                .media_prefetch
+                .serve_range(
+                    &token,
+                    &state.media_http,
+                    fetch_url,
+                    &target.headers,
+                    &req_headers,
+                )
+                .await
+            {
+                return resp;
+            }
+        }
         proxy_http_stream(
             &state.media_http,
             &method,
             fetch_url,
             &target.headers,
             &req_headers,
+            Some(&token),
         )
         .await
     } else {
         proxy_local_file(&target.url_or_path, &req_headers).await
     }
+}
+
+async fn api_media_stats(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Json<Value> {
+    Json(state.media_prefetch.stats_json(&token).await)
 }
 
 #[derive(Deserialize)]
@@ -1899,6 +2686,8 @@ async fn clean_and_rewrite_m3u8(
 struct FastestStreamReq {
     candidates: Vec<String>,
     #[serde(default)]
+    candidate_ids: Vec<String>,
+    #[serde(default)]
     raw: bool,
 }
 
@@ -1908,6 +2697,7 @@ async fn api_fastest_stream(
     State(state): State<AppState>,
     Json(req): Json<FastestStreamReq>,
 ) -> Json<Value> {
+    let candidate_ids = req.candidate_ids;
     let candidates: Vec<(usize, String)> = req
         .candidates
         .into_iter()
@@ -1922,12 +2712,13 @@ async fn api_fastest_stream(
 
     let raw_bypass = req.raw;
     let clean_enabled = !raw_bypass && pref_bool(&state, "scrubM3u8Ads", true);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, String, Url, String)>(4);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, String, Url, String, u32)>(4);
 
     for (idx, raw_url) in candidates {
         let client = state.stream_http.clone();
         let tx = tx.clone();
         tokio::spawn(async move {
+            let t0 = Instant::now();
             let Ok(resp) = client
                 .get(&raw_url)
                 .timeout(Duration::from_millis(2800))
@@ -1942,14 +2733,25 @@ async fn api_fastest_stream(
             let final_url = resp.url().clone();
             if let Ok(text) = resp.text().await {
                 if text.contains("#EXTM3U") {
-                    let _ = tx.send((idx, raw_url, final_url, text)).await;
+                    let elapsed_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    let _ = tx.send((idx, raw_url, final_url, text, elapsed_ms)).await;
                 }
             }
         });
     }
     drop(tx);
 
-    if let Some((win_idx, win_url, final_url, text)) = rx.recv().await {
+    if let Some((win_idx, win_url, final_url, text, elapsed_ms)) = rx.recv().await {
+        if let Some(winner_id) = candidate_ids
+            .get(win_idx)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            state
+                .catalog
+                .record_source_health(winner_id, true, Some(elapsed_ms))
+                .await;
+        }
         let (cleaned, rewritten, stats) =
             clean_and_rewrite_m3u8(&state, &final_url, &text, clean_enabled, raw_bypass).await;
         if let Ok(mut cache) = state.hls_manifest_cache.write() {
@@ -1973,12 +2775,20 @@ async fn api_fastest_stream(
         return Json(json!({
             "ok": true,
             "best_index": win_idx,
+            "latency_ms": elapsed_ms,
             "proxy_url": format!("/api/hls-proxy?url={enc}{raw_q}"),
             "is_hls": true,
             "clean_stats": stats,
         }));
     }
 
+    // All raced candidates failed or timed out: feed back failure so circuit breaker demotes dead sources
+    for cid in candidate_ids.iter().take(4) {
+        let trimmed = cid.trim();
+        if !trimmed.is_empty() {
+            state.catalog.record_source_health(trimmed, false, None).await;
+        }
+    }
     Json(json!({ "ok": false }))
 }
 
@@ -2141,7 +2951,7 @@ async fn api_hls_proxy(
                 }
             }
         }
-        return proxy_http_stream(&state.media_http, &Method::GET, &q.url, &HashMap::new(), &req_headers).await;
+        return proxy_http_stream(&state.media_http, &Method::GET, &q.url, &HashMap::new(), &req_headers, None).await;
     }
 
     let raw_bypass = q.raw == Some(1);
@@ -2250,23 +3060,101 @@ async fn proxy_http_stream(
     url: &str,
     extra_headers: &HashMap<String, String>,
     req_headers: &HeaderMap,
+    media_token: Option<&str>,
 ) -> Response {
-    let mut req = if *method == Method::HEAD {
-        client.head(url)
-    } else {
-        client.get(url)
-    };
-    for (k, v) in extra_headers {
-        req = req.header(k, v);
+    let range_hdr = req_headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let mut resp_opt = None;
+    for attempt in 0..3 {
+        let mut req = if *method == Method::HEAD {
+            client.head(url)
+        } else {
+            client.get(url)
+        };
+        for (k, v) in extra_headers {
+            req = req.header(k, v);
+        }
+        if let Some(ref range) = range_hdr {
+            req = req.header(header::RANGE, range);
+        }
+        match req.send().await {
+            Ok(r) => {
+                let code = r.status().as_u16();
+                if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(if attempt == 0 { 160 } else { 360 })).await;
+                    continue;
+                }
+                resp_opt = Some(r);
+                break;
+            }
+            Err(_) if attempt < 2 => {
+                tokio::time::sleep(Duration::from_millis(if attempt == 0 { 160 } else { 360 })).await;
+            }
+            Err(_) => break,
+        }
     }
-    if let Some(range) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
-        req = req.header(header::RANGE, range);
-    }
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+    let Some(resp) = resp_opt else {
+        return StatusCode::BAD_GATEWAY.into_response();
     };
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+    // Rewrite signed HLS playlists that omit `.m3u8` from their URL path when Content-Type advertises M3U8
+    // OR when a small non-Range text/octet-stream response begins with `#EXTM3U`.
+    let ct_lower = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let declared_len = resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let maybe_untyped_m3u8 = range_hdr.is_none()
+        && status == StatusCode::OK
+        && declared_len.map(|l| l > 0 && l <= 512 * 1024).unwrap_or(false)
+        && (ct_lower.contains("text/plain") || ct_lower.contains("octet-stream") || ct_lower.is_empty());
+    if *method == Method::GET
+        && status.is_success()
+        && (ct_lower.contains("mpegurl") || ct_lower.contains("m3u8") || maybe_untyped_m3u8)
+    {
+        if let Some(tok) = media_token {
+            let final_url = resp.url().clone();
+            let orig_ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            if let Ok(raw_bytes) = resp.bytes().await {
+                let prefix = std::str::from_utf8(&raw_bytes[..raw_bytes.len().min(64)]).unwrap_or("");
+                if ct_lower.contains("mpegurl") || ct_lower.contains("m3u8") || prefix.trim_start().starts_with("#EXTM3U") {
+                    let body_text = String::from_utf8_lossy(&raw_bytes);
+                    let rewritten = rewrite_auth_m3u8_for_media_token(tok, &final_url, &body_text);
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl; charset=utf-8")
+                        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_CINEMA_HEADERS)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from(rewritten))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                }
+                return Response::builder()
+                    .status(status)
+                    .header(header::CONTENT_TYPE, orig_ct)
+                    .header(header::CONTENT_LENGTH, raw_bytes.len().to_string())
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_CINEMA_HEADERS)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(Body::from(raw_bytes))
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    }
     let mut builder = Response::builder()
         .status(status)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
@@ -2320,7 +3208,7 @@ async fn proxy_local_file(path_str: &str, req_headers: &HeaderMap) -> Response {
         if rem == 0 {
             return None;
         }
-        let n = (rem as usize).min(64 * 1024);
+        let n = (rem as usize).min(512 * 1024);
         let mut buf = vec![0u8; n];
         match f.read(&mut buf).await {
             Ok(0) => None,
@@ -2559,7 +3447,11 @@ async fn resolve_universal_with_catalog(
     if meta.matched_card_id.is_none() && !meta.title.trim().is_empty() {
         if let Some(card) = state.catalog.find_best_card_by_title(&meta.title).await {
             meta.matched_card_id = Some(card.id.clone());
-            if !card.title.trim().is_empty() {
+            let meta_has_cjk = meta.title.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            let card_adds_sequel = ["第二季", "第三季", "第四季", "第五季", "第2季", "第3季", "特别版", "剧场版"]
+                .iter()
+                .any(|tag| card.title.contains(tag) && !meta.title.contains(tag));
+            if !card.title.trim().is_empty() && (!meta_has_cjk || !card_adds_sequel) {
                 meta.title = card.title;
             }
             let has_distinct_meta_bg = meta.backdrop_url.is_some() && meta.backdrop_url != meta.poster_url;
@@ -2692,12 +3584,14 @@ async fn api_library(State(state): State<AppState>) -> Json<Value> {
         .lock()
         .ok()
         .and_then(|c| c.usage_report().ok());
+    let cache_policy = state.cache_policy.read().ok().map(|p| p.clone());
     Json(json!({
         "ok": true,
         "items": items,
         "addons": addons,
         "sources": sources,
-        "cache": cache
+        "cache": cache,
+        "cache_policy": cache_policy
     }))
 }
 
@@ -3202,6 +4096,14 @@ async fn api_cast_control(Json(req): Json<CastControlReq>) -> Json<Value> {
     }
 }
 
+async fn api_cast_handoff_pending(State(state): State<AppState>) -> Json<Value> {
+    let payload = state.core.poll_incoming_handoff().ok().flatten();
+    Json(json!({
+        "ok": true,
+        "handoff": payload,
+    }))
+}
+
 async fn api_packs_list(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
@@ -3221,8 +4123,14 @@ fn build_ai_status_value(state: &AppState) -> Value {
         .map(|p| p.installed)
         .unwrap_or(false);
     let hw = state.core.hardware_profile().unwrap_or_default();
+    let ffmpeg_path = find_ffmpeg_exe(state);
+    let ffmpeg_hw_encoders = ffmpeg_path
+        .as_deref()
+        .map(detect_ffmpeg_hw_encoders)
+        .unwrap_or_default();
     state.ai_gpu.status_json(ai_engine::AiStatusInputs {
         dll_path: state.packs.find_onnxruntime_dll(),
+        migan_path: state.packs.find_migan_model(),
         lama_path: state.packs.find_lama_model(),
         mpv_path: state.packs.find_mpv_exe(),
         rife_script: state.packs.find_rife_script(),
@@ -3233,6 +4141,8 @@ fn build_ai_status_value(state: &AppState) -> Value {
         vram_mb: hw.vram_mb,
         is_discrete_gpu: hw.is_discrete_gpu,
         gpu_name: hw.gpu_name,
+        ffmpeg_path,
+        ffmpeg_hw_encoders,
     })
 }
 
@@ -3250,6 +4160,8 @@ struct LamaInpaintReq {
     boxes: Vec<ai_engine::NormalizedMaskBox>,
     #[serde(default = "default_lama_dilate")]
     dilate_px: u32,
+    #[serde(default)]
+    engine: Option<String>,
 }
 
 fn default_lama_dilate() -> u32 {
@@ -3263,20 +4175,31 @@ async fn api_ai_lama_inpaint(
     let Some(dll) = state.packs.find_onnxruntime_dll() else {
         return Json(json!({
             "ok": false,
-            "need_pack": "lama-roi-onnx",
-            "error": "尚未安装「深度 AI 去水印引擎包（DirectML GPU 运行时 + LaMa 模型）」",
+            "need_pack": "migan-roi-onnx",
+            "error": "尚未安装 AI 去水印引擎包，推荐在扩展包中下载「极速 GPU AI 消除引擎包 (MI-GAN DirectML · 约 40MB)」",
         }));
     };
-    let Some(model) = state.packs.find_lama_model() else {
+    let migan = state.packs.find_migan_model();
+    let lama = state.packs.find_lama_model();
+    if migan.is_none() && lama.is_none() {
         return Json(json!({
             "ok": false,
-            "need_pack": "lama-roi-onnx",
-            "error": "缺少 LaMa 模型文件，请在扩展包中下载「深度 AI 去水印引擎包」",
+            "need_pack": "migan-roi-onnx",
+            "error": "缺少 AI 去水印模型文件，请在扩展包中下载「极速 GPU AI 消除引擎包 (MI-GAN)」或「LaMa 深度包」",
         }));
-    };
+    }
     let engine = state.ai_gpu.clone();
+    let pref = req.engine.clone();
     let res = tokio::task::spawn_blocking(move || {
-        engine.inpaint_roi_blocking(&dll, &model, &req.image_b64, &req.boxes, req.dilate_px)
+        engine.inpaint_auto_blocking(
+            &dll,
+            migan.as_deref(),
+            lama.as_deref(),
+            pref.as_deref(),
+            &req.image_b64,
+            &req.boxes,
+            req.dilate_px,
+        )
     })
     .await;
     match res {
@@ -3291,6 +4214,13 @@ async fn api_native_player_status(State(state): State<AppState>) -> Json<Value> 
         "ok": true,
         "status": state.native_mpv.status(),
         "ai": build_ai_status_value(&state),
+    }))
+}
+
+async fn api_native_player_live(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "live": state.native_mpv.live_state(),
     }))
 }
 
@@ -3327,6 +4257,36 @@ async fn api_native_player_launch(
     };
     match state.native_mpv.launch(&mpv_exe, &env, &req) {
         Ok(info) => Json(json!({ "ok": true, "session": info })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+async fn api_native_player_hot_update(
+    State(state): State<AppState>,
+    Json(req): Json<native_mpv::NativeHotUpdateReq>,
+) -> Json<Value> {
+    let shaders_dir = state.packs.shaders_dir();
+    let rife_vpy = state.packs.find_rife_script();
+    let l4_span_vpy = state.packs.find_l4_span_script();
+    let l4_animejanai_vpy = state.packs.find_l4_animejanai_script();
+    let hw = state.core.hardware_profile().unwrap_or_default();
+    let env = native_mpv::NativeLaunchEnv {
+        shaders_dir: &shaders_dir,
+        rife_vpy: rife_vpy.as_deref(),
+        l4_span_vpy: l4_span_vpy.as_deref(),
+        l4_animejanai_vpy: l4_animejanai_vpy.as_deref(),
+        vram_mb: hw.vram_mb,
+        is_discrete_gpu: hw.is_discrete_gpu,
+    };
+    match state.native_mpv.hot_update(&env, &req) {
+        Ok(val) => Json(json!({
+            "ok": true,
+            "applied": val.get("applied").and_then(|v| v.as_bool()).unwrap_or(false),
+            "running": val.get("running").and_then(|v| v.as_bool()).unwrap_or(false),
+            "needs_relaunch": val.get("needs_relaunch").and_then(|v| v.as_bool()).unwrap_or(false),
+            "session": val.get("session").cloned().unwrap_or(Value::Null),
+            "warnings": val.get("warnings").cloned().unwrap_or(json!([])),
+        })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
     }
 }
@@ -3444,13 +4404,66 @@ async fn api_packs_verify(
     }
 }
 
+fn persist_cache_policy(state: &AppState, policy: &CachePolicyConfig) {
+    if let Ok(val) = serde_json::to_value(policy) {
+        let _ = state.core.set_setting("cache_policy", &val);
+    }
+}
+
+fn clear_all_caches_now(state: &AppState) -> u64 {
+    let freed = state
+        .img_cache
+        .lock()
+        .ok()
+        .and_then(|c| c.clear_category(None).ok())
+        .unwrap_or(0);
+    if let Ok(mut ram) = state.img_ram_cache.write() {
+        ram.clear();
+    }
+    if let Ok(mut neg) = state.img_neg_cache.write() {
+        neg.clear();
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0);
+    if let Ok(mut p) = state.cache_policy.write() {
+        p.last_auto_clear_ms = now_ms;
+        persist_cache_policy(state, &p);
+    }
+    freed
+}
+
+fn run_cache_janitor_tick(state: &AppState) {
+    // 1. Always enforce oldest-to-newest disk quota silently
+    if let Ok(c) = state.img_cache.lock() {
+        let _ = c.enforce_quota();
+    }
+    // 2. If scheduled periodic full-cache cleanup is enabled, check interval
+    let policy_snap = state.cache_policy.read().ok().map(|p| p.clone());
+    let Some(policy) = policy_snap else { return };
+    if !policy.auto_clear_enabled {
+        return;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0);
+    let interval_ms = i64::from(policy.auto_clear_interval_days.clamp(1, 365)) * 86_400_000;
+    if policy.last_auto_clear_ms <= 0 {
+        if let Ok(mut p) = state.cache_policy.write() {
+            p.last_auto_clear_ms = now_ms;
+            persist_cache_policy(state, &p);
+        }
+        return;
+    }
+    if now_ms.saturating_sub(policy.last_auto_clear_ms) >= interval_ms {
+        let _ = clear_all_caches_now(state);
+    }
+}
+
 async fn api_cache_usage(State(state): State<AppState>) -> Json<Value> {
     let report = state
         .img_cache
         .lock()
         .ok()
         .and_then(|c| c.usage_report().ok());
-    Json(json!({ "ok": true, "cache": report }))
+    let policy = state.cache_policy.read().ok().map(|p| p.clone());
+    Json(json!({ "ok": true, "cache": report, "policy": policy }))
 }
 
 #[derive(Deserialize)]
@@ -3459,33 +4472,343 @@ struct QuotaReq {
 }
 
 async fn api_cache_quota(State(state): State<AppState>, Json(req): Json<QuotaReq>) -> Json<Value> {
+    let clamped_mb = req.quota_mb.clamp(64, 8192);
     let freed = state
         .img_cache
         .lock()
         .ok()
-        .and_then(|mut c| c.set_quota_bytes(req.quota_mb.clamp(64, 8192) * 1024 * 1024).ok())
+        .and_then(|mut c| c.set_quota_bytes(clamped_mb * 1024 * 1024).ok())
         .unwrap_or(0);
+    if freed > 0 {
+        if let Ok(mut ram) = state.img_ram_cache.write() {
+            ram.clear();
+        }
+    }
+    let policy = if let Ok(mut p) = state.cache_policy.write() {
+        p.quota_mb = clamped_mb;
+        persist_cache_policy(&state, &p);
+        Some(p.clone())
+    } else {
+        None
+    };
     let report = state
         .img_cache
         .lock()
         .ok()
         .and_then(|c| c.usage_report().ok());
-    Json(json!({ "ok": true, "freed_bytes": freed, "cache": report }))
+    Json(json!({ "ok": true, "freed_bytes": freed, "cache": report, "policy": policy }))
+}
+
+#[derive(Deserialize)]
+struct CachePolicyReq {
+    #[serde(default)]
+    auto_clear_enabled: Option<bool>,
+    #[serde(default)]
+    auto_clear_interval_days: Option<u32>,
+}
+
+async fn api_cache_policy(
+    State(state): State<AppState>,
+    Json(req): Json<CachePolicyReq>,
+) -> Json<Value> {
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0);
+    let policy = if let Ok(mut p) = state.cache_policy.write() {
+        if let Some(en) = req.auto_clear_enabled {
+            p.auto_clear_enabled = en;
+            if en && p.last_auto_clear_ms <= 0 {
+                p.last_auto_clear_ms = now_ms;
+            }
+        }
+        if let Some(days) = req.auto_clear_interval_days {
+            p.auto_clear_interval_days = days.clamp(1, 365);
+        }
+        persist_cache_policy(&state, &p);
+        Some(p.clone())
+    } else {
+        None
+    };
+    let report = state
+        .img_cache
+        .lock()
+        .ok()
+        .and_then(|c| c.usage_report().ok());
+    Json(json!({ "ok": true, "cache": report, "policy": policy }))
 }
 
 async fn api_cache_clear(State(state): State<AppState>) -> Json<Value> {
-    let freed = state
-        .img_cache
-        .lock()
-        .ok()
-        .and_then(|c| c.clear_category(None).ok())
-        .unwrap_or(0);
+    let freed = clear_all_caches_now(&state);
     let report = state
         .img_cache
         .lock()
         .ok()
         .and_then(|c| c.usage_report().ok());
-    Json(json!({ "ok": true, "freed_bytes": freed, "cache": report }))
+    let policy = state.cache_policy.read().ok().map(|p| p.clone());
+    Json(json!({ "ok": true, "freed_bytes": freed, "cache": report, "policy": policy }))
+}
+
+async fn build_storage_paths_response(state: &AppState) -> Value {
+    let cfg = state
+        .storage_cfg
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let eff = storage_config::resolve_effective_paths(&state.active_data_root, &cfg);
+    let cache_dir = eff.cache_dir.clone();
+    let packs_enh = state.packs.enhancer_dir();
+    let packs_sh = state.packs.shaders_dir();
+    let torrent_dir = eff.torrent_dir.clone();
+    let db_path = state.active_data_root.join("cinema.db");
+    let (cache_bytes, packs_bytes, torrent_bytes, db_bytes) = tokio::task::spawn_blocking(move || {
+        let cb = storage_config::measure_dir_bytes(&cache_dir, 6);
+        let pb = storage_config::measure_dir_bytes(&packs_enh, 6)
+            .saturating_add(storage_config::measure_dir_bytes(&packs_sh, 4));
+        let tb = storage_config::measure_dir_bytes(&torrent_dir, 4);
+        let db = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+        (cb, pb, tb, db)
+    })
+    .await
+    .unwrap_or((0, 0, 0, 0));
+
+    json!({
+        "ok": true,
+        "config_file": eff.config_file.to_string_lossy(),
+        "default_data_root": eff.default_data_root.to_string_lossy(),
+        "active_data_root": eff.active_data_root.to_string_lossy(),
+        "configured_data_root": eff.configured_data_root.to_string_lossy(),
+        "cache_dir": eff.cache_dir.to_string_lossy(),
+        "packs_dir": eff.packs_dir.to_string_lossy(),
+        "torrent_dir": eff.torrent_dir.to_string_lossy(),
+        "restart_required_for_db": eff.restart_required_for_db,
+        "config": cfg,
+        "sizes": {
+            "cache_bytes": cache_bytes,
+            "packs_bytes": packs_bytes,
+            "torrent_bytes": torrent_bytes,
+            "db_bytes": db_bytes,
+        },
+    })
+}
+
+async fn api_storage_paths(State(state): State<AppState>) -> Json<Value> {
+    Json(build_storage_paths_response(&state).await)
+}
+
+#[derive(Deserialize)]
+struct StoragePathsUpdateReq {
+    #[serde(default)]
+    data_root: Option<String>,
+    #[serde(default)]
+    cache_dir: Option<String>,
+    #[serde(default)]
+    packs_dir: Option<String>,
+    #[serde(default)]
+    torrent_dir: Option<String>,
+    #[serde(default = "hub_default_true")]
+    migrate: bool,
+    #[serde(default)]
+    reset: bool,
+}
+
+async fn api_storage_paths_save(
+    State(state): State<AppState>,
+    Json(req): Json<StoragePathsUpdateReq>,
+) -> Json<Value> {
+    let prev_cfg = state
+        .storage_cfg
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let prev_eff = storage_config::resolve_effective_paths(&state.active_data_root, &prev_cfg);
+
+    let mut next_cfg = if req.reset {
+        storage_config::StoragePathsConfig::default()
+    } else {
+        prev_cfg.clone()
+    };
+
+    if !req.reset {
+        if let Some(v) = req.data_root {
+            next_cfg.data_root = v.trim().to_string();
+        }
+        if let Some(v) = req.cache_dir {
+            next_cfg.cache_dir = v.trim().to_string();
+        }
+        if let Some(v) = req.packs_dir {
+            next_cfg.packs_dir = v.trim().to_string();
+        }
+        if let Some(v) = req.torrent_dir {
+            next_cfg.torrent_dir = v.trim().to_string();
+        }
+    }
+
+    for raw in [
+        next_cfg.data_root.as_str(),
+        next_cfg.cache_dir.as_str(),
+        next_cfg.packs_dir.as_str(),
+        next_cfg.torrent_dir.as_str(),
+    ] {
+        if !raw.is_empty() {
+            if let Err(e) = storage_config::validate_writable_dir(std::path::Path::new(raw)) {
+                return Json(json!({ "ok": false, "error": e }));
+            }
+        }
+    }
+
+    let next_eff = storage_config::resolve_effective_paths(&state.active_data_root, &next_cfg);
+    for dir in [
+        &next_eff.configured_data_root,
+        &next_eff.cache_dir,
+        &next_eff.packs_dir,
+        &next_eff.torrent_dir,
+    ] {
+        if let Err(e) = storage_config::validate_writable_dir(dir) {
+            return Json(json!({ "ok": false, "error": e }));
+        }
+    }
+
+    let mut total_copied_files = 0usize;
+    let mut total_copied_bytes = 0u64;
+    let mut warnings: Vec<String> = Vec::new();
+    if req.migrate {
+        let old_cache = prev_eff.cache_dir.clone();
+        let new_cache = next_eff.cache_dir.clone();
+        let old_packs_enh = prev_eff.packs_dir.join("enhancer-pack");
+        let new_packs_enh = next_eff.packs_dir.join("enhancer-pack");
+        let old_packs_sh = prev_eff.packs_dir.join("shaders");
+        let new_packs_sh = next_eff.packs_dir.join("shaders");
+        let old_db = state.active_data_root.join("cinema.db");
+        let new_db_dir = next_eff.configured_data_root.clone();
+        let old_hub = state.active_data_root.join("biro_hub_config.json");
+        let root_changed = next_eff.restart_required_for_db;
+
+        let mig_res = tokio::task::spawn_blocking(move || {
+            let mut files = 0usize;
+            let mut bytes = 0u64;
+            let mut warns = Vec::new();
+            for (src, dst) in [
+                (old_cache, new_cache),
+                (old_packs_enh, new_packs_enh),
+                (old_packs_sh, new_packs_sh),
+            ] {
+                match storage_config::migrate_dir_safe(&src, &dst) {
+                    Ok(s) => {
+                        files += s.copied_files;
+                        bytes += s.copied_bytes;
+                        warns.extend(s.warnings);
+                    }
+                    Err(e) => warns.push(e),
+                }
+            }
+            if root_changed {
+                if old_db.is_file() {
+                    let dst_db = new_db_dir.join("cinema.db");
+                    if !dst_db.is_file() {
+                        if let Ok(n) = std::fs::copy(&old_db, &dst_db) {
+                            files += 1;
+                            bytes += n;
+                        }
+                    }
+                }
+                if old_hub.is_file() {
+                    let dst_hub = new_db_dir.join("biro_hub_config.json");
+                    if !dst_hub.is_file() {
+                        if let Ok(n) = std::fs::copy(&old_hub, &dst_hub) {
+                            files += 1;
+                            bytes += n;
+                        }
+                    }
+                }
+            }
+            (files, bytes, warns)
+        })
+        .await;
+        if let Ok((f, b, w)) = mig_res {
+            total_copied_files = f;
+            total_copied_bytes = b;
+            warnings = w;
+        }
+    }
+
+    if let Err(e) = storage_config::save_storage_config(&next_cfg) {
+        return Json(json!({ "ok": false, "error": e }));
+    }
+
+    if let Ok(mut g) = state.storage_cfg.write() {
+        *g = next_cfg.clone();
+    }
+    state.packs.set_data_dir(next_eff.packs_dir.clone());
+    if let Ok(mut c) = state.img_cache.lock() {
+        if let Err(e) = c.set_root_dir(&next_eff.cache_dir) {
+            warnings.push(format!("缓存热切换提示: {e}"));
+        }
+    }
+    state.hub.set_torrent_cache_dir(next_eff.torrent_dir.clone());
+
+    let mut payload = build_storage_paths_response(&state).await;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "migration".into(),
+            json!({
+                "copied_files": total_copied_files,
+                "copied_bytes": total_copied_bytes,
+                "warnings": warnings,
+            }),
+        );
+        obj.insert("packs".into(), json!(state.packs.list_status()));
+        obj.insert("ai".into(), build_ai_status_value(&state));
+    }
+    Json(payload)
+}
+
+#[derive(Deserialize)]
+struct PickFolderReq {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+async fn api_storage_pick_folder(Json(req): Json<PickFolderReq>) -> Json<Value> {
+    let title = req
+        .title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "选择 Biro 数据与插件保存目录".to_string());
+    let res = tokio::task::spawn_blocking(move || storage_config::pick_folder_blocking(&title)).await;
+    match res {
+        Ok(Ok(Some(path))) => Json(json!({ "ok": true, "path": path, "cancelled": false })),
+        Ok(Ok(None)) => Json(json!({ "ok": true, "path": null, "cancelled": true })),
+        Ok(Err(e)) => Json(json!({ "ok": false, "error": e })),
+        Err(e) => Json(json!({ "ok": false, "error": format!("目录选择任务异常: {e}") })),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenFolderReq {
+    #[serde(default)]
+    target: Option<String>,
+}
+
+async fn api_storage_open_folder(
+    State(state): State<AppState>,
+    Json(req): Json<OpenFolderReq>,
+) -> Json<Value> {
+    let cfg = state
+        .storage_cfg
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let eff = storage_config::resolve_effective_paths(&state.active_data_root, &cfg);
+    let path = match req.target.as_deref().unwrap_or("root") {
+        "packs" => state.packs.enhancer_dir(),
+        "cache" => eff.cache_dir,
+        "torrent" => eff.torrent_dir,
+        _ => eff.configured_data_root,
+    };
+    let path_str = path.to_string_lossy().to_string();
+    let res = tokio::task::spawn_blocking(move || storage_config::open_folder_in_os(&path)).await;
+    match res {
+        Ok(Ok(())) => Json(json!({ "ok": true, "path": path_str })),
+        Ok(Err(e)) => Json(json!({ "ok": false, "error": e })),
+        Err(e) => Json(json!({ "ok": false, "error": format!("打开目录异常: {e}") })),
+    }
 }
 
 async fn api_get_purify_profile(

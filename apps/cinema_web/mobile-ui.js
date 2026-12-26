@@ -290,7 +290,9 @@ function positionPopover(pop, anchorEl, { width = 220, prefer = 'above' } = {}) 
     pop.style.top = `${top}px`;
     pop.style.transformOrigin = `${Math.round(Math.max(16, Math.min(w - 16, r.left + r.width * 0.5 - left)))}px top`;
   } else {
-    const bottom = Math.max(pad, Math.round(vh - r.top + 8));
+    const inQuickBar = Boolean(anchorEl.closest?.('#mobilePlayerQuickBar'));
+    const gap = inQuickBar ? 38 : 8;
+    const bottom = Math.max(pad, Math.round(vh - r.top + gap));
     pop.style.bottom = `${bottom}px`;
     pop.style.transformOrigin = `${Math.round(Math.max(16, Math.min(w - 16, r.left + r.width * 0.5 - left)))}px bottom`;
   }
@@ -307,9 +309,9 @@ export function closeMobileSheet() {
   $('#mobilePopoverLayer')?.classList.remove('is-open');
 }
 
-function openFloatingPopover(kind, anchorEl, html, { width = 220, prefer = 'above' } = {}) {
+function openFloatingPopover(kind, anchorEl, html, { width = 220, prefer = 'above', replace = false } = {}) {
   ensurePopoverDom();
-  if (activePopoverKind === kind && $('#mobilePopover')?.classList.contains('is-open')) {
+  if (!replace && activePopoverKind === kind && $('#mobilePopover')?.classList.contains('is-open')) {
     closeMobileSheet();
     return;
   }
@@ -368,37 +370,129 @@ function renderSpeedPopover(anchorEl) {
   );
 }
 
-function renderLinesPopover(anchorEl) {
+let mobileLinesExpanded = false;
+
+function renderLinesPopover(anchorEl, { replace = false } = {}) {
   if (!ctx) return;
   const streams = ctx.getActiveEpisodeStreams();
   const curIdx = ctx.state.player.streamIdx || 0;
+  const limit = 8;
+  const needsFold = streams.length > limit;
+  const visibleIndices = [];
+  if (!needsFold || mobileLinesExpanded) {
+    for (let i = 0; i < streams.length; i++) visibleIndices.push(i);
+  } else {
+    for (let i = 0; i < Math.min(limit, streams.length); i++) visibleIndices.push(i);
+    if (curIdx >= limit && curIdx < streams.length) visibleIndices.push(curIdx);
+  }
+  const hiddenCount = Math.max(0, streams.length - limit);
   openFloatingPopover(
     'lines',
     anchorEl,
     `<div class="m-pop-scroll" style="padding:4px 0">
-      ${streams
-        .map(
-          (st, idx) =>
-            `<button class="m-menu-item ${idx === curIdx ? 'active' : ''}" data-m-line="${idx}">
-              <span style="overflow:hidden;text-overflow:ellipsis">${esc(st.label || `线路 ${idx + 1}`)}</span>
-              ${idx === curIdx ? '<span>✓</span>' : ''}
-            </button>`
-        )
+      ${visibleIndices
+        .map((idx) => {
+          const st = streams[idx];
+          const lbl = String(st.label || `线路 ${idx + 1}`).replace(/^[✦★•]\s*/, '');
+          const qual = String(st.quality || '').split(/[·\s]/)[0] || '';
+          return `<button class="m-menu-item ${idx === curIdx ? 'active' : ''}" data-m-line="${idx}">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(lbl)}</span>
+              <span style="font-size:10px;opacity:0.7;flex-shrink:0;margin-left:6px">${idx === curIdx ? '✓' : esc(qual)}</span>
+            </button>`;
+        })
         .join('')}
+      ${
+        needsFold
+          ? `<button class="m-menu-item" data-m-line-toggle="1" style="justify-content:center;opacity:0.75;font-size:11.5px">${
+              mobileLinesExpanded ? '收起备用源 ▴' : `展开全部 (+${hiddenCount}) ▾`
+            }</button>`
+          : ''
+      }
+      <button class="m-menu-item" data-m-enrich-lines="1" style="justify-content:center;color:#60a5fa;font-size:11.5px;font-weight:600">✦ 补搜全站更多优选源</button>
     </div>`,
-    { width: 176, prefer: 'above' }
+    { width: 214, prefer: 'above', replace }
   );
 }
 
-function renderEpisodesPopover(anchorEl) {
+let mobileEpCloudMode = false;
+let mobileCloudFolder = '';
+let mobileCloudVisibleFiles = [];
+
+function renderEpisodesPopover(anchorEl, { replace = false } = {}) {
   if (!ctx) return;
   const eps = ctx.state.player.detail?.episodes || [];
+  const hasCloud = Boolean(ctx.hasActiveCloudShare?.());
+  if (!hasCloud) mobileEpCloudMode = false;
+  const showCloud = hasCloud && (eps.length === 0 || mobileEpCloudMode);
+
+  if (showCloud) {
+    const cloudInfo = ctx.getCloudShareState?.();
+    const cached = cloudInfo?.cached;
+    const switchLink = eps.length > 0 ? `<button type="button" data-m-ep-mode="episodes" style="background:none;border:none;color:var(--text-primary);font-size:11px;padding:0;cursor:pointer;opacity:0.85">切回剧集</button>` : '';
+    if (!cached) {
+      openFloatingPopover(
+        'episodes',
+        anchorEl,
+        `<div class="m-pop-scroll">
+          <div class="m-pop-label"><span>网盘目录</span>${switchLink}</div>
+          <div style="padding:14px 4px;text-align:center;font-size:11.5px;opacity:0.7">正在读取目录…</div>
+        </div>`,
+        { width: 266, prefer: 'above' }
+      );
+      ctx.fetchCloudShareFiles?.().then(() => {
+        if (activePopoverKind === 'episodes') renderEpisodesPopover(anchorEl, { replace: true });
+      });
+      return;
+    }
+    const allFiles = cached.files || [];
+    const folders = cached.folders || [];
+    if (!mobileCloudFolder || !folders.includes(mobileCloudFolder)) {
+      mobileCloudFolder = folders[0] || '';
+    }
+    mobileCloudVisibleFiles = folders.length > 1 ? allFiles.filter((f) => f.folder === mobileCloudFolder) : allFiles;
+    const selFid = cloudInfo?.selectedFid || '';
+    openFloatingPopover(
+      'episodes',
+      anchorEl,
+      `<div class="m-pop-scroll">
+        <div class="m-pop-label"><span>网盘目录 (${allFiles.length})</span>${switchLink}</div>
+        ${
+          folders.length > 1
+            ? `<div style="display:flex;gap:5px;overflow-x:auto;padding-bottom:6px;scrollbar-width:none">
+                ${folders
+                  .map(
+                    (fl) =>
+                      `<button class="m-chip ${fl === mobileCloudFolder ? 'active' : ''}" data-m-cloud-folder="${esc(fl)}" style="flex:0 0 auto;max-width:120px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:4px 8px;font-size:11px">${esc(fl)}</button>`
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+        <div style="display:flex;flex-direction:column;gap:5px">
+          ${
+            mobileCloudVisibleFiles.length
+              ? mobileCloudVisibleFiles
+                  .map((f, idx) => {
+                    const epTag = f.episode_guess ? `E${String(f.episode_guess).padStart(2, '0')} · ` : '';
+                    return `<button class="m-chip ${f.fid === selFid ? 'active' : ''}" data-m-cloud-file="${idx}" style="text-align:left;padding:6px 8px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(epTag + f.name)}</button>`;
+                  })
+                  .join('')
+              : `<div style="padding:10px 4px;text-align:center;font-size:11.5px;opacity:0.7">${esc(cached.error || '暂无视频文件')}</div>`
+          }
+        </div>
+      </div>`,
+      { width: 266, prefer: 'above', replace }
+    );
+    return;
+  }
+
   const curIdx = ctx.state.player.episodeIdx || 0;
+  const cloudSwitch = hasCloud ? `<button type="button" data-m-ep-mode="cloud" style="background:none;border:none;color:var(--text-primary);font-size:11px;padding:0;cursor:pointer;opacity:0.85">网盘目录</button>` : `<span>第 ${curIdx + 1} 集</span>`;
   openFloatingPopover(
     'episodes',
     anchorEl,
     `<div class="m-pop-scroll">
-      <div class="m-pop-label"><span>选集 (${eps.length})</span><span>第 ${curIdx + 1} 集</span></div>
+      <div class="m-pop-label"><span>选集 (${eps.length})</span>${cloudSwitch}</div>
       <div class="m-ep-grid">
         ${eps
           .map((ep, idx) => {
@@ -408,7 +502,7 @@ function renderEpisodesPopover(anchorEl) {
           .join('')}
       </div>
     </div>`,
-    { width: 244, prefer: 'above' }
+    { width: 244, prefer: 'above', replace }
   );
 }
 
@@ -456,6 +550,18 @@ function buildMorePopoverHtml() {
       : srTier === 'cas_light'
         ? '轻量 CAS'
         : '硬解省电';
+  const tState = ctx?.tracksApi?.getState?.() || ctx?.tracksApi || {};
+  const subTracks = Array.isArray(tState.subTracks) ? tState.subTracks : [];
+  const activeSub = tState.activeSub ?? -1;
+  const activeSubItem = subTracks.find((t, idx) => String(t.id ?? idx) === String(activeSub));
+  const tracksHint = activeSubItem ? activeSubItem.label || activeSubItem.name || '已开启字幕' : '字幕关闭 · 默认音轨';
+  const dmMeta = ctx?.getDanmakuMeta?.() || {};
+  const dmCount = Number(dmMeta.count ?? 0);
+  const dmBadgeText = dmMeta.source
+    ? `${dmMeta.source}${dmCount > 0 ? ` · ${dmCount}条` : ''}`
+    : dmCount > 0
+      ? `${dmCount} 条弹幕`
+      : '自动匹配';
 
   return `
     <div class="m-pop-scroll">
@@ -479,11 +585,26 @@ function buildMorePopoverHtml() {
           ['none', '原色'],
           ['cinema_vivid', '臻彩'],
           ['anime_clear', '动漫'],
-          ['night_warm', '暖光'],
+          ['night_warm', '护眼'],
         ]
           .map(
             ([val, lbl]) =>
               `<button class="m-chip ${enh.lut === val ? 'active' : ''}" data-m-lut="${val}">${lbl}</button>`
+          )
+          .join('')}
+      </div>
+
+      <div class="m-pop-label"><span>定时关闭</span></div>
+      <div class="m-pop-chips">
+        ${[
+          ['0', '关'],
+          ['episode', '本集'],
+          ['15', '15分'],
+          ['30', '30分'],
+        ]
+          .map(
+            ([val, lbl]) =>
+              `<button class="m-chip ${String(s.player.sleepMode || '0') === val ? 'active' : ''}" data-m-sleep="${val}">${lbl}</button>`
           )
           .join('')}
       </div>
@@ -495,6 +616,22 @@ function buildMorePopoverHtml() {
       </div>
 
       <div class="m-pop-row" style="margin-top:8px">
+        <div>
+          <div>音量增强 150%</div>
+          <div class="m-pop-hint">人声与响度动态防破音</div>
+        </div>
+        <label class="ios-switch sm"><input type="checkbox" data-m-toggle="vol_boost" ${s.player.volumeBoostOn ? 'checked' : ''} /><i></i></label>
+      </div>
+
+      <div class="m-pop-row">
+        <div>
+          <div>自动跳过片头/尾</div>
+          <div class="m-pop-hint">按本剧记忆片头与片尾</div>
+        </div>
+        <label class="ios-switch sm"><input type="checkbox" data-m-toggle="auto_skip" ${s.settings?.autoSkipIntro ? 'checked' : ''} /><i></i></label>
+      </div>
+
+      <div class="m-pop-row">
         <div>
           <div>去插播广告</div>
           <div class="m-pop-hint">切片层剔除 · 零耗电</div>
@@ -519,6 +656,21 @@ function buildMorePopoverHtml() {
               <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_lb" ${pur.clean_letterbox_ads !== false ? 'checked' : ''} /><i></i></label>
             </div>`
       }
+      <div class="m-pop-row">
+        <div>
+          <div>字幕与音轨</div>
+          <div class="m-pop-hint">${esc(tracksHint)}</div>
+        </div>
+        <button class="m-chip" type="button" data-m-open-tracks="1">选择 ›</button>
+      </div>
+
+      <div class="m-pop-row">
+        <div>
+          <div>弹幕源</div>
+          <div class="m-pop-hint">${esc(dmBadgeText)}</div>
+        </div>
+        <button class="m-chip" type="button" data-m-import-xml="1">导入 XML</button>
+      </div>
     </div>
   `;
 }
@@ -527,13 +679,169 @@ function renderMorePopover(anchorEl) {
   openFloatingPopover('more', anchorEl, buildMorePopoverHtml(), { width: 238, prefer: 'below' });
 }
 
+function buildTracksPopoverHtml() {
+  const tState = ctx?.tracksApi?.getState?.() || ctx?.tracksApi || {};
+  const subTracks = Array.isArray(tState.subTracks) ? tState.subTracks : [];
+  const activeSub = tState.activeSub ?? -1;
+  const subSize = tState.subSize || 'md';
+  const subDelay = Number(tState.subDelay ?? 0);
+  const audioTracks =
+    Array.isArray(tState.audioTracks) && tState.audioTracks.length
+      ? tState.audioTracks
+      : [{ id: 0, label: '默认音轨' }];
+  const activeAudio = tState.activeAudio ?? 0;
+  const delayLabel = `${subDelay > 0 ? '+' : ''}${subDelay.toFixed(1)}s`;
+  const subOffActive = String(activeSub) === '-1' || activeSub === null || activeSub === undefined || activeSub === '';
+
+  return `
+    <div class="m-pop-scroll">
+      <div class="m-pop-label">
+        <span>字幕轨道</span>
+        <button class="m-chip" type="button" data-m-load-sub="1" style="padding:2px 7px;font-size:10.5px">+ 导入本地字幕</button>
+      </div>
+      <div class="m-pop-chips" style="margin-bottom:8px">
+        <button class="m-chip ${subOffActive ? 'active' : ''}" type="button" data-m-sub-track="-1">关闭</button>
+        ${subTracks
+          .map((t, idx) => {
+            const tid = t.id ?? idx;
+            const label = t.label || t.name || t.lang || `字幕 ${idx + 1}`;
+            return `<button class="m-chip ${String(activeSub) === String(tid) ? 'active' : ''}" type="button" data-m-sub-track="${esc(tid)}">${esc(label)}</button>`;
+          })
+          .join('')}
+      </div>
+
+      <div class="m-pop-label"><span>字幕字号</span></div>
+      <div class="m-pop-chips" style="margin-bottom:8px">
+        ${[
+          ['sm', '小'],
+          ['md', '中'],
+          ['lg', '大'],
+        ]
+          .map(
+            ([val, lbl]) =>
+              `<button class="m-chip ${subSize === val ? 'active' : ''}" type="button" data-m-sub-size="${val}">${lbl}</button>`
+          )
+          .join('')}
+      </div>
+
+      <div class="m-pop-label"><span>同步偏移</span><span class="m-pop-hint">${esc(delayLabel)}</span></div>
+      <div class="m-pop-chips" style="margin-bottom:8px">
+        <button class="m-chip" type="button" data-m-sub-delay="-0.5">-0.5s</button>
+        <button class="m-chip ${subDelay === 0 ? 'active' : ''}" type="button" data-m-sub-delay="0">归零</button>
+        <button class="m-chip" type="button" data-m-sub-delay="0.5">+0.5s</button>
+      </div>
+
+      <div class="m-pop-label"><span>多音轨</span><span class="m-pop-hint">${esc(tState.audioHint || (audioTracks.length > 1 ? `${audioTracks.length} 音轨` : '默认原声'))}</span></div>
+      <div class="m-pop-chips">
+        ${audioTracks
+          .map((t, idx) => {
+            const aid = t.id ?? idx;
+            const label = t.label || t.name || t.lang || `音轨 ${idx + 1}`;
+            return `<button class="m-chip ${String(activeAudio) === String(aid) ? 'active' : ''}" type="button" data-m-audio-track="${esc(aid)}">${esc(label)}</button>`;
+          })
+          .join('')}
+      </div>
+    </div>
+  `;
+}
+
+function renderTracksPopover(anchorEl) {
+  openFloatingPopover('tracks', anchorEl, buildTracksPopoverHtml(), { width: 248, prefer: 'below' });
+}
+
+function buildDecodePopoverHtml() {
+  const info = ctx?.getDecodeRouteInfo?.() || {
+    route: 'auto',
+    active: 'browser_native',
+    reason: '原生硬解',
+    telemetry: '',
+    caps: null,
+    ffmpegReady: false,
+    hasHlsCompat: false,
+  };
+  const caps = info.caps;
+  const badge = (label, c) => {
+    const cls = !c ? '' : c.supported && c.powerEfficient ? 'active' : '';
+    const mark = !c ? '·' : c.supported && c.powerEfficient ? '硬解' : c.supported ? '软解' : '无';
+    return `<span class="m-chip ${cls}" style="pointer-events:none;font-size:10px;padding:3px 6px">${label} ${mark}</span>`;
+  };
+  const webcodecsAvail = typeof VideoDecoder === 'function' && info.webcodecsSupported !== false;
+  const opts = [
+    { key: 'auto', label: '智能最优', hint: '自动探测 4K 硬解与异常降级' },
+    { key: 'browser_native', label: '原生直解', hint: '系统 VideoToolbox / MediaCodec' },
+    { key: 'hls_mse', label: 'Hls.js MSE', hint: 'Web Worker 多线程硬解' },
+    {
+      key: 'webcodecs_hw',
+      label: webcodecsAvail ? 'WebCodecs 硬解' : 'WebCodecs (不可用)',
+      hint: 'GPU 硬解 4K HEVC/MKV',
+      disabled: !webcodecsAvail,
+    },
+  ];
+  if (info.hasHlsCompat) {
+    opts.push({ key: 'hls_compat', label: 'AAC HLS', hint: '有声兼容流畅流' });
+  }
+  if (info.ffmpegReady) {
+    opts.push({ key: 'remux_aac', label: '无损 Remux', hint: '视频直通 + AAC 音频' });
+    opts.push({ key: 'ffmpeg_transcode', label: '全能软解转码', hint: '万能 H.264 + AAC 防黑屏' });
+  }
+  const activeMap = {
+    browser_native: '原生硬解',
+    hls_mse: 'MSE 硬解',
+    webcodecs_hw: 'WebCodecs 硬解',
+    hls_compat: 'AAC HLS',
+    remux_aac: 'Remux',
+    ffmpeg_transcode: '软解转码',
+  };
+  const extraBits = [];
+  if (info.zeroCopy === true || info.zero_copy === true) extraBits.push('零拷贝直通');
+  if (typeof info.prefetch === 'string' && info.prefetch) {
+    extraBits.push(info.prefetch);
+  } else if (info.prefetch && typeof info.prefetch === 'object') {
+    const ahead = info.prefetch.aheadSec ?? info.prefetch.ahead_sec ?? info.prefetch.bufferedSec;
+    const queued = info.prefetch.queued ?? info.prefetch.chunks;
+    if (ahead != null) extraBits.push(`预取 ${Number(ahead).toFixed(1)}s`);
+    else if (queued != null) extraBits.push(`预取 ${queued} 片`);
+  } else if (info.prefetchActive === true) {
+    extraBits.push('预取就绪');
+  }
+  const telemetryLine = [info.telemetry, ...extraBits].filter(Boolean).join(' · ');
+  return `
+    <div class="m-pop-scroll">
+      <div class="m-pop-label"><span>本机 4K 编码探测</span></div>
+      <div class="m-pop-chips" style="margin-bottom:8px">
+        ${badge('H.264', caps?.h264_4k)}
+        ${badge('HEVC', caps?.hevc_4k)}
+        ${badge('AV1', caps?.av1_4k)}
+        ${badge('VP9', caps?.vp9_4k)}
+      </div>
+      <div class="m-pop-label"><span>解码路线</span><span>${esc(activeMap[info.active] || '智能最优')}</span></div>
+      <div class="m-pop-chips">
+        ${opts
+          .map(
+            (o) =>
+              `<button class="m-chip ${info.route === o.key ? 'active' : ''}" data-m-decode-route="${o.key}" title="${esc(o.hint)}"${o.disabled ? ' disabled style="opacity:0.42;cursor:not-allowed"' : ''}>${esc(o.label)}</button>`
+          )
+          .join('')}
+      </div>
+      <div class="m-pop-hint" style="margin-top:8px">${esc(info.reason)}</div>
+      ${telemetryLine ? `<div class="m-pop-hint" style="margin-top:4px;opacity:0.78;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(telemetryLine)}</div>` : ''}
+    </div>
+  `;
+}
+
+function renderDecodePopover(anchorEl) {
+  openFloatingPopover('decode', anchorEl, buildDecodePopoverHtml(), { width: 242, prefer: 'above' });
+}
+
 function applyVideoFitMode(cover) {
   isFillMode = Boolean(cover);
   const fit = isFillMode ? 'cover' : 'contain';
   const v = $('#cinemaVideo');
   const c = $('#cinemaCanvas');
+  const wc = $('#webcodecsCanvas');
   if (v) v.style.objectFit = fit;
   if (c) c.style.objectFit = fit;
+  if (wc) wc.style.objectFit = fit;
 }
 
 function refreshActivePopover() {
@@ -542,6 +850,10 @@ function refreshActivePopover() {
   if (!pop) return;
   if (activePopoverKind === 'more') {
     pop.innerHTML = buildMorePopoverHtml();
+  } else if (activePopoverKind === 'decode') {
+    pop.innerHTML = buildDecodePopoverHtml();
+  } else if (activePopoverKind === 'tracks') {
+    pop.innerHTML = buildTracksPopoverHtml();
   }
 }
 
@@ -570,12 +882,35 @@ export function refreshMobilePlayerUi() {
   }
 
   const eps = s.player.detail?.episodes || [];
-  $('#mQuickEpBtn')?.classList.toggle('hidden', eps.length <= 1);
+  const hasCloudShare = Boolean(ctx?.hasActiveCloudShare?.());
+  $('#mQuickEpBtn')?.classList.toggle('hidden', eps.length <= 1 && !hasCloudShare);
 
   const speedPill = $('#mQuickSpeedBtn');
   if (speedPill && video) {
     const r = Number(video.playbackRate || 1);
     speedPill.textContent = `${r === 1 ? '1.0' : r}×`;
+  }
+
+  const decodePill = $('#mQuickDecodeBtn');
+  if (decodePill) {
+    const dInfo = ctx?.getDecodeRouteInfo?.();
+    const active = dInfo?.active || 'auto';
+    const route = dInfo?.route || 'auto';
+    decodePill.classList.toggle('active', route !== 'auto');
+    decodePill.textContent =
+      route === 'ffmpeg_transcode' || active === 'ffmpeg_transcode'
+        ? '软解转'
+        : route === 'remux_aac' || active === 'remux_aac'
+          ? 'Remux'
+          : route === 'webcodecs_hw' || active === 'webcodecs_hw'
+            ? 'WC硬解'
+            : route === 'hls_compat'
+              ? 'AAC流'
+              : route === 'hls_mse'
+                ? 'MSE'
+                : route === 'browser_native'
+                  ? '硬解'
+                  : '解码';
   }
 
   refreshActivePopover();
@@ -605,11 +940,43 @@ function handlePopoverClick(e) {
     return;
   }
 
+  const lineToggleBtn = e.target.closest?.('[data-m-line-toggle]');
+  if (lineToggleBtn) {
+    haptic('light');
+    mobileLinesExpanded = !mobileLinesExpanded;
+    renderLinesPopover(activeAnchorEl || $('#mQuickLineBtn'), { replace: true });
+    return;
+  }
+
   const lineBtn = e.target.closest?.('[data-m-line]');
   if (lineBtn) {
     haptic('light');
+    mobileLinesExpanded = false;
     ctx.switchLine(Number(lineBtn.dataset.mLine));
     closeMobileSheet();
+    return;
+  }
+
+  const enrichBtn = e.target.closest?.('[data-m-enrich-lines]');
+  if (enrichBtn) {
+    haptic('light');
+    enrichBtn.textContent = '全站补搜中…';
+    const anchor = activeAnchorEl || $('#mQuickLineBtn');
+    Promise.resolve(ctx.enrichLines?.()).then(() => {
+      if (activePopoverKind === 'lines' && anchor) {
+        renderLinesPopover(anchor, { replace: true });
+      }
+    });
+    return;
+  }
+
+  const decodeBtn = e.target.closest?.('[data-m-decode-route]');
+  if (decodeBtn) {
+    if (decodeBtn.disabled) return;
+    haptic('light');
+    ctx.setDecodeRoute?.(decodeBtn.dataset.mDecodeRoute);
+    closeMobileSheet();
+    refreshMobilePlayerUi();
     return;
   }
 
@@ -618,6 +985,31 @@ function handlePopoverClick(e) {
     haptic('light');
     closeMobileSheet();
     ctx.switchEpisode(Number(epBtn.dataset.mPlayEp));
+    return;
+  }
+
+  const epModeBtn = e.target.closest?.('[data-m-ep-mode]');
+  if (epModeBtn) {
+    haptic('light');
+    mobileEpCloudMode = epModeBtn.dataset.mEpMode === 'cloud';
+    renderEpisodesPopover(activeAnchorEl || $('#mQuickEpBtn'), { replace: true });
+    return;
+  }
+
+  const cloudFolderBtn = e.target.closest?.('[data-m-cloud-folder]');
+  if (cloudFolderBtn) {
+    haptic('light');
+    mobileCloudFolder = cloudFolderBtn.dataset.mCloudFolder || '';
+    renderEpisodesPopover(activeAnchorEl || $('#mQuickEpBtn'), { replace: true });
+    return;
+  }
+
+  const cloudFileBtn = e.target.closest?.('[data-m-cloud-file]');
+  if (cloudFileBtn) {
+    haptic('light');
+    const f = mobileCloudVisibleFiles[Number(cloudFileBtn.dataset.mCloudFile)];
+    closeMobileSheet();
+    if (f) ctx.playCloudShareFile?.(f);
     return;
   }
 
@@ -636,11 +1028,90 @@ function handlePopoverClick(e) {
     return;
   }
 
+  const sleepBtn = e.target.closest?.('[data-m-sleep]');
+  if (sleepBtn) {
+    haptic('light');
+    const desktopBtn = $(`#moreSleepRow [data-sleep="${sleepBtn.dataset.mSleep}"]`);
+    if (desktopBtn) desktopBtn.click();
+    refreshActivePopover();
+    return;
+  }
+
   const fitBtn = e.target.closest?.('[data-m-fit]');
   if (fitBtn) {
     haptic('light');
     applyVideoFitMode(fitBtn.dataset.mFit === 'cover');
     ctx.showGestureToast(isFillMode ? '已切换满屏铺满' : '已切换比例适应', 1100);
+    refreshActivePopover();
+    return;
+  }
+
+  const openTracksBtn = e.target.closest?.('[data-m-open-tracks]');
+  if (openTracksBtn) {
+    haptic('light');
+    renderTracksPopover(activeAnchorEl || $('#mPlayerMoreBtn'));
+    return;
+  }
+
+  const loadSubBtn = e.target.closest?.('[data-m-load-sub]');
+  if (loadSubBtn) {
+    haptic('light');
+    const input = $('#localSubFileInput');
+    if (input) {
+      input.value = '';
+      input.click();
+    }
+    return;
+  }
+
+  const importXmlBtn = e.target.closest?.('[data-m-import-xml]');
+  if (importXmlBtn) {
+    haptic('light');
+    const input = $('#danmakuXmlInput');
+    if (input) {
+      input.value = '';
+      input.click();
+    }
+    return;
+  }
+
+  const subTrackBtn = e.target.closest?.('[data-m-sub-track]');
+  if (subTrackBtn) {
+    haptic('light');
+    const raw = subTrackBtn.dataset.mSubTrack;
+    const id = /^-?\d+$/.test(raw) ? Number(raw) : raw;
+    ctx.tracksApi?.selectSubtitle?.(id);
+    refreshActivePopover();
+    return;
+  }
+
+  const subSizeBtn = e.target.closest?.('[data-m-sub-size]');
+  if (subSizeBtn) {
+    haptic('light');
+    ctx.tracksApi?.setSubSize?.(subSizeBtn.dataset.mSubSize);
+    refreshActivePopover();
+    return;
+  }
+
+  const subDelayBtn = e.target.closest?.('[data-m-sub-delay]');
+  if (subDelayBtn) {
+    haptic('light');
+    const val = Number(subDelayBtn.dataset.mSubDelay);
+    if (val === 0 && ctx.tracksApi?.resetSubDelay) {
+      ctx.tracksApi.resetSubDelay();
+    } else {
+      ctx.tracksApi?.adjustSubDelay?.(val);
+    }
+    refreshActivePopover();
+    return;
+  }
+
+  const audioTrackBtn = e.target.closest?.('[data-m-audio-track]');
+  if (audioTrackBtn) {
+    haptic('light');
+    const raw = audioTrackBtn.dataset.mAudioTrack;
+    const id = /^-?\d+$/.test(raw) ? Number(raw) : raw;
+    ctx.tracksApi?.selectAudio?.(id);
     refreshActivePopover();
     return;
   }
@@ -680,6 +1151,18 @@ function handlePopoverChange(e) {
     }
   } else if (key === 'purify_lb') {
     const el = $('#togglePurifyLetterbox');
+    if (el) {
+      el.checked = input.checked;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  } else if (key === 'vol_boost') {
+    const el = $('#toggleVolumeBoost');
+    if (el) {
+      el.checked = input.checked;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  } else if (key === 'auto_skip') {
+    const el = $('#toggleSkipIntroOutro');
     if (el) {
       el.checked = input.checked;
       el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -782,6 +1265,11 @@ function bindMobilePlayerButtons() {
     e.stopPropagation();
     ctx?.bumpHud?.();
     renderSpeedPopover(e.currentTarget);
+  });
+  $('#mQuickDecodeBtn')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    ctx?.bumpHud?.();
+    renderDecodePopover(e.currentTarget);
   });
   $('#mQuickLineBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();

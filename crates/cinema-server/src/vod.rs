@@ -33,6 +33,21 @@ pub struct SearchFilterStats {
     pub sources_queried: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SourceHealthRecord {
+    pub wins: u32,
+    pub fails: u32,
+    pub consecutive_fails: u32,
+    pub cooldown_until: Option<Instant>,
+    pub ema_latency_ms: Option<u32>,
+}
+
+impl SourceHealthRecord {
+    pub fn is_in_cooldown(&self) -> bool {
+        self.cooldown_until.is_some_and(|until| Instant::now() < until)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VodLineEpisodes {
     pub source_id: String,
@@ -41,6 +56,8 @@ pub struct VodLineEpisodes {
     pub priority: u8,
     pub quality: String,
     pub remarks: String,
+    pub latency_ms: Option<u32>,
+    pub group_tag: String,
     pub episodes: Vec<(String, String)>, // (episode_label, m3u8_or_mp4_url)
 }
 
@@ -358,16 +375,17 @@ pub fn normalize_dedup_title(raw: &str) -> String {
     }
 }
 
-/// Extract the best direct `.m3u8` / `.mp4` episode list from MacCMS `vod_play_from` + `vod_play_url`.
-pub fn parse_direct_episodes(play_from: &str, play_url: &str) -> Vec<(String, String)> {
+/// Extract ALL direct playable `.m3u8` / `.mp4` groups (up to 3 distinct CDN groups) from MacCMS `vod_play_from` + `vod_play_url`.
+pub fn parse_all_direct_play_groups(play_from: &str, play_url: &str) -> Vec<(String, Vec<(String, String)>)> {
     let from_groups: Vec<&str> = play_from.split("$$$").collect();
     let url_groups: Vec<&str> = play_url.split("$$$").collect();
 
-    let mut best: Vec<(String, String)> = Vec::new();
-    let mut best_score: i32 = -1;
+    let mut ranked: Vec<(i32, String, Vec<(String, String)>)> = Vec::new();
+    let mut seen_first_urls: HashSet<String> = HashSet::new();
 
     for (idx, group) in url_groups.iter().enumerate() {
-        let from_name = from_groups.get(idx).copied().unwrap_or("").to_ascii_lowercase();
+        let from_raw = from_groups.get(idx).copied().unwrap_or("").trim();
+        let from_name = from_raw.to_ascii_lowercase();
         let mut eps = Vec::new();
         for seg in group.split('#') {
             let seg = seg.trim();
@@ -388,6 +406,10 @@ pub fn parse_direct_episodes(play_from: &str, play_url: &str) -> Vec<(String, St
         if eps.is_empty() {
             continue;
         }
+        let first_url_key = eps[0].1.to_ascii_lowercase();
+        if !seen_first_urls.insert(first_url_key) {
+            continue;
+        }
         let mut score = eps.len() as i32;
         if from_name.contains("m3u8") {
             score += 500;
@@ -395,12 +417,36 @@ pub fn parse_direct_episodes(play_from: &str, play_url: &str) -> Vec<(String, St
         if eps[0].1.to_ascii_lowercase().contains(".m3u8") {
             score += 300;
         }
-        if score > best_score {
-            best_score = score;
-            best = eps;
-        }
+        let tag = if ranked.is_empty() {
+            String::new()
+        } else if !from_raw.is_empty() && from_raw.chars().count() <= 12 {
+            from_raw.to_string()
+        } else {
+            format!("备用{}", ranked.len())
+        };
+        ranked.push((score, tag, eps));
     }
-    best
+
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked
+        .into_iter()
+        .take(3)
+        .enumerate()
+        .map(|(i, (_, tag, eps))| {
+            let clean_tag = if i == 0 { String::new() } else if tag.is_empty() { format!("备{i}") } else { tag };
+            (clean_tag, eps)
+        })
+        .collect()
+}
+
+/// Extract the best direct `.m3u8` / `.mp4` episode list from MacCMS `vod_play_from` + `vod_play_url`.
+#[allow(dead_code)]
+pub fn parse_direct_episodes(play_from: &str, play_url: &str) -> Vec<(String, String)> {
+    parse_all_direct_play_groups(play_from, play_url)
+        .into_iter()
+        .next()
+        .map(|(_, eps)| eps)
+        .unwrap_or_default()
 }
 
 fn infer_quality_badge(remarks: &str, source_name: &str) -> String {
@@ -603,10 +649,11 @@ fn parse_vod_entry(v: &Value, src: &VodSourceConfig, filter_low_quality: bool) -
 
     let play_from = v.get("vod_play_from").and_then(|x| x.as_str()).unwrap_or("");
     let play_url = v.get("vod_play_url").and_then(|x| x.as_str()).unwrap_or("");
-    let episodes = parse_direct_episodes(play_from, play_url);
-    if episodes.is_empty() {
+    let groups = parse_all_direct_play_groups(play_from, play_url);
+    if groups.is_empty() {
         return Err(true); // unplayable (only iframe or dead)
     }
+    let (group_tag, episodes) = groups.into_iter().next().unwrap();
 
     let poster_url = v
         .get("vod_pic")
@@ -708,9 +755,39 @@ fn parse_vod_entry(v: &Value, src: &VodSourceConfig, filter_low_quality: bool) -
             priority: src.priority,
             quality,
             remarks,
+            latency_ms: src.last_latency_ms,
+            group_tag,
             episodes,
         },
     }))
+}
+
+fn parse_vod_entry_multi(
+    v: &Value,
+    src: &VodSourceConfig,
+    filter_low_quality: bool,
+    measured_latency: Option<u32>,
+) -> Result<Vec<ParsedVodRaw>, bool> {
+    let mut base = match parse_vod_entry(v, src, filter_low_quality)? {
+        Some(p) => p,
+        None => return Ok(Vec::new()),
+    };
+    if measured_latency.is_some() {
+        base.line.latency_ms = measured_latency;
+    }
+    let play_from = v.get("vod_play_from").and_then(|x| x.as_str()).unwrap_or("");
+    let play_url = v.get("vod_play_url").and_then(|x| x.as_str()).unwrap_or("");
+    let groups = parse_all_direct_play_groups(play_from, play_url);
+    let mut out = vec![base.clone()];
+    for (idx, (tag, eps)) in groups.into_iter().enumerate().skip(1) {
+        let mut alt = base.clone();
+        alt.line.source_id = format!("{}:g{}", src.id, idx + 1);
+        alt.line.group_tag = tag;
+        alt.line.episodes = eps;
+        alt.line.priority = src.priority.saturating_add(4);
+        out.push(alt);
+    }
+    Ok(out)
 }
 
 pub async fn fetch_vod_query(
@@ -725,7 +802,7 @@ pub async fn fetch_vod_query(
     let resp = match http
         .get(&url)
         .header(reqwest::header::USER_AGENT, UA)
-        .timeout(Duration::from_millis(4200))
+        .timeout(Duration::from_millis(6200))
         .send()
         .await
     {
@@ -743,13 +820,152 @@ pub async fn fetch_vod_query(
     let mut parsed = Vec::new();
     let mut filtered = 0usize;
     for item in list {
-        match parse_vod_entry(item, src, filter_low_quality) {
-            Ok(Some(p)) => parsed.push(p),
-            Ok(None) => {}
+        match parse_vod_entry_multi(item, src, filter_low_quality, Some(latency)) {
+            Ok(mut batch) => parsed.append(&mut batch),
             Err(_) => filtered += 1,
         }
     }
     (parsed, filtered, Some(latency))
+}
+
+/// Adaptive multi-factor line scoring (Quality + Ad-Free + Completeness + Latency + Runtime Health).
+pub fn score_vod_line(
+    line: &VodLineEpisodes,
+    max_eps: usize,
+    health: &HashMap<String, SourceHealthRecord>,
+) -> i32 {
+    let mut score: i32 = 0;
+
+    // 1. Clean / Ad-free & source priority (watermarked-demoted sources carry priority >= 180)
+    if line.ad_free {
+        score += 220;
+    }
+    if line.priority >= 180 {
+        score -= 380;
+    } else {
+        score += (120i32 - (line.priority as i32).min(120)) * 2;
+    }
+
+    // 2. Resolution / Quality tier
+    let q_up = format!("{} {}", line.quality, line.remarks).to_ascii_uppercase();
+    if q_up.contains("4K") || q_up.contains("2160") {
+        score += 320;
+    } else if q_up.contains("2K") || q_up.contains("1440") {
+        score += 200;
+    } else if q_up.contains("1080") || q_up.contains("蓝光") || q_up.contains("BD") {
+        score += 140;
+    } else if q_up.contains("HD") || q_up.contains("720") {
+        score += 60;
+    }
+
+    // 3. Episode completeness
+    let ep_len = line.episodes.len();
+    if max_eps > 1 {
+        if ep_len >= max_eps {
+            score += 110;
+        } else if ep_len * 10 >= max_eps * 8 {
+            score += 50;
+        } else if ep_len * 2 < max_eps {
+            score -= 90;
+        }
+    }
+
+    // 4. Direct format + primary group bonus
+    if let Some((_, first_url)) = line.episodes.first() {
+        let u = first_url.to_ascii_lowercase();
+        if u.contains(".m3u8") {
+            score += 40;
+        } else if u.contains(".mp4") {
+            score += 35;
+        }
+    }
+    if line.group_tag.is_empty() {
+        score += 25;
+    }
+
+    // 5. Measured latency + live runtime health memory (EMA latency + wins/fails)
+    let base_source_id = line.source_id.split(":g").next().unwrap_or(&line.source_id);
+    let h = health.get(&line.source_id).or_else(|| health.get(base_source_id));
+    let eff_latency = h.and_then(|r| r.ema_latency_ms).or(line.latency_ms);
+    if let Some(ms) = eff_latency {
+        if ms <= 450 {
+            score += 160;
+        } else if ms <= 900 {
+            score += 110;
+        } else if ms <= 1500 {
+            score += 55;
+        } else if ms <= 2500 {
+            score += 10;
+        } else {
+            score -= 85;
+        }
+    }
+    if let Some(rec) = h {
+        score += (rec.wins.min(4) as i32) * 35;
+        score -= (rec.fails.min(4) as i32) * 110;
+        if rec.is_in_cooldown() {
+            score -= 600;
+        }
+    }
+
+    score
+}
+
+/// Sorts lines in-place using the adaptive optimal ranking system.
+pub fn rank_vod_lines(
+    lines: &mut [VodLineEpisodes],
+    health: &HashMap<String, SourceHealthRecord>,
+) {
+    let max_eps = lines.iter().map(|l| l.episodes.len()).max().unwrap_or(1);
+    lines.sort_by(|a, b| {
+        let sa = score_vod_line(a, max_eps, health);
+        let sb = score_vod_line(b, max_eps, health);
+        sb.cmp(&sa)
+            .then_with(|| b.episodes.len().cmp(&a.episodes.len()))
+            .then_with(|| a.priority.cmp(&b.priority))
+    });
+}
+
+/// Merges newly discovered lines into an existing `AggregatedVodItem`, deduplicating by URL/source and re-ranking.
+pub fn merge_lines_into_agg(
+    agg: &mut AggregatedVodItem,
+    incoming: Vec<VodLineEpisodes>,
+    health: &HashMap<String, SourceHealthRecord>,
+) {
+    let mut seen_ids: HashSet<String> = agg.lines.iter().map(|l| l.source_id.clone()).collect();
+    let mut seen_urls: HashSet<String> = agg
+        .lines
+        .iter()
+        .filter_map(|l| l.episodes.first().map(|(_, u)| u.to_ascii_lowercase()))
+        .collect();
+
+    for line in incoming {
+        let first_url = line
+            .episodes
+            .first()
+            .map(|(_, u)| u.to_ascii_lowercase())
+            .unwrap_or_default();
+        if first_url.is_empty() || seen_ids.contains(&line.source_id) || seen_urls.contains(&first_url) {
+            continue;
+        }
+        seen_ids.insert(line.source_id.clone());
+        seen_urls.insert(first_url);
+        agg.lines.push(line);
+    }
+
+    rank_vod_lines(&mut agg.lines, health);
+    let line_cnt = agg.lines.len();
+    if let Some(best) = agg.lines.first() {
+        agg.card.source_label = if line_cnt > 1 {
+            format!("已优选聚合 {} 条高清线路", line_cnt)
+        } else {
+            format!("{} · {}", best.source_name, best.quality)
+        };
+    }
+    let max_eps = agg.lines.iter().map(|l| l.episodes.len()).max().unwrap_or(1);
+    if max_eps > 1 && agg.card.runtime.is_none() {
+        agg.card.runtime = Some(format!("共 {max_eps} 集"));
+    }
 }
 
 /// Cross-source deduplication & multi-line quality fusion.
@@ -810,8 +1026,13 @@ pub fn dedup_and_merge(raw_items: Vec<ParsedVodRaw>) -> Vec<AggregatedVodItem> {
                 existing.card.director = raw.director;
             }
             existing.card.heat_score = existing.card.heat_score.max(raw.hits.min(500) as f32 * 0.08);
-            // Add line if source not yet present
-            if !existing.lines.iter().any(|l| l.source_id == raw.line.source_id) {
+            // Add line if source and first-episode URL not yet present
+            let first_u = raw.line.episodes.first().map(|(_, u)| u.as_str()).unwrap_or("");
+            let dup = existing.lines.iter().any(|l| {
+                l.source_id == raw.line.source_id
+                    || l.episodes.first().map(|(_, u)| u.as_str()).unwrap_or("") == first_u
+            });
+            if !dup {
                 existing.lines.push(raw.line);
             }
         } else {
@@ -854,16 +1075,12 @@ pub fn dedup_and_merge(raw_items: Vec<ParsedVodRaw>) -> Vec<AggregatedVodItem> {
         }
     }
 
+    let empty_health = HashMap::new();
     let mut out = Vec::with_capacity(order.len());
     for key in order {
         if let Some(mut agg) = grouped.remove(&key) {
-            // Rank lines: ad-free first -> most episodes -> highest source priority
-            agg.lines.sort_by(|a, b| {
-                b.ad_free
-                    .cmp(&a.ad_free)
-                    .then_with(|| b.episodes.len().cmp(&a.episodes.len()))
-                    .then_with(|| a.priority.cmp(&b.priority))
-            });
+            // Adaptive ranking: quality + ad-free + completeness + latency + priority
+            rank_vod_lines(&mut agg.lines, &empty_health);
             let line_cnt = agg.lines.len();
             let best = &agg.lines[0];
             let max_eps = agg.lines.iter().map(|l| l.episodes.len()).max().unwrap_or(1);
@@ -908,12 +1125,23 @@ pub fn build_vod_detail_parts(agg: &AggregatedVodItem) -> (Vec<WebEpisode>, Vec<
                     .or_else(|| line.episodes.get(idx))
                     .map(|(_, u)| u.clone());
                 if let Some(u) = matched_url {
+                    let tag_suffix = if line.group_tag.is_empty() {
+                        String::new()
+                    } else {
+                        format!("({})", line.group_tag)
+                    };
+                    let lat_suffix = line
+                        .latency_ms
+                        .map(|ms| format!(" · {ms}ms"))
+                        .unwrap_or_default();
                     ep_streams.push(WebPlayableStream {
                         id: format!("{}:ep{idx}", line.source_id),
                         label: format!(
-                            "{}{}",
+                            "{}{}{}{}",
                             line.source_name,
-                            if line.ad_free { " · 无广" } else { " · 去广" }
+                            tag_suffix,
+                            if line.ad_free { " · 无广" } else { " · 去广" },
+                            lat_suffix
                         ),
                         quality: line.quality.clone(),
                         url: u,
@@ -952,12 +1180,23 @@ pub fn build_vod_detail_parts(agg: &AggregatedVodItem) -> (Vec<WebEpisode>, Vec<
         .iter()
         .filter_map(|line| {
             let (_, url) = line.episodes.first()?;
+            let tag_suffix = if line.group_tag.is_empty() {
+                String::new()
+            } else {
+                format!("({})", line.group_tag)
+            };
+            let lat_suffix = line
+                .latency_ms
+                .map(|ms| format!(" · {ms}ms"))
+                .unwrap_or_default();
             Some(WebPlayableStream {
                 id: line.source_id.clone(),
                 label: format!(
-                    "{}{}",
+                    "{}{}{}{}",
                     line.source_name,
-                    if line.ad_free { " · 无广极速" } else { " · 高清去广" }
+                    tag_suffix,
+                    if line.ad_free { " · 无广极速" } else { " · 高清去广" },
+                    lat_suffix
                 ),
                 quality: line.quality.clone(),
                 url: url.clone(),
@@ -1094,5 +1333,65 @@ mod tests {
         );
         assert_eq!(eps.len(), 1);
         assert!(eps[0].1.ends_with("dune2.m3u8"));
+
+        // Multi-group M3U8 extraction retains distinct CDN play groups & drops iframe-only groups
+        let groups = parse_all_direct_play_groups(
+            "jsyun$$$jsm3u8$$$altm3u8",
+            "HD$https://share.example.com/1$$$正片$https://cdn1.example.com/a.m3u8$$$正片$https://cdn2.example.com/b.m3u8",
+        );
+        assert_eq!(groups.len(), 2);
+        assert!(groups[0].1[0].1.contains("cdn1"));
+        assert!(groups[1].1[0].1.contains("cdn2"));
+    }
+
+    #[test]
+    fn adaptive_ranking_prioritizes_fast_clean_4k_and_demotes_failing_sources() {
+        let mut lines = vec![
+            VodLineEpisodes {
+                source_id: "slow_wm".into(),
+                source_name: "慢速水印".into(),
+                ad_free: false,
+                priority: 190,
+                quality: "1080P 高清".into(),
+                remarks: "完结".into(),
+                latency_ms: Some(3200),
+                group_tag: String::new(),
+                episodes: vec![("第1集".into(), "https://slow.test/1.m3u8".into())],
+            },
+            VodLineEpisodes {
+                source_id: "fast_4k".into(),
+                source_name: "极速4K".into(),
+                ad_free: true,
+                priority: 12,
+                quality: "4K 超清".into(),
+                remarks: "4K".into(),
+                latency_ms: Some(320),
+                group_tag: String::new(),
+                episodes: vec![("第1集".into(), "https://fast4k.test/1.m3u8".into())],
+            },
+            VodLineEpisodes {
+                source_id: "failing_src".into(),
+                source_name: "故障源".into(),
+                ad_free: true,
+                priority: 5,
+                quality: "4K 超清".into(),
+                remarks: "4K".into(),
+                latency_ms: Some(300),
+                group_tag: String::new(),
+                episodes: vec![("第1集".into(), "https://fail.test/1.m3u8".into())],
+            },
+        ];
+        let mut health = HashMap::new();
+        health.insert(
+            "failing_src".into(),
+            SourceHealthRecord { wins: 0, fails: 3, ema_latency_ms: Some(2900), ..Default::default() },
+        );
+        health.insert(
+            "fast_4k".into(),
+            SourceHealthRecord { wins: 2, fails: 0, ema_latency_ms: Some(280), ..Default::default() },
+        );
+        rank_vod_lines(&mut lines, &health);
+        assert_eq!(lines[0].source_id, "fast_4k");
+        assert_eq!(lines[2].source_id, "slow_wm");
     }
 }

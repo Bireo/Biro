@@ -25,6 +25,9 @@ pub static NvOptimusEnablement: u32 = 1;
 #[allow(non_upper_case_globals)]
 pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
 
+mod native_video_host;
+
+use native_video_host::{NativeHostInfo, NativeVideoHost};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -61,14 +64,43 @@ struct SavedWindowGeom {
     was_pinned: bool,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct BootstrapStorageLocation {
+    #[serde(default)]
+    data_root: String,
+    #[serde(default)]
+    torrent_dir: String,
+}
+
+fn load_bootstrap_storage_location() -> BootstrapStorageLocation {
+    let cfg_path = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| PathBuf::from(s.trim()).join("Biro").join("storage_location.json"))
+        .unwrap_or_else(|| std::env::temp_dir().join("Biro").join("storage_location.json"));
+    std::fs::read_to_string(cfg_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<BootstrapStorageLocation>(&raw).ok())
+        .unwrap_or_default()
+}
+
 fn resolve_data_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("CINEMA_DATA_DIR") {
-        if !custom.trim().is_empty() {
-            return PathBuf::from(custom);
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
         }
     }
+    let boot = load_bootstrap_storage_location();
+    let configured = boot.data_root.trim();
+    if !configured.is_empty() {
+        return PathBuf::from(configured);
+    }
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local_app).join("Biro").join("data");
+        let trimmed = local_app.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("Biro").join("data");
+        }
     }
     std::env::temp_dir().join("Biro").join("data")
 }
@@ -271,7 +303,7 @@ impl RqbitDaemonGuard {
             .next()
             .filter(|s| s.contains(':'))
             .unwrap_or("127.0.0.1:3030")
-            .to_string();
+            .replace("localhost:", "127.0.0.1:");
 
         // Skip spawning if an external rqbit daemon is already listening on the configured port.
         if let Ok(sock_addr) = listen_addr.parse::<std::net::SocketAddr>() {
@@ -299,7 +331,12 @@ impl RqbitDaemonGuard {
             return Self { child: None };
         };
 
-        let cache_dir = std::env::temp_dir().join("biro_rqbit_stream");
+        let boot = load_bootstrap_storage_location();
+        let cache_dir = if !boot.torrent_dir.trim().is_empty() {
+            PathBuf::from(boot.torrent_dir.trim())
+        } else {
+            data_dir.join("torrents")
+        };
         let _ = std::fs::create_dir_all(&cache_dir);
 
         let mut cmd = std::process::Command::new(&bin);
@@ -349,6 +386,23 @@ fn push_window_state(
     let _ = webview.evaluate_script(&js);
 }
 
+fn push_native_host_state(webview: &wry::WebView, info: &NativeHostInfo) {
+    if let Ok(payload) = serde_json::to_string(info) {
+        let js = format!(
+            "window.__BIRO_NATIVE_HOST__ = {payload}; window.__cinemaDesktopEvent && window.__cinemaDesktopEvent({{type:'native_host_state',host:{payload}}});"
+        );
+        let _ = webview.evaluate_script(&js);
+    }
+}
+
+fn opaque_webview_bg(dark: bool) -> (u8, u8, u8, u8) {
+    if dark {
+        (10, 11, 14, 255)
+    } else {
+        (245, 245, 247, 255)
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter("cinema_server=info,cinema_desktop=info,warn")
@@ -393,6 +447,7 @@ fn main() {
         .with_inner_size(LogicalSize::new(1360.0, 840.0))
         .with_min_inner_size(LogicalSize::new(420.0, 260.0))
         .with_decorations(false)
+        .with_transparent(true)
         .with_resizable(true)
         .with_visible(false);
 
@@ -420,16 +475,28 @@ fn main() {
     #[cfg(target_os = "windows")]
     apply_dwm_chrome(&window, true, true);
 
+    #[cfg(target_os = "windows")]
+    let native_host = NativeVideoHost::attach(window.hwnd());
+    #[cfg(not(target_os = "windows"))]
+    let native_host = NativeVideoHost::attach(0);
+    let initial_host_json = serde_json::to_string(&native_host.info()).unwrap_or_else(|_| {
+        "{\"supported\":false,\"mode\":\"standalone\",\"wid\":0,\"dcomp_active\":false,\"active\":false}".to_string()
+    });
+    let init_script = format!(
+        "window.__CINEMA_DESKTOP__ = true; window.__BIRO_NATIVE_HOST__ = {initial_host_json};"
+    );
+
     let mut web_context = WebContext::new(Some(webview_dir));
     let ipc_proxy = proxy.clone();
 
     let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&app_url)
-        .with_background_color((10, 11, 14, 255))
+        .with_transparent(true)
+        .with_background_color(opaque_webview_bg(true))
         .with_autoplay(true)
         .with_clipboard(true)
         .with_devtools(cfg!(debug_assertions))
-        .with_initialization_script("window.__CINEMA_DESKTOP__ = true;")
+        .with_initialization_script(&init_script)
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_string()));
         });
@@ -475,10 +542,14 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                cinema_server::stop_native_mpv();
+                native_host.destroy();
                 rqbit_guard.shutdown();
                 *control_flow = ControlFlow::Exit;
             }
             Event::LoopDestroyed => {
+                cinema_server::stop_native_mpv();
+                native_host.destroy();
                 rqbit_guard.shutdown();
             }
             Event::WindowEvent {
@@ -486,8 +557,11 @@ fn main() {
                 ..
             } => {
                 let max = window.is_maximized();
+                let rounded = !max && !is_fullscreen;
                 #[cfg(target_os = "windows")]
-                apply_dwm_chrome(&window, is_dark, !max && !is_fullscreen);
+                apply_dwm_chrome(&window, is_dark, rounded);
+                native_host.set_rounded(rounded);
+                native_host.sync_geometry();
                 push_window_state(&webview, max, is_pinned, is_fullscreen, is_mini_pip);
             }
             Event::UserEvent(UserEvent::FolderPicked(path)) => {
@@ -528,17 +602,23 @@ fn main() {
                             window.set_maximized(!window.is_maximized());
                         }
                         let max = window.is_maximized();
+                        let rounded = !max && !is_fullscreen;
                         #[cfg(target_os = "windows")]
-                        apply_dwm_chrome(&window, is_dark, !max && !is_fullscreen);
+                        apply_dwm_chrome(&window, is_dark, rounded);
+                        native_host.set_rounded(rounded);
+                        native_host.sync_geometry();
                         push_window_state(&webview, max, is_pinned, is_fullscreen, is_mini_pip);
                     }
                     "close" => {
+                        cinema_server::stop_native_mpv();
+                        native_host.destroy();
                         rqbit_guard.shutdown();
                         *control_flow = ControlFlow::Exit;
                     }
                     "toggle_pin" => {
                         is_pinned = !is_pinned;
                         window.set_always_on_top(is_pinned);
+                        native_host.sync_geometry();
                         push_window_state(
                             &webview,
                             window.is_maximized(),
@@ -555,8 +635,11 @@ fn main() {
                         } else {
                             window.set_fullscreen(None);
                         }
+                        let rounded = !window.is_maximized() && !is_fullscreen;
                         #[cfg(target_os = "windows")]
-                        apply_dwm_chrome(&window, is_dark, !window.is_maximized() && !is_fullscreen);
+                        apply_dwm_chrome(&window, is_dark, rounded);
+                        native_host.set_rounded(rounded);
+                        native_host.sync_geometry();
                         push_window_state(
                             &webview,
                             window.is_maximized(),
@@ -603,6 +686,8 @@ fn main() {
                             }
                             #[cfg(target_os = "windows")]
                             apply_dwm_chrome(&window, is_dark, true);
+                            native_host.set_rounded(true);
+                            native_host.sync_geometry();
                             push_window_state(&webview, false, is_pinned, false, true);
                         }
                     }
@@ -625,13 +710,38 @@ fn main() {
                             let max = window.is_maximized();
                             #[cfg(target_os = "windows")]
                             apply_dwm_chrome(&window, is_dark, !max);
+                            native_host.set_rounded(!max);
+                            native_host.sync_geometry();
                             push_window_state(&webview, max, is_pinned, is_fullscreen, false);
                         }
                     }
                     "sync_theme" => {
                         is_dark = msg.theme.as_deref() != Some("light");
+                        let rounded = !window.is_maximized() && !is_fullscreen;
                         #[cfg(target_os = "windows")]
-                        apply_dwm_chrome(&window, is_dark, !window.is_maximized() && !is_fullscreen);
+                        apply_dwm_chrome(&window, is_dark, rounded);
+                        native_host.set_rounded(rounded);
+                        if !native_host.is_active() {
+                            let _ = webview.set_background_color(opaque_webview_bg(is_dark));
+                        }
+                    }
+                    "query_native_host" => {
+                        let info = native_host.info();
+                        push_native_host_state(&webview, &info);
+                    }
+                    "enter_native_video" => {
+                        let info = native_host.enter_video();
+                        if info.supported && info.active {
+                            let rounded = !window.is_maximized() && !is_fullscreen;
+                            native_host.set_rounded(rounded);
+                            let _ = webview.set_background_color((0, 0, 0, 0));
+                        }
+                        push_native_host_state(&webview, &info);
+                    }
+                    "exit_native_video" => {
+                        let info = native_host.exit_video();
+                        let _ = webview.set_background_color(opaque_webview_bg(is_dark));
+                        push_native_host_state(&webview, &info);
                     }
                     "pick_folder" => {
                         #[cfg(target_os = "windows")]

@@ -147,6 +147,7 @@ pub struct RecommendResponse {
     pub pool_size: usize,
 }
 
+#[derive(Clone)]
 pub struct LiveCatalogCache {
     http: Client,
     vod_sources: Arc<RwLock<Vec<VodSourceConfig>>>,
@@ -155,6 +156,9 @@ pub struct LiveCatalogCache {
     vod_index: Arc<RwLock<HashMap<String, AggregatedVodItem>>>,
     item_index: Arc<RwLock<HashMap<String, WebMediaCard>>>,
     poster_fallbacks: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    enriched_vod_ids: Arc<RwLock<HashMap<String, Instant>>>,
+    enriching_inflight: Arc<RwLock<HashSet<String>>>,
+    source_health: Arc<RwLock<HashMap<String, vod::SourceHealthRecord>>>,
 }
 
 fn record_agg_fallbacks(map: &mut HashMap<String, Vec<String>>, agg: &AggregatedVodItem) {
@@ -207,7 +211,88 @@ impl LiveCatalogCache {
             vod_index: Arc::new(RwLock::new(HashMap::new())),
             item_index: Arc::new(RwLock::new(HashMap::new())),
             poster_fallbacks: Arc::new(RwLock::new(HashMap::new())),
+            enriched_vod_ids: Arc::new(RwLock::new(HashMap::new())),
+            enriching_inflight: Arc::new(RwLock::new(HashSet::new())),
+            source_health: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Adaptive line health feedback with self-healing circuit breaker:
+    /// - >= 3 consecutive failures opens a 120s cooldown so dead/slow stations never stall search/detail/catalog.
+    /// - Any successful response immediately resets consecutive failures & closes the circuit (auto-heal).
+    pub async fn record_source_health(&self, source_id: &str, ok: bool, latency_ms: Option<u32>) {
+        let base_id = source_id
+            .split(":ep")
+            .next()
+            .unwrap_or(source_id)
+            .split(":g")
+            .next()
+            .unwrap_or(source_id)
+            .trim();
+        if base_id.is_empty() {
+            return;
+        }
+        let mut map = self.source_health.write().await;
+        let rec = map.entry(base_id.to_string()).or_default();
+        if ok {
+            rec.wins = rec.wins.saturating_add(1).min(12);
+            rec.fails = rec.fails.saturating_sub(1);
+            rec.consecutive_fails = 0;
+            rec.cooldown_until = None;
+        } else {
+            rec.fails = rec.fails.saturating_add(1).min(12);
+            rec.consecutive_fails = rec.consecutive_fails.saturating_add(1).min(20);
+            if rec.consecutive_fails >= 3 {
+                rec.cooldown_until = Some(Instant::now() + Duration::from_secs(120));
+            }
+        }
+        if let Some(ms) = latency_ms.filter(|&v| v > 0 && v < 30_000) {
+            rec.ema_latency_ms = Some(match rec.ema_latency_ms {
+                Some(prev) => ((prev as u64 * 7 + ms as u64 * 3) / 10) as u32,
+                None => ms,
+            });
+        }
+    }
+
+    /// Filters out VOD sources currently in circuit-breaker cooldown (never starving if most sources are cooled down)
+    /// and sorts remaining sources by ad-free, priority, and live EMA latency.
+    async fn select_healthy_sources(&self, mut sources: Vec<VodSourceConfig>) -> Vec<VodSourceConfig> {
+        let health_snap = self.source_health.read().await.clone();
+        let healthy: Vec<VodSourceConfig> = sources
+            .iter()
+            .filter(|s| {
+                !health_snap
+                    .get(&s.id)
+                    .is_some_and(vod::SourceHealthRecord::is_in_cooldown)
+            })
+            .cloned()
+            .collect();
+        if healthy.len() >= 4 {
+            sources = healthy;
+        } else if !healthy.is_empty() {
+            // Never starve when most sources hit transient cooldown: keep all enabled sources,
+            // preferring healthy ones first in the sort below.
+            let healthy_ids: HashSet<String> = healthy.iter().map(|s| s.id.clone()).collect();
+            sources.sort_by_key(|s| !healthy_ids.contains(&s.id));
+            return sources;
+        }
+        sources.sort_by(|a, b| {
+            let la = health_snap
+                .get(&a.id)
+                .and_then(|r| r.ema_latency_ms)
+                .or(a.last_latency_ms)
+                .unwrap_or(9999);
+            let lb = health_snap
+                .get(&b.id)
+                .and_then(|r| r.ema_latency_ms)
+                .or(b.last_latency_ms)
+                .unwrap_or(9999);
+            b.ad_free
+                .cmp(&a.ad_free)
+                .then_with(|| a.priority.cmp(&b.priority))
+                .then_with(|| la.cmp(&lb))
+        });
+        sources
     }
 
     pub async fn get_poster_fallbacks(&self, primary_url: &str) -> Vec<String> {
@@ -539,7 +624,7 @@ impl LiveCatalogCache {
         let region = params.region.as_deref().unwrap_or("全部");
         let year = params.year.as_deref().unwrap_or("全部");
         let sort = params.sort.as_deref().unwrap_or("hot");
-        let page = params.page.unwrap_or(1).clamp(1, 30);
+        let page = params.page.unwrap_or(1).clamp(1, 100);
         let filter_lq = params.filter_low_quality.unwrap_or(true);
 
         let cache_key = format!("{kind}|{sub}|{region}|{year}|{sort}|{page}|{filter_lq}");
@@ -549,7 +634,7 @@ impl LiveCatalogCache {
             }
         }
 
-        let enabled: Vec<VodSourceConfig> = self
+        let enabled_raw: Vec<VodSourceConfig> = self
             .vod_sources
             .read()
             .await
@@ -557,21 +642,63 @@ impl LiveCatalogCache {
             .filter(|s| s.enabled)
             .cloned()
             .collect();
+        // Skip circuit-broken dead stations & prioritize highest-trust, lowest-latency stations first
+        let enabled = self.select_healthy_sources(enabled_raw).await;
 
-        // Map (kind, sub) -> exact MacCMS type_ids across our fastest clean multi-family stations!
-        let mut futs = Vec::new();
+        // Map (kind, sub) -> exact MacCMS type_ids on mapped stations, AND fan out universal
+        // `ac=detail&pg={page}` queries across up to 12 additional fast clean stations (built-in
+        // and user-imported) so catalog aggregation isn't artificially bottled up to 4 sources.
+        let mut tasks: Vec<(VodSourceConfig, String)> = Vec::new();
         let mut queried_sources = HashSet::new();
+        let mut unmapped_clean: Vec<VodSourceConfig> = Vec::new();
+        let mut unmapped_fallback: Vec<VodSourceConfig> = Vec::new();
 
         for src in enabled.iter() {
             let tids = resolve_vod_type_ids(&src.id, kind, sub);
-            for tid in tids {
-                queried_sources.insert(src.id.clone());
-                let q = format!("ac=detail&t={tid}&pg={page}");
-                let http = self.http.clone();
-                let s = src.clone();
-                futs.push(async move { vod::fetch_vod_query(&http, &s, &q, filter_lq).await });
+            if !tids.is_empty() {
+                for tid in tids {
+                    queried_sources.insert(src.id.clone());
+                    tasks.push((src.clone(), format!("ac=detail&t={tid}&pg={page}")));
+                }
+            } else if src.priority < 180 {
+                unmapped_clean.push(src.clone());
+            } else {
+                unmapped_fallback.push(src.clone());
             }
         }
+
+        let extra_limit = 12usize;
+        let mut extra_sources: Vec<VodSourceConfig> = unmapped_clean.into_iter().take(extra_limit).collect();
+        if extra_sources.len() < 4 {
+            let need = 4 - extra_sources.len();
+            extra_sources.extend(unmapped_fallback.into_iter().take(need));
+        }
+        for src in extra_sources {
+            queried_sources.insert(src.id.clone());
+            tasks.push((src, format!("ac=detail&pg={page}")));
+        }
+
+        let vod_fut = async {
+            let sem = Arc::new(tokio::sync::Semaphore::new(20));
+            let mut futs = futures_util::stream::FuturesUnordered::new();
+            for (s, q) in tasks {
+                let http = self.http.clone();
+                let sem = sem.clone();
+                futs.push(async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    let sid = s.id.clone();
+                    let (items, filt, lat) = vod::fetch_vod_query(&http, &s, &q, filter_lq).await;
+                    (sid, items, filt, lat)
+                });
+            }
+            let mut out = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(3600);
+            use futures_util::StreamExt;
+            while let Ok(Some(batch)) = tokio::time::timeout_at(deadline, futs.next()).await {
+                out.push(batch);
+            }
+            out
+        };
 
         // Also blend real Douban hot charts on page=1 when sort="hot" for curated popularity!
         let db_fut = async {
@@ -612,17 +739,19 @@ impl LiveCatalogCache {
             }
         };
 
-        let (batches, db_cards) = tokio::join!(futures_util::future::join_all(futs), db_fut);
+        let (batches, db_cards) = tokio::join!(vod_fut, db_fut);
 
         let mut raw_all = Vec::new();
         let mut filtered_total = 0usize;
-        for (items, filt, _) in batches {
+        for (sid, items, filt, lat) in batches {
+            let ok = lat.is_some();
+            self.record_source_health(&sid, ok, lat).await;
             raw_all.extend(items);
             filtered_total += filt;
         }
 
         let merged = vod::dedup_and_merge(raw_all);
-        let has_more = merged.len() >= 12;
+        let has_more = page < 100 && merged.len() >= 10;
 
         // Index newly discovered VOD items so clicking ANY page-2/3/4 item plays immediately!
         {
@@ -999,6 +1128,15 @@ impl LiveCatalogCache {
         query: &str,
         filter_low_quality: bool,
     ) -> (Vec<WebMediaCard>, SearchFilterStats) {
+        self.search_all_inner(query, filter_low_quality, false).await
+    }
+
+    async fn search_all_inner(
+        &self,
+        query: &str,
+        filter_low_quality: bool,
+        include_cooled_down: bool,
+    ) -> (Vec<WebMediaCard>, SearchFilterStats) {
         let q = query.trim();
         if q.is_empty() {
             return (
@@ -1012,7 +1150,7 @@ impl LiveCatalogCache {
             );
         }
 
-        let enabled: Vec<VodSourceConfig> = self
+        let enabled_raw: Vec<VodSourceConfig> = self
             .vod_sources
             .read()
             .await
@@ -1020,23 +1158,39 @@ impl LiveCatalogCache {
             .filter(|s| s.enabled)
             .cloned()
             .collect();
+        // Skip circuit-broken stations unless running a deep rescue pass!
+        let enabled = if include_cooled_down {
+            enabled_raw
+        } else {
+            self.select_healthy_sources(enabled_raw).await
+        };
 
         let mapped_cn = map_english_query_to_cn(q);
         let effective_q = mapped_cn.unwrap_or(q);
         let encoded = url::form_urlencoded::byte_serialize(effective_q.as_bytes()).collect::<String>();
         let params = format!("ac=detail&wd={encoded}");
 
-        let futs = enabled.iter().map(|src| {
+        let sem = Arc::new(tokio::sync::Semaphore::new(28));
+        let mut futs = futures_util::stream::FuturesUnordered::new();
+        for src in enabled.iter() {
             let http = self.http.clone();
             let s = src.clone();
             let p = params.clone();
-            async move { vod::fetch_vod_query(&http, &s, &p, filter_low_quality).await }
-        });
+            let sem = sem.clone();
+            futs.push(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let sid = s.id.clone();
+                let (items, filt, lat) = vod::fetch_vod_query(&http, &s, &p, filter_low_quality).await;
+                (sid, items, filt, lat)
+            });
+        }
 
-        let batches = futures_util::future::join_all(futs).await;
         let mut raw_all = Vec::new();
         let mut filtered_total = 0usize;
-        for (items, filt, _) in batches {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(3600);
+        use futures_util::StreamExt;
+        while let Ok(Some((sid, items, filt, lat))) = tokio::time::timeout_at(deadline, futs.next()).await {
+            self.record_source_health(&sid, lat.is_some(), lat).await;
             raw_all.extend(items);
             filtered_total += filt;
         }
@@ -1074,7 +1228,11 @@ impl LiveCatalogCache {
         });
         filtered_total += before_rel.saturating_sub(raw_all.len());
 
+        let health_snap = self.source_health.read().await.clone();
         let mut merged = vod::dedup_and_merge(raw_all);
+        for agg in &mut merged {
+            vod::rank_vod_lines(&mut agg.lines, &health_snap);
+        }
         merged.sort_by(|a, b| {
             let sa = search_vod_score(a, &q_lower, &orig_lower);
             let sb = search_vod_score(b, &q_lower, &orig_lower);
@@ -1103,8 +1261,201 @@ impl LiveCatalogCache {
         (results, stats)
     }
 
-    pub async fn get_detail(&self, _kind: &str, id: &str) -> Option<WebDetailResponse> {
-        if let Some(agg) = self.vod_index.read().await.get(id).cloned() {
+    async fn enrich_agg_across_all_sources(
+        &self,
+        id: &str,
+        mut agg: AggregatedVodItem,
+        budget_ms: u64,
+        early_stop_lines: usize,
+        filter_low_quality: bool,
+        include_cooled_down: bool,
+    ) -> AggregatedVodItem {
+        let existing_base_ids: HashSet<String> = agg
+            .lines
+            .iter()
+            .map(|l| l.source_id.split(":g").next().unwrap_or(&l.source_id).to_string())
+            .collect();
+        let enabled_raw: Vec<VodSourceConfig> = self
+            .vod_sources
+            .read()
+            .await
+            .iter()
+            .filter(|s| s.enabled && !existing_base_ids.contains(&s.id))
+            .cloned()
+            .collect();
+        if enabled_raw.is_empty() {
+            let health_snap = self.source_health.read().await.clone();
+            vod::rank_vod_lines(&mut agg.lines, &health_snap);
+            return agg;
+        }
+        // Skip circuit-broken dead stations unless doing a deep rescue pass
+        let enabled = if include_cooled_down {
+            enabled_raw
+        } else {
+            self.select_healthy_sources(enabled_raw).await
+        };
+
+        let clean_title = strip_deep_search_title(&agg.card.title);
+        let query_title = if clean_title.chars().count() >= 2 {
+            clean_title.as_str()
+        } else {
+            agg.card.title.trim()
+        };
+        let encoded = url::form_urlencoded::byte_serialize(query_title.as_bytes()).collect::<String>();
+        let params = format!("ac=detail&wd={encoded}");
+        let target_norm = vod::normalize_dedup_title(&agg.card.title);
+        let short_norm = vod::normalize_dedup_title(query_title);
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(24));
+        let mut futs = futures_util::stream::FuturesUnordered::new();
+        for src in enabled.into_iter().take(if include_cooled_down { 48 } else { 36 }) {
+            let http = self.http.clone();
+            let p = params.clone();
+            let sem = sem.clone();
+            futs.push(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let sid = src.id.clone();
+                let (items, _, lat) = vod::fetch_vod_query(&http, &src, &p, filter_low_quality).await;
+                (sid, items, lat)
+            });
+        }
+
+        let mut matched_lines = Vec::new();
+        let mut relaxed_lines = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(budget_ms);
+        use futures_util::StreamExt;
+        while let Ok(Some((sid, items, lat))) = tokio::time::timeout_at(deadline, futs.next()).await {
+            self.record_source_health(&sid, lat.is_some(), lat).await;
+            for item in items {
+                let item_norm = vod::normalize_dedup_title(&item.title);
+                if !fuzzy_title_matches(&item_norm, &target_norm, &short_norm) {
+                    continue;
+                }
+                let agg_multi = agg.lines.iter().any(|l| l.episodes.len() > 2);
+                let item_multi = item.line.episodes.len() > 2;
+                if (agg.card.kind == "movie" && item_multi && !agg_multi)
+                    || (agg_multi && !item_multi && agg.card.kind != "movie")
+                {
+                    relaxed_lines.push(item.line);
+                    continue;
+                }
+                matched_lines.push(item.line);
+            }
+            if agg.lines.len() + matched_lines.len() >= early_stop_lines {
+                break;
+            }
+        }
+        if agg.lines.is_empty() && matched_lines.is_empty() && !relaxed_lines.is_empty() {
+            matched_lines = relaxed_lines;
+        }
+
+        let health_snap = self.source_health.read().await.clone();
+        vod::merge_lines_into_agg(&mut agg, matched_lines, &health_snap);
+        self.enriched_vod_ids
+            .write()
+            .await
+            .insert(id.to_string(), Instant::now());
+        self.vod_index.write().await.insert(id.to_string(), agg.clone());
+        agg
+    }
+
+    fn spawn_background_enrich(&self, id: String, agg: AggregatedVodItem) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            {
+                let mut inflight = this.enriching_inflight.write().await;
+                if !inflight.insert(id.clone()) {
+                    return;
+                }
+            }
+            let _ = this
+                .enrich_agg_across_all_sources(&id, agg, 3400, 24, true, false)
+                .await;
+            this.enriching_inflight.write().await.remove(&id);
+        });
+    }
+
+    pub async fn force_enrich_detail(&self, kind: &str, id: &str) -> Option<WebDetailResponse> {
+        self.force_enrich_detail_with_title(kind, id, None).await
+    }
+
+    pub async fn force_enrich_detail_with_title(
+        &self,
+        kind: &str,
+        id: &str,
+        title_hint: Option<&str>,
+    ) -> Option<WebDetailResponse> {
+        self.enriched_vod_ids.write().await.remove(id);
+        // Drop vod_index read guard BEFORE awaiting enrichment (prevents RwLock self-deadlock!)
+        let existing_agg = { self.vod_index.read().await.get(id).cloned() };
+        if let Some(agg) = existing_agg {
+            let mut enriched = self
+                .enrich_agg_across_all_sources(id, agg, 3400, 24, true, false)
+                .await;
+            if enriched.lines.is_empty() {
+                enriched = self
+                    .enrich_agg_across_all_sources(id, enriched, 4200, 16, false, true)
+                    .await;
+            }
+            let (episodes, streams) = vod::build_vod_detail_parts(&enriched);
+            let danmaku_samples = build_cinema_danmaku(&enriched.card.title);
+            return Some(WebDetailResponse {
+                item: enriched.card,
+                episodes,
+                streams,
+                danmaku_samples,
+            });
+        }
+        self.get_detail_inner(kind, id, title_hint, true).await
+    }
+
+    pub async fn get_detail(&self, kind: &str, id: &str) -> Option<WebDetailResponse> {
+        self.get_detail_inner(kind, id, None, false).await
+    }
+
+    pub async fn get_detail_with_title(
+        &self,
+        kind: &str,
+        id: &str,
+        title_hint: Option<&str>,
+    ) -> Option<WebDetailResponse> {
+        self.get_detail_inner(kind, id, title_hint, false).await
+    }
+
+    async fn get_detail_inner(
+        &self,
+        kind: &str,
+        id: &str,
+        title_hint: Option<&str>,
+        deep_rescue: bool,
+    ) -> Option<WebDetailResponse> {
+        // CRITICAL: Always clone & drop the RwLockReadGuard BEFORE any .await or write()!
+        let existing_agg = { self.vod_index.read().await.get(id).cloned() };
+        if let Some(mut agg) = existing_agg {
+            let recently_enriched = {
+                self.enriched_vod_ids
+                    .read()
+                    .await
+                    .get(id)
+                    .is_some_and(|ts| ts.elapsed() < Duration::from_secs(1200))
+            };
+            if agg.lines.is_empty() || (agg.lines.len() < 2 && (!recently_enriched || deep_rescue)) {
+                agg = self
+                    .enrich_agg_across_all_sources(id, agg, 2600, 12, true, deep_rescue)
+                    .await;
+                if agg.lines.is_empty() {
+                    agg = self
+                        .enrich_agg_across_all_sources(id, agg, 3600, 12, false, true)
+                        .await;
+                }
+            } else {
+                let health_snap = self.source_health.read().await.clone();
+                vod::rank_vod_lines(&mut agg.lines, &health_snap);
+                // Instant 0ms detail load when >= 2 lines exist; silently enrich remaining sources in background!
+                if agg.lines.len() < 12 && !recently_enriched {
+                    self.spawn_background_enrich(id.to_string(), agg.clone());
+                }
+            }
             let (episodes, streams) = vod::build_vod_detail_parts(&agg);
             let danmaku_samples = build_cinema_danmaku(&agg.card.title);
             return Some(WebDetailResponse {
@@ -1115,36 +1466,93 @@ impl LiveCatalogCache {
             });
         }
 
-        let base_card = self.item_index.read().await.get(id).cloned()?;
+        let base_card = match { self.item_index.read().await.get(id).cloned() } {
+            Some(c) => c,
+            None => {
+                // Recover seamlessly when a client opens a cached card or `vod:<kind>:<title>` after restart
+                let inferred_title = title_hint
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        let rest = id.strip_prefix("vod:")?;
+                        let (_, t) = rest.split_once(':')?;
+                        let trimmed = t.trim();
+                        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+                    })?;
+                let norm_kind = if kind.trim().is_empty() { "movie" } else { kind.trim() };
+                WebMediaCard {
+                    id: id.to_string(),
+                    kind: norm_kind.to_string(),
+                    sub_category: None,
+                    region: None,
+                    heat_score: 70.0,
+                    title: inferred_title,
+                    original_title: None,
+                    year: None,
+                    rating: None,
+                    overview: "多源深度聚合检索中…".into(),
+                    genres: Vec::new(),
+                    poster_url: None,
+                    backdrop_url: None,
+                    clear_logo_url: None,
+                    runtime: None,
+                    cast: Vec::new(),
+                    director: Vec::new(),
+                    awards: None,
+                    badges: Vec::new(),
+                    source_label: "全网深度检索".into(),
+                    local_path: None,
+                }
+            }
+        };
         let norm_target = vod::normalize_dedup_title(&base_card.title);
-        let stripped_title = base_card
-            .title
-            .split(|c| c == ' ' || c == '：' || c == ':' || c == '·')
-            .next()
-            .unwrap_or(&base_card.title)
-            .trim();
+        let stripped_title = strip_deep_search_title(&base_card.title);
+        let norm_stripped = vod::normalize_dedup_title(&stripped_title);
 
-        let (mut matched_cards, _) = self.search_all(&base_card.title, true).await;
-        if matched_cards.is_empty() && stripped_title != base_card.title && stripped_title.chars().count() >= 2 {
-            let (fallback_cards, _) = self.search_all(stripped_title, true).await;
-            matched_cards = fallback_cards;
-        }
-        let norm_stripped = vod::normalize_dedup_title(stripped_title);
-
-        let matched_agg = {
-            let vidx = self.vod_index.read().await;
-            matched_cards
+        let pick_match = |cards: &[WebMediaCard], vidx: &HashMap<String, AggregatedVodItem>| -> Option<AggregatedVodItem> {
+            cards
                 .iter()
                 .find(|c| vod::normalize_dedup_title(&c.title) == norm_target)
                 .or_else(|| {
-                    matched_cards.iter().find(|c| {
+                    cards.iter().find(|c| {
                         let nc = vod::normalize_dedup_title(&c.title);
-                        (norm_target.chars().count() >= 2 && (nc.starts_with(&norm_target) || norm_target.starts_with(&nc)))
-                            || (norm_stripped.chars().count() >= 2 && (nc == norm_stripped || nc.starts_with(&norm_stripped)))
+                        fuzzy_title_matches(&nc, &norm_target, &norm_stripped)
                     })
                 })
                 .and_then(|c| vidx.get(&c.id).cloned())
         };
+
+        // Multi-stage deep VOD retrieval:
+        // Stage 1: exact title (strict HD filter)
+        let (mut matched_cards, _) = self.search_all_inner(&base_card.title, true, deep_rescue).await;
+        let mut matched_agg = {
+            let vidx = self.vod_index.read().await;
+            pick_match(&matched_cards, &vidx)
+        };
+
+        // Stage 2: stripped core title (strips 第N季/国语版/剧场版/年份/副标题)
+        if matched_agg.is_none()
+            && stripped_title != base_card.title
+            && stripped_title.chars().count() >= 2
+        {
+            let (fallback_cards, _) = self.search_all_inner(&stripped_title, true, deep_rescue).await;
+            matched_cards = fallback_cards;
+            let vidx = self.vod_index.read().await;
+            matched_agg = pick_match(&matched_cards, &vidx);
+        }
+
+        // Stage 3: deep rescue with relaxed quality filter + all enabled stations (incl. cooled-down)
+        if matched_agg.is_none() {
+            let q_deep = if stripped_title.chars().count() >= 2 {
+                stripped_title.as_str()
+            } else {
+                base_card.title.as_str()
+            };
+            let (deep_cards, _) = self.search_all_inner(q_deep, false, true).await;
+            let vidx = self.vod_index.read().await;
+            matched_agg = pick_match(&deep_cards, &vidx);
+        }
 
         if let Some(mut agg) = matched_agg {
             if base_card.poster_url.is_some() {
@@ -1431,6 +1839,69 @@ fn map_english_query_to_cn(q: &str) -> Option<&'static str> {
     }
 }
 
+/// Strips trailing season/edition/language/year tags so deep VOD search matches Douban/Bangumi titles cleanly.
+fn strip_deep_search_title(raw: &str) -> String {
+    let mut s = raw
+        .split(|c| c == '：' || c == ':' || c == '·' || c == '(' || c == '（')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_string();
+    for suffix in [
+        "普通话版", "国语版", "粤语版", "日语版", "英语版", "配音版", "中字版", "未删减版",
+        "加长版", "导演剪辑版", "重制版", "特别篇", "剧场版", "电影版", "动画版", "完整版",
+        "第一季", "第二季", "第三季", "第四季", "第五季", "第六季", "第七季", "第八季", "第九季", "第十季",
+        "第1季", "第2季", "第3季", "第4季", "第5季", "第6季", "第7季", "第8季", "第9季",
+        "第1部", "第2部", "第3部", "第一部", "第二部", "第三部", "4K", "4k", "HD",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            let t = stripped.trim();
+            if t.chars().count() >= 2 {
+                s = t.to_string();
+            }
+        }
+    }
+    if let Some(first_word) = s.split_whitespace().next() {
+        if first_word.chars().count() >= 2 && s.contains(' ') {
+            s = first_word.to_string();
+        }
+    }
+    s
+}
+
+/// Resilient normalized title matcher used during deep retrieval & multi-source enrichment.
+fn fuzzy_title_matches(cand_norm: &str, target_norm: &str, short_norm: &str) -> bool {
+    if cand_norm.is_empty() || target_norm.is_empty() {
+        return false;
+    }
+    if cand_norm == target_norm || (!short_norm.is_empty() && cand_norm == short_norm) {
+        return true;
+    }
+    let t_len = target_norm.chars().count();
+    let c_len = cand_norm.chars().count();
+    let s_len = short_norm.chars().count();
+    if t_len >= 2 && (cand_norm.starts_with(target_norm) || target_norm.starts_with(cand_norm)) {
+        return true;
+    }
+    if s_len >= 2 && (cand_norm.starts_with(short_norm) || short_norm.starts_with(cand_norm)) {
+        return true;
+    }
+    if t_len >= 3 && (cand_norm.contains(target_norm) || (c_len >= 3 && target_norm.contains(cand_norm))) {
+        return true;
+    }
+    if s_len >= 3 && cand_norm.contains(short_norm) {
+        return true;
+    }
+    if t_len >= 3 && c_len >= 3 {
+        let t_chars: Vec<char> = target_norm.chars().collect();
+        let hits = t_chars.iter().filter(|&&ch| cand_norm.contains(ch)).count();
+        if hits * 4 >= t_len * 3 && c_len <= t_len * 2 + 2 {
+            return true;
+        }
+    }
+    false
+}
+
 fn search_vod_score(agg: &AggregatedVodItem, q_lower: &str, orig_lower: &str) -> i64 {
     let title = agg.card.title.to_ascii_lowercase();
     let orig = agg
@@ -1481,4 +1952,130 @@ pub fn build_cinema_danmaku(title: &str) -> Vec<DanmakuSeed> {
         DanmakuSeed { time_sec: 42.0, text: "这个光影构图和配乐太顶了".into(), color: "#FFFFFF".into() },
         DanmakuSeed { time_sec: 65.0, text: "前方名场面预警！".into(), color: "#FCA5A5".into() },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_agg(id: &str, line_count: usize) -> AggregatedVodItem {
+        let mut lines = Vec::new();
+        for i in 0..line_count {
+            lines.push(vod::VodLineEpisodes {
+                source_id: format!("vod:test{i}"),
+                source_name: format!("测试源{i}"),
+                ad_free: true,
+                priority: (i + 1) as u8,
+                quality: "1080P".into(),
+                remarks: "HD".into(),
+                latency_ms: Some(120),
+                group_tag: "m3u8".into(),
+                episodes: vec![("正片".into(), format!("https://cdn{i}.example.com/index.m3u8"))],
+            });
+        }
+        AggregatedVodItem {
+            card: WebMediaCard {
+                id: id.into(),
+                kind: "movie".into(),
+                sub_category: Some("动作片".into()),
+                region: Some("中国大陆".into()),
+                heat_score: 90.0,
+                title: "测试电影".into(),
+                original_title: None,
+                year: Some("2025".into()),
+                rating: Some(8.5),
+                overview: "test".into(),
+                genres: vec!["动作".into()],
+                poster_url: None,
+                backdrop_url: None,
+                clear_logo_url: None,
+                runtime: None,
+                cast: vec![],
+                director: vec![],
+                awards: None,
+                badges: vec![],
+                source_label: "测试".into(),
+                local_path: None,
+            },
+            lines,
+            poster_fallbacks: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn get_detail_and_force_enrich_never_deadlock_vod_index() {
+        let disabled_src = VodSourceConfig {
+            id: "vod:stub".into(),
+            name: "Stub".into(),
+            api_url: "http://127.0.0.1:1/unreachable".into(),
+            enabled: false,
+            ad_free: true,
+            priority: 1,
+            last_latency_ms: None,
+            status: "offline".into(),
+        };
+        let cache = LiveCatalogCache::new(Some(vec![disabled_src]));
+        let id = "vod:movie:test-deadlock";
+        // Only 1 line so get_detail takes the foreground enrich_agg_across_all_sources path (previously deadlocked!)
+        cache.vod_index.write().await.insert(id.into(), sample_agg(id, 1));
+
+        let d1 = tokio::time::timeout(Duration::from_secs(3), cache.get_detail("movie", id))
+            .await
+            .expect("get_detail must never deadlock vod_index");
+        assert!(d1.is_some());
+
+        let d2 = tokio::time::timeout(Duration::from_secs(3), cache.force_enrich_detail("movie", id))
+            .await
+            .expect("force_enrich_detail must never deadlock vod_index");
+        assert!(d2.is_some());
+
+        // Subsequent readers must remain completely unblocked
+        let guard = tokio::time::timeout(Duration::from_secs(1), cache.vod_index.read())
+            .await
+            .expect("vod_index read must not be starved");
+        assert!(guard.contains_key(id));
+    }
+
+    #[tokio::test]
+    async fn source_circuit_breaker_opens_and_heals_automatically() {
+        let cache = LiveCatalogCache::new(Some(vec![]));
+        for _ in 0..3 {
+            cache.record_source_health("vod:flaky:ep1", false, None).await;
+        }
+        {
+            let map = cache.source_health.read().await;
+            let rec = map.get("vod:flaky").expect("record exists");
+            assert!(rec.is_in_cooldown(), "3 consecutive fails must trip cooldown");
+        }
+        // Single healthy probe auto-heals and closes circuit
+        cache.record_source_health("vod:flaky", true, Some(180)).await;
+        let map = cache.source_health.read().await;
+        let rec = map.get("vod:flaky").expect("record exists");
+        assert!(!rec.is_in_cooldown(), "success must auto-heal circuit");
+        assert_eq!(rec.consecutive_fails, 0);
+    }
+
+    #[tokio::test]
+    async fn select_healthy_sources_never_starves_when_all_cooled_down() {
+        let sources: Vec<VodSourceConfig> = vod::default_vod_sources().into_iter().take(3).collect();
+        let cache = LiveCatalogCache::new(Some(sources.clone()));
+        for s in &sources {
+            for _ in 0..3 {
+                cache.record_source_health(&s.id, false, None).await;
+            }
+        }
+        let picked = cache.select_healthy_sources(sources.clone()).await;
+        assert_eq!(picked.len(), sources.len(), "must never return 0 sources when all cooled down");
+    }
+
+    #[test]
+    fn deep_title_stripping_and_fuzzy_matching_handles_editions() {
+        assert_eq!(strip_deep_search_title("沙丘2 普通话版"), "沙丘2");
+        assert_eq!(strip_deep_search_title("凡人修仙传：魔道争锋（2025）"), "凡人修仙传");
+        assert_eq!(strip_deep_search_title("庆余年第二季"), "庆余年");
+        let cand = vod::normalize_dedup_title("剧场版鬼灭之刃无限城篇第一章");
+        let target = vod::normalize_dedup_title("鬼灭之刃 无限城篇");
+        let short = vod::normalize_dedup_title(&strip_deep_search_title("鬼灭之刃 无限城篇"));
+        assert!(fuzzy_title_matches(&cand, &target, &short));
+    }
 }

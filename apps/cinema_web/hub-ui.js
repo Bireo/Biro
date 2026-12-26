@@ -146,9 +146,24 @@ let lastDriveProvider = (() => {
 })();
 let pansouFilterStats = null;
 let lastProfileCtx = null;
+let cachedStoragePaths = null;
+let storagePathsFetching = false;
+let storagePathsFetchedOnce = false;
+let storageSubPathsOpen = false;
 
 export function getCachedHubState() {
   return hubCache;
+}
+
+export async function fetchStoragePaths(apiGet) {
+  try {
+    const res = await apiGet('/api/storage/paths');
+    if (res?.ok) {
+      cachedStoragePaths = res;
+      return cachedStoragePaths;
+    }
+  } catch {}
+  return cachedStoragePaths;
 }
 
 export async function fetchHubState(apiGet) {
@@ -223,7 +238,18 @@ export function renderProfilePage(ctx, initialSubpage = null) {
   const embyCount = (hub.emby_servers || []).filter((s) => s.enabled).length;
   const addonCount = (hub.stremio_magnet?.addons || []).filter((a) => a.enabled).length;
   const rqbitOn = Boolean(hub.stremio_magnet?.rqbit_enabled);
+  const aiStatus = state.aiStatus || {};
+  const aiInpaintReady = Boolean(aiStatus.migan_model_ready || aiStatus.lama_model_ready);
   const installedPacks = (state.packsData?.packs || []).filter((p) => p.installed).length;
+  const packsReady = installedPacks > 0 || aiInpaintReady;
+  const packsRightLabel =
+    installedPacks > 0 && aiInpaintReady
+      ? `已装 ${installedPacks} 项 · AI 消除就绪`
+      : installedPacks > 0
+        ? `已装 ${installedPacks} 项`
+        : aiInpaintReady
+          ? 'AI 消除已就绪'
+          : '按需下载';
 
   main.innerHTML = `
     <div class="profile-page-shell view-enter" id="profilePageShell">
@@ -333,7 +359,8 @@ export function renderProfilePage(ctx, initialSubpage = null) {
             </div>
           </div>
           <div class="biro-row-right">
-            <span>${installedPacks > 0 ? `已装 ${installedPacks} 项` : '按需下载'}</span>
+            <i class="biro-dot ${packsReady ? 'on' : ''}"></i>
+            <span>${packsRightLabel}</span>
             ${SVG_CHEVRON}
           </div>
         </button>`
@@ -631,7 +658,7 @@ function renderHubSheetBody(kind, ctx) {
       </div>
 
       <div class="form-row">
-        <input class="cinema-input" id="hubPanSouUrl" value="${esc(hub.pansou?.api_url || '')}" placeholder="PanSou 地址，如 http://127.0.0.1:8888" />
+        <input class="cinema-input" id="hubPanSouUrl" value="${esc([hub.pansou?.api_url, ...(hub.pansou?.backup_api_urls || [])].filter(Boolean).join(', '))}" placeholder="PanSou 地址（支持逗号分隔主备节点自动故障转移）" />
         <button class="action-btn" id="hubSavePanSouBtn" type="button">保存</button>
       </div>
 
@@ -1021,6 +1048,25 @@ function renderHubSheetBody(kind, ctx) {
   if (kind === 'stremio') {
     const addons = hub.stremio_magnet?.addons || [];
     const mobile = isMobileDevice();
+    const defaultPresets = [
+      { name: 'MediaFusion 4K', manifest_url: 'https://mediafusion.elfhosted.com/manifest.json' },
+      { name: 'Torrentio 4K', manifest_url: 'https://torrentio.strem.fun/manifest.json' },
+      { name: 'Comet 4K', manifest_url: 'https://comet.elfhosted.com/manifest.json' },
+    ];
+    const rawPresets =
+      Array.isArray(hub.stremio_magnet?.presets) && hub.stremio_magnet.presets.length
+        ? hub.stremio_magnet.presets
+        : defaultPresets;
+    const presets = rawPresets
+      .map((p) => ({
+        name: String(p?.name || p?.label || '').trim(),
+        manifest_url: String(p?.manifest_url || p?.url || '').trim(),
+      }))
+      .filter((p) => p.name && p.manifest_url);
+    const normUrl = (u) => String(u || '').trim().replace(/\/+$/, '').toLowerCase();
+    const installedUrls = new Set(addons.map((a) => normUrl(a.manifest_url)));
+    const mfUrl = hub.stremio_magnet?.mediaflow_proxy_url || '';
+    const mfPass = hub.stremio_magnet?.mediaflow_api_password || '';
     titleEl.textContent = '扩展源与磁力';
     body.innerHTML = `
       <div class="hub-sheet-section">
@@ -1029,6 +1075,18 @@ function renderHubSheetBody(kind, ctx) {
           <input class="cinema-input" id="hubStremioManifest" placeholder="粘贴 manifest.json 链接" />
           <button class="action-btn" id="hubInstallStremioBtn" type="button">安装</button>
         </div>
+        ${
+          presets.length
+            ? `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+                ${presets
+                  .map((p) => {
+                    const added = installedUrls.has(normUrl(p.manifest_url));
+                    return `<button class="hub-chip-btn" data-stremio-preset="${esc(p.manifest_url)}" data-stremio-preset-name="${esc(p.name)}" type="button"${added ? ' disabled style="opacity:0.55;cursor:default"' : ''}>${added ? `${esc(p.name)} · 已添加` : `+ ${esc(p.name)}`}</button>`;
+                  })
+                  .join('')}
+              </div>`
+            : ''
+        }
         ${
           addons.length
             ? `<div class="hub-mini-list">
@@ -1050,6 +1108,18 @@ function renderHubSheetBody(kind, ctx) {
               </div>`
             : ''
         }
+        <details class="hub-card-fold" ${mfUrl ? 'open' : ''}>
+          <summary>MediaFlow Proxy 加速代理${mfUrl ? '（已配置）' : '（可选）'}</summary>
+          <div class="hub-card-fold-body">
+            <div class="form-row">
+              <input class="cinema-input" id="hubMediaflowUrl" value="${esc(mfUrl)}" placeholder="可选：https://your-mediaflow.example.com" />
+            </div>
+            <div class="form-row">
+              <input class="cinema-input" id="hubMediaflowPass" type="password" value="${esc(mfPass)}" placeholder="API 密码（可选）" autocomplete="off" />
+              <button class="action-btn" id="hubSaveMediaflowBtn" type="button">保存</button>
+            </div>
+          </div>
+        </details>
       </div>
 
       <div class="hub-sheet-section">
@@ -1081,20 +1151,43 @@ function renderHubSheetBody(kind, ctx) {
       </div>
     `;
 
-    $('#hubInstallStremioBtn', body)?.addEventListener('click', async () => {
-      const manifest_url = ($('#hubStremioManifest', body)?.value || '').trim();
+    const installStremioManifest = async (manifest_url, fallbackName = '插件') => {
       if (!manifest_url) return showToast('请粘贴 manifest.json 链接');
       setTopLoading(true);
       try {
         const res = await apiPost('/api/hub/stremio/install', { manifest_url });
         if (res.ok && res.hub) {
           hubCache = res.hub;
-          showToast(`已安装 ${res.addon?.name || '插件'}`);
+          showToast(`已安装 ${res.addon?.name || fallbackName}`);
           refreshAll();
-        } else showToast(res.error || '安装失败');
+          return true;
+        }
+        showToast(res.error || '安装失败');
+        return false;
       } finally {
         setTopLoading(false);
       }
+    };
+
+    $('#hubInstallStremioBtn', body)?.addEventListener('click', async () => {
+      const manifest_url = ($('#hubStremioManifest', body)?.value || '').trim();
+      await installStremioManifest(manifest_url);
+    });
+
+    $$('[data-stremio-preset]', body).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (btn.disabled) return;
+        const manifest_url = (btn.dataset.stremioPreset || '').trim();
+        const name = (btn.dataset.stremioPresetName || '插件').trim();
+        btn.disabled = true;
+        try {
+          const ok = await installStremioManifest(manifest_url, name);
+          if (!ok) btn.disabled = false;
+        } catch (err) {
+          btn.disabled = false;
+          showToast(err?.message || '安装失败');
+        }
+      });
     });
 
     $$('[data-rm-stremio]', body).forEach((btn) => {
@@ -1115,19 +1208,28 @@ function renderHubSheetBody(kind, ctx) {
     });
 
     const saveRq = async () => {
-      const res = await apiPost('/api/hub/rqbit/config', {
+      const payload = {
         rqbit_enabled: Boolean($('#hubRqbitEnabled', body)?.checked),
         rqbit_url: ($('#hubRqbitUrl', body)?.value || 'http://127.0.0.1:3030').trim(),
         allow_mobile_p2p: false,
         auto_delete_on_stop: Boolean($('#hubRqbitAutoDel', body)?.checked),
-      });
-      if (res.ok && res.hub) {
+        mediaflow_proxy_url: ($('#hubMediaflowUrl', body)?.value || '').trim(),
+        mediaflow_api_password: ($('#hubMediaflowPass', body)?.value || '').trim(),
+      };
+      let res = await apiPost('/api/hub/stremio/config', payload);
+      if (!res?.ok && !res?.hub) {
+        res = await apiPost('/api/hub/rqbit/config', payload);
+      }
+      if (res?.ok && res.hub) {
         hubCache = res.hub;
         showToast('已保存');
         refreshAll();
+      } else {
+        showToast(res?.error || '保存失败');
       }
     };
     $('#hubSaveRqbitBtn', body)?.addEventListener('click', saveRq);
+    $('#hubSaveMediaflowBtn', body)?.addEventListener('click', saveRq);
     $('#hubRqbitEnabled', body)?.addEventListener('change', saveRq);
     $('#hubRqbitAutoDel', body)?.addEventListener('change', saveRq);
 
@@ -1605,6 +1707,10 @@ export function renderRevampedSettingsPage(ctx) {
                 <input class="cinema-input" id="setAiPackDir" value="${esc(s.aiPackDir || '')}" placeholder="自定义 AI 模型目录（可选）" />
                 ${isWindowsDesktop() ? '<button class="action-btn outline" id="btnPickAiPackFolder" type="button">浏览</button>' : ''}
                 <button class="action-btn outline" id="saveStage2Btn" type="button">应用</button>
+              </div>
+              <div class="storage-inline-note">
+                <span>留空则跟随统一扩展包目录；如需整体迁移数据与扩展包，请前往</span>
+                <button class="storage-link-btn" id="btnGoStoragePaths" type="button">存储与关于</button>
               </div>`
                   : ''
               }
@@ -1615,27 +1721,145 @@ export function renderRevampedSettingsPage(ctx) {
     }
 
     const c = state.libraryData.cache;
+    const policy = state.libraryData.cache_policy || {
+      quota_mb: 500,
+      auto_clear_enabled: false,
+      auto_clear_interval_days: 7,
+      last_auto_clear_ms: 0,
+    };
     const used = c?.total_bytes || 0;
-    const quota = c?.quota_bytes || 500 * 1024 * 1024;
+    const quota = c?.quota_bytes || (policy.quota_mb || 500) * 1024 * 1024;
+    const quotaMb = Math.round(quota / (1024 * 1024));
     const pct = Math.min(100, quota > 0 ? (used / quota) * 100 : 0);
     const hw = state.hardware;
+    const autoClearOn = Boolean(policy.auto_clear_enabled);
+    const intervalDays = Number(policy.auto_clear_interval_days) || 7;
+    const intervalLabelMap = { 1: '每天', 3: '每 3 天', 7: '每 7 天', 30: '每 30 天' };
+    const sp = cachedStoragePaths;
+    const spCfg = sp?.config || {};
+    const spSizes = sp?.sizes || {};
+    const effectiveRoot = sp?.active_data_root || '';
+    const rootInputVal = spCfg.data_root || effectiveRoot;
+    const storageSizeBadge = sp
+      ? `扩展包 ${formatMb(Number(spSizes.packs_bytes || 0))} · 缓存 ${formatMb(Number(spSizes.cache_bytes ?? used ?? 0))} · 磁力 ${formatMb(Number(spSizes.torrent_bytes || 0))}`
+      : '读取中…';
+
+    if (cachedStoragePaths === null && !storagePathsFetching && !storagePathsFetchedOnce) {
+      storagePathsFetching = true;
+      storagePathsFetchedOnce = true;
+      fetchStoragePaths(apiGet)
+        .then((res) => {
+          if (res && $('#settingsShell', main) && state.settingsTab === 'system') {
+            renderRevampedSettingsPage(ctx);
+          }
+        })
+        .finally(() => {
+          storagePathsFetching = false;
+        });
+    }
 
     return `
       <div class="settings-group">
         <div class="setting-row col">
           <div style="display:flex;justify-content:space-between;align-items:baseline">
-            <div class="setting-row-label">海报缓存 · ${formatMb(used)} / ${formatMb(quota)}</div>
+            <div>
+              <div class="setting-row-label">海报缓存 · ${formatMb(used)} / ${formatMb(quota)}</div>
+              <div class="setting-row-desc">超过上限自动按旧到新清理</div>
+            </div>
             <span style="font-size:12px;color:var(--text-tertiary)">${c?.entry_count ?? 0} 张</span>
           </div>
           <div class="cache-bar"><span style="width:${pct.toFixed(1)}%"></span></div>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
             <div class="seg-row" style="max-width:240px">
               ${[256, 500, 1024]
-                .map((mb) => `<button class="seg-btn ${Math.round(quota / (1024 * 1024)) === mb ? 'active' : ''}" data-cache-quota="${mb}">${mb} MB</button>`)
+                .map((mb) => `<button class="seg-btn ${quotaMb === mb ? 'active' : ''}" data-cache-quota="${mb}">${mb} MB</button>`)
                 .join('')}
             </div>
             <button class="action-btn outline" id="btnClearCache" type="button">清空缓存</button>
           </div>
+        </div>
+        <div class="setting-row ${autoClearOn ? 'col' : ''}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%">
+            <div>
+              <div class="setting-row-label">定时清理全部缓存</div>
+              <div class="setting-row-desc">${autoClearOn ? `已开启 · ${intervalLabelMap[intervalDays] || `每 ${intervalDays} 天`}自动清空全部缓存` : '开启后按设定周期自动清空所有海报与封面缓存'}</div>
+            </div>
+            <label class="ios-switch sm"><input type="checkbox" id="setAutoClearCacheChk" ${autoClearOn ? 'checked' : ''} /><i></i></label>
+          </div>
+          ${
+            autoClearOn
+              ? `<div class="seg-row" style="max-width:300px;margin-top:4px">
+                  ${[
+                    [1, '每天'],
+                    [3, '3 天'],
+                    [7, '7 天'],
+                    [30, '30 天'],
+                  ]
+                    .map(
+                      ([d, lbl]) =>
+                        `<button class="seg-btn ${intervalDays === d ? 'active' : ''}" data-cache-interval="${d}" type="button">${lbl}</button>`
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
+        </div>
+        <div class="setting-row col" id="storagePathsSettingRow">
+          <div class="storage-row-head">
+            <div class="setting-row-label">数据与插件保存路径</div>
+            <div class="storage-size-pills">${esc(storageSizeBadge)}</div>
+          </div>
+          <div class="setting-row-desc storage-path-readout" title="${esc(effectiveRoot || '正在读取当前数据目录…')}">
+            <span>${effectiveRoot ? esc(effectiveRoot) : '正在读取当前数据目录…'}</span>
+            ${
+              sp?.restart_required_for_db
+                ? '<span class="storage-restart-note">（数据库新路径将在下次启动生效，缓存与扩展包已即时切换）</span>'
+                : ''
+            }
+          </div>
+          <div class="form-row storage-form-row">
+            <input class="cinema-input" id="setStorageDataRoot" value="${esc(rootInputVal)}" placeholder="${esc(sp?.default_data_root || '输入数据与插件保存目录路径')}" />
+            ${!isTouchUi ? '<button class="action-btn outline" id="btnBrowseStorageRoot" type="button">浏览</button>' : ''}
+            <button class="action-btn" id="btnApplyStorageRoot" type="button">保存</button>
+            ${!isTouchUi ? '<button class="action-btn outline" id="btnOpenStorageRoot" type="button">打开</button>' : ''}
+          </div>
+          <div class="storage-actions-row">
+            <span class="storage-sub-label">切换时自动复制迁移已有插件与缓存</span>
+            <label class="ios-switch sm"><input type="checkbox" id="setStorageMigrateChk" checked /><i></i></label>
+          </div>
+          <details class="settings-fold storage-sub-fold" id="storageSubPathsFold" ${storageSubPathsOpen ? 'open' : ''}>
+            <summary>分项自定义路径（扩展包 / 海报缓存 / 磁力缓存）</summary>
+            <div class="settings-fold-body">
+              <div class="storage-sub-group">
+                <label class="storage-sub-label" for="setStoragePacksDir">扩展包/插件目录</label>
+                <div class="form-row storage-form-row">
+                  <input class="cinema-input" id="setStoragePacksDir" value="${esc(spCfg.packs_dir || '')}" placeholder="${esc(sp?.packs_dir || '默认跟随总目录')}" />
+                  ${!isTouchUi ? '<button class="action-btn outline" id="btnBrowseStoragePacks" data-browse-storage="packs" type="button">浏览</button>' : ''}
+                  ${!isTouchUi ? '<button class="action-btn outline" id="btnOpenStoragePacks" data-open-storage="packs" type="button">打开</button>' : ''}
+                </div>
+              </div>
+              <div class="storage-sub-group">
+                <label class="storage-sub-label" for="setStorageCacheDir">海报与封面缓存</label>
+                <div class="form-row storage-form-row">
+                  <input class="cinema-input" id="setStorageCacheDir" value="${esc(spCfg.cache_dir || '')}" placeholder="${esc(sp?.cache_dir || '默认跟随总目录')}" />
+                  ${!isTouchUi ? '<button class="action-btn outline" id="btnBrowseStorageCache" data-browse-storage="cache" type="button">浏览</button>' : ''}
+                  ${!isTouchUi ? '<button class="action-btn outline" id="btnOpenStorageCache" data-open-storage="cache" type="button">打开</button>' : ''}
+                </div>
+              </div>
+              <div class="storage-sub-group">
+                <label class="storage-sub-label" for="setStorageTorrentDir">磁力临时缓存</label>
+                <div class="form-row storage-form-row">
+                  <input class="cinema-input" id="setStorageTorrentDir" value="${esc(spCfg.torrent_dir || '')}" placeholder="${esc(sp?.torrent_dir || '默认跟随总目录')}" />
+                  ${!isTouchUi ? '<button class="action-btn outline" id="btnBrowseStorageTorrent" data-browse-storage="torrent" type="button">浏览</button>' : ''}
+                  ${!isTouchUi ? '<button class="action-btn outline" id="btnOpenStorageTorrent" data-open-storage="torrent" type="button">打开</button>' : ''}
+                </div>
+              </div>
+              <div class="storage-actions-row storage-sub-actions">
+                <button class="action-btn" id="btnSaveStorageSubPaths" type="button">保存分项路径</button>
+                <button class="action-btn outline" id="btnResetStoragePaths" type="button">恢复默认路径</button>
+              </div>
+            </div>
+          </details>
         </div>
         <details class="settings-fold">
           <summary>WebDAV 多端进度同步与局域网发现</summary>
@@ -1743,6 +1967,141 @@ export function renderRevampedSettingsPage(ctx) {
       showToast(res.ok ? '已生效' : res.error || '保存失败');
     });
 
+    $('#btnGoStoragePaths', root)?.addEventListener('click', () => {
+      state.settingsTab = 'system';
+      ctx.saveUiPrefs?.({ settingsTab: 'system' });
+      renderRevampedSettingsPage(ctx);
+    });
+
+    $('#storageSubPathsFold', root)?.addEventListener('toggle', (e) => {
+      storageSubPathsOpen = Boolean(e.currentTarget?.open);
+    });
+
+    const pickStorageFolder = async (inputEl, title, btnEl) => {
+      if (!inputEl) return;
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const res = await apiPost('/api/storage/pick-folder', { title });
+        const picked = (res?.path || res?.dir || '').trim();
+        if (res?.ok && picked) {
+          inputEl.value = picked;
+          inputEl.focus();
+        } else if (res?.cancelled) {
+          // Cancelled by user
+        } else if (res?.error) {
+          showToast(res.error);
+        } else if (!res?.ok) {
+          showToast('当前环境不支持弹窗选择，请直接输入目录路径');
+        }
+      } catch {
+        showToast('当前环境不支持弹窗选择，请直接输入目录路径');
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
+    };
+
+    const openStorageFolder = async (target, btnEl) => {
+      if (btnEl) btnEl.disabled = true;
+      try {
+        const res = await apiPost('/api/storage/open-folder', { target });
+        if (res?.ok) {
+          showToast('已打开目录');
+        } else {
+          showToast(res?.error || '无法打开该目录');
+        }
+      } catch {
+        showToast('无法打开该目录');
+      } finally {
+        if (btnEl) btnEl.disabled = false;
+      }
+    };
+
+    const saveStoragePaths = async (payload, btnEl, successFallback) => {
+      const prevText = btnEl?.textContent || '';
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = '保存中…';
+      }
+      ctx.setTopLoading?.(true);
+      try {
+        const res = await apiPost('/api/storage/paths', payload);
+        if (res?.ok) {
+          cachedStoragePaths = res.active_data_root ? res : (await fetchStoragePaths(apiGet)) || cachedStoragePaths;
+          const msg =
+            res.message ||
+            (res.restart_required_for_db
+              ? '已保存新路径（数据库新路径将在下次启动生效）'
+              : successFallback);
+          showToast(msg, 3200);
+          fetchLibraryData?.().catch?.(() => {});
+          ctx.fetchPacksStatus?.({ silent: true })?.catch?.(() => {});
+          renderRevampedSettingsPage(ctx);
+        } else {
+          showToast(res?.error || '保存路径失败');
+        }
+      } catch {
+        showToast('保存路径失败，请检查路径权限');
+      } finally {
+        ctx.setTopLoading?.(false);
+        if (btnEl && btnEl.isConnected) {
+          btnEl.disabled = false;
+          btnEl.textContent = prevText;
+        }
+      }
+    };
+
+    $('#btnBrowseStorageRoot', root)?.addEventListener('click', (e) => {
+      pickStorageFolder($('#setStorageDataRoot', root), '选择 Biro 数据与插件保存目录', e.currentTarget);
+    });
+
+    $('#btnOpenStorageRoot', root)?.addEventListener('click', (e) => {
+      openStorageFolder('root', e.currentTarget);
+    });
+
+    $('#btnApplyStorageRoot', root)?.addEventListener('click', (e) => {
+      const data_root = ($('#setStorageDataRoot', root)?.value || '').trim();
+      const migrate = Boolean($('#setStorageMigrateChk', root)?.checked);
+      saveStoragePaths({ data_root, migrate }, e.currentTarget, '数据与插件保存路径已更新');
+    });
+
+    const subBrowseMeta = {
+      packs: { input: '#setStoragePacksDir', title: '选择 Biro 扩展包与插件目录' },
+      cache: { input: '#setStorageCacheDir', title: '选择 Biro 海报与封面缓存目录' },
+      torrent: { input: '#setStorageTorrentDir', title: '选择 Biro 磁力临时缓存目录' },
+    };
+    $$('[data-browse-storage]', root).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const meta = subBrowseMeta[btn.dataset.browseStorage];
+        if (meta) pickStorageFolder($(meta.input, root), meta.title, btn);
+      });
+    });
+
+    $$('[data-open-storage]', root).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        openStorageFolder(btn.dataset.openStorage, btn);
+      });
+    });
+
+    $('#btnSaveStorageSubPaths', root)?.addEventListener('click', (e) => {
+      storageSubPathsOpen = true;
+      const payload = {
+        packs_dir: ($('#setStoragePacksDir', root)?.value || '').trim(),
+        cache_dir: ($('#setStorageCacheDir', root)?.value || '').trim(),
+        torrent_dir: ($('#setStorageTorrentDir', root)?.value || '').trim(),
+        migrate: Boolean($('#setStorageMigrateChk', root)?.checked),
+      };
+      saveStoragePaths(payload, e.currentTarget, '分项保存路径已更新');
+    });
+
+    $('#btnResetStoragePaths', root)?.addEventListener('click', (e) => {
+      const migrate = Boolean($('#setStorageMigrateChk', root)?.checked);
+      saveStoragePaths(
+        { data_root: '', packs_dir: '', cache_dir: '', torrent_dir: '', reset: true, migrate },
+        e.currentTarget,
+        '已恢复默认保存路径'
+      );
+    });
+
     $('#btnRunSync', root)?.addEventListener('click', async () => {
       const webdav_url = ($('#syncWebdavUrl', root)?.value || '').trim();
       if (!webdav_url) return showToast('请输入 WebDAV 地址');
@@ -1773,8 +2132,37 @@ export function renderRevampedSettingsPage(ctx) {
         const mb = Number(btn.dataset.cacheQuota);
         const res = await apiPost('/api/cache/quota', { quota_mb: mb });
         if (res.ok) {
-          await fetchLibraryData();
-          showToast(`缓存上限已设为 ${mb} MB`);
+          if (res.cache) {
+            state.libraryData.cache = res.cache;
+            if (cachedStoragePaths?.sizes) cachedStoragePaths.sizes.cache_bytes = res.cache.total_bytes || 0;
+          }
+          if (res.policy) state.libraryData.cache_policy = res.policy;
+          const freed = Number(res.freed_bytes || 0);
+          showToast(freed > 0 ? `缓存上限已设为 ${mb} MB · 已清理 ${formatMb(freed)} 最旧缓存` : `缓存上限已设为 ${mb} MB`);
+          renderRevampedSettingsPage(ctx);
+        }
+      });
+    });
+
+    $('#setAutoClearCacheChk', root)?.addEventListener('change', async (e) => {
+      const enabled = Boolean(e.target.checked);
+      const res = await apiPost('/api/cache/policy', { auto_clear_enabled: enabled });
+      if (res.ok) {
+        if (res.cache) state.libraryData.cache = res.cache;
+        if (res.policy) state.libraryData.cache_policy = res.policy;
+        showToast(enabled ? '已开启定时清理全部缓存' : '已关闭定时清理');
+        renderRevampedSettingsPage(ctx);
+      }
+    });
+
+    $$('[data-cache-interval]', root).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const days = Number(btn.dataset.cacheInterval);
+        const res = await apiPost('/api/cache/policy', { auto_clear_interval_days: days, auto_clear_enabled: true });
+        if (res.ok) {
+          if (res.cache) state.libraryData.cache = res.cache;
+          if (res.policy) state.libraryData.cache_policy = res.policy;
+          showToast(`已设为每 ${days} 天自动清理全部缓存`);
           renderRevampedSettingsPage(ctx);
         }
       });
@@ -1783,8 +2171,12 @@ export function renderRevampedSettingsPage(ctx) {
     $('#btnClearCache', root)?.addEventListener('click', async () => {
       const res = await apiPost('/api/cache/clear', {});
       if (res.ok) {
-        await fetchLibraryData();
-        showToast('缓存已清空');
+        if (res.cache) {
+          state.libraryData.cache = res.cache;
+          if (cachedStoragePaths?.sizes) cachedStoragePaths.sizes.cache_bytes = res.cache.total_bytes || 0;
+        }
+        if (res.policy) state.libraryData.cache_policy = res.policy;
+        showToast('缓存已全部清空');
         renderRevampedSettingsPage(ctx);
       }
     });

@@ -1,0 +1,548 @@
+/**
+ * Deterministic Optimal Decode-Ladder Builder & Closed-Loop DecodeArbiter.
+ * Separates WebGL2 overhead, decoder-bound stutter, zero-frame black-screen,
+ * and network-bound stalls so engines escalate only when the decoder is truly at fault.
+ */
+
+const ENGINE_TIE_ORDER = [
+  'mobile_native',
+  'mpv_vulkan',
+  'mpv_d3d11',
+  'browser_native',
+  'hls_mse',
+  'webcodecs_hw',
+  'hls_compat',
+  'remux_aac',
+  'ffmpeg_transcode',
+  'mpv_sw',
+];
+
+function getPenaltyValue(penalties, engine) {
+  if (!penalties) return 0;
+  if (penalties instanceof Map) return Number(penalties.get(engine)) || 0;
+  return Number(penalties[engine]) || 0;
+}
+
+function selectTargetCodecKey(streamProfile) {
+  if (streamProfile?.isAv1) return 'av1_4k';
+  if (streamProfile?.isHevc) return 'hevc_4k';
+  if (streamProfile?.isVp9) return 'vp9_4k';
+  return 'h264_4k';
+}
+
+function readPrefetchSpeed(stats) {
+  if (!stats || typeof stats !== 'object') return null;
+  if (Number.isFinite(stats.prefetchMbps)) return stats.prefetchMbps;
+  if (Number.isFinite(stats.mbps)) return stats.mbps;
+  if (Number.isFinite(stats.mbPerSec)) return stats.mbPerSec;
+  if (Number.isFinite(stats.speedMBps)) return stats.speedMBps;
+  if (Number.isFinite(stats.bytesPerSec)) return stats.bytesPerSec / (1024 * 1024);
+  return null;
+}
+
+/**
+ * Score all applicable candidate decode engines and produce an ordered fallback ladder.
+ */
+export function buildOptimalDecodeLadder({
+  deviceClass = 'web',
+  codecCaps = {},
+  webCodecsCaps = {},
+  streamProfile = {},
+  availableEngines = {},
+  penalties = null,
+} = {}) {
+  const isPcDesktop = deviceClass === 'pc_desktop';
+  const isAppleMobile = deviceClass === 'ios' || deviceClass === 'ipad';
+  const isMobile = isAppleMobile || deviceClass === 'android';
+
+  const is4k = Boolean(streamProfile?.is4k);
+  const isHevc = Boolean(streamProfile?.isHevc);
+  const isAv1 = Boolean(streamProfile?.isAv1);
+  const is10bit = Boolean(streamProfile?.is10bit);
+  const isMkvOrRemux = Boolean(streamProfile?.isMkvOrRemux);
+  const hasAudioRisk = Boolean(streamProfile?.hasAudioRisk || streamProfile?.isDolby);
+
+  const mpvReady = Boolean(availableEngines?.mpvReady);
+  const mobileNativeReady = Boolean(availableEngines?.mobileNativeReady);
+  const ffmpegReady = Boolean(availableEngines?.ffmpegReady);
+  const hasHlsCompat = Boolean(availableEngines?.hasHlsCompat);
+  const webCodecsReady = Boolean(availableEngines?.webCodecsReady);
+  const isHls = Boolean(availableEngines?.isHls);
+  const hasProxyToken = Boolean(availableEngines?.hasProxyToken);
+
+  const codecKey = selectTargetCodecKey(streamProfile);
+  const browserCap = codecCaps?.[codecKey] || null;
+  const browserSupported = browserCap ? Boolean(browserCap.supported) : !isHevc && !isAv1;
+  const browserCanHw = Boolean(
+    browserSupported && (browserCap ? browserCap.powerEfficient !== false && browserCap.smooth !== false : true),
+  );
+
+  const wcCap = webCodecsCaps?.[codecKey] || null;
+  const wcAvailable = Boolean(webCodecsReady && webCodecsCaps?.available && wcCap?.supported);
+  const wcHw = Boolean(wcAvailable && wcCap?.hardware);
+
+  const needsHeavyNative = is4k || isMkvOrRemux || isHevc || is10bit || hasAudioRisk;
+  const browserIncompatible = isMkvOrRemux || !browserSupported || hasAudioRisk;
+
+  const candidates = [];
+  const add = (engine, rawScore, reason) => {
+    const penalty = getPenaltyValue(penalties, engine);
+    candidates.push({
+      engine,
+      score: Math.round((rawScore - penalty) * 10) / 10,
+      reason: penalty > 0 ? `${reason} (penalized -${penalty})` : reason,
+    });
+  };
+
+  // 1. Mobile native shell (VideoToolbox / MediaCodec)
+  if (mobileNativeReady) {
+    let score = 92;
+    if (isMobile) score += 16;
+    if (is4k) score += 16;
+    if (isMkvOrRemux) score += 14;
+    if (isHevc || is10bit || isAv1) score += 10;
+    if (hasAudioRisk) score += 12;
+    add(
+      'mobile_native',
+      score,
+      isAppleMobile ? 'iOS/iPadOS VideoToolbox 原生硬解' : 'Android MediaCodec 原生硬解',
+    );
+  }
+
+  // 2. Desktop mpv zero-copy Vulkan / D3D11 / SW
+  if (mpvReady) {
+    let vulkanScore = 78;
+    if (isPcDesktop) vulkanScore += 16;
+    if (is4k) vulkanScore += 18;
+    if (isMkvOrRemux) vulkanScore += 14;
+    if (isHevc || is10bit || isAv1) vulkanScore += 10;
+    if (hasAudioRisk) vulkanScore += 12;
+    if (isHls && !needsHeavyNative) vulkanScore -= 10;
+    add('mpv_vulkan', vulkanScore, 'mpv Vulkan gpu-next + libplacebo 零拷贝硬解');
+
+    let d3d11Score = vulkanScore - 4;
+    add('mpv_d3d11', d3d11Score, 'mpv D3D11 硬件解码');
+
+    let swScore = 44;
+    if (isMkvOrRemux) swScore += 8;
+    if (hasAudioRisk) swScore += 8;
+    if (is4k) swScore -= 12;
+    add('mpv_sw', swScore, 'mpv CPU 软解兜底');
+  }
+
+  // 3. HLS MSE (Hls.js)
+  if (isHls) {
+    let mseScore = 94;
+    if (browserCanHw) mseScore += 6;
+    if (!browserSupported) mseScore -= 30;
+    if (isAppleMobile) mseScore -= 16; // Safari prefers native HLS
+    if (hasAudioRisk) mseScore -= 18;
+    add('hls_mse', mseScore, 'Hls.js MSE 硬解直通');
+  }
+
+  // 4. Browser native <video>
+  {
+    let nativeScore = 98;
+    let reason = '浏览器原生零拷贝叠加层直解';
+    if (isHls) {
+      if (isAppleMobile) {
+        nativeScore = 104;
+        reason = 'Safari 原生 HLS 硬件解码';
+      } else {
+        nativeScore = 66;
+        reason = '浏览器原生 HLS 尝试';
+      }
+    } else {
+      if (is4k && browserCanHw && !browserIncompatible) nativeScore += 6;
+      if (isMkvOrRemux) nativeScore -= 56;
+      if (!browserSupported) nativeScore -= 52;
+      else if (!browserCanHw) nativeScore -= 20;
+      if (hasAudioRisk) nativeScore -= 34;
+    }
+    add('browser_native', nativeScore, reason);
+  }
+
+  // 5. WebCodecs 4K HW Decode (fMP4 Remux + GPU VideoDecoder)
+  if (wcAvailable && !isHls && ((ffmpegReady && hasProxyToken) || !isMkvOrRemux)) {
+    let wcScore = 76;
+    if (wcHw) wcScore += 16;
+    else wcScore -= 16;
+    if (browserIncompatible) {
+      wcScore += 20;
+      if (is4k && wcHw) wcScore += 6;
+      if ((isHevc || isAv1) && wcHw) wcScore += 4;
+    }
+    add(
+      'webcodecs_hw',
+      wcScore,
+      wcHw ? 'fMP4 无损封装 + WebCodecs GPU 硬解' : 'fMP4 无损封装 + WebCodecs 解码',
+    );
+  }
+
+  // 6. HLS Compat (pre-remuxed AAC HLS)
+  if (hasHlsCompat) {
+    let compatScore = 76;
+    if (hasAudioRisk) compatScore += 16;
+    if (isMkvOrRemux) compatScore += 6;
+    if (!browserSupported) compatScore -= 24;
+    add('hls_compat', compatScore, '兼容 AAC HLS 流');
+  }
+
+  // 7. FFmpeg lossless fMP4/AAC remux (no video re-encode)
+  if (ffmpegReady && hasProxyToken && !isHls) {
+    let remuxScore = 74;
+    if (isMkvOrRemux) remuxScore += 14;
+    if (hasAudioRisk) remuxScore += 14;
+    if (!browserSupported) remuxScore -= 22;
+    add('remux_aac', remuxScore, '无损视频 Remux + AAC 音频转码');
+  }
+
+  // 8. FFmpeg full transcode (universal last resort on web)
+  if (ffmpegReady && hasProxyToken) {
+    let tcScore = 60;
+    if (!browserSupported) tcScore += 22;
+    if (isMkvOrRemux) tcScore += 8;
+    if (hasAudioRisk) tcScore += 8;
+    if (is4k) tcScore -= 6;
+    add('ffmpeg_transcode', tcScore, 'FFmpeg 全能转码兜底');
+  }
+
+  candidates.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return ENGINE_TIE_ORDER.indexOf(a.engine) - ENGINE_TIE_ORDER.indexOf(b.engine);
+  });
+
+  const top = candidates[0] || {
+    engine: 'browser_native',
+    score: 0,
+    reason: '默认浏览器直解',
+  };
+
+  return {
+    primary: top.engine,
+    reason: top.reason,
+    ladder: candidates,
+  };
+}
+
+/**
+ * Closed-loop 2-second runtime decode arbiter with bottleneck classification and hysteresis.
+ */
+export class DecodeArbiter {
+  constructor({
+    getPlaybackMetrics = null,
+    getPrefetchStats = null,
+    isWebglActive = null,
+    onRelieveWebgl = null,
+    onEscalateEngine = null,
+    onSuggestLineFailover = null,
+    onStatusChange = null,
+    sampleIntervalMs = 2000,
+    cooldownMs = 15000,
+    maxEscalations = 2,
+    nowFn = () => Date.now(),
+  } = {}) {
+    this._getPlaybackMetrics = getPlaybackMetrics;
+    this._getPrefetchStats = getPrefetchStats;
+    this._isWebglActive = isWebglActive;
+    this._onRelieveWebgl = onRelieveWebgl;
+    this._onEscalateEngine = onEscalateEngine;
+    this._onSuggestLineFailover = onSuggestLineFailover;
+    this._onStatusChange = onStatusChange;
+
+    this._sampleIntervalMs = Math.max(250, Number(sampleIntervalMs) || 2000);
+    this._cooldownMs = Math.max(0, Number(cooldownMs) ?? 15000);
+    this._maxEscalations = Math.max(0, Number(maxEscalations) ?? 2);
+    this._now = nowFn;
+
+    this.penalties = new Map();
+
+    this._timer = null;
+    this._active = false;
+    this._streamKey = null;
+    this._ladder = [];
+    this._activeEngine = '';
+    this._is4k = false;
+
+    this._triedEngines = new Set();
+    this._escalations = 0;
+    this._lastEscalationAt = -Infinity;
+    this._lastLineSuggestAt = -Infinity;
+    this._webglReliefRequested = false;
+
+    this._hasBaseline = false;
+    this._prevTotalFrames = 0;
+    this._prevDroppedFrames = 0;
+    this._prevStallCount = 0;
+
+    this._decoderBadStreak = 0;
+    this._networkBadStreak = 0;
+
+    this._lastSnapshot = {
+      activeEngine: '',
+      webglActive: false,
+      dropRate: 0,
+      fps: 0,
+      bufferAheadSec: 0,
+      prefetchMbps: null,
+      bottleneck: 'idle',
+    };
+  }
+
+  startSession({ streamKey, ladder = [], activeEngine = '', is4k = false } = {}) {
+    this.stopSession();
+    const isNewEpisode = streamKey !== this._streamKey;
+    if (isNewEpisode) {
+      this._streamKey = streamKey ?? null;
+      this._escalations = 0;
+      this._lastEscalationAt = -Infinity;
+      this._lastLineSuggestAt = -Infinity;
+      this._triedEngines.clear();
+      this._webglReliefRequested = false;
+    }
+
+    this._ladder = Array.isArray(ladder) ? ladder.slice() : [];
+    this._activeEngine = activeEngine || this._ladder[0]?.engine || 'browser_native';
+    this._is4k = Boolean(is4k);
+    this._triedEngines.add(this._activeEngine);
+
+    this._hasBaseline = false;
+    this._prevTotalFrames = 0;
+    this._prevDroppedFrames = 0;
+    this._prevStallCount = 0;
+    this._decoderBadStreak = 0;
+    this._networkBadStreak = 0;
+    this._active = true;
+
+    this._lastSnapshot = {
+      activeEngine: this._activeEngine,
+      webglActive: Boolean(this._isWebglActive?.()),
+      dropRate: 0,
+      fps: 0,
+      bufferAheadSec: 0,
+      prefetchMbps: readPrefetchSpeed(this._getPrefetchStats?.()),
+      bottleneck: 'monitoring',
+    };
+
+    this._timer = setInterval(() => this.sampleOnce(), this._sampleIntervalMs);
+    if (typeof this._timer?.unref === 'function') this._timer.unref();
+  }
+
+  stopSession() {
+    this._active = false;
+    if (this._timer !== null) {
+      clearInterval(this._timer);
+      this._timer = null;
+    }
+  }
+
+  recordFailure(engine, weight = 40) {
+    if (!engine) return 0;
+    const next = (this.penalties.get(engine) || 0) + (Number(weight) || 0);
+    this.penalties.set(engine, next);
+    return next;
+  }
+
+  _pickNextEngine() {
+    let best = null;
+    let bestScore = -Infinity;
+    for (const item of this._ladder) {
+      const eng = typeof item === 'string' ? item : item?.engine;
+      if (!eng || eng === this._activeEngine || this._triedEngines.has(eng)) continue;
+      const baseScore = typeof item === 'object' && Number.isFinite(item.score) ? item.score : 50;
+      const effective = baseScore - (this.penalties.get(eng) || 0);
+      if (effective > bestScore) {
+        bestScore = effective;
+        best = eng;
+      }
+    }
+    return best;
+  }
+
+  _escalate(reason, penaltyWeight = 35, { bypassCooldown = false } = {}) {
+    const now = this._now();
+    if (this._escalations >= this._maxEscalations) return false;
+    if (!bypassCooldown && now - this._lastEscalationAt < this._cooldownMs) return false;
+
+    const nextEngine = this._pickNextEngine();
+    if (!nextEngine) return false;
+
+    const prevEngine = this._activeEngine;
+    this.recordFailure(prevEngine, penaltyWeight);
+    this._triedEngines.add(prevEngine);
+    this._escalations++;
+    this._lastEscalationAt = now;
+    this._decoderBadStreak = 0;
+    this._networkBadStreak = 0;
+    this._activeEngine = nextEngine;
+    this._triedEngines.add(nextEngine);
+    this._hasBaseline = false;
+
+    this._lastSnapshot.bottleneck = 'escalated';
+    this._lastSnapshot.activeEngine = nextEngine;
+    this._onStatusChange?.({
+      type: 'escalate',
+      from: prevEngine,
+      to: nextEngine,
+      reason,
+      summary: this.getDiagnosticSummary(),
+    });
+    this._onEscalateEngine?.(nextEngine, reason);
+    return true;
+  }
+
+  /**
+   * Run one 2-second closed-loop sampling & bottleneck classification cycle.
+   */
+  sampleOnce() {
+    if (!this._active) return null;
+    const m = this._getPlaybackMetrics?.() || {};
+    const prefetch = this._getPrefetchStats?.() || null;
+    const webglActive = Boolean(this._isWebglActive?.());
+    if (!webglActive) this._webglReliefRequested = false;
+
+    const totalFrames = Number(m.totalFrames) || 0;
+    const droppedFrames = Number(m.droppedFrames) || 0;
+    const stallCount = Number(m.stallCount) || 0;
+    const bufferAheadSec = Number.isFinite(m.bufferAheadSec) ? m.bufferAheadSec : 0;
+    const currentTime = Number.isFinite(m.currentTime) ? m.currentTime : 0;
+    const videoWidth = Number(m.videoWidth) || 0;
+    const paused = Boolean(m.paused);
+    const ended = Boolean(m.ended);
+    const prefetchMbps = readPrefetchSpeed(prefetch);
+
+    if (paused || ended) {
+      this._prevTotalFrames = totalFrames;
+      this._prevDroppedFrames = droppedFrames;
+      this._prevStallCount = stallCount;
+      this._hasBaseline = true;
+      this._lastSnapshot.webglActive = webglActive;
+      this._lastSnapshot.prefetchMbps = prefetchMbps;
+      this._lastSnapshot.bufferAheadSec = bufferAheadSec;
+      return this._lastSnapshot;
+    }
+
+    const deltaTotal = this._hasBaseline ? Math.max(0, totalFrames - this._prevTotalFrames) : totalFrames;
+    const deltaDropped = this._hasBaseline
+      ? Math.max(0, droppedFrames - this._prevDroppedFrames)
+      : droppedFrames;
+    const stallDelta = this._hasBaseline ? Math.max(0, stallCount - this._prevStallCount) : stallCount;
+
+    this._prevTotalFrames = totalFrames;
+    this._prevDroppedFrames = droppedFrames;
+    this._prevStallCount = stallCount;
+    this._hasBaseline = true;
+
+    const dropRate = deltaTotal > 0 ? deltaDropped / deltaTotal : 0;
+    const fps = Number.isFinite(m.fps)
+      ? m.fps
+      : deltaTotal > 0
+        ? Number((((deltaTotal - deltaDropped) * 1000) / this._sampleIntervalMs).toFixed(1))
+        : 0;
+
+    this._lastSnapshot = {
+      activeEngine: this._activeEngine,
+      webglActive,
+      dropRate,
+      fps,
+      bufferAheadSec,
+      prefetchMbps,
+      bottleneck: 'healthy',
+    };
+
+    // 1. Zero-Frame / Black-Screen -> immediate escalation
+    if (currentTime > 3.5 && videoWidth === 0) {
+      this._lastSnapshot.bottleneck = 'black_screen';
+      this._escalate('检测到黑屏零帧 (videoWidth=0)，立即切换解码引擎', 50, {
+        bypassCooldown: true,
+      });
+      return this._lastSnapshot;
+    }
+
+    // 2. Stage 0 Instant Relief: WebGL2 4K Overhead -> drop to zero-copy passthrough before touching decoder
+    if (this._is4k && webglActive && !this._webglReliefRequested && deltaTotal > 0 && dropRate >= 0.10) {
+      this._webglReliefRequested = true;
+      this._decoderBadStreak = 0;
+      this._lastSnapshot.bottleneck = 'webgl_overhead';
+      const reason = `4K WebGL2 渲染掉帧 ${(dropRate * 100).toFixed(0)}%，降级为零拷贝直通`;
+      this._onStatusChange?.({
+        type: 'webgl_relief',
+        dropRate,
+        reason,
+        summary: this.getDiagnosticSummary(),
+      });
+      this._onRelieveWebgl?.(reason);
+      return this._lastSnapshot;
+    }
+
+    // 3. Decoder-Bound Stutter (high drops despite healthy buffer or prefetch speed)
+    const hasHealthyFeed = bufferAheadSec >= 2.5 || (prefetchMbps !== null && prefetchMbps >= 2.0);
+    if (deltaTotal >= 20 && dropRate >= 0.15 && hasHealthyFeed) {
+      this._decoderBadStreak++;
+      this._networkBadStreak = 0;
+      this._lastSnapshot.bottleneck = 'decoder_bound';
+      if (this._decoderBadStreak >= 2) {
+        const reason = `持续解码掉帧 ${(dropRate * 100).toFixed(0)}% (缓冲 ${bufferAheadSec.toFixed(1)}s)，升级解码引擎`;
+        this._escalate(reason, 35);
+      } else {
+        this._onStatusChange?.({
+          type: 'decoder_warning',
+          dropRate,
+          streak: this._decoderBadStreak,
+          summary: this.getDiagnosticSummary(),
+        });
+      }
+      return this._lastSnapshot;
+    }
+    this._decoderBadStreak = 0;
+
+    // 4. Network-Bound Stall (low buffer + stall + slow prefetch -> suggest line failover, NOT decoder switch)
+    if (bufferAheadSec < 1.2 && stallDelta > 0 && prefetchMbps !== null && prefetchMbps < 1.5) {
+      this._networkBadStreak++;
+      this._lastSnapshot.bottleneck = 'network_bound';
+      if (this._networkBadStreak >= 3) {
+        const now = this._now();
+        if (now - this._lastLineSuggestAt >= this._cooldownMs) {
+          this._lastLineSuggestAt = now;
+          this._networkBadStreak = 0;
+          const reason = `网络带宽不足 (${prefetchMbps.toFixed(1)} MB/s，缓冲 ${bufferAheadSec.toFixed(1)}s)，建议切换线路`;
+          this._onStatusChange?.({
+            type: 'network_failover',
+            prefetchMbps,
+            bufferAheadSec,
+            reason,
+            summary: this.getDiagnosticSummary(),
+          });
+          this._onSuggestLineFailover?.(reason);
+        }
+      }
+      return this._lastSnapshot;
+    }
+    this._networkBadStreak = 0;
+
+    this._onStatusChange?.({
+      type: 'healthy',
+      snapshot: this._lastSnapshot,
+      summary: this.getDiagnosticSummary(),
+    });
+    return this._lastSnapshot;
+  }
+
+  getDiagnosticSummary() {
+    const s = this._lastSnapshot;
+    const parts = [s.webglActive ? 'WebGL2' : '零拷贝直通'];
+    if (s.bottleneck === 'network_bound') {
+      parts.push('网络受限');
+    } else if (s.bottleneck === 'decoder_bound') {
+      parts.push(`掉帧 ${(s.dropRate * 100).toFixed(0)}%`);
+    } else if (s.dropRate >= 0.05) {
+      parts.push(`掉帧 ${(s.dropRate * 100).toFixed(0)}%`);
+    } else if (s.fps > 0) {
+      parts.push(`${s.fps} fps`);
+    }
+    if (s.prefetchMbps !== null && Number.isFinite(s.prefetchMbps)) {
+      parts.push(`预读 ${s.prefetchMbps.toFixed(1)} MB/s`);
+    }
+    return parts.join(' · ');
+  }
+}

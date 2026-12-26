@@ -174,7 +174,7 @@ struct RemotePackManifest {
 
 #[derive(Clone)]
 pub struct PackManager {
-    data_dir: PathBuf,
+    data_dir: Arc<RwLock<PathBuf>>,
     http: Client,
     config: Arc<RwLock<PackDownloadConfig>>,
     progress: Arc<RwLock<HashMap<String, PackInstallProgress>>>,
@@ -193,13 +193,26 @@ impl PackManager {
             .build()
             .expect("pack http client");
         Self {
-            data_dir,
+            data_dir: Arc::new(RwLock::new(data_dir)),
             http,
             config: Arc::new(RwLock::new(initial_config.unwrap_or_default())),
             progress: Arc::new(RwLock::new(HashMap::new())),
             cancels: Arc::new(RwLock::new(HashMap::new())),
             last_probes: Arc::new(RwLock::new(default_mirror_stubs())),
             remote_packs: Arc::new(RwLock::new(Vec::new())),
+        }
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.data_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_data_dir(&self, next: PathBuf) {
+        if let Ok(mut g) = self.data_dir.write() {
+            *g = next;
         }
     }
 
@@ -252,6 +265,34 @@ impl PackManager {
     pub fn find_lama_model(&self) -> Option<PathBuf> {
         let p = self.enhancer_dir().join("models").join("lama_roi_fp16.onnx");
         if p.is_file() { Some(p) } else { None }
+    }
+
+    pub fn find_migan_model(&self) -> Option<PathBuf> {
+        let models = self.enhancer_dir().join("models");
+        for name in ["migan_512.onnx", "migan_core.onnx", "migan_pipeline_v2.onnx"] {
+            let p = models.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    pub fn find_ffmpeg_exe(&self) -> Option<PathBuf> {
+        let ff_dir = self.enhancer_dir().join("ffmpeg");
+        let direct = ff_dir.join("ffmpeg.exe");
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if let Some(found) = find_file_recursive(&ff_dir, "ffmpeg.exe", 4) {
+            return Some(found);
+        }
+        let mpv_dir = self.enhancer_dir().join("mpv");
+        let mpv_direct = mpv_dir.join("ffmpeg.exe");
+        if mpv_direct.is_file() {
+            return Some(mpv_direct);
+        }
+        find_file_recursive(&mpv_dir, "ffmpeg.exe", 3)
     }
 
     pub fn find_rife_script(&self) -> Option<PathBuf> {
@@ -315,12 +356,12 @@ impl PackManager {
     pub fn resolve_pack_dir(&self, install_target: &str) -> PathBuf {
         let cfg = self.get_config();
         match install_target {
-            "shaders" => self.data_dir.join("assets").join("shaders"),
+            "shaders" => self.data_dir().join("assets").join("shaders"),
             _ => {
                 if !cfg.custom_pack_dir.is_empty() {
                     PathBuf::from(&cfg.custom_pack_dir)
                 } else {
-                    self.data_dir.join("enhancer-pack")
+                    self.data_dir().join("enhancer-pack")
                 }
             }
         }
@@ -613,14 +654,46 @@ impl PackManager {
             .find_definition(pack_id)
             .ok_or_else(|| format!("未知资源包: {pack_id}"))?;
         let dir = self.resolve_pack_dir(&def.install_target);
+
+        // Protect shared runtime assets (e.g. VapourSynth / VS-ORT / vsmlrt.py shared between RIFE and L4 SR)
+        // that are still referenced by another installed pack in the same install_target.
+        let mut protected_rel_paths = std::collections::HashSet::new();
+        for other in self.all_definitions() {
+            if other.id == def.id || other.install_target != def.install_target {
+                continue;
+            }
+            let other_manifest = dir.join(manifest_filename(&other.id));
+            if other_manifest.is_file() {
+                for oa in &other.assets {
+                    protected_rel_paths.insert(oa.rel_path.clone());
+                }
+            }
+        }
+
         let mut removed = 0usize;
         for a in &def.assets {
+            if protected_rel_paths.contains(&a.rel_path) {
+                continue;
+            }
             let p = dir.join(&a.rel_path);
             if p.is_file() && std::fs::remove_file(&p).is_ok() {
                 removed += 1;
             }
             let part = part_path(&p);
             let _ = std::fs::remove_file(&part);
+            // Clean up extracted shared DirectML runtime only when no sibling pack (MI-GAN / LaMa) needs it.
+            if (pack_id == "migan-roi-onnx" || pack_id == "lama-roi-onnx")
+                && a.extract_to.as_deref() == Some("runtime")
+            {
+                let runtime_dir = dir.join("runtime");
+                let dll = runtime_dir.join("onnxruntime.dll");
+                if dll.is_file() && std::fs::remove_file(&dll).is_ok() {
+                    removed += 1;
+                }
+                let _ = std::fs::remove_dir_all(&runtime_dir);
+            } else if pack_id == "ffmpeg-core" && a.extract_to.as_deref() == Some("ffmpeg") {
+                let _ = std::fs::remove_dir_all(dir.join("ffmpeg"));
+            }
         }
         let mpath = dir.join(manifest_filename(&def.id));
         let _ = std::fs::remove_file(&mpath);
@@ -732,52 +805,86 @@ impl PackManager {
                 let _ = std::fs::create_dir_all(parent);
             }
 
-            let candidates = build_candidate_urls(asset, &cfg, &probes);
             let mut last_err = String::from("未配置可用下载线路");
             let mut asset_hash: Option<String> = None;
             let mut asset_size: u64 = 0;
+            let mut reused_local = false;
 
-            for (mirror_label, url) in &candidates {
-                if cancel.load(Ordering::SeqCst) {
-                    break;
+            // Reuse already-installed valid shared components (e.g. VapourSynth + VS-ORT shared by RIFE & L4 SR)
+            if let Ok(meta) = std::fs::metadata(&dst) {
+                if meta.is_file() && meta.len() >= asset.min_bytes.max(1) {
+                    if let Ok(existing_sha) = compute_file_sha256(&dst) {
+                        let sha_ok = asset
+                            .expected_sha256
+                            .as_deref()
+                            .map(|exp| existing_sha.eq_ignore_ascii_case(exp.trim()))
+                            .unwrap_or(true);
+                        if sha_ok {
+                            asset_hash = Some(existing_sha);
+                            asset_size = meta.len();
+                            reused_local = true;
+                            self.set_progress(PackInstallProgress {
+                                pack_id: def.id.clone(),
+                                status: "verifying".into(),
+                                current_file: asset.rel_path.clone(),
+                                active_mirror: "复用本地已安装共享组件".into(),
+                                files_done: idx,
+                                files_total,
+                                downloaded_bytes: completed_bytes + asset_size,
+                                total_bytes: def.approx_total_bytes.max(completed_bytes + asset_size),
+                                speed_bps: 0,
+                                message: format!("已复用本地共享组件 {}", asset.rel_path),
+                                error: None,
+                            });
+                        }
+                    }
                 }
-                self.set_progress(PackInstallProgress {
-                    pack_id: def.id.clone(),
-                    status: "downloading".into(),
-                    current_file: asset.rel_path.clone(),
-                    active_mirror: mirror_label.clone(),
-                    files_done: idx,
-                    files_total,
-                    downloaded_bytes: completed_bytes,
-                    total_bytes: def.approx_total_bytes.max(completed_bytes + asset.approx_bytes),
-                    speed_bps: 0,
-                    message: format!("正在经由 {mirror_label} 下载 {}…", asset.rel_path),
-                    error: None,
-                });
+            }
 
-                match self
-                    .download_single_asset(
-                        &def,
-                        asset,
-                        idx,
-                        mirror_label,
-                        url,
-                        &dst,
-                        completed_bytes,
-                        Duration::from_secs(cfg.timeout_sec.clamp(10, 300)),
-                        &cancel,
-                    )
-                    .await
-                {
-                    Ok((sha_hex, bytes_written)) => {
-                        asset_hash = Some(sha_hex);
-                        asset_size = bytes_written;
+            if asset_hash.is_none() {
+                let candidates = build_candidate_urls(asset, &cfg, &probes);
+                for (mirror_label, url) in &candidates {
+                    if cancel.load(Ordering::SeqCst) {
                         break;
                     }
-                    Err(e) => {
-                        last_err = format!("[{mirror_label}] {e}");
-                        if !cfg.auto_failover || cancel.load(Ordering::SeqCst) {
+                    self.set_progress(PackInstallProgress {
+                        pack_id: def.id.clone(),
+                        status: "downloading".into(),
+                        current_file: asset.rel_path.clone(),
+                        active_mirror: mirror_label.clone(),
+                        files_done: idx,
+                        files_total,
+                        downloaded_bytes: completed_bytes,
+                        total_bytes: def.approx_total_bytes.max(completed_bytes + asset.approx_bytes),
+                        speed_bps: 0,
+                        message: format!("正在经由 {mirror_label} 下载 {}…", asset.rel_path),
+                        error: None,
+                    });
+
+                    match self
+                        .download_single_asset(
+                            &def,
+                            asset,
+                            idx,
+                            mirror_label,
+                            url,
+                            &dst,
+                            completed_bytes,
+                            Duration::from_secs(cfg.timeout_sec.clamp(10, 300)),
+                            &cancel,
+                        )
+                        .await
+                    {
+                        Ok((sha_hex, bytes_written)) => {
+                            asset_hash = Some(sha_hex);
+                            asset_size = bytes_written;
                             break;
+                        }
+                        Err(e) => {
+                            last_err = format!("[{mirror_label}] {e}");
+                            if !cfg.auto_failover || cancel.load(Ordering::SeqCst) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -806,37 +913,44 @@ impl PackManager {
                     manifest_lines.push((h, asset.rel_path.clone()));
                     if let Some(extract_rel) = asset.extract_to.as_deref().filter(|s| !s.trim().is_empty()) {
                         let target_dir = dir.join(extract_rel);
-                        self.set_progress(PackInstallProgress {
-                            pack_id: def.id.clone(),
-                            status: "verifying".into(),
-                            current_file: asset.rel_path.clone(),
-                            active_mirror: "正在解压至本地引擎目录…".into(),
-                            files_done: idx,
-                            files_total,
-                            downloaded_bytes: completed_bytes,
-                            total_bytes: def.approx_total_bytes.max(completed_bytes),
-                            speed_bps: 0,
-                            message: format!("正在解压 {}…", asset.rel_path),
-                            error: None,
-                        });
-                        if let Err(e) = extract_archive_to(&dst, &target_dir) {
+                        let skip_reextract = reused_local
+                            && ((extract_rel.starts_with("vapoursynth")
+                                && self.has_vapoursynth_runtime())
+                                || (extract_rel == "runtime"
+                                    && self.find_onnxruntime_dll().is_some()));
+                        if !skip_reextract {
                             self.set_progress(PackInstallProgress {
-                                pack_id: def.id,
-                                status: "failed".into(),
+                                pack_id: def.id.clone(),
+                                status: "verifying".into(),
                                 current_file: asset.rel_path.clone(),
-                                active_mirror: String::new(),
+                                active_mirror: "正在解压至本地引擎目录…".into(),
                                 files_done: idx,
                                 files_total,
                                 downloaded_bytes: completed_bytes,
                                 total_bytes: def.approx_total_bytes.max(completed_bytes),
                                 speed_bps: 0,
-                                message: format!("解压 {} 失败", asset.rel_path),
-                                error: Some(e),
+                                message: format!("正在解压 {}…", asset.rel_path),
+                                error: None,
                             });
-                            return;
+                            if let Err(e) = extract_archive_to(&dst, &target_dir) {
+                                self.set_progress(PackInstallProgress {
+                                    pack_id: def.id,
+                                    status: "failed".into(),
+                                    current_file: asset.rel_path.clone(),
+                                    active_mirror: String::new(),
+                                    files_done: idx,
+                                    files_total,
+                                    downloaded_bytes: completed_bytes,
+                                    total_bytes: def.approx_total_bytes.max(completed_bytes),
+                                    speed_bps: 0,
+                                    message: format!("解压 {} 失败", asset.rel_path),
+                                    error: Some(e),
+                                });
+                                return;
+                            }
+                            // Post-extract layout normalization for DirectML NuGet & VS-ORT plugins
+                            post_extract_normalize(&def.id, &dir, &target_dir);
                         }
-                        // Post-extract layout normalization for DirectML NuGet & VS-ORT plugins
-                        post_extract_normalize(&def.id, &dir, &target_dir);
                     }
                 }
                 None => {
@@ -1024,6 +1138,21 @@ impl PackManager {
     }
 }
 
+fn compute_file_sha256(path: &Path) -> Result<String, std::io::Error> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 fn part_path(dst: &Path) -> PathBuf {
     let mut os = dst.as_os_str().to_os_string();
     os.push(".part");
@@ -1161,6 +1290,31 @@ pub fn build_candidate_urls(
                 "官方直连".into(),
                 asset.source_spec.clone(),
             ));
+            if let Some(rest) = asset
+                .source_spec
+                .strip_prefix("https://api.nuget.org/v3-flatcontainer/")
+            {
+                routes.push((
+                    "nuget_azure_cn".into(),
+                    "NuGet Azure 中国镜像".into(),
+                    format!("https://nuget.cdn.azure.cn/v3-flatcontainer/{rest}"),
+                ));
+            }
+            if let Some(rest) = asset
+                .source_spec
+                .strip_prefix("https://files.pythonhosted.org/packages/")
+            {
+                routes.push((
+                    "pypi_tuna".into(),
+                    "清华 PyPI 镜像".into(),
+                    format!("https://pypi.tuna.tsinghua.edu.cn/packages/{rest}"),
+                ));
+                routes.push((
+                    "pypi_aliyun".into(),
+                    "阿里云 PyPI 镜像".into(),
+                    format!("https://mirrors.aliyun.com/pypi/packages/{rest}"),
+                ));
+            }
         }
     }
 
@@ -1282,20 +1436,39 @@ fn extract_archive_to(archive_path: &Path, target_dir: &Path) -> Result<(), Stri
 }
 
 fn post_extract_normalize(pack_id: &str, pack_root: &Path, target_dir: &Path) {
-    if pack_id == "lama-roi-onnx" {
-        // Copy runtimes/win-x64/native/*.dll from Microsoft.ML.OnnxRuntime.DirectML NuGet into runtime/
-        let native_dir = target_dir.join("runtimes").join("win-x64").join("native");
-        if let Ok(rd) = std::fs::read_dir(&native_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|x| x.to_str()).map(|x| x.eq_ignore_ascii_case("dll")).unwrap_or(false) {
-                    if let Some(name) = p.file_name() {
-                        let _ = std::fs::copy(&p, target_dir.join(name));
+    if pack_id == "lama-roi-onnx" || pack_id == "migan-roi-onnx" {
+        // Promote native DLLs (onnxruntime.dll, DirectML.dll, onnxruntime_providers_shared.dll)
+        // from either the PyPI DirectML wheel (`onnxruntime/capi/`) or legacy NuGet (`runtimes/win-x64/native/`).
+        for native_dir in [
+            target_dir.join("onnxruntime").join("capi"),
+            target_dir.join("runtimes").join("win-x64").join("native"),
+        ] {
+            if let Ok(rd) = std::fs::read_dir(&native_dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension()
+                        .and_then(|x| x.to_str())
+                        .map(|x| x.eq_ignore_ascii_case("dll"))
+                        .unwrap_or(false)
+                    {
+                        if let Some(name) = p.file_name() {
+                            let _ = std::fs::copy(&p, target_dir.join(name));
+                        }
                     }
                 }
             }
         }
-    } else if pack_id == "rife-lite-onnx" {
+    } else if pack_id == "ffmpeg-core" {
+        // Promote nested bin/ffmpeg.exe & ffprobe.exe into enhancer_dir/ffmpeg/
+        for exe in ["ffmpeg.exe", "ffprobe.exe"] {
+            if let Some(found) = find_file_recursive(target_dir, exe, 4) {
+                let dst = target_dir.join(exe);
+                if found != dst {
+                    let _ = std::fs::copy(&found, &dst);
+                }
+            }
+        }
+    } else if pack_id == "rife-lite-onnx" || pack_id == "sr-l4-onnx" {
         // Ensure vsmlrt.py is importable from VapourSynth portable directory
         let vs_dir = pack_root.join("vapoursynth");
         let vsmlrt_src = pack_root.join("scripts").join("vsmlrt.py");
@@ -1351,7 +1524,7 @@ fn generate_rife_60fps_vpy(pack_dir: &Path) -> String {
 fn generate_l4_sr_vpy(pack_dir: &Path, model_filename: &str, label: &str) -> String {
     let pack_str = pack_dir.to_string_lossy().replace('\\', "/");
     format!(
-        "# Auto-generated by Biro L4 ONNX Super-Resolution ({label}, DirectML FP16)\n\
+        "# Auto-generated by Biro L4 ONNX Super-Resolution ({label}, DirectML FP16/FP32 Safe)\n\
          import sys, os\n\
          sys.path.insert(0, r\"{pack_str}/scripts\")\n\
          sys.path.insert(0, r\"{pack_str}/vapoursynth\")\n\
@@ -1365,20 +1538,33 @@ fn generate_l4_sr_vpy(pack_dir: &Path, model_filename: &str, label: &str) -> Str
              w, h = clip.width, clip.height\n\
              # Strict <=1080p input guard so 6GB VRAM GPUs stay smooth without OOM\n\
              if os.path.isfile(MODEL_PATH) and h <= 1080 and w <= 1920:\n\
+                 tiles = (640, 360) if h > 720 else None\n\
+                 ov = (16, 16) if tiles is not None else (0, 0)\n\
+                 sr = None\n\
+                 # Prefer FP16 RGBH on DirectML for 2x throughput; smoothly fall back to FP32 RGBS if model requires float32\n\
                  try:\n\
-                     rgb = clip.resize.Bicubic(format=vs.RGBS, matrix_in_s='709')\n\
-                     tiles = (640, 360) if h > 720 else None\n\
-                     ov = (16, 16) if tiles is not None else (0, 0)\n\
+                     rgb_h = clip.resize.Bicubic(format=vs.RGBH, matrix_in_s='709')\n\
                      sr = vsmlrt.inference(\n\
-                         rgb,\n\
+                         rgb_h,\n\
                          network_path=MODEL_PATH,\n\
                          overlap=ov,\n\
                          tilesize=tiles,\n\
                          backend=vsmlrt.Backend.ORT_DML(fp16=True, device_id=0, num_streams=1),\n\
                      )\n\
-                     clip = sr.resize.Bicubic(format=vs.YUV420P8, matrix_s='709')\n\
                  except Exception:\n\
-                     pass\n\
+                     try:\n\
+                         rgb_s = clip.resize.Bicubic(format=vs.RGBS, matrix_in_s='709')\n\
+                         sr = vsmlrt.inference(\n\
+                             rgb_s,\n\
+                             network_path=MODEL_PATH,\n\
+                             overlap=ov,\n\
+                             tilesize=tiles,\n\
+                             backend=vsmlrt.Backend.ORT_DML(fp16=False, device_id=0, num_streams=1),\n\
+                         )\n\
+                     except Exception:\n\
+                         sr = None\n\
+                 if sr is not None:\n\
+                     clip = sr.resize.Bicubic(format=vs.YUV420P8, matrix_s='709')\n\
              clip.set_output()\n"
     )
 }
@@ -1579,22 +1765,53 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
             ],
         },
         PackDefinition {
+            id: "migan-roi-onnx".into(),
+            name: "极速 GPU AI 消除引擎包（MI-GAN DirectML · 约 52MB）".into(),
+            version: "2.1-dml".into(),
+            category: "深度净化".into(),
+            description: "推荐首选！内含完整 DirectML 1.15.4 + ORT 1.24.4 GPU 运行时与 28MB MI-GAN 512 纯卷积神经修复模型，全程 GPU 硬加速（RTX 3060 实测单帧约 45ms），兼顾实时流畅与无痕去水印效果（与 LaMa 包共享 DirectML 运行时）。".into(),
+            install_target: "enhancer".into(),
+            min_vram_mb: 2048,
+            approx_total_bytes: 54_653_026,
+            generate_vpy: false,
+            assets: vec![
+                PackAssetSpec {
+                    rel_path: "downloads/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://files.pythonhosted.org/packages/88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915aef0e06fa3/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl".into(),
+                    approx_bytes: 25_111_930,
+                    min_bytes: 5_000_000,
+                    expected_sha256: None,
+                    extract_to: Some("runtime".into()),
+                },
+                PackAssetSpec {
+                    rel_path: "models/migan_512.onnx".into(),
+                    source_kind: AssetSourceKind::HuggingFaceFile,
+                    source_spec: "lxfater/inpaint-web/migan.onnx".into(),
+                    approx_bytes: 29_541_096,
+                    min_bytes: 10_000_000,
+                    expected_sha256: None,
+                    extract_to: None,
+                },
+            ],
+        },
+        PackDefinition {
             id: "lama-roi-onnx".into(),
             name: "深度 AI 去水印引擎包（LaMa FFC ONNX + DirectML GPU）".into(),
             version: "1.24-dml".into(),
             category: "深度净化".into(),
-            description: "内含微软 DirectML GPU 推理运行时与 208MB LaMa 傅里叶卷积修复模型，直接在 RTX/独显上无痕重建被赌博水印遮挡的背景纹理。".into(),
+            description: "高精深度版（208MB FFC 大模型，适合复杂纹理精细修补；日常实时去水印推荐优先使用 MI-GAN 极速包）。内含完整 DirectML 1.15.4 + ORT 1.24.4 GPU 推理运行时与 208MB LaMa 傅里叶卷积修复模型（与 MI-GAN 共享 DirectML 运行时）。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 4096,
-            approx_total_bytes: 220_503_465,
+            approx_total_bytes: 233_156_746,
             generate_vpy: false,
             assets: vec![
                 PackAssetSpec {
-                    rel_path: "downloads/Microsoft.ML.OnnxRuntime.DirectML.1.24.4.nupkg".into(),
+                    rel_path: "downloads/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl".into(),
                     source_kind: AssetSourceKind::DirectUrl,
-                    source_spec: "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg".into(),
-                    approx_bytes: 12_458_649,
-                    min_bytes: 2_000_000,
+                    source_spec: "https://files.pythonhosted.org/packages/88/ea/33814eb0ec96775eda4c1d30b0d86e91d7d2cd0d84c66d3915aef0e06fa3/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl".into(),
+                    approx_bytes: 25_111_930,
+                    min_bytes: 5_000_000,
                     expected_sha256: None,
                     extract_to: Some("runtime".into()),
                 },
@@ -1611,13 +1828,13 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
         },
         PackDefinition {
             id: "sr-l4-onnx".into(),
-            name: "L4 发烧级神经超分包（SPAN x2 + 2x-AnimeJaNai ONNX）".into(),
-            version: "2.0-dml".into(),
+            name: "L4 发烧级神经超分包（SPAN x2 + 2x-AnimeJaNai ONNX + DirectML）".into(),
+            version: "2.1-dml".into(),
             category: "L4 超分".into(),
-            description: "6GB+ 独显专属发烧级 L4 ONNX 神经超分模型包：含真实世界 SPAN x2（2xNomosUni）与二次元 Real-CUGAN Pro 2x ONNX 模型及 DirectML 推理脚本（需配合原生 GPU 内核与 VapourSynth 运行时；未就绪时自动平滑回落 L3/L2）。".into(),
+            description: "6GB+ 独显专属自包含 L4 ONNX 神经超分包：含真实世界 SPAN x2、二次元 Real-CUGAN Pro 2x 模型及 VapourSynth + VS-ORT DirectML 运行时（若已安装 RIFE 包将自动复用共享运行时零重复下载）。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 6144,
-            approx_total_bytes: 6_897_782,
+            approx_total_bytes: 97_807_782,
             generate_vpy: true,
             assets: vec![
                 PackAssetSpec {
@@ -1647,7 +1864,45 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     expected_sha256: None,
                     extract_to: None,
                 },
+                PackAssetSpec {
+                    rel_path: "downloads/VapourSynth64-Portable-R82.zip".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://github.com/vapoursynth/vapoursynth/releases/download/R82/VapourSynth64-Portable-R82.zip".into(),
+                    approx_bytes: 31_770_000,
+                    min_bytes: 5_000_000,
+                    expected_sha256: None,
+                    extract_to: Some("vapoursynth".into()),
+                },
+                PackAssetSpec {
+                    rel_path: "downloads/VSORT-Windows-x64.v15.16.7z".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://github.com/AmusementClub/vs-mlrt/releases/download/v15.16/VSORT-Windows-x64.v15.16.7z".into(),
+                    approx_bytes: 59_140_000,
+                    min_bytes: 5_000_000,
+                    expected_sha256: None,
+                    extract_to: Some("vapoursynth/vs-plugins".into()),
+                },
             ],
+        },
+        PackDefinition {
+            id: "ffmpeg-core".into(),
+            name: "全能解码与无损转封装包（FFmpeg GPL x64）".into(),
+            version: "latest-gpl".into(),
+            category: "解码兼容".into(),
+            description: "提供独立 FFmpeg 媒体转封装与硬件转码内核，让浏览器无损直通播放网盘/磁链的 MKV、HEVC 10bit、杜比 DDP/DTS 原盘流，无需系统预装。".into(),
+            install_target: "enhancer".into(),
+            min_vram_mb: 0,
+            approx_total_bytes: 145 * 1024 * 1024,
+            generate_vpy: false,
+            assets: vec![PackAssetSpec {
+                rel_path: "downloads/ffmpeg-master-latest-win64-gpl.zip".into(),
+                source_kind: AssetSourceKind::DirectUrl,
+                source_spec: "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip".into(),
+                approx_bytes: 145_000_000,
+                min_bytes: 20_000_000,
+                expected_sha256: None,
+                extract_to: Some("ffmpeg".into()),
+            }],
         },
     ]
 }
@@ -1776,6 +2031,219 @@ mod tests {
         assert!(mgr.has_vapoursynth_runtime());
         assert!(mgr.find_l4_span_script().is_some());
         assert!(mgr.find_l4_animejanai_script().is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn shared_vapoursynth_assets_survive_sibling_uninstall() {
+        let defs = builtin_pack_definitions();
+        let l4 = defs.iter().find(|p| p.id == "sr-l4-onnx").expect("sr-l4-onnx");
+        assert!(l4
+            .assets
+            .iter()
+            .any(|a| a.rel_path == "downloads/VapourSynth64-Portable-R82.zip"));
+        assert!(l4
+            .assets
+            .iter()
+            .any(|a| a.rel_path == "downloads/VSORT-Windows-x64.v15.16.7z"));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("biro-shared-pack-test-{}", uuid::Uuid::new_v4()));
+        let mgr = PackManager::new(tmp_dir.clone(), None);
+        let enh = mgr.enhancer_dir();
+        std::fs::create_dir_all(enh.join("downloads")).unwrap();
+        std::fs::create_dir_all(enh.join("models")).unwrap();
+        std::fs::create_dir_all(enh.join("scripts")).unwrap();
+
+        let shared_vs = enh.join("downloads/VapourSynth64-Portable-R82.zip");
+        let shared_vsort = enh.join("downloads/VSORT-Windows-x64.v15.16.7z");
+        let rife_only = enh.join("models/rife_v4.25_lite.onnx");
+        let l4_only = enh.join("models/span_x2_fp16.onnx");
+        for p in [&shared_vs, &shared_vsort, &rife_only, &l4_only] {
+            std::fs::write(p, b"payload").unwrap();
+        }
+        let h = compute_file_sha256(&shared_vs).unwrap();
+        assert_eq!(h.len(), 64);
+
+        // Both manifests installed
+        std::fs::write(enh.join(manifest_filename("rife-lite-onnx")), format!("{h}  models/rife_v4.25_lite.onnx\n")).unwrap();
+        std::fs::write(enh.join(manifest_filename("sr-l4-onnx")), format!("{h}  models/span_x2_fp16.onnx\n")).unwrap();
+
+        // Uninstall RIFE -> RIFE-only file removed, shared VapourSynth + L4 files preserved
+        mgr.uninstall_pack("rife-lite-onnx").unwrap();
+        assert!(!rife_only.exists());
+        assert!(shared_vs.exists());
+        assert!(shared_vsort.exists());
+        assert!(l4_only.exists());
+
+        // Uninstall L4 -> now shared archives are no longer needed and get cleaned up
+        mgr.uninstall_pack("sr-l4-onnx").unwrap();
+        assert!(!l4_only.exists());
+        assert!(!shared_vs.exists());
+        assert!(!shared_vsort.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn migan_pack_ffmpeg_pack_and_dynamic_data_dir_work() {
+        let defs = builtin_pack_definitions();
+        let migan_idx = defs
+            .iter()
+            .position(|p| p.id == "migan-roi-onnx")
+            .expect("migan-roi-onnx pack");
+        let lama_idx = defs
+            .iter()
+            .position(|p| p.id == "lama-roi-onnx")
+            .expect("lama-roi-onnx pack");
+        assert!(migan_idx < lama_idx, "migan-roi-onnx must appear before lama-roi-onnx");
+
+        let migan = &defs[migan_idx];
+        assert_eq!(migan.version, "2.1-dml");
+        assert_eq!(migan.category, "深度净化");
+        assert_eq!(migan.min_vram_mb, 2048);
+        assert!(migan
+            .assets
+            .iter()
+            .any(|a| a.rel_path == "models/migan_512.onnx"));
+
+        // DirectML wheel candidate URLs include official PyPI plus Tsinghua & Aliyun China mirrors
+        let whl_asset = migan
+            .assets
+            .iter()
+            .find(|a| a.rel_path.ends_with(".whl"))
+            .expect("directml wheel");
+        let whl_urls = build_candidate_urls(whl_asset, &PackDownloadConfig::default(), &[]);
+        assert!(whl_urls.len() >= 3);
+        assert!(whl_urls[0].1.starts_with("https://files.pythonhosted.org/packages/"));
+        assert!(whl_urls
+            .iter()
+            .any(|(_, u)| u.starts_with("https://pypi.tuna.tsinghua.edu.cn/packages/")));
+        assert!(whl_urls
+            .iter()
+            .any(|(_, u)| u.starts_with("https://mirrors.aliyun.com/pypi/packages/")));
+
+        // NuGet candidate URLs still include official first and Azure China mirror fallback
+        let nuget_asset = PackAssetSpec {
+            rel_path: "downloads/test.nupkg".into(),
+            source_kind: AssetSourceKind::DirectUrl,
+            source_spec: "https://api.nuget.org/v3-flatcontainer/test/1.0/test.1.0.nupkg".into(),
+            approx_bytes: 1000,
+            min_bytes: 100,
+            expected_sha256: None,
+            extract_to: None,
+        };
+        let nuget_urls = build_candidate_urls(&nuget_asset, &PackDownloadConfig::default(), &[]);
+        assert!(nuget_urls.len() >= 2);
+        assert!(nuget_urls[0].1.starts_with("https://api.nuget.org/v3-flatcontainer/"));
+        assert!(nuget_urls
+            .iter()
+            .any(|(_, u)| u.starts_with("https://nuget.cdn.azure.cn/v3-flatcontainer/")));
+
+        // ffmpeg-core definition & nested exe normalization
+        let ff = defs
+            .iter()
+            .find(|p| p.id == "ffmpeg-core")
+            .expect("ffmpeg-core pack");
+        assert_eq!(ff.version, "latest-gpl");
+        assert_eq!(ff.category, "解码兼容");
+        assert_eq!(ff.min_vram_mb, 0);
+
+        let dir_a = std::env::temp_dir().join(format!("biro-migan-a-{}", uuid::Uuid::new_v4()));
+        let dir_b = std::env::temp_dir().join(format!("biro-migan-b-{}", uuid::Uuid::new_v4()));
+        let mgr = PackManager::new(dir_a.clone(), None);
+        assert_eq!(mgr.data_dir(), dir_a);
+
+        // Dynamic data_dir switch takes effect immediately
+        mgr.set_data_dir(dir_b.clone());
+        assert_eq!(mgr.data_dir(), dir_b);
+        let enh_b = mgr.enhancer_dir();
+        assert!(enh_b.starts_with(&dir_b));
+
+        // find_migan_model prefers migan_512.onnx > migan_core.onnx > migan_pipeline_v2.onnx
+        std::fs::create_dir_all(enh_b.join("models")).unwrap();
+        std::fs::write(enh_b.join("models/migan_pipeline_v2.onnx"), b"v2").unwrap();
+        assert_eq!(
+            mgr.find_migan_model(),
+            Some(enh_b.join("models/migan_pipeline_v2.onnx"))
+        );
+        std::fs::write(enh_b.join("models/migan_core.onnx"), b"core").unwrap();
+        assert_eq!(
+            mgr.find_migan_model(),
+            Some(enh_b.join("models/migan_core.onnx"))
+        );
+        std::fs::write(enh_b.join("models/migan_512.onnx"), b"m512").unwrap();
+        assert_eq!(
+            mgr.find_migan_model(),
+            Some(enh_b.join("models/migan_512.onnx"))
+        );
+
+        let nested_bin = enh_b.join("ffmpeg/ffmpeg-master-latest-win64-gpl/bin");
+        std::fs::create_dir_all(&nested_bin).unwrap();
+        std::fs::write(nested_bin.join("ffmpeg.exe"), b"ff").unwrap();
+        std::fs::write(nested_bin.join("ffprobe.exe"), b"fp").unwrap();
+        post_extract_normalize("ffmpeg-core", &enh_b, &enh_b.join("ffmpeg"));
+        assert_eq!(mgr.find_ffmpeg_exe(), Some(enh_b.join("ffmpeg/ffmpeg.exe")));
+        assert!(enh_b.join("ffmpeg/ffprobe.exe").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn shared_directml_runtime_survives_migan_lama_sibling_uninstall() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("biro-shared-dml-test-{}", uuid::Uuid::new_v4()));
+        let mgr = PackManager::new(tmp_dir.clone(), None);
+        let enh = mgr.enhancer_dir();
+        std::fs::create_dir_all(enh.join("downloads")).unwrap();
+        std::fs::create_dir_all(enh.join("models")).unwrap();
+        std::fs::create_dir_all(enh.join("runtime/onnxruntime/capi")).unwrap();
+
+        let shared_whl =
+            enh.join("downloads/onnxruntime_directml-1.24.4-cp312-cp312-win_amd64.whl");
+        let capi_ort = enh.join("runtime/onnxruntime/capi/onnxruntime.dll");
+        let capi_dml = enh.join("runtime/onnxruntime/capi/DirectML.dll");
+        let migan_model = enh.join("models/migan_512.onnx");
+        let lama_model = enh.join("models/lama_roi_fp16.onnx");
+        for p in [&shared_whl, &capi_ort, &capi_dml, &migan_model, &lama_model] {
+            std::fs::write(p, b"payload").unwrap();
+        }
+        post_extract_normalize("migan-roi-onnx", &enh, &enh.join("runtime"));
+        let shared_dll = enh.join("runtime/onnxruntime.dll");
+        let shared_dml = enh.join("runtime/DirectML.dll");
+        assert!(shared_dll.is_file());
+        assert!(shared_dml.is_file());
+
+        let h = compute_file_sha256(&shared_whl).unwrap();
+        std::fs::write(
+            enh.join(manifest_filename("migan-roi-onnx")),
+            format!("{h}  models/migan_512.onnx\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            enh.join(manifest_filename("lama-roi-onnx")),
+            format!("{h}  models/lama_roi_fp16.onnx\n"),
+        )
+        .unwrap();
+
+        // Uninstall MI-GAN -> MI-GAN model removed, shared DirectML wheel & DLLs preserved
+        mgr.uninstall_pack("migan-roi-onnx").unwrap();
+        assert!(!migan_model.exists());
+        assert!(shared_whl.exists());
+        assert!(shared_dll.exists());
+        assert!(shared_dml.exists());
+        assert!(mgr.find_onnxruntime_dll().is_some());
+        assert!(lama_model.exists());
+
+        // Uninstall LaMa -> last DirectML consumer gone, shared wheel & runtime DLLs cleaned up
+        mgr.uninstall_pack("lama-roi-onnx").unwrap();
+        assert!(!lama_model.exists());
+        assert!(!shared_whl.exists());
+        assert!(!shared_dll.exists());
+        assert!(!shared_dml.exists());
+        assert!(mgr.find_onnxruntime_dll().is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

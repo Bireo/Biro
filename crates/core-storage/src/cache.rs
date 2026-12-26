@@ -57,6 +57,18 @@ impl LruCacheManager {
         self.enforce_quota()
     }
 
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn set_root_dir(&mut self, new_root: impl AsRef<Path>) -> Result<(), StorageError> {
+        let next = new_root.as_ref();
+        std::fs::create_dir_all(next)?;
+        self.root_dir = next.to_path_buf();
+        self.reconcile_disk_entries()?;
+        Ok(())
+    }
+
     /// Transcodes any raw image (JPEG/PNG/WebP) into a bounded WebP file, computes a tiny
     /// BlurHash placeholder and muted Cinema accent color, stores it content-addressed, and
     /// enforces the LRU byte quota.
@@ -230,13 +242,14 @@ impl LruCacheManager {
         }))
     }
 
-    /// Evicts oldest-accessed entries until total cache footprint fits within `quota_bytes`.
-    /// Returns bytes freed.
+    /// Evicts oldest-accessed unique disk blobs until total cache footprint fits within `quota_bytes`.
+    /// When exceeding `quota_bytes`, trims oldest-to-newest down to 85% target watermark to prevent
+    /// thrashing and immediately reclaim real headroom on disk. Returns bytes freed.
     pub fn enforce_quota(&self) -> Result<u64, StorageError> {
         let mut freed: u64 = 0;
-        let to_evict: Vec<(String, String, u64)> = self.db.with_conn(|conn| {
+        let to_evict: Vec<(String, u64)> = self.db.with_conn(|conn| {
             let total: i64 = conn.query_row(
-                "SELECT COALESCE(SUM(size_bytes), 0) FROM cache_entries",
+                "SELECT COALESCE(SUM(sz), 0) FROM (SELECT rel_path, MAX(size_bytes) AS sz FROM cache_entries GROUP BY rel_path)",
                 [],
                 |r| r.get(0),
             )?;
@@ -245,24 +258,25 @@ impl LruCacheManager {
                 return Ok(Vec::new());
             }
 
+            let target_bytes = (self.quota_bytes.saturating_mul(85)) / 100;
             let mut stmt = conn.prepare(
-                "SELECT cache_key, rel_path, size_bytes FROM cache_entries ORDER BY last_accessed_ms ASC",
+                "SELECT rel_path, MAX(size_bytes) AS sz, MAX(last_accessed_ms) AS last_ts \
+                 FROM cache_entries GROUP BY rel_path ORDER BY last_ts ASC",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as u64,
                 ))
             })?;
 
             let mut candidates = Vec::new();
             for row in rows {
                 let item = row?;
-                if current <= self.quota_bytes {
+                if current <= target_bytes {
                     break;
                 }
-                current = current.saturating_sub(item.2);
+                current = current.saturating_sub(item.1);
                 candidates.push(item);
             }
             Ok(candidates)
@@ -272,19 +286,15 @@ impl LruCacheManager {
             return Ok(0);
         }
 
-        // Delete DB records and remove unreferenced content-addressed blobs on disk.
+        // Delete ALL DB aliases pointing to each evicted blob and remove the file on disk.
         self.db.with_conn(|conn| {
-            for (key, rel_path, sz) in &to_evict {
-                conn.execute("DELETE FROM cache_entries WHERE cache_key = ?1", params![key])?;
-                let remaining_refs: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM cache_entries WHERE rel_path = ?1",
+            for (rel_path, sz) in &to_evict {
+                conn.execute(
+                    "DELETE FROM cache_entries WHERE rel_path = ?1",
                     params![rel_path],
-                    |r| r.get(0),
                 )?;
-                if remaining_refs == 0 {
-                    let abs = self.root_dir.join(rel_path);
-                    let _ = std::fs::remove_file(abs);
-                }
+                let abs = self.root_dir.join(rel_path);
+                let _ = std::fs::remove_file(abs);
                 freed = freed.saturating_add(*sz);
             }
             Ok(())
@@ -293,10 +303,72 @@ impl LruCacheManager {
         Ok(freed)
     }
 
+    /// Reconciles SQLite records against actual files on disk: drops dangling DB rows whose files
+    /// are missing and sweeps unreferenced orphan files left under `root_dir`.
+    pub fn reconcile_disk_entries(&self) -> Result<u64, StorageError> {
+        let mut freed = 0u64;
+        let rows: Vec<(String, String)> = self.db.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT cache_key, rel_path FROM cache_entries")?;
+            let iter = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut out = Vec::new();
+            for item in iter {
+                out.push(item?);
+            }
+            Ok(out)
+        })?;
+
+        let mut live_paths = std::collections::HashSet::new();
+        let mut dead_keys = Vec::new();
+        for (key, rel_path) in rows {
+            let abs = self.root_dir.join(&rel_path);
+            if abs.is_file() {
+                live_paths.insert(rel_path.replace('\\', "/"));
+            } else {
+                dead_keys.push(key);
+            }
+        }
+        if !dead_keys.is_empty() {
+            self.db.with_conn(|conn| {
+                for k in &dead_keys {
+                    conn.execute("DELETE FROM cache_entries WHERE cache_key = ?1", params![k])?;
+                }
+                Ok(())
+            })?;
+        }
+
+        // Sweep unindexed orphan files on disk
+        let mut stack = vec![self.root_dir.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.is_file() {
+                    if let Ok(rel) = p.strip_prefix(&self.root_dir) {
+                        let norm = rel.to_string_lossy().replace('\\', "/");
+                        if !live_paths.contains(&norm) {
+                            if let Ok(md) = entry.metadata() {
+                                freed = freed.saturating_add(md.len());
+                            }
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(freed)
+    }
+
     pub fn usage_report(&self) -> Result<CacheUsageReport, StorageError> {
         self.db.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT category, COUNT(*), COALESCE(SUM(size_bytes), 0) FROM cache_entries GROUP BY category",
+                "SELECT cat, COUNT(*), COALESCE(SUM(sz), 0) FROM (\
+                    SELECT rel_path, MIN(category) AS cat, MAX(size_bytes) AS sz \
+                    FROM cache_entries GROUP BY rel_path\
+                 ) GROUP BY cat",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -364,11 +436,32 @@ impl LruCacheManager {
                 )?;
                 if refs == 0 {
                     let _ = std::fs::remove_file(self.root_dir.join(rel_path));
+                    freed = freed.saturating_add(*sz);
                 }
-                freed = freed.saturating_add(*sz);
             }
             Ok(())
         })?;
+
+        // When clearing ALL cache, also sweep any leftover orphan files on disk so disk footprint hits true 0.
+        if category.is_none() {
+            let mut stack = vec![self.root_dir.clone()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.is_file() {
+                        if let Ok(md) = entry.metadata() {
+                            freed = freed.saturating_add(md.len());
+                        }
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
         Ok(freed)
     }
 }
@@ -412,4 +505,37 @@ fn extract_muted_cinema_accent(thumb: &image::RgbaImage) -> String {
     let mg = (luma + (g - luma) * mix).clamp(32.0, 180.0) as u8;
     let mb = (luma + (b - luma) * mix).clamp(32.0, 180.0) as u8;
     format!("#{mr:02X}{mg:02X}{mb:02X}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_root_dir_switches_live_and_reconciles() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let db = LocalDatabase::open_in_memory().unwrap();
+        let mut cache = LruCacheManager::new(dir_a.path(), db, DEFAULT_CACHE_QUOTA_BYTES).unwrap();
+
+        assert_eq!(cache.root_dir(), dir_a.path());
+        let saved = cache
+            .store_blob("sub:1", "subtitles", "vtt", b"WEBVTT\n\n00:00.000 --> 00:01.000\nHi\n")
+            .unwrap();
+        assert!(saved.path.starts_with(dir_a.path()));
+        assert!(saved.path.is_file());
+
+        // Switching to a fresh empty root drops dangling DB entries via reconcile_disk_entries
+        // and stores subsequent blobs under the new root.
+        let new_root = dir_b.path().join("nested_cache");
+        cache.set_root_dir(&new_root).unwrap();
+        assert_eq!(cache.root_dir(), new_root.as_path());
+        assert!(cache.get("sub:1").unwrap().is_none());
+
+        let saved_b = cache
+            .store_blob("sub:2", "subtitles", "vtt", b"WEBVTT\n\n00:00.000 --> 00:01.000\nNew\n")
+            .unwrap();
+        assert!(saved_b.path.starts_with(&new_root));
+        assert!(saved_b.path.is_file());
+    }
 }

@@ -1,15 +1,16 @@
 {
-  "version": "1.0.9",
-  "tag": "v1.0.9",
-  "released_at": "2026-12-26T10:20:00.000Z",
+  "version": "1.0.10",
+  "tag": "v1.0.10",
+  "released_at": "2026-12-26T11:08:00.000Z",
   "repo": "Bireo/Biro",
-  "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.9",
+  "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.10",
   "web_url": "https://bireo.github.io/Biro/",
   "notes": [
-    "彻底修复 Windows 桌面端四周 8px 透明边框漏洞（移除 WS_THICKFRAME 透明偏移并接入 8 方向原生 WM_NCHITTEST 缩放），实测窗口与 WebView 四边严格 0 像素缝隙",
-    "AI 补帧与 AI 超分升级至 100% 真 GPU 硬件管线：内置完整便携 Python 3.12.10 + VapourSynth R70 + VSORT DirectML 运行时，全面跑通官方 RIFE v4.25 Lite 60fps AI 光流插帧、L4 2x-AnimeJaNai V3 HD L3 动漫超分、L4 SPAN x2 影视超分、NVIDIA RTX VSR 2x + RTX True HDR 与 AMD FidelityFX CAS 锐化",
-    "桌面端默认第 0 帧直通嵌入式 D3D11 mpv 硬件渲染引擎，所有超分/补帧/HDR/色彩/音效切换均通过 IPC 零重启实时热切换（自动协调 d3d11va / d3d11va-copy）",
-    "强化全端自动更新检出与防缓存刷新机制：手动检查更新新增即时反馈提示，CI 自动刷新 jsDelivr CDN 并多镜像竞速取最高版本号"
+    "彻底修复手机旋转横屏后误切回 PC 桌面播放器的底层设备识别漏洞（改为短边与原生设备类强隔离，手机/iPad/PC 三端独立演进互不干扰）",
+    "重构手机端横屏与竖屏独立播放器：竖屏精简底部 6 枚大触控胶囊并将低频「解码」折叠进「⋯」二级子页；横屏全部次级面板改为右侧全高悬浮液态玻璃侧边面板（零截断且保留左半区观影视野）",
+    "重做移动端与 iPad 锁屏体验：左侧拇指区常驻锁屏胶囊，锁定后原生冻结物理屏幕方向（躺看防误转）并 2.6 秒自动淡出，轻点任意处仅唤出解锁胶囊",
+    "独立重构 iPadOS 26 影院播放器：Apple TV 风格三键居中控制（-10s / 播放 / +10s）、悬浮液态玻璃控制底岛、横屏剧场侧栏开关与 Apple Silicon 专属 L2 动漫/超清 + 原画对比 + 影院音效",
+    "iOS/iPadOS 原生 SwiftUI 播放态自动隐藏系统状态栏与底部小白条，Android 旋转实时刷新挖孔安全区；清理手机端非可用 PC 选项并修复 1080P CAS 误降采样"
   ],
   "mirrors": [
     {
@@ -40,22 +41,22 @@
   ],
   "platforms": {
     "windows": {
-      "filename": "Biro_1.0.9_x64-setup.exe",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.9/Biro_1.0.9_x64-setup.exe",
-      "size": 3281716,
-      "sha256": "d9899e7fe1b74b714ed68b4e0d16d97140962698665ed87f8ad18c82b060c4f8"
+      "filename": "Biro_1.0.10_x64-setup.exe",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.10/Biro_1.0.10_x64-setup.exe",
+      "size": 3286764,
+      "sha256": "77b0b1771e47e5fd5893a617615cce5413fba15a7039107b88e17e40adf5b169"
     },
     "android": {
-      "filename": "Biro-Android-1.0.9.apk",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.9/Biro-Android-1.0.9.apk",
-      "size": 16761356,
-      "sha256": "5fb85dfff042ea180801b2d9c8eb23c9b8481ad7ca5c9fafbad29f47df525a7e"
+      "filename": "Biro-Android-1.0.10.apk",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.10/Biro-Android-1.0.10.apk",
+      "size": 16767752,
+      "sha256": "12102b2b0cc28df2d29763e91e0afa95736051769942099d61b06ef189a3f6b3"
     },
     "ios": {
-      "filename": "Biro-iOS-1.0.9.ipa",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.9/Biro-iOS-1.0.9.ipa",
-      "size": 5364600,
-      "sha256": "19d23423f36a0d98186f8bf9d3f1f8caefa5e5d80f68abf86196e8a0ef620bc0"
+      "filename": "Biro-iOS-1.0.10.ipa",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.10/Biro-iOS-1.0.10.ipa",
+      "size": 5378855,
+      "sha256": "992aedf784ad50e0df49b2caf8ec90e2e022b376e0c69afd8084dcd38ba23a30"
     }
   }
 }

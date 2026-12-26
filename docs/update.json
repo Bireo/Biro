@@ -1,15 +1,15 @@
 {
-  "version": "1.0.8",
-  "tag": "v1.0.8",
-  "released_at": "2026-12-26T09:15:43.859Z",
+  "version": "1.0.9",
+  "tag": "v1.0.9",
+  "released_at": "2026-12-26T10:20:00.000Z",
   "repo": "Bireo/Biro",
-  "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.8",
+  "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.9",
   "web_url": "https://bireo.github.io/Biro/",
   "notes": [
-    "彻底修复桌面端「智能最优 / 原生 mpv」白屏、乱码及无边框窗口顶部原生标题栏与弹窗闪动问题（WS_EX_NOREDIRECTIONBITMAP 零重定向透明合成 + D3D11/d3d11va 默认硬解）",
-    "超分（锐化/动漫/超清/RTX）、运动补帧（平滑/60帧）、HDR 增强与画面色彩全部升级为 1 帧无感实时生效，零黑屏零重载零闪烁",
-    "重做影院音效 DSP（Web Audio Mid-Side 立体声环绕 + 2.4kHz 人声增强，并同步接入原生 mpv 实时音频滤镜），修复原声/环绕/人声切换生效",
-    "重构播放器侧栏选集分组单行胶囊滑条，并锁定画质/超分等工具栏按钮与弹窗尺寸，杜绝切换时来回伸缩跳动"
+    "彻底修复 Windows 桌面端四周 8px 透明边框漏洞（移除 WS_THICKFRAME 透明偏移并接入 8 方向原生 WM_NCHITTEST 缩放），实测窗口与 WebView 四边严格 0 像素缝隙",
+    "AI 补帧与 AI 超分升级至 100% 真 GPU 硬件管线：内置完整便携 Python 3.12.10 + VapourSynth R70 + VSORT DirectML 运行时，全面跑通官方 RIFE v4.25 Lite 60fps AI 光流插帧、L4 2x-AnimeJaNai V3 HD L3 动漫超分、L4 SPAN x2 影视超分、NVIDIA RTX VSR 2x + RTX True HDR 与 AMD FidelityFX CAS 锐化",
+    "桌面端默认第 0 帧直通嵌入式 D3D11 mpv 硬件渲染引擎，所有超分/补帧/HDR/色彩/音效切换均通过 IPC 零重启实时热切换（自动协调 d3d11va / d3d11va-copy）",
+    "强化全端自动更新检出与防缓存刷新机制：手动检查更新新增即时反馈提示，CI 自动刷新 jsDelivr CDN 并多镜像竞速取最高版本号"
   ],
   "mirrors": [
     {
@@ -40,22 +40,22 @@
   ],
   "platforms": {
     "windows": {
-      "filename": "Biro_1.0.8_x64-setup.exe",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.8/Biro_1.0.8_x64-setup.exe",
-      "size": 3275403,
-      "sha256": "b44764edcc3f6861b657b762ef2382232a75c6150deb58e861bf298b9b2018b2"
+      "filename": "Biro_1.0.9_x64-setup.exe",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.9/Biro_1.0.9_x64-setup.exe",
+      "size": 3281716,
+      "sha256": "d9899e7fe1b74b714ed68b4e0d16d97140962698665ed87f8ad18c82b060c4f8"
     },
     "android": {
-      "filename": "Biro-Android-1.0.8.apk",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.8/Biro-Android-1.0.8.apk",
-      "size": 16744587,
-      "sha256": "75a529ade3c902dd3ca65b98b0a9e97a796ff02407eb7b66a589c62bc2f237d6"
+      "filename": "Biro-Android-1.0.9.apk",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.9/Biro-Android-1.0.9.apk",
+      "size": 16761356,
+      "sha256": "5fb85dfff042ea180801b2d9c8eb23c9b8481ad7ca5c9fafbad29f47df525a7e"
     },
     "ios": {
-      "filename": "Biro-iOS-1.0.8.ipa",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.8/Biro-iOS-1.0.8.ipa",
-      "size": 5357589,
-      "sha256": "a7f8d74347d029e72a6f555b3efac08afbfe398a34265f2ae45047d1897cd257"
+      "filename": "Biro-iOS-1.0.9.ipa",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.9/Biro-iOS-1.0.9.ipa",
+      "size": 5364600,
+      "sha256": "19d23423f36a0d98186f8bf9d3f1f8caefa5e5d80f68abf86196e8a0ef620bc0"
     }
   }
 }

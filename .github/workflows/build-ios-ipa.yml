@@ -16,6 +16,14 @@ on:
           - all
           - android
           - ios
+      macos_runner:
+        description: "macOS 26 runner (both include Xcode 26+ / iOS 26 Liquid Glass SDK)"
+        required: false
+        default: "macos-26-intel"
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-latest
 
 jobs:
   android-apk:
@@ -69,7 +77,7 @@ jobs:
 
   ios-ipa:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -77,6 +85,10 @@ jobs:
           targets: aarch64-apple-ios
       - name: Verify Xcode 26+ & Swift 6.2+ (Native iOS 26 Liquid Glass SDK Guard)
         run: |
+          BEST_XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$BEST_XCODE" ]; then
+            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
+          fi
           xcodebuild -version
           swift --version
           XCODE_MAJOR="$(xcodebuild -version | awk '/^Xcode /{split($2,a,"."); print a[1]}')"

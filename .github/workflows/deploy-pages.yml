@@ -52,3 +52,6 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Purge jsDelivr edge cache for update.json
+        run: curl -fsSL "https://purge.jsdelivr.net/gh/Bireo/Biro@main/docs/update.json" || true

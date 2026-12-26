@@ -23,11 +23,11 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GITHUB_REPO: &str = "Bireo/Biro";
 
 const MANIFEST_URLS: &[&str] = &[
-    "https://cdn.jsdelivr.net/gh/Bireo/Biro@main/docs/update.json",
-    "https://fastly.jsdelivr.net/gh/Bireo/Biro@main/docs/update.json",
     "https://bireo.github.io/Biro/update.json",
     "https://gh-proxy.com/https://raw.githubusercontent.com/Bireo/Biro/main/docs/update.json",
     "https://gh-proxy.org/https://raw.githubusercontent.com/Bireo/Biro/main/docs/update.json",
+    "https://fastly.jsdelivr.net/gh/Bireo/Biro@main/docs/update.json",
+    "https://cdn.jsdelivr.net/gh/Bireo/Biro@main/docs/update.json",
     "https://raw.githubusercontent.com/Bireo/Biro/main/docs/update.json",
 ];
 
@@ -548,16 +548,56 @@ impl UpdateManager {
         }
 
         let mut last_err = String::from("所有更新源均不可达");
-        while let Some(res) = set.join_next().await {
+        let mut best: Option<(String, UpdateManifest)> = None;
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+        // Pick the highest semver across live mirrors so a fast stale CDN edge (e.g. jsDelivr @main)
+        // never masks a freshly published release on GitHub Pages / gh-proxy!
+        loop {
+            let next_res = if let Some(deadline) = grace_deadline {
+                match tokio::time::timeout_at(deadline, set.join_next()).await {
+                    Ok(opt) => opt,
+                    Err(_) => break,
+                }
+            } else {
+                set.join_next().await
+            };
+            let Some(res) = next_res else {
+                break;
+            };
             match res {
                 Ok(Ok((src, manifest))) => {
-                    info!("updater manifest loaded from {src} (v{})", manifest.version);
-                    set.abort_all();
-                    return Ok(manifest);
+                    let is_better = match &best {
+                        None => true,
+                        Some((_, cur)) => is_newer_version(&manifest.version, &cur.version),
+                    };
+                    if is_better {
+                        best = Some((src, manifest));
+                    }
+                    if let Some((_, cur)) = &best {
+                        if is_newer_version(&cur.version, APP_VERSION) {
+                            // Fresh newer version confirmed; wait at most 350ms for any even-newer mirror
+                            let soon = tokio::time::Instant::now() + Duration::from_millis(350);
+                            grace_deadline = Some(match grace_deadline {
+                                Some(d) => d.min(soon),
+                                None => soon,
+                            });
+                        } else if grace_deadline.is_none() {
+                            // First responder matched current version — wait up to 1.2s for fresher mirrors
+                            grace_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+                        }
+                    }
                 }
                 Ok(Err(e)) => last_err = e,
                 Err(e) => last_err = format!("join error: {e}"),
             }
+        }
+        set.abort_all();
+
+        if let Some((src, manifest)) = best {
+            info!("updater manifest loaded from {src} (v{})", manifest.version);
+            return Ok(manifest);
         }
 
         // All static CDN/proxy URLs failed — synthesize manifest from GitHub Releases API.

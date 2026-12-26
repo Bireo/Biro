@@ -6,12 +6,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.util.Base64
 import android.util.Rational
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -29,6 +32,10 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -39,6 +46,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private lateinit var rootContainer: FrameLayout
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val ocrExecutor = Executors.newSingleThreadExecutor()
+    private var textRecognizerInitialized = false
+    private val textRecognizer by lazy {
+        textRecognizerInitialized = true
+        TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+    }
     private var lastBackTapMs: Long = 0
     private var isPlayerOpen: Boolean = false
     private var isDarkTheme: Boolean = true
@@ -47,7 +60,7 @@ class MainActivity : AppCompatActivity() {
     private var multicastLock: WifiManager.MulticastLock? = null
 
     companion object {
-        private const val ASSET_VERSION = "1.0.12-r1"
+        private const val ASSET_VERSION = "1.0.13-r1"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -71,6 +84,9 @@ class MainActivity : AppCompatActivity() {
             overScrollMode = View.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
+            isLongClickable = false
+            isHapticFeedbackEnabled = true
+            setOnLongClickListener { true }
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -162,6 +178,16 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         try {
             multicastLock?.takeIf { it.isHeld }?.release()
+        } catch (_: Throwable) {
+        }
+        try {
+            if (textRecognizerInitialized) {
+                textRecognizer.close()
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            ocrExecutor.shutdownNow()
         } catch (_: Throwable) {
         }
         super.onDestroy()
@@ -305,6 +331,15 @@ class MainActivity : AppCompatActivity() {
         val isTablet = resources.configuration.smallestScreenWidthDp >= 600
         val js = """
             (function(){
+              const pendingOcr = new Map();
+              let ocrSeq = 1;
+              window.__biroNativeOcrResolve = function(id, lines) {
+                const cb = pendingOcr.get(id);
+                if (cb) {
+                  pendingOcr.delete(id);
+                  cb(Array.isArray(lines) ? lines : []);
+                }
+              };
               window.__BIRO_NATIVE__ = {
                 platform: 'android',
                 isIpad: false,
@@ -312,6 +347,7 @@ class MainActivity : AppCompatActivity() {
                 iosVersion: 0,
                 liquidGlass: false,
                 nativeTabBar: false,
+                ocrEngine: 'android-mlkit-zh',
                 syncState: function(p) {
                   try { BiroAndroidBridge.syncState(JSON.stringify(p || {})); } catch (e) {}
                 },
@@ -335,12 +371,41 @@ class MainActivity : AppCompatActivity() {
                 },
                 openExternalUrl: function(url) {
                   try { BiroAndroidBridge.openExternalUrl(String(url || '')); } catch (e) {}
+                },
+                ocrProbe: function(imageB64, crop) {
+                  return new Promise(function(resolve) {
+                    const id = ocrSeq++;
+                    pendingOcr.set(id, resolve);
+                    setTimeout(function() {
+                      if (pendingOcr.has(id)) {
+                        pendingOcr.delete(id);
+                        resolve([]);
+                      }
+                    }, 4000);
+                    try {
+                      BiroAndroidBridge.ocrProbe(id, String(imageB64 || ''), crop ? JSON.stringify(crop) : '');
+                    } catch (e) {
+                      pendingOcr.delete(id);
+                      resolve([]);
+                    }
+                  });
                 }
               };
               if (window.__biroRefreshPlatform) window.__biroRefreshPlatform();
             })();
         """.trimIndent()
         webView.evaluateJavascript(js, null)
+    }
+
+    private fun resolveOcr(reqId: Int, jsonArrayStr: String) {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+                webView.evaluateJavascript(
+                    "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve($reqId, $jsonArrayStr);",
+                    null,
+                )
+            }
+        }
     }
 
     private fun pushSafeAreaInsets(insetsOpt: WindowInsetsCompat? = null) {
@@ -398,13 +463,133 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun haptic(style: String) {
+            if (style != "speed" && style != "lock" && style != "medium") return
             runOnUiThread {
-                val code = if (style == "medium") {
-                    HapticFeedbackConstants.LONG_PRESS
-                } else {
-                    HapticFeedbackConstants.CLOCK_TICK
+                webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+        }
+
+        @JavascriptInterface
+        fun ocrProbe(reqId: Int, imageB64: String, cropJson: String) {
+            try {
+                ocrExecutor.execute {
+                    var fullBmp: Bitmap? = null
+                    var croppedBmp: Bitmap? = null
+                    val cleanupBitmaps = {
+                        try {
+                            val cb = croppedBmp
+                            if (cb != null && cb !== fullBmp && !cb.isRecycled) {
+                                cb.recycle()
+                            }
+                        } catch (_: Throwable) {
+                        }
+                        try {
+                            val fb = fullBmp
+                            if (fb != null && !fb.isRecycled) {
+                                fb.recycle()
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    try {
+                        val rawB64 = imageB64.indexOf("base64,").let { idx ->
+                            if (idx >= 0) imageB64.substring(idx + 7) else imageB64
+                        }.trim()
+                        if (rawB64.isEmpty()) {
+                            resolveOcr(reqId, "[]")
+                            return@execute
+                        }
+                        val bytes = Base64.decode(rawB64, Base64.DEFAULT)
+                        fullBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        val decoded = fullBmp
+                        if (decoded == null || decoded.width <= 0 || decoded.height <= 0) {
+                            cleanupBitmaps()
+                            resolveOcr(reqId, "[]")
+                            return@execute
+                        }
+
+                        val fullW = decoded.width
+                        val fullH = decoded.height
+                        var offsetX = 0
+                        var offsetY = 0
+                        var targetBmp: Bitmap = decoded
+
+                        if (cropJson.isNotBlank()) {
+                            try {
+                                val arr = JSONArray(cropJson)
+                                if (arr.length() == 4) {
+                                    val cx0 = arr.optDouble(0, 0.0).coerceIn(0.0, 1.0)
+                                    val cy0 = arr.optDouble(1, 0.0).coerceIn(0.0, 1.0)
+                                    val cx1 = arr.optDouble(2, 1.0).coerceIn(0.0, 1.0)
+                                    val cy1 = arr.optDouble(3, 1.0).coerceIn(0.0, 1.0)
+                                    if (cx1 > cx0 && cy1 > cy0) {
+                                        val px0 = (cx0 * fullW).toInt().coerceIn(0, fullW - 1)
+                                        val py0 = (cy0 * fullH).toInt().coerceIn(0, fullH - 1)
+                                        val px1 = (cx1 * fullW).toInt().coerceIn(px0 + 1, fullW)
+                                        val py1 = (cy1 * fullH).toInt().coerceIn(py0 + 1, fullH)
+                                        val pw = px1 - px0
+                                        val ph = py1 - py0
+                                        if (pw > 0 && ph > 0 && (pw < fullW || ph < fullH)) {
+                                            val sub = Bitmap.createBitmap(decoded, px0, py0, pw, ph)
+                                            croppedBmp = sub
+                                            targetBmp = sub
+                                            offsetX = px0
+                                            offsetY = py0
+                                        }
+                                    }
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+
+                        textRecognizer.process(InputImage.fromBitmap(targetBmp, 0))
+                            .addOnSuccessListener { visionText ->
+                                try {
+                                    val out = JSONArray()
+                                    for (block in visionText.textBlocks) {
+                                        for (line in block.lines) {
+                                            val text = line.text.trim()
+                                            val box = line.boundingBox ?: continue
+                                            if (text.isEmpty()) continue
+                                            val x0 = ((offsetX + box.left).toDouble() / fullW).coerceIn(0.0, 1.0)
+                                            val y0 = ((offsetY + box.top).toDouble() / fullH).coerceIn(0.0, 1.0)
+                                            val x1 = ((offsetX + box.right).toDouble() / fullW).coerceIn(0.0, 1.0)
+                                            val y1 = ((offsetY + box.bottom).toDouble() / fullH).coerceIn(0.0, 1.0)
+                                            if (x1 > x0 && y1 > y0) {
+                                                out.put(
+                                                    JSONObject().apply {
+                                                        put("text", text)
+                                                        put("x0", x0)
+                                                        put("y0", y0)
+                                                        put("x1", x1)
+                                                        put("y1", y1)
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                    resolveOcr(reqId, out.toString())
+                                } catch (_: Throwable) {
+                                    resolveOcr(reqId, "[]")
+                                } finally {
+                                    cleanupBitmaps()
+                                }
+                            }
+                            .addOnFailureListener {
+                                cleanupBitmaps()
+                                resolveOcr(reqId, "[]")
+                            }
+                            .addOnCanceledListener {
+                                cleanupBitmaps()
+                                resolveOcr(reqId, "[]")
+                            }
+                    } catch (_: Throwable) {
+                        cleanupBitmaps()
+                        resolveOcr(reqId, "[]")
+                    }
                 }
-                webView.performHapticFeedback(code)
+            } catch (_: Throwable) {
+                resolveOcr(reqId, "[]")
             }
         }
 

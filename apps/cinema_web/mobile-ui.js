@@ -214,7 +214,6 @@ function bindJellyTabBar() {
     const idx = idxFromX(e.clientX);
     if (idx !== lastIdx) {
       lastIdx = idx;
-      haptic('light');
     }
     syncMobileTabBarThumb(idx, { dragging: true, stretchX: stretch });
   });
@@ -234,7 +233,6 @@ function bindJellyTabBar() {
       landDrop: wasDragging,
     });
     if (target && ctx) {
-      haptic('light');
       ctx.navigate(target);
     }
     lastIdx = -1;
@@ -370,7 +368,6 @@ function openFloatingPopover(kind, anchorEl, html, { width = 248, prefer = 'abov
   positionPopover(pop, anchorEl, { width, prefer, kind });
   $('#mobilePopoverLayer')?.classList.add('is-open');
   requestAnimationFrame(() => pop.classList.add('is-open'));
-  haptic('light');
 }
 
 /* ==================== Hero Compact ⋯ Context Menu ==================== */
@@ -1248,7 +1245,6 @@ function handlePopoverClick(e) {
 
   const backBtn = e.target.closest?.('[data-m-pop-back]');
   if (backBtn) {
-    haptic('light');
     if (backBtn.dataset.mPopBack === 'more') {
       renderMorePopover(activeAnchorEl || $('#mPlayerMoreBtn'), { replace: true });
     }
@@ -1259,7 +1255,6 @@ function handlePopoverClick(e) {
   if (heroBtn) {
     const act = heroBtn.dataset.mHeroAct;
     closeMobileSheet();
-    haptic('light');
     if (act === 'detail' && heroActionItemId) ctx.openDetail(heroActionKind, heroActionItemId);
     else if (act === 'shuffle') ctx.shuffleHero();
     else if (act === 'dislike' && heroActionItemId) ctx.dislikeHero(heroActionItemId);
@@ -1268,7 +1263,6 @@ function handlePopoverClick(e) {
 
   const rateBtn = e.target.closest?.('[data-m-rate]');
   if (rateBtn) {
-    haptic('light');
     ctx.setPlaybackRate(Number(rateBtn.dataset.mRate));
     closeMobileSheet();
     refreshMobilePlayerUi();
@@ -1277,7 +1271,6 @@ function handlePopoverClick(e) {
 
   const lineToggleBtn = e.target.closest?.('[data-m-line-toggle]');
   if (lineToggleBtn) {
-    haptic('light');
     mobileLinesExpanded = !mobileLinesExpanded;
     renderLinesPopover(activeAnchorEl || $('#mQuickLineBtn'), { replace: true });
     return;
@@ -1285,7 +1278,6 @@ function handlePopoverClick(e) {
 
   const lineBtn = e.target.closest?.('[data-m-line]');
   if (lineBtn) {
-    haptic('light');
     mobileLinesExpanded = false;
     ctx.switchLine(Number(lineBtn.dataset.mLine));
     closeMobileSheet();
@@ -1294,7 +1286,6 @@ function handlePopoverClick(e) {
 
   const enrichBtn = e.target.closest?.('[data-m-enrich-lines]');
   if (enrichBtn) {
-    haptic('light');
     enrichBtn.textContent = '全站补搜中…';
     const anchor = activeAnchorEl || $('#mQuickLineBtn');
     Promise.resolve(ctx.enrichLines?.()).then(() => {
@@ -1308,7 +1299,6 @@ function handlePopoverClick(e) {
   const decodeBtn = e.target.closest?.('[data-m-decode-route]');
   if (decodeBtn) {
     if (decodeBtn.disabled) return;
-    haptic('light');
     ctx.setDecodeRoute?.(decodeBtn.dataset.mDecodeRoute);
     closeMobileSheet();
     refreshMobilePlayerUi();
@@ -1317,7 +1307,6 @@ function handlePopoverClick(e) {
 
   const epBtn = e.target.closest?.('[data-m-play-ep]');
   if (epBtn) {
-    haptic('light');
     closeMobileSheet();
     ctx.switchEpisode(Number(epBtn.dataset.mPlayEp));
     return;
@@ -1325,7 +1314,6 @@ function handlePopoverClick(e) {
 
   const epModeBtn = e.target.closest?.('[data-m-ep-mode]');
   if (epModeBtn) {
-    haptic('light');
     mobileEpCloudMode = epModeBtn.dataset.mEpMode === 'cloud';
     renderEpisodesPopover(activeAnchorEl || $('#mQuickEpBtn'), { replace: true });
     return;
@@ -1333,7 +1321,6 @@ function handlePopoverClick(e) {
 
   const cloudFolderBtn = e.target.closest?.('[data-m-cloud-folder]');
   if (cloudFolderBtn) {
-    haptic('light');
     mobileCloudFolder = cloudFolderBtn.dataset.mCloudFolder || '';
     renderEpisodesPopover(activeAnchorEl || $('#mQuickEpBtn'), { replace: true });
     return;
@@ -1341,7 +1328,6 @@ function handlePopoverClick(e) {
 
   const cloudFileBtn = e.target.closest?.('[data-m-cloud-file]');
   if (cloudFileBtn) {
-    haptic('light');
     const f = mobileCloudVisibleFiles[Number(cloudFileBtn.dataset.mCloudFile)];
     closeMobileSheet();
     if (f) ctx.playCloudShareFile?.(f);
@@ -1350,14 +1336,12 @@ function handlePopoverClick(e) {
 
   const srBtn = e.target.closest?.('[data-m-sr]');
   if (srBtn) {
-    haptic('light');
     applyTouchSuperRes(srBtn.dataset.mSr);
     return;
   }
 
   const lutBtn = e.target.closest?.('[data-m-lut]');
   if (lutBtn) {
-    haptic('light');
     ctx.setEnhancementField('lut', lutBtn.dataset.mLut);
     refreshActivePopover();
     return;
@@ -1365,7 +1349,6 @@ function handlePopoverClick(e) {
 
   const dspBtn = e.target.closest?.('[data-m-audio-dsp]');
   if (dspBtn) {
-    haptic('light');
     const val = dspBtn.dataset.mAudioDsp;
     ctx.setEnhancementField('audio_dsp', val);
     const labelMap = { native: '原声直出', spatial_hrtf: '空间环绕音效', night_dialogue_boost: '影院人声增强' };
@@ -1376,7 +1359,6 @@ function handlePopoverClick(e) {
 
   const sleepBtn = e.target.closest?.('[data-m-sleep]');
   if (sleepBtn) {
-    haptic('light');
     const desktopBtn = $(`#moreSleepRow [data-sleep="${sleepBtn.dataset.mSleep}"]`);
     if (desktopBtn) desktopBtn.click();
     refreshActivePopover();
@@ -1385,7 +1367,6 @@ function handlePopoverClick(e) {
 
   const fitBtn = e.target.closest?.('[data-m-fit]');
   if (fitBtn) {
-    haptic('light');
     applyVideoFitMode(fitBtn.dataset.mFit === 'cover');
     ctx.showGestureToast(isFillMode ? '已切换满屏铺满' : '已切换比例适应', 1100);
     refreshActivePopover();
@@ -1394,14 +1375,12 @@ function handlePopoverClick(e) {
 
   const openPurifyBtn = e.target.closest?.('[data-m-open-purify]');
   if (openPurifyBtn) {
-    haptic('light');
     renderPurifyPopover(activeAnchorEl || $('#mPlayerMoreBtn'), { fromMore: true, replace: true });
     return;
   }
 
   const wmModeBtn = e.target.closest?.('[data-m-wm-mode]');
   if (wmModeBtn) {
-    haptic('light');
     const targetMode = wmModeBtn.dataset.mWmMode || 'off';
     // Phone thermal guard: disable heavy super-res only on phones (iPad allows concurrent SR + P1 deblend!)
     if (targetMode !== 'off' && !isIpadShell() && ctx.state.player.enhancement?.super_res !== 'off') {
@@ -1415,7 +1394,6 @@ function handlePopoverClick(e) {
 
   const recalBtn = e.target.closest?.('[data-m-recal-alpha]');
   if (recalBtn) {
-    haptic('light');
     ctx.recalibrateAlphaMatte?.();
     refreshActivePopover();
     return;
@@ -1423,7 +1401,6 @@ function handlePopoverClick(e) {
 
   const roiDrawBtn = e.target.closest?.('[data-m-roi-draw]');
   if (roiDrawBtn) {
-    haptic('medium');
     closeMobileSheet();
     ctx.enterManualRoiDraw?.();
     return;
@@ -1431,7 +1408,6 @@ function handlePopoverClick(e) {
 
   const roiClearBtn = e.target.closest?.('[data-m-roi-clear]');
   if (roiClearBtn) {
-    haptic('light');
     ctx.clearManualRois?.();
     refreshActivePopover();
     return;
@@ -1439,21 +1415,18 @@ function handlePopoverClick(e) {
 
   const openDecodeBtn = e.target.closest?.('[data-m-open-decode]');
   if (openDecodeBtn) {
-    haptic('light');
     renderDecodePopover(activeAnchorEl || $('#mPlayerMoreBtn'), { fromMore: true, replace: true });
     return;
   }
 
   const openTracksBtn = e.target.closest?.('[data-m-open-tracks]');
   if (openTracksBtn) {
-    haptic('light');
     renderTracksPopover(activeAnchorEl || $('#mPlayerMoreBtn'), { fromMore: true, replace: true });
     return;
   }
 
   const loadSubBtn = e.target.closest?.('[data-m-load-sub]');
   if (loadSubBtn) {
-    haptic('light');
     const input = $('#localSubFileInput');
     if (input) {
       input.value = '';
@@ -1464,7 +1437,6 @@ function handlePopoverClick(e) {
 
   const importXmlBtn = e.target.closest?.('[data-m-import-xml]');
   if (importXmlBtn) {
-    haptic('light');
     const input = $('#danmakuXmlInput');
     if (input) {
       input.value = '';
@@ -1475,7 +1447,6 @@ function handlePopoverClick(e) {
 
   const subTrackBtn = e.target.closest?.('[data-m-sub-track]');
   if (subTrackBtn) {
-    haptic('light');
     const raw = subTrackBtn.dataset.mSubTrack;
     const id = /^-?\d+$/.test(raw) ? Number(raw) : raw;
     ctx.tracksApi?.selectSubtitle?.(id);
@@ -1485,7 +1456,6 @@ function handlePopoverClick(e) {
 
   const subSizeBtn = e.target.closest?.('[data-m-sub-size]');
   if (subSizeBtn) {
-    haptic('light');
     ctx.tracksApi?.setSubSize?.(subSizeBtn.dataset.mSubSize);
     refreshActivePopover();
     return;
@@ -1493,7 +1463,6 @@ function handlePopoverClick(e) {
 
   const subDelayBtn = e.target.closest?.('[data-m-sub-delay]');
   if (subDelayBtn) {
-    haptic('light');
     const val = Number(subDelayBtn.dataset.mSubDelay);
     if (val === 0 && ctx.tracksApi?.resetSubDelay) {
       ctx.tracksApi.resetSubDelay();
@@ -1506,7 +1475,6 @@ function handlePopoverClick(e) {
 
   const audioTrackBtn = e.target.closest?.('[data-m-audio-track]');
   if (audioTrackBtn) {
-    haptic('light');
     const raw = audioTrackBtn.dataset.mAudioTrack;
     const id = /^-?\d+$/.test(raw) ? Number(raw) : raw;
     ctx.tracksApi?.selectAudio?.(id);
@@ -1527,7 +1495,6 @@ function handlePopoverChange(e) {
   const input = e.target;
   const key = input?.dataset?.mToggle;
   if (!key || !ctx) return;
-  haptic('light');
 
   if (key === 'split_compare') {
     ctx.toggleSplitCompare?.(input.checked);
@@ -1585,7 +1552,6 @@ export function revealMobileLockOverlay() {
   const stage = $('#playerStage');
   if (!stage) return;
   stage.classList.add('lock-hint-visible');
-  haptic('light');
   clearTimeout(lockHintTimer);
   lockHintTimer = setTimeout(() => {
     stage.classList.remove('lock-hint-visible');
@@ -1594,6 +1560,7 @@ export function revealMobileLockOverlay() {
 
 function setPlayerLocked(locked) {
   isScreenLocked = Boolean(locked);
+  haptic('lock');
   const stage = $('#playerStage');
   clearTimeout(lockHintTimer);
   stage?.classList.toggle('is-locked', isScreenLocked);
@@ -1631,50 +1598,41 @@ export function resetMobilePlayerState() {
 function bindMobilePlayerButtons() {
   $('#mCenterPlayBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('light');
     ctx?.togglePlayPause(false);
     refreshMobilePlayerUi();
   });
   $('#mCenterBack10Btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('light');
     ctx?.seekBy(-10);
   });
   $('#mCenterFwd10Btn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('light');
     ctx?.seekBy(10);
   });
   $('#mSideLockBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('medium');
     setPlayerLocked(true);
   });
   $('#mUnlockBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('medium');
     setPlayerLocked(false);
   });
   $('#mPlayerLockBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('medium');
     setPlayerLocked(true);
   });
   $('#mPlayerPipBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('light');
     closeMobileSheet();
     $('#playerPipBtn')?.click();
   });
   $('#mPlayerCastBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('light');
     closeMobileSheet();
     $('#playerCastBtn')?.click();
   });
   $('#mPlayerSideBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('light');
     closeMobileSheet();
     ctx?.toggleTheaterSide?.();
   });
@@ -1685,24 +1643,20 @@ function bindMobilePlayerButtons() {
   });
   $('#mQuickPlayBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('light');
     ctx?.togglePlayPause(false);
     refreshMobilePlayerUi();
   });
   $('#mQuickNextBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('light');
     closeMobileSheet();
     ctx?.playNextEpisode?.();
   });
   $('#mQuickMuteBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('light');
     ctx?.toggleMute?.();
   });
   $('#mQuickDanmakuBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('light');
     ctx?.bumpHud?.();
     const el = $('#toggleDanmakuChk');
     if (el) {
@@ -1739,7 +1693,6 @@ function bindMobilePlayerButtons() {
   });
   $('#mQuickFsBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    haptic('light');
     closeMobileSheet();
     ctx?.toggleFullscreen();
   });

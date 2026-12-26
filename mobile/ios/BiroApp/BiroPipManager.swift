@@ -17,6 +17,7 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
     private var readyObservation: NSKeyValueObservation?
     private var possibleObservation: NSKeyValueObservation?
     private var pendingStart = false
+    private var sessionToken: Int = 0
     private var onStateChanged: ((Bool, Double, Bool) -> Void)?
 
     private override init() {
@@ -78,6 +79,8 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
         self.hostView = host
         self.pipController = pip
         self.pendingStart = true
+        self.sessionToken += 1
+        let token = self.sessionToken
 
         if startSec > 0.5 {
             let target = CMTime(seconds: startSec, preferredTimescale: 600)
@@ -88,20 +91,28 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
             avPlayer.rate = rate
         }
 
-        // Wait for AVPictureInPictureController.isPictureInPicturePossible == true, then launch!
-        possibleObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] controller, _ in
+        // Observe BOTH player item readiness and AVPictureInPictureController availability
+        readyObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] playerItem, _ in
             DispatchQueue.main.async {
-                guard let self = self, self.pendingStart, controller.isPictureInPicturePossible else { return }
-                self.pendingStart = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                    controller.startPictureInPicture()
+                guard let self = self, self.sessionToken == token else { return }
+                if playerItem.status == .failed {
+                    self.stopInternal(notify: true)
+                    return
                 }
+                self.tryStartIfReady(token: token)
             }
         }
 
-        // Safety timeout: if stream fails to become PiP-ready within 5s, clean up cleanly
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5.5) { [weak self] in
-            guard let self = self, self.pendingStart else { return }
+        possibleObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                guard let self = self, self.sessionToken == token else { return }
+                self.tryStartIfReady(token: token)
+            }
+        }
+
+        // Safety timeout: if slow HLS stream fails to become PiP-ready within 9s, clean up cleanly
+        DispatchQueue.main.asyncAfter(deadline: .now() + 9.0) { [weak self] in
+            guard let self = self, self.sessionToken == token, self.pendingStart else { return }
             self.pendingStart = false
             self.stopInternal(notify: true)
         }
@@ -109,10 +120,31 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
         return true
     }
 
+    private func tryStartIfReady(token: Int) {
+        guard sessionToken == token,
+              pendingStart,
+              let pip = pipController else {
+            return
+        }
+        let itemStatus = player?.currentItem?.status
+        if itemStatus == .failed {
+            stopInternal(notify: true)
+            return
+        }
+        guard pip.isPictureInPicturePossible && itemStatus != .failed else { return }
+        pendingStart = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self = self, self.sessionToken == token else { return }
+            self.pipController?.startPictureInPicture()
+        }
+    }
+
     func stop() {
         if let pip = pipController, pip.isPictureInPictureActive {
+            pendingStart = false
             pip.stopPictureInPicture()
         } else {
+            pipController?.stopPictureInPicture()
             stopInternal(notify: true)
         }
     }
@@ -129,6 +161,7 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
         let (sec, wasPlaying) = currentPlaybackSnapshot()
         let cb = onStateChanged
 
+        sessionToken += 1
         readyObservation?.invalidate()
         readyObservation = nil
         possibleObservation?.invalidate()

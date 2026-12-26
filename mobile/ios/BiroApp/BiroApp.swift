@@ -163,53 +163,6 @@ struct BiroRootView: View {
                 }
             }
 
-            // Native iOS / iPadOS 26+ (incl. iOS 27) Liquid Glass Circular Back Button on Detail screen
-            if bridgeState.serverUrl != nil && showNativeDetailBack {
-                VStack {
-                    HStack {
-                        BiroGlassBackCircleButton(isDark: bridgeState.isDarkTheme) {
-                            bridgeState.webView?.evaluateJavaScript("window.__biroGoBack && window.__biroGoBack();", completionHandler: nil)
-                        }
-                        .padding(.leading, isIpad ? 22 : 14)
-                        .padding(.top, isIpad ? 12 : 8)
-                        Spacer()
-                    }
-                    Spacer()
-                }
-                .transition(.scale(scale: 0.85).combined(with: .opacity))
-            }
-
-            // Native iOS 26 / 27+ Liquid Glass Circular Search Button on iPhone top-right
-            if bridgeState.serverUrl != nil && showNativeSearchBtn {
-                VStack {
-                    HStack {
-                        Spacer()
-                        BiroGlassSearchCircleButton(isDark: bridgeState.isDarkTheme) {
-                            bridgeState.openSearch()
-                        }
-                        .padding(.trailing, 14)
-                        .padding(.top, 8)
-                    }
-                    Spacer()
-                }
-                .transition(.scale(scale: 0.85).combined(with: .opacity))
-            }
-
-            // Native iPadOS 26 / 27+ Liquid Glass Centered Top Navigation Pill (PC-parity iPad navigation)
-            if bridgeState.serverUrl != nil && showNativeIpadNav {
-                VStack {
-                    BiroIpadLiquidGlassNavPill(
-                        activeView: bridgeState.activeView,
-                        isDark: bridgeState.isDarkTheme
-                    ) { targetView in
-                        bridgeState.navigateTo(targetView)
-                    }
-                    .padding(.top, 8)
-                    Spacer()
-                }
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-
             // iOS 16–18 continuous linear-drag fallback tab bar (iOS 26+ uses native UITabBarController above)
             if bridgeState.serverUrl != nil && !isLiquidGlassOS && showNativeTabBar {
                 BiroLiquidGlassTabBar(
@@ -220,6 +173,39 @@ struct BiroRootView: View {
                 }
                 .padding(.bottom, 6)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        // Tight safe-area overlays for native iOS / iPadOS 26+ floating glass controls (never block touches elsewhere)
+        .overlay(alignment: .topLeading) {
+            if bridgeState.serverUrl != nil && showNativeDetailBack {
+                BiroGlassBackCircleButton(isDark: bridgeState.isDarkTheme) {
+                    bridgeState.webView?.evaluateJavaScript("window.__biroGoBack && window.__biroGoBack();", completionHandler: nil)
+                }
+                .padding(.leading, isIpad ? 22 : 14)
+                .padding(.top, isIpad ? 12 : 8)
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if bridgeState.serverUrl != nil && showNativeSearchBtn {
+                BiroGlassSearchCircleButton(isDark: bridgeState.isDarkTheme) {
+                    bridgeState.openSearch()
+                }
+                .padding(.trailing, 14)
+                .padding(.top, 8)
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
+        }
+        .overlay(alignment: .top) {
+            if bridgeState.serverUrl != nil && showNativeIpadNav {
+                BiroIpadLiquidGlassNavPill(
+                    activeView: bridgeState.activeView,
+                    isDark: bridgeState.isDarkTheme
+                ) { targetView in
+                    bridgeState.navigateTo(targetView)
+                }
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .statusBarHidden(bridgeState.playerOpen)

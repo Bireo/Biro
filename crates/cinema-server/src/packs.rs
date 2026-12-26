@@ -192,7 +192,8 @@ impl PackManager {
     pub fn new(data_dir: PathBuf, initial_config: Option<PackDownloadConfig>) -> Self {
         let http = Client::builder()
             .user_agent(PACK_UA)
-            .connect_timeout(Duration::from_secs(8))
+            .connect_timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(30))
             .tcp_nodelay(true)
             .pool_max_idle_per_host(12)
             .build()
@@ -400,18 +401,40 @@ impl PackManager {
         find_file_recursive(&mpv_dir, "ffmpeg.exe", 3)
     }
 
-    pub fn find_rife_script(&self) -> Option<PathBuf> {
+    pub fn find_rife_model(&self) -> Option<PathBuf> {
         let enh = self.enhancer_dir();
         let vs_models = enh.join("vapoursynth").join("vs-plugins").join("models");
-        let has_model = enh.join("models").join("rife_v4.25_lite.onnx").is_file()
-            || vs_models.join("rife").join("rife_v4.25_lite.onnx").is_file()
-            || vs_models.join("rife_v2").join("rife_v4.25_lite.onnx").is_file();
-        let vpy = enh.join("scripts").join("rife_60fps.vpy");
-        if has_model && vpy.is_file() && self.has_vapoursynth_runtime() {
+        [
+            enh.join("models").join("rife_v4.25_lite.onnx"),
+            vs_models.join("rife").join("rife_v4.25_lite.onnx"),
+            vs_models.join("rife_v2").join("rife_v4.25_lite.onnx"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+    }
+
+    pub fn find_rife_script(&self) -> Option<PathBuf> {
+        let vpy = self.enhancer_dir().join("scripts").join("rife_60fps.vpy");
+        if self.find_rife_model().is_some() && vpy.is_file() && self.has_vapoursynth_runtime() {
             Some(vpy)
         } else {
             None
         }
+    }
+
+    pub fn is_pack_installed(&self, pack_id: &str) -> bool {
+        let Some(def) = self.find_definition(pack_id) else {
+            return false;
+        };
+        if def.assets.is_empty() {
+            return false;
+        }
+        let dir = self.resolve_pack_dir(&def.install_target);
+        def.assets.iter().all(|a| {
+            std::fs::metadata(dir.join(&a.rel_path))
+                .map(|m| m.is_file() && m.len() >= a.min_bytes.max(1))
+                .unwrap_or(false)
+        })
     }
 
     pub fn has_vapoursynth_runtime(&self) -> bool {
@@ -955,6 +978,68 @@ impl PackManager {
         }
     }
 
+    fn protected_asset_paths_for_other_packs(
+        &self,
+        dir: &Path,
+        def: &PackDefinition,
+    ) -> std::collections::HashSet<PathBuf> {
+        let mut protected = std::collections::HashSet::new();
+        for other in self.all_definitions() {
+            if other.id == def.id || other.install_target != def.install_target {
+                continue;
+            }
+            let has_manifest = dir.join(manifest_filename(&other.id)).is_file();
+            let all_assets_present = !other.assets.is_empty()
+                && other.assets.iter().all(|oa| {
+                    std::fs::metadata(dir.join(&oa.rel_path))
+                        .map(|m| m.is_file() && m.len() >= oa.min_bytes.max(1))
+                        .unwrap_or(false)
+                });
+            if has_manifest || all_assets_present {
+                for oa in &other.assets {
+                    protected.insert(dir.join(&oa.rel_path));
+                }
+            }
+        }
+        protected
+    }
+
+    fn cleanup_failed_install(&self, dir: &Path, def: &PackDefinition, newly_written: &[PathBuf]) {
+        let protected = self.protected_asset_paths_for_other_packs(dir, def);
+
+        for asset in &def.assets {
+            let p = dir.join(&asset.rel_path);
+            let part = part_path(&p);
+            if part.is_file() {
+                let _ = std::fs::remove_file(&part);
+            }
+            // Remove any split archive fragments (`downloads/*.7z.*`) owned by this pack
+            if asset.rel_path.starts_with("downloads/") && asset.rel_path.contains(".7z.") {
+                if !protected.contains(&p) && p.is_file() {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+
+        for path in newly_written {
+            if protected.contains(path) {
+                continue;
+            }
+            if path.is_file() {
+                let _ = std::fs::remove_file(path);
+            }
+            let part = part_path(path);
+            if part.is_file() {
+                let _ = std::fs::remove_file(&part);
+            }
+        }
+
+        let pack_manifest = dir.join(manifest_filename(&def.id));
+        if pack_manifest.is_file() {
+            let _ = std::fs::remove_file(&pack_manifest);
+        }
+    }
+
     async fn run_install_task(&self, def: PackDefinition, cancel: Arc<AtomicBool>) {
         let cfg = self.get_config();
         let dir = self.resolve_pack_dir(&def.install_target);
@@ -976,21 +1061,24 @@ impl PackManager {
         }
 
         let probes = self.last_mirror_probes();
+        let protected_paths = self.protected_asset_paths_for_other_packs(&dir, &def);
+        let mut newly_written_files: Vec<PathBuf> = Vec::new();
         let mut manifest_lines: Vec<(String, String)> = Vec::new();
         let mut completed_bytes: u64 = 0;
         let files_total = def.assets.len();
 
         for (idx, asset) in def.assets.iter().enumerate() {
             if cancel.load(Ordering::SeqCst) {
+                self.cleanup_failed_install(&dir, &def, &newly_written_files);
                 self.set_progress(PackInstallProgress {
                     pack_id: def.id,
                     status: "cancelled".into(),
                     current_file: asset.rel_path.clone(),
                     active_mirror: String::new(),
-                    files_done: idx,
+                    files_done: 0,
                     files_total,
-                    downloaded_bytes: completed_bytes,
-                    total_bytes: def.approx_total_bytes.max(completed_bytes),
+                    downloaded_bytes: 0,
+                    total_bytes: def.approx_total_bytes,
                     speed_bps: 0,
                     message: "下载已取消".into(),
                     error: None,
@@ -1068,7 +1156,6 @@ impl PackManager {
                             url,
                             &dst,
                             completed_bytes,
-                            Duration::from_secs(cfg.timeout_sec.clamp(10, 300)),
                             &cancel,
                         )
                         .await
@@ -1076,6 +1163,9 @@ impl PackManager {
                         Ok((sha_hex, bytes_written)) => {
                             asset_hash = Some(sha_hex);
                             asset_size = bytes_written;
+                            if !protected_paths.contains(&dst) {
+                                newly_written_files.push(dst.clone());
+                            }
                             break;
                         }
                         Err(e) => {
@@ -1089,15 +1179,16 @@ impl PackManager {
             }
 
             if cancel.load(Ordering::SeqCst) {
+                self.cleanup_failed_install(&dir, &def, &newly_written_files);
                 self.set_progress(PackInstallProgress {
                     pack_id: def.id,
                     status: "cancelled".into(),
                     current_file: asset.rel_path.clone(),
                     active_mirror: String::new(),
-                    files_done: idx,
+                    files_done: 0,
                     files_total,
-                    downloaded_bytes: completed_bytes,
-                    total_bytes: def.approx_total_bytes.max(completed_bytes),
+                    downloaded_bytes: 0,
+                    total_bytes: def.approx_total_bytes,
                     speed_bps: 0,
                     message: "下载已取消".into(),
                     error: None,
@@ -1146,15 +1237,16 @@ impl PackManager {
                                 error: None,
                             });
                             if let Err(e) = extract_archive_to(&dst, &target_dir) {
+                                self.cleanup_failed_install(&dir, &def, &newly_written_files);
                                 self.set_progress(PackInstallProgress {
                                     pack_id: def.id,
                                     status: "failed".into(),
                                     current_file: asset.rel_path.clone(),
                                     active_mirror: String::new(),
-                                    files_done: idx,
+                                    files_done: 0,
                                     files_total,
-                                    downloaded_bytes: completed_bytes,
-                                    total_bytes: def.approx_total_bytes.max(completed_bytes),
+                                    downloaded_bytes: 0,
+                                    total_bytes: def.approx_total_bytes,
                                     speed_bps: 0,
                                     message: format!("解压 {} 失败", asset.rel_path),
                                     error: Some(e),
@@ -1167,15 +1259,16 @@ impl PackManager {
                     }
                 }
                 None => {
+                    self.cleanup_failed_install(&dir, &def, &newly_written_files);
                     self.set_progress(PackInstallProgress {
                         pack_id: def.id,
                         status: "failed".into(),
                         current_file: asset.rel_path.clone(),
                         active_mirror: String::new(),
-                        files_done: idx,
+                        files_done: 0,
                         files_total,
-                        downloaded_bytes: completed_bytes,
-                        total_bytes: def.approx_total_bytes.max(completed_bytes),
+                        downloaded_bytes: 0,
+                        total_bytes: def.approx_total_bytes,
                         speed_bps: 0,
                         message: format!("下载 {} 失败，请切换镜像线路或检查网络", asset.rel_path),
                         error: Some(last_err),
@@ -1183,20 +1276,6 @@ impl PackManager {
                     return;
                 }
             }
-        }
-
-        // Write pack-specific SHA-256 manifest (plus unified manifest.sha256 for enhancer dir)
-        let manifest_body: String = manifest_lines
-            .iter()
-            .map(|(h, p)| format!("{h}  {p}\n"))
-            .collect();
-        let _ = std::fs::write(dir.join(manifest_filename(&def.id)), &manifest_body);
-        if def.install_target == "enhancer" {
-            let _ = std::fs::write(dir.join("manifest.sha256"), &manifest_body);
-        }
-
-        if def.id == "native-mpv-gpu" || def.id == "shaders-pro" {
-            self.ensure_bundled_shaders();
         }
 
         // Assemble and safely extract multi-volume `.7z.001` + `.7z.002` TensorRT runtime archive
@@ -1220,15 +1299,16 @@ impl PackManager {
                 error: None,
             });
             if let Err(e) = extract_split_7z_to(&[p1, p2], &target_plugins) {
+                self.cleanup_failed_install(&dir, &def, &newly_written_files);
                 self.set_progress(PackInstallProgress {
                     pack_id: def.id,
                     status: "failed".into(),
                     current_file: "vsmlrt-windows-x64-tensorrt.v15.16.7z".into(),
                     active_mirror: String::new(),
-                    files_done: files_total,
+                    files_done: 0,
                     files_total,
-                    downloaded_bytes: completed_bytes,
-                    total_bytes: def.approx_total_bytes.max(completed_bytes),
+                    downloaded_bytes: 0,
+                    total_bytes: def.approx_total_bytes,
                     speed_bps: 0,
                     message: "解压 TensorRT 分卷包失败".into(),
                     error: Some(e),
@@ -1236,6 +1316,20 @@ impl PackManager {
                 return;
             }
             post_extract_normalize(&def.id, &dir, &target_plugins);
+        }
+
+        // Write pack-specific SHA-256 manifest (plus unified manifest.sha256 for enhancer dir)
+        let manifest_body: String = manifest_lines
+            .iter()
+            .map(|(h, p)| format!("{h}  {p}\n"))
+            .collect();
+        let _ = std::fs::write(dir.join(manifest_filename(&def.id)), &manifest_body);
+        if def.install_target == "enhancer" {
+            let _ = std::fs::write(dir.join("manifest.sha256"), &manifest_body);
+        }
+
+        if def.id == "native-mpv-gpu" || def.id == "shaders-pro" {
+            self.ensure_bundled_shaders();
         }
 
         if def.generate_vpy {
@@ -1295,77 +1389,184 @@ impl PackManager {
         url: &str,
         dst: &Path,
         prior_bytes: u64,
-        timeout: Duration,
         cancel: &Arc<AtomicBool>,
     ) -> Result<(String, u64), String> {
-        let resp = self
-            .http
-            .get(url)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    "连接/响应超时".to_string()
-                } else {
-                    e.to_string()
-                }
-            })?;
-        if !resp.status().is_success() {
-            return Err(format!("HTTP {}", resp.status().as_u16()));
-        }
-
-        let content_len = resp.content_length().unwrap_or(asset.approx_bytes);
+        const MAX_RESUME_RETRIES: usize = 4;
         let part = part_path(dst);
-        let mut file = tokio::fs::File::create(&part)
-            .await
-            .map_err(|e| format!("无法写入临时文件: {e}"))?;
 
-        let mut hasher = Sha256::new();
-        let mut written: u64 = 0;
-        let start = Instant::now();
-        let mut last_report = Instant::now();
-        let mut stream = resp.bytes_stream();
-
-        while let Some(chunk_res) = stream.next().await {
+        for attempt in 0..=MAX_RESUME_RETRIES {
             if cancel.load(Ordering::SeqCst) {
-                drop(file);
-                let _ = tokio::fs::remove_file(&part).await;
                 return Err("已取消".into());
             }
-            let chunk = chunk_res.map_err(|e| format!("流传输中断: {e}"))?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| format!("磁盘写入失败: {e}"))?;
-            hasher.update(&chunk);
-            written += chunk.len() as u64;
 
-            if last_report.elapsed() >= Duration::from_millis(160) {
-                last_report = Instant::now();
-                let elapsed = start.elapsed().as_secs_f64().max(0.05);
-                let speed_bps = (written as f64 / elapsed) as u64;
-                self.set_progress(PackInstallProgress {
-                    pack_id: def.id.clone(),
-                    status: "downloading".into(),
-                    current_file: asset.rel_path.clone(),
-                    active_mirror: mirror_label.to_string(),
-                    files_done: idx,
-                    files_total: def.assets.len(),
-                    downloaded_bytes: prior_bytes + written,
-                    total_bytes: def
-                        .approx_total_bytes
-                        .max(prior_bytes + content_len.max(written)),
-                    speed_bps,
-                    message: format!("正在经由 {mirror_label} 下载 {}…", asset.rel_path),
-                    error: None,
-                });
+            let existing_len = tokio::fs::metadata(&part)
+                .await
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .unwrap_or(0);
+
+            let mut req = self
+                .http
+                .get(url)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity");
+            if existing_len > 0 {
+                req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
             }
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = if e.is_timeout() {
+                        "连接/读取超时".to_string()
+                    } else {
+                        e.to_string()
+                    };
+                    if attempt < MAX_RESUME_RETRIES
+                        && existing_len > 0
+                        && !cancel.load(Ordering::SeqCst)
+                    {
+                        tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                        continue;
+                    }
+                    return Err(msg);
+                }
+            };
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
+                let complete = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.rsplit('/').next())
+                    .and_then(|n| n.trim().parse::<u64>().ok())
+                    .map(|total| total == existing_len)
+                    .unwrap_or(false);
+                if complete {
+                    break;
+                }
+                let _ = tokio::fs::remove_file(&part).await;
+                if attempt < MAX_RESUME_RETRIES {
+                    continue;
+                }
+                return Err("HTTP 416 Range Not Satisfiable".into());
+            }
+
+            if !status.is_success() {
+                return Err(format!("HTTP {}", status.as_u16()));
+            }
+
+            let supports_range = status == reqwest::StatusCode::PARTIAL_CONTENT
+                || resp
+                    .headers()
+                    .get(reqwest::header::ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_ascii_lowercase().contains("bytes"))
+                    .unwrap_or(false);
+
+            let resp_content_len = resp.content_length();
+            let (mut file, mut written, expected_total) =
+                if status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0 {
+                    let f = tokio::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&part)
+                        .await
+                        .map_err(|e| format!("无法追加临时文件: {e}"))?;
+                    let total = resp_content_len
+                        .map(|rem| existing_len + rem)
+                        .unwrap_or(asset.approx_bytes.max(existing_len));
+                    (f, existing_len, total)
+                } else {
+                    let f = tokio::fs::File::create(&part)
+                        .await
+                        .map_err(|e| format!("无法写入临时文件: {e}"))?;
+                    let total = resp_content_len.unwrap_or(asset.approx_bytes);
+                    (f, 0u64, total)
+                };
+
+            let start = Instant::now();
+            let mut attempt_bytes: u64 = 0;
+            let mut last_report = Instant::now();
+            let mut stream = resp.bytes_stream();
+            let mut stream_err: Option<String> = None;
+
+            while let Some(chunk_res) = stream.next().await {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = file.flush().await;
+                    drop(file);
+                    return Err("已取消".into());
+                }
+                let chunk = match chunk_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        stream_err = Some(format!("流传输中断: {e}"));
+                        break;
+                    }
+                };
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| format!("磁盘写入失败: {e}"))?;
+                written += chunk.len() as u64;
+                attempt_bytes += chunk.len() as u64;
+
+                if last_report.elapsed() >= Duration::from_millis(160) {
+                    last_report = Instant::now();
+                    let elapsed = start.elapsed().as_secs_f64().max(0.05);
+                    let speed_bps = (attempt_bytes as f64 / elapsed) as u64;
+                    self.set_progress(PackInstallProgress {
+                        pack_id: def.id.clone(),
+                        status: "downloading".into(),
+                        current_file: asset.rel_path.clone(),
+                        active_mirror: mirror_label.to_string(),
+                        files_done: idx,
+                        files_total: def.assets.len(),
+                        downloaded_bytes: prior_bytes + written,
+                        total_bytes: def
+                            .approx_total_bytes
+                            .max(prior_bytes + expected_total.max(written)),
+                        speed_bps,
+                        message: format!("正在经由 {mirror_label} 下载 {}…", asset.rel_path),
+                        error: None,
+                    });
+                }
+            }
+
+            file.flush()
+                .await
+                .map_err(|e| format!("刷新缓存失败: {e}"))?;
+            drop(file);
+
+            if stream_err.is_none() {
+                if let Some(expected_rem) = resp_content_len {
+                    if attempt_bytes < expected_rem {
+                        stream_err = Some(format!(
+                            "流提前结束 ({attempt_bytes}/{expected_rem} bytes)"
+                        ));
+                    }
+                }
+            }
+
+            if let Some(err_msg) = stream_err {
+                if attempt < MAX_RESUME_RETRIES
+                    && !cancel.load(Ordering::SeqCst)
+                    && (written > 0 || supports_range)
+                {
+                    tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                    continue;
+                }
+                // Keep `.part` on disk across mirror failover so the next mirror can resume via HTTP 206
+                return Err(err_msg);
+            }
+
+            break;
         }
 
-        file.flush()
+        let written = tokio::fs::metadata(&part)
             .await
-            .map_err(|e| format!("刷新缓存失败: {e}"))?;
-        drop(file);
+            .map(|m| m.len())
+            .map_err(|e| format!("无法读取临时文件信息: {e}"))?;
 
         if written < asset.min_bytes.max(64) {
             let _ = tokio::fs::remove_file(&part).await;
@@ -1383,7 +1584,12 @@ impl PackManager {
             }
         }
 
-        let sha_hex = hex::encode(hasher.finalize());
+        // Always re-hash `.part` from byte 0 so SHA-256 is 100% exact across Range resumes & mirror failovers
+        let part_for_hash = part.clone();
+        let sha_hex = tokio::task::spawn_blocking(move || compute_file_sha256(&part_for_hash))
+            .await
+            .map_err(|e| format!("SHA-256 计算线程失败: {e}"))?
+            .map_err(|e| format!("计算 SHA-256 失败: {e}"))?;
         if let Some(expected) = &asset.expected_sha256 {
             if !sha_hex.eq_ignore_ascii_case(expected.trim()) {
                 let _ = tokio::fs::remove_file(&part).await;
@@ -2158,6 +2364,11 @@ pub fn normalize_vapoursynth_layout(pack_root: &Path) {
                 copy_if_missing_or_diff_size(&src, &canonical_vs_rife);
             }
             copy_if_missing_or_diff_size(&src, &pack_models.join("rife_v4.25_lite.onnx"));
+        } else if pack_models.join("rife_v4.25_lite.onnx").is_file() {
+            copy_if_missing_or_diff_size(
+                &pack_models.join("rife_v4.25_lite.onnx"),
+                &vs_models.join("rife").join("rife_v4.25_lite.onnx"),
+            );
         }
 
         // Copy contrib-models animejanaiV3-HD-L3.onnx -> models/animejanai_x2.onnx
@@ -3040,6 +3251,82 @@ mod tests {
         assert_eq!(mgr.find_definition("sr-l4-onnx").unwrap().id, "ai-sr-rife-dml");
         assert_eq!(mgr.find_definition("migan-roi-onnx").unwrap().id, "ai-inpaint-pro");
         assert_eq!(mgr.find_definition("lama-roi-onnx").unwrap().id, "ai-inpaint-pro");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn failed_install_cleans_part_and_partial_assets_without_touching_shared_files() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "biro-failed-cleanup-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mgr = PackManager::new(tmp_dir.clone(), None);
+        let enh = mgr.enhancer_dir();
+        std::fs::create_dir_all(enh.join("downloads")).unwrap();
+        std::fs::create_dir_all(enh.join("models")).unwrap();
+
+        // Mark `ai-sr-rife-dml` as already installed with a shared VapourSynth file
+        let shared_vs = enh.join("downloads/VapourSynth64-Portable-R70.zip");
+        let shared_span = enh.join("models/span_x2_fp16.onnx");
+        std::fs::write(&shared_vs, b"shared-vs-zip").unwrap();
+        std::fs::write(&shared_span, b"shared-span-model").unwrap();
+        let h = compute_file_sha256(&shared_vs).unwrap();
+        std::fs::write(
+            enh.join(manifest_filename("ai-sr-rife-dml")),
+            format!("{h}  downloads/VapourSynth64-Portable-R70.zip\n"),
+        )
+        .unwrap();
+
+        // Simulate a failed `nvidia-tensorrt-pro` install leaving split archives, `.part` files,
+        // and a partial newly written file (plus accidentally listing a shared file in newly_written)
+        let trt_def = mgr
+            .find_definition("nvidia-tensorrt-pro")
+            .expect("nvidia-tensorrt-pro def");
+        let trt1 = enh.join("downloads/vsmlrt-windows-x64-tensorrt.v15.16.7z.001");
+        let trt2 = enh.join("downloads/vsmlrt-windows-x64-tensorrt.v15.16.7z.002");
+        let trt2_part = part_path(&trt2);
+        std::fs::write(&trt1, b"part1-data").unwrap();
+        std::fs::write(&trt2_part, b"partial-part2-data").unwrap();
+
+        let newly_written = vec![trt1.clone(), shared_vs.clone()];
+        mgr.cleanup_failed_install(&enh, &trt_def, &newly_written);
+
+        assert!(!trt1.exists(), "split archive 001 must be removed on failed install");
+        assert!(!trt2_part.exists(), ".part file must be removed on failed install");
+        assert!(
+            shared_vs.exists(),
+            "shared asset owned by another installed pack must remain intact"
+        );
+        assert!(
+            shared_span.exists(),
+            "unrelated installed pack model must remain intact"
+        );
+
+        // Also test a failed multi-asset pack (`whisper-ai-sub`) leaving 1 completed file + 1 `.part`
+        let whisper_def = mgr
+            .find_definition("whisper-ai-sub")
+            .expect("whisper-ai-sub def");
+        let w_cli_zip = enh.join(&whisper_def.assets[0].rel_path);
+        let w_model_part = part_path(&enh.join(&whisper_def.assets[1].rel_path));
+        if let Some(p) = w_cli_zip.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        if let Some(p) = w_model_part.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(&w_cli_zip, b"whisper-cli-zip").unwrap();
+        std::fs::write(&w_model_part, b"whisper-model-partial").unwrap();
+
+        mgr.cleanup_failed_install(&enh, &whisper_def, &[w_cli_zip.clone()]);
+        assert!(
+            !w_cli_zip.exists(),
+            "partial newly written file must be removed so pack resets to 0/N"
+        );
+        assert!(
+            !w_model_part.exists(),
+            "whisper .part file must be removed on failed install"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

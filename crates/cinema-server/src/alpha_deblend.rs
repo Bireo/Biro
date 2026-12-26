@@ -473,6 +473,7 @@ pub fn solve_alpha_matte_from_images(
     let mut r2_cnt = 0usize;
     let mut active_alpha_sum = 0.0f32;
     let mut active_cnt = 0usize;
+    let mut high_alpha_cnt = 0usize;
     let mut weights = vec![1.0f32; k_frames];
 
     for idx in 0..npix {
@@ -591,6 +592,9 @@ pub fn solve_alpha_matte_from_images(
         r2_cnt += 1;
         active_alpha_sum += alpha;
         active_cnt += 1;
+        if alpha >= 0.78 {
+            high_alpha_cnt += 1;
+        }
     }
 
     // Light 3x3 outlier cleanup on isolated 1px speckles in alpha_map (preserves sharp strokes)
@@ -620,13 +624,41 @@ pub fn solve_alpha_matte_from_images(
         }
     }
 
+    let mean_alpha = if active_cnt > 0 {
+        active_alpha_sum / active_cnt as f32
+    } else {
+        0.0
+    };
+    let confidence = if r2_cnt > 0 {
+        r2_sum / r2_cnt as f32
+    } else {
+        0.0
+    };
+    let coverage_ratio = active_cnt as f32 / npix.max(1) as f32;
+    let high_alpha_ratio = high_alpha_cnt as f32 / active_cnt.max(1) as f32;
+    let strategy = if active_cnt < 10 {
+        "empty"
+    } else if mean_alpha <= 0.68 && confidence >= 0.50 && high_alpha_ratio < 0.25 {
+        "deblend"
+    } else if mean_alpha <= 0.78 && confidence >= 0.45 && high_alpha_ratio < 0.35 {
+        "hybrid"
+    } else {
+        "opaque"
+    };
+
     let mut matte_img = RgbaImage::new(w, h);
     let mut mask_img = GrayImage::new(w, h);
     for y in 0..hu {
         for x in 0..wu {
             let idx = y * wu + x;
             let a = alpha_map[idx];
-            let a_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            // Zero out matte alpha for opaque watermarks so WebGL never applies 1/(1-a) ghosting,
+            // while preserving the exact tight stroke mask for GPU AI inpainting.
+            let a_u8 = if strategy == "opaque" {
+                0
+            } else {
+                (a * 255.0).round().clamp(0.0, 255.0) as u8
+            };
             let c = color_map[idx];
             matte_img.put_pixel(
                 x as u32,
@@ -654,27 +686,6 @@ pub fn solve_alpha_matte_from_images(
     mask_img
         .write_to(&mut Cursor::new(&mut mask_png), ImageFormat::Png)
         .map_err(|e| format!("编码笔画掩码 PNG 失败: {e}"))?;
-
-    let mean_alpha = if active_cnt > 0 {
-        active_alpha_sum / active_cnt as f32
-    } else {
-        0.0
-    };
-    let confidence = if r2_cnt > 0 {
-        r2_sum / r2_cnt as f32
-    } else {
-        0.0
-    };
-    let coverage_ratio = active_cnt as f32 / npix.max(1) as f32;
-    let strategy = if active_cnt < 10 {
-        "empty"
-    } else if mean_alpha <= 0.72 && confidence >= 0.42 {
-        "deblend"
-    } else if mean_alpha <= 0.85 {
-        "hybrid"
-    } else {
-        "opaque"
-    };
 
     let resp = AlphaSolveResponse {
         ok: true,
@@ -1194,6 +1205,78 @@ mod tests {
         assert_eq!(
             outside_touched, 0,
             "clean pixels outside watermark strokes must suffer ZERO damage"
+        );
+    }
+
+    #[test]
+    fn opaque_stroked_watermark_routes_to_opaque_without_ghosting() {
+        let w = 120u32;
+        let h = 64u32;
+        let mut true_alpha = vec![0.0f32; (w * h) as usize];
+        let mut true_color = vec![[0.0f32; 3]; (w * h) as usize];
+
+        // Opaque black-outlined gold watermark (outer 2px dark outline + inner gold stroke)
+        for y in 18..30 {
+            for x in 20..100 {
+                let idx = (y * w + x) as usize;
+                let is_border = y < 20 || y >= 28 || x < 22 || x >= 98;
+                true_alpha[idx] = 1.0;
+                true_color[idx] = if is_border {
+                    [0.03, 0.03, 0.03]
+                } else {
+                    [0.95, 0.78, 0.12]
+                };
+            }
+        }
+
+        let mut frames = Vec::new();
+        for k in 0..24u32 {
+            let mut obs = RgbImage::new(w, h);
+            let base_r = ((k * 41) % 200 + 30) as f32 / 255.0;
+            let base_g = ((k * 67 + 50) % 200 + 30) as f32 / 255.0;
+            let base_b = ((k * 97 + 90) % 200 + 30) as f32 / 255.0;
+            for y in 0..h {
+                for x in 0..w {
+                    let gx = ((x as f32 + k as f32 * 5.0) * 0.05).sin() * 0.09;
+                    let gy = ((y as f32 + k as f32 * 3.0) * 0.06).cos() * 0.09;
+                    let br = (base_r + gx).clamp(0.05, 0.95);
+                    let bgc = (base_g + gy).clamp(0.05, 0.95);
+                    let bb = (base_b - gx * 0.5).clamp(0.05, 0.95);
+                    let idx = (y * w + x) as usize;
+                    let a = true_alpha[idx];
+                    let wc = true_color[idx];
+                    let or = ((1.0 - a) * br + a * wc[0]).clamp(0.0, 1.0);
+                    let og = ((1.0 - a) * bgc + a * wc[1]).clamp(0.0, 1.0);
+                    let ob = ((1.0 - a) * bb + a * wc[2]).clamp(0.0, 1.0);
+                    obs.put_pixel(
+                        x,
+                        y,
+                        Rgb([(or * 255.0) as u8, (og * 255.0) as u8, (ob * 255.0) as u8]),
+                    );
+                }
+            }
+            frames.push(obs);
+        }
+
+        let (resp, matte_png, mask_png) =
+            solve_alpha_matte_from_images("unit_test_opaque_stroked", [0.4, 0.6, 0.95, 0.95], &frames)
+                .expect("opaque watermark solve must succeed");
+        assert!(resp.ok);
+        assert_eq!(resp.strategy, "opaque");
+
+        let matte = image::load_from_memory(&matte_png).unwrap().to_rgba8();
+        let nonzero_matte_alpha = matte.pixels().filter(|p| p[3] > 0).count();
+        assert_eq!(
+            nonzero_matte_alpha, 0,
+            "opaque strategy must zero matte alpha to prevent 1/(1-a) ghosting"
+        );
+
+        assert!(resp.stroke_mask_b64.starts_with("data:image/png;base64,"));
+        let mask = image::load_from_memory(&mask_png).unwrap().to_luma8();
+        let active_mask_pixels = mask.pixels().filter(|p| p[0] > 0).count();
+        assert!(
+            active_mask_pixels > 50,
+            "opaque strategy must retain non-empty tight stroke mask, got {active_mask_pixels}"
         );
     }
 }

@@ -163,10 +163,27 @@ body.imitation-glass.theme-light .m-popover {
     0 2px 6px rgba(15, 23, 42, 0.06);
 }
 
-/* Subtle Apple-Calibrated Tactile Press Feedback (Zero Jitter!) */
-body.biro-mobile button,
-body.biro-ipad button {
+/* Global Android/iOS Zero-Blue-Box & Touch Hygiene */
+body.biro-mobile *,
+body.biro-ipad * {
   -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+}
+body.biro-mobile *:not(input):not(textarea),
+body.biro-ipad *:not(input):not(textarea) {
+  -webkit-user-select: none;
+  user-select: none;
+}
+body.biro-mobile button:focus,
+body.biro-ipad button:focus {
+  outline: none;
+}
+body.biro-mobile .seek-track,
+body.biro-ipad .seek-track,
+#seekTrack {
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 body.biro-mobile .btn-primary-cinema,
 body.biro-mobile .btn-secondary-cinema,
@@ -1149,17 +1166,19 @@ body.biro-mobile .detail-hero-main > .hero-actions {
   margin-top: 0 !important;
   display: flex;
   gap: 7px;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  align-items: center;
 }
 body.biro-mobile .detail-hero-main > .hero-actions .btn-primary-cinema {
-  flex: 0 1 176px;
+  flex: 0 0 auto;
   min-width: 108px;
-  max-width: 188px;
+  max-width: 100%;
   height: 36px;
-  font-size: 12.5px;
-  padding: 0 14px;
+  font-size: clamp(11.5px, 3.1vw, 12.5px);
+  padding: 0 13px;
   justify-content: center;
   white-space: nowrap;
+  overflow: visible;
 }
 body.biro-mobile .detail-hero-main > .hero-actions .btn-secondary-cinema {
   flex: 0 0 auto;

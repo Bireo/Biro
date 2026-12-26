@@ -11,8 +11,8 @@ android {
         applicationId = "io.biro.cinema"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11200
-        versionName = "1.0.12"
+        versionCode = 11300
+        versionName = "1.0.13"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -47,4 +47,5 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.webkit:webkit:1.12.1")
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 }

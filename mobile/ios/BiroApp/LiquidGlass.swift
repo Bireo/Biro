@@ -148,7 +148,7 @@ struct BiroNativeLiquidTabShell: UIViewControllerRepresentable {
         let vcs: [UIViewController] = tabs.enumerated().map { idx, item in
             let vc = UIViewController()
             vc.view.backgroundColor = .clear
-            vc.view.isUserInteractionEnabled = false
+            vc.view.isUserInteractionEnabled = true
             vc.edgesForExtendedLayout = .all
             vc.extendedLayoutIncludesOpaqueBars = true
             let img = UIImage(systemName: item.icon)
@@ -161,9 +161,9 @@ struct BiroNativeLiquidTabShell: UIViewControllerRepresentable {
         tabController.viewControllers = vcs
         tabController.selectedIndex = context.coordinator.indexForTab(bridgeState.activeTab)
 
-        // Mount ONE persistent Biro WKWebView full-bleed inside the UITabBarController root view
-        // directly beneath the native system UITabBar so tab switches NEVER reload the webview
-        // and the native iOS 26 Liquid Glass tab bar refracts live scrolling posters underneath!
+        // Mount ONE persistent Biro WKWebView inside the active tab's child VC view so
+        // UITabBarController keeps its native iOS 26 floating Liquid Glass capsule on top
+        // while tab switches reparent the single WKWebView instantaneously with zero reload.
         let webView = BiroWebViewFactory.createWebView(
             url: url,
             isIpad: isIpad,
@@ -188,6 +188,7 @@ struct BiroNativeLiquidTabShell: UIViewControllerRepresentable {
             host.selectedIndex = targetIdx
             context.coordinator.suppressNextDelegate = false
         }
+        host.reparentWebView(to: host.selectedViewController)
     }
 
     final class Coordinator: NSObject, UITabBarControllerDelegate {
@@ -209,19 +210,21 @@ struct BiroNativeLiquidTabShell: UIViewControllerRepresentable {
         }
 
         func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
+            (tabBarController as? BiroPersistentWebTabController)?.reparentWebView(to: viewController)
             guard !suppressNextDelegate else { return }
             let idx = tabBarController.selectedIndex
             guard idx >= 0 && idx < tabKeys.count else { return }
             let key = tabKeys[idx]
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             bridgeState.navigateTo(key)
         }
     }
 }
 
-/// Custom UITabBarController subclass keeping the single WKWebView full-bleed behind the native UITabBar.
+/// Custom UITabBarController subclass keeping the single persistent WKWebView cleanly reparented
+/// inside the active child UIViewController so Apple's iOS 26 Liquid Glass tab container stays on top.
 final class BiroPersistentWebTabController: UITabBarController {
-    private weak var persistentWebView: UIView?
+    private var persistentWebView: UIView?
+    private var webViewConstraints: [NSLayoutConstraint] = []
     private var lastBarVisible: Bool = true
 
     override func viewDidLoad() {
@@ -250,23 +253,26 @@ final class BiroPersistentWebTabController: UITabBarController {
 
     func attachPersistentWebView(_ webView: UIView) {
         persistentWebView = webView
-        webView.translatesAutoresizingMaskIntoConstraints = false
-        view.insertSubview(webView, belowSubview: tabBar)
-        NSLayoutConstraint.activate([
-            webView.topAnchor.constraint(equalTo: view.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-        ])
+        reparentWebView(to: selectedViewController ?? viewControllers?.first)
     }
 
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        // Keep WKWebView behind the native UITabBar so touches hit web content everywhere except the bar itself
-        if let wv = persistentWebView {
-            view.bringSubviewToFront(wv)
-            view.bringSubviewToFront(tabBar)
-        }
+    func reparentWebView(to targetVC: UIViewController?) {
+        guard let webView = persistentWebView, let targetView = targetVC?.view else { return }
+        if webView.superview === targetView { return }
+
+        NSLayoutConstraint.deactivate(webViewConstraints)
+        webViewConstraints.removeAll()
+        webView.removeFromSuperview()
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        targetView.addSubview(webView)
+        let constraints = [
+            webView.topAnchor.constraint(equalTo: targetView.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: targetView.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: targetView.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: targetView.trailingAnchor),
+        ]
+        NSLayoutConstraint.activate(constraints)
+        webViewConstraints = constraints
     }
 
     func applyTheme(isDark: Bool) {
@@ -316,16 +322,16 @@ struct BiroGlassBackCircleButton: View {
 
     var body: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             action()
         } label: {
             Image(systemName: "chevron.left")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(isDark ? Color.white : Color(red: 0.08, green: 0.09, blue: 0.12))
                 .frame(width: 40, height: 40)
+                .contentShape(Circle())
                 .biroLiquidGlass(in: Circle(), isDark: isDark, interactive: true)
         }
-        .buttonStyle(BiroJellyButtonStyle())
+        .biroGlassCircleButtonStyle()
     }
 }
 
@@ -336,16 +342,31 @@ struct BiroGlassSearchCircleButton: View {
 
     var body: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             action()
         } label: {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(isDark ? Color.white : Color(red: 0.08, green: 0.09, blue: 0.12))
                 .frame(width: 38, height: 38)
+                .contentShape(Circle())
                 .biroLiquidGlass(in: Circle(), isDark: isDark, interactive: true)
         }
-        .buttonStyle(BiroJellyButtonStyle())
+        .biroGlassCircleButtonStyle()
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func biroGlassCircleButtonStyle() -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.buttonStyle(.plain)
+        } else {
+            self.buttonStyle(BiroJellyButtonStyle())
+        }
+        #else
+        self.buttonStyle(BiroJellyButtonStyle())
+        #endif
     }
 }
 
@@ -378,7 +399,6 @@ struct BiroIpadLiquidGlassNavPill: View {
                 ForEach(items, id: \.key) { item in
                     let selected = activeKey == item.key
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         onSelect(item.key)
                     } label: {
                         Text(item.title)
@@ -477,7 +497,6 @@ struct BiroLiquidGlassTabBar: View {
                     ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                         let selected = activeIndex == idx
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             onSelect(item.key)
                         } label: {
                             VStack(spacing: 2.5) {
@@ -513,7 +532,6 @@ struct BiroLiquidGlassTabBar: View {
                         let idx = max(0, min(items.count - 1, Int(round(clampedX / max(1, itemW)))))
                         if dragHoverIndex != idx {
                             dragHoverIndex = idx
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         }
                     }
                     .onEnded { value in

@@ -784,8 +784,33 @@ function syncSlidingGlider(container, { immediate = false } = {}) {
   }
 }
 
+let _gliderSyncRaf = 0;
+const _pendingGliderRoots = new Set();
 function syncAllGliders(root = document, { immediate = false } = {}) {
-  $$('[data-glider-group]', root).forEach((g) => syncSlidingGlider(g, { immediate }));
+  if (immediate) {
+    $$('[data-glider-group]', root).forEach((g) => syncSlidingGlider(g, { immediate: true }));
+    return;
+  }
+  _pendingGliderRoots.add(root || document);
+  if (_gliderSyncRaf) return;
+  _gliderSyncRaf = requestAnimationFrame(() => {
+    _gliderSyncRaf = 0;
+    const roots = Array.from(_pendingGliderRoots);
+    _pendingGliderRoots.clear();
+    if (roots.includes(document)) {
+      $$('[data-glider-group]', document).forEach((g) => syncSlidingGlider(g, { immediate: false }));
+      return;
+    }
+    const seen = new Set();
+    for (const r of roots) {
+      if (!r || !r.querySelectorAll) continue;
+      $$('[data-glider-group]', r).forEach((g) => {
+        if (seen.has(g)) return;
+        seen.add(g);
+        syncSlidingGlider(g, { immediate: false });
+      });
+    }
+  });
 }
 
 function attachSheenListeners(root) {
@@ -7868,14 +7893,6 @@ function requestSeekPreviewAt(sec) {
 
 function resetPopoverIdleTimer() {
   clearTimeout(state.player.popoverIdleTimer);
-  if (!state.player.open || !state.player.activePopover) return;
-  state.player.popoverIdleTimer = setTimeout(() => {
-    if (state.player.open && state.player.activePopover && !videoEl.paused) {
-      const ae = document.activeElement;
-      if (ae && ae.tagName === 'INPUT' && ae.closest('.player-popover')) return;
-      closeAllPopovers();
-    }
-  }, 5800);
 }
 
 function isTouchPlayerShell() {
@@ -8196,7 +8213,10 @@ function getPurifyDeviceTier() {
   const isPhone = document.body.classList.contains('biro-mobile') && !isIpad;
   const isDesktopWin = isWindowsDesktop() && !isIpad && !isPhone;
   const ai = state.aiStatus || {};
-  const isDgpu = Boolean(isDesktopWin && (ai.is_discrete_gpu || state.capabilities?.allow_roi_ai_inpaint));
+  const isDgpu = Boolean(
+    isDesktopWin &&
+      (ai.is_discrete_gpu || state.capabilities?.allow_roi_ai_inpaint || isAiInpaintReady(ai))
+  );
   const hasBackend = !window.__BIRO_STATIC_WEB__;
 
   if (isPhone) {
@@ -8756,12 +8776,13 @@ function syncPurifyOcrAtCurrentTime(curSec, { allowLiveProbe = true } = {}) {
     const tierInfo = getPurifyDeviceTier();
     const alphaStrategy = state.player.purifyAlphaMatte?.strategy || '';
     const alphaConf = Number(state.player.purifyAlphaMatte?.confidence || 0);
-    // P1/P2 Smart Routing: only invoke neural AI inpaint on desktop dGPU when watermark is opaque
-    // or P1 inverse-alpha deblending hasn't locked a clean semi-transparent matte!
+    const autoRoutedAi = Boolean(state.player.purifyAlphaMatte?.autoRoutedAi);
+    // P1/P2 Smart Routing: invoke neural AI inpaint on desktop when in AI Depth mode OR
+    // automatically routed from an opaque stroked watermark!
     const needAiFallback =
-      wmMode === 'auto_ai_inpaint' &&
       tierInfo.allowAiInpaint &&
-      !(alphaStrategy === 'deblend' && alphaConf >= 0.48);
+      ((wmMode === 'auto_ai_inpaint' && !(alphaStrategy === 'deblend' && alphaConf >= 0.48)) ||
+        (wmMode === 'auto_temporal' && autoRoutedAi));
     if (needAiFallback) {
       triggerLiveLamaGpuInpaint(activeBoxes);
     }
@@ -8786,7 +8807,12 @@ function syncPurifyOcrAtCurrentTime(curSec, { allowLiveProbe = true } = {}) {
       }
       const tierInfo = getPurifyDeviceTier();
       const alphaStrategy = state.player.purifyAlphaMatte?.strategy || '';
-      if (wmMode === 'auto_ai_inpaint' && tierInfo.allowAiInpaint && alphaStrategy !== 'deblend') {
+      const autoRoutedAi = Boolean(state.player.purifyAlphaMatte?.autoRoutedAi);
+      if (
+        tierInfo.allowAiInpaint &&
+        ((wmMode === 'auto_ai_inpaint' && alphaStrategy !== 'deblend') ||
+          (wmMode === 'auto_temporal' && autoRoutedAi))
+      ) {
         triggerLiveLamaGpuInpaint(manualBoxes);
       }
     }
@@ -9370,15 +9396,29 @@ async function launchNativeGpuPlayback({
     await fetchAiStatus();
   }
   const ai = state.aiStatus || {};
+  let interp = interpOverride ?? state.player.enhancement.interp ?? 'off';
   if (!ai.mpv_gpu_ready) {
-    if (!silent) showToast('请先在「我的 → AI 画质扩展包」下载「原生 GPU-Next 影院内核 (mpv)」', 3600);
+    if (!silent) {
+      if (interp === 'rife_lite_half_scale' && ai.rife_pack_installed) {
+        showToast(
+          'RIFE 补帧包已就绪，请在「我的 → AI 画质扩展包」一键安装「原生独显影院引擎 (mpv)」以承载 60 帧光流渲染',
+          4200
+        );
+      } else {
+        showToast('请先在「我的 → AI 画质扩展包」下载「原生 GPU-Next 影院内核 (mpv)」', 3600);
+      }
+    }
     return false;
   }
-  let interp = interpOverride ?? state.player.enhancement.interp ?? 'off';
   if (interp === 'rife_lite_half_scale' && !ai.rife_gpu_ready) {
     interp = 'temporal_smooth';
     if (!silent) {
-      showToast('已启用影院平滑补帧；在「我的 → AI 画质扩展包」一键安装/更新 RIFE 补帧包即可解锁 100% 真 60 帧 AI 光流插帧', 4200);
+      showToast(
+        ai.rife_pack_installed && !ai.mpv_gpu_ready
+          ? 'RIFE 补帧包已就绪，请在「我的 → AI 画质扩展包」一键安装「原生独显影院引擎 (mpv)」以承载 60 帧光流渲染'
+          : '已启用影院平滑补帧；在「我的 → AI 画质扩展包」一键安装/更新 RIFE 补帧包即可解锁 100% 真 60 帧 AI 光流插帧',
+        4200
+      );
     }
   }
   const streams = getActiveEpisodeStreams();
@@ -9619,8 +9659,39 @@ function lumaSigMad(a, b) {
 }
 
 function applySolvedAlphaMatteToWebgl(res, runId) {
-  if (!res?.ok || !res.matte_b64 || res.strategy === 'empty') return;
+  if (!res?.ok || res.strategy === 'empty') return;
   if (runId != null && runId !== state.player.purifyScanRunId) return;
+
+  const isOpaqueWatermark =
+    res.strategy === 'opaque' ||
+    (Number(res.mean_alpha || 0) >= 0.72 && Number(res.confidence || 0) < 0.38);
+
+  if (isOpaqueWatermark) {
+    if (typeof webgl.clearAlphaMatte === 'function') webgl.clearAlphaMatte();
+    const tierInfo = getPurifyDeviceTier();
+    const aiReady = Boolean(tierInfo.allowAiInpaint && isAiInpaintReady(state.aiStatus));
+    const prevKey = state.player.purifyAlphaMatte?.autoRoutedKey || '';
+    const nextKey = res.cache_key || state.player.purifyAlphaKey || 'opaque';
+    state.player.purifyAlphaMatte = {
+      ...res,
+      strategy: 'opaque',
+      autoRoutedAi: aiReady,
+      autoRoutedKey: nextKey,
+    };
+    if (aiReady) {
+      if (Array.isArray(res.roi) && res.roi.length === 4) {
+        triggerLiveLamaGpuInpaint([res.roi]);
+      }
+      if (prevKey !== nextKey) {
+        showGestureToast('检测到实色描边水印 · 已自动切换 GPU AI 无痕修补防鬼影', 2400);
+      }
+    }
+    updatePurifyLookaheadUi();
+    if (isTouchPlayerShell()) refreshMobilePlayerUi();
+    return;
+  }
+
+  if (!res.matte_b64) return;
   state.player.purifyAlphaMatte = res;
   const img = new Image();
   img.onload = () => {
@@ -10086,7 +10157,11 @@ async function triggerLiveLamaGpuInpaint(activeBoxes) {
   const ai = state.aiStatus;
   if (!state.player.open || state.player.lamaBusy || state.player.isDraggingSeek) return;
   if (!isAiInpaintReady(ai)) return;
-  if ((state.player.enhancement.purify?.watermark_mode || 'off') !== 'auto_ai_inpaint') return;
+  const curWmMode = state.player.enhancement.purify?.watermark_mode || 'off';
+  const allowAiForMode =
+    curWmMode === 'auto_ai_inpaint' ||
+    (curWmMode === 'auto_temporal' && Boolean(state.player.purifyAlphaMatte?.autoRoutedAi));
+  if (!allowAiForMode) return;
   if (!Array.isArray(activeBoxes) || !activeBoxes.length) return;
   if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) return;
 
@@ -10192,12 +10267,16 @@ async function triggerLiveLamaGpuInpaint(activeBoxes) {
       return;
     }
 
+    const latestWmMode = state.player.enhancement.purify?.watermark_mode || 'off';
+    const allowApplyAi =
+      latestWmMode === 'auto_ai_inpaint' ||
+      (latestWmMode === 'auto_temporal' && Boolean(state.player.purifyAlphaMatte?.autoRoutedAi));
     if (
       res?.ok &&
       res.image_b64 &&
       runId === state.player.purifyScanRunId &&
       state.player.open &&
-      state.player.enhancement.purify?.watermark_mode === 'auto_ai_inpaint'
+      allowApplyAi
     ) {
       const img = new Image();
       img.onload = () => {
@@ -10571,14 +10650,33 @@ function getPurifyEngineSummary() {
     };
   }
   if (matte?.ok && matte.strategy && matte.strategy !== 'empty') {
+    if (matte.strategy === 'opaque') {
+      if (matte.autoRoutedAi) {
+        const eng = state.aiStatus?.slbr_model_ready
+          ? 'SLBR'
+          : state.aiStatus?.migan_model_ready
+            ? 'MI-GAN'
+            : 'LaMa FFC';
+        return {
+          active: true,
+          pill: '✦ 检测到实色描边水印 · 已自动切换 GPU AI 无痕修补防鬼影',
+          detail: `已跳过逆混合防鬼影 · 当前由 ${eng} GPU AI 无痕修补守护`,
+          hasMatte: false,
+        };
+      }
+      return {
+        active: true,
+        pill: '✦ 检测到实色描边水印 · 边缘保真残差防鬼影',
+        detail: '已跳过逆混合防鬼影 · 启用边缘保真残差净化模式',
+        hasMatte: false,
+      };
+    }
     const aPct = Math.round((matte.mean_alpha || 0) * 100);
     const cPct = Math.round((matte.confidence || 0) * 100);
     const stratLbl =
       matte.strategy === 'deblend'
         ? '物理逆向去混合 · 零损还原'
-        : matte.strategy === 'hybrid'
-          ? '逆混合 + 残差精修'
-          : '不透明笔画精修';
+        : '逆混合 + 残差精修';
     return {
       active: true,
       pill: `✦ ${stratLbl} (α=${aPct}% · 置信 ${cPct}%)`,
@@ -13271,6 +13369,19 @@ async function exitCinemaPip({ keepOverlayHidden = false } = {}) {
     restoreMediaToMainStage();
   }
 
+  if (state.player.iosNativePipPending || state.player.iosNativePipActive) {
+    state.player.iosNativePipPending = false;
+    state.player.iosNativePipActive = false;
+    try { window.__BIRO_NATIVE__?.stopIosPip?.(); } catch {}
+  }
+  if (
+    videoEl &&
+    typeof videoEl.webkitSetPresentationMode === 'function' &&
+    videoEl.webkitPresentationMode === 'picture-in-picture'
+  ) {
+    try { videoEl.webkitSetPresentationMode('inline'); } catch {}
+  }
+
   if (document.pictureInPictureElement) {
     try {
       await document.exitPictureInPicture();
@@ -13279,10 +13390,22 @@ async function exitCinemaPip({ keepOverlayHidden = false } = {}) {
     }
   }
 
+  $('#playerStage')?.classList.remove('is-pip-active');
+  $('#pipStageCover')?.classList.add('hidden');
+  $('#pipFloatingReturnPill')?.classList.add('hidden');
+
+  if (state.player.suspendedWebglForIosPip) {
+    state.player.suspendedWebglForIosPip = false;
+    applyEnhancementPipeline();
+  }
+
   if (!keepOverlayHidden && state.player.open) {
     $('#playerOverlay')?.classList.remove('hidden');
     syncBodyModalLock();
     bumpHud();
+    if (videoEl && videoEl.paused) {
+      videoEl.play().catch(() => {});
+    }
   }
 }
 
@@ -15411,8 +15534,11 @@ function bindPlayerControls() {
           updateSettings({ [settingFieldMap[field]]: val }, true);
         }
         if (rifeFallbackToasted) {
+          const ai = state.aiStatus || {};
           showToast(
-            '已启用影院平滑补帧；在「我的 → AI 画质扩展包」一键安装/更新 RIFE 补帧包即可解锁 100% 真 60 帧 AI 光流插帧',
+            ai.rife_pack_installed && !ai.mpv_gpu_ready
+              ? 'RIFE 补帧包已就绪，请在「我的 → AI 画质扩展包」一键安装「原生独显影院引擎 (mpv)」以承载 60 帧光流渲染'
+              : '已启用影院平滑补帧；在「我的 → AI 画质扩展包」一键安装/更新 RIFE 补帧包即可解锁 100% 真 60 帧 AI 光流插帧',
             4200
           );
           return;
@@ -15814,6 +15940,7 @@ function bindPlayerControls() {
   });
   seekTrack?.addEventListener('pointerdown', (e) => {
     e.stopPropagation();
+    if (e.cancelable) e.preventDefault();
     state.player.pendingResumeSec = 0;
     state.player.isDraggingSeek = true;
     stage.classList.remove('hud-hidden');
@@ -15840,6 +15967,7 @@ function bindPlayerControls() {
   });
   seekTrack?.addEventListener('pointermove', (e) => {
     if (!state.player.isDraggingSeek) return;
+    if (e.cancelable) e.preventDefault();
     const r = updateSeekTooltip(e);
     $('#seekPlayed').style.width = `${r * 100}%`;
     $('#seekThumb').style.left = `${r * 100}%`;
@@ -16031,11 +16159,19 @@ function bindPlayerControls() {
 
     const isMobileTouch = e.pointerType === 'touch' || isTouchPlayerShell();
     if (isMobileTouch) {
+      const rect = stage.getBoundingClientRect();
+      if (
+        e.clientY - rect.top < 28 ||
+        rect.bottom - e.clientY < 24 ||
+        e.clientX - rect.left < 22
+      ) {
+        return;
+      }
       touchGesture = {
         id: e.pointerId,
         startX: e.clientX,
         startY: e.clientY,
-        mode: null, // 'seek' | 'vol' | 'bright'
+        mode: null, // 'seek' | 'vol' | 'bright' | 'ignore'
         startTime: videoEl.currentTime || 0,
         startVol: videoEl.volume ?? 0.85,
         startBright: brightnessVal,
@@ -16056,7 +16192,7 @@ function bindPlayerControls() {
           videoEl.playbackRate = 2.0;
           if (isEmbeddedNativeActive()) mpvRemote.setSpeed(2.0).catch(() => {});
           $('#speedPill')?.classList.remove('hidden');
-          try { window.__BIRO_NATIVE__?.haptic?.('medium'); } catch {}
+          try { window.__BIRO_NATIVE__?.haptic?.('speed'); } catch {}
         }
       }, 420);
     }
@@ -16074,9 +16210,23 @@ function bindPlayerControls() {
       if (Math.abs(dx) > Math.abs(dy) * 1.2) {
         touchGesture.mode = 'seek';
       } else {
-        touchGesture.mode = touchGesture.startX < rect.left + rect.width * 0.5 ? 'bright' : 'vol';
+        const isMobilePortrait =
+          document.body.classList.contains('biro-mobile') &&
+          !document.body.classList.contains('mobile-player-landscape');
+        if (isMobilePortrait) {
+          touchGesture.mode = 'ignore';
+          return;
+        }
+        const relX = (touchGesture.startX - rect.left) / Math.max(1, rect.width);
+        if (relX < 0.33) touchGesture.mode = 'bright';
+        else if (relX > 0.67) touchGesture.mode = 'vol';
+        else {
+          touchGesture.mode = 'ignore';
+          return;
+        }
       }
     }
+    if (touchGesture.mode === 'ignore') return;
     const rect = stage.getBoundingClientRect();
     if (touchGesture.mode === 'seek') {
       const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0;
@@ -16146,8 +16296,8 @@ function bindPlayerControls() {
           if (now - lastTouchTapTs < 290 && Math.abs(e.clientX - lastTouchTapX) < 75) {
             clearTimeout(singleTapTimer);
             lastTouchTapTs = 0;
-            if (relX < 0.34) seekBy(-10);
-            else if (relX > 0.66) seekBy(10);
+            if (relX < 0.33) seekBy(-10);
+            else if (relX > 0.67) seekBy(10);
             else togglePlayPause(true);
           } else {
             lastTouchTapTs = now;
@@ -16199,7 +16349,11 @@ function bindPlayerControls() {
     if (state.player.activePopover || Date.now() - (state.player.lastPopoverCloseTs || 0) < 380) {
       return;
     }
-    toggleFullscreen();
+    const rect = stage.getBoundingClientRect();
+    const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+    if (relX < 0.33) seekBy(-10);
+    else if (relX > 0.67) seekBy(10);
+    else toggleFullscreen();
   });
 }
 
@@ -17313,29 +17467,34 @@ function syncMobileTabBar(overrideIdx = null, dragging = false) {
   syncMobileTabBarThumb(overrideIdx, { dragging });
 }
 
+let _nativeSyncRaf = 0;
 function syncNativeShellState() {
-  const modalOpen =
-    document.body.classList.contains('modal-open') ||
-    Boolean(document.querySelector('.hub-modal-backdrop.open, .modal-backdrop:not(.hidden)'));
-  const payload = {
-    view: state.view,
-    tab: mapViewToMobileTab(state.view),
-    theme: state.settings.theme || 'dark',
-    playerOpen: Boolean(state.player.open),
-    searchOpen: state.searchPhase !== 'closed',
-    detailOpen: state.view === 'detail',
-    modalOpen,
-    title: state.activeDetail?.item?.title || 'Biro',
-  };
-  try {
-    if (typeof window.__BIRO_NATIVE__?.syncState === 'function') {
-      window.__BIRO_NATIVE__.syncState(payload);
-    } else if (window.webkit?.messageHandlers?.biroBridge) {
-      window.webkit.messageHandlers.biroBridge.postMessage({ type: 'state', payload });
+  if (_nativeSyncRaf) return;
+  _nativeSyncRaf = requestAnimationFrame(() => {
+    _nativeSyncRaf = 0;
+    const modalOpen =
+      document.body.classList.contains('modal-open') ||
+      Boolean(document.querySelector('.hub-modal-backdrop.open, .modal-backdrop:not(.hidden)'));
+    const payload = {
+      view: state.view,
+      tab: mapViewToMobileTab(state.view),
+      theme: state.settings.theme || 'dark',
+      playerOpen: Boolean(state.player.open),
+      searchOpen: state.searchPhase !== 'closed',
+      detailOpen: state.view === 'detail',
+      modalOpen,
+      title: state.activeDetail?.item?.title || 'Biro',
+    };
+    try {
+      if (typeof window.__BIRO_NATIVE__?.syncState === 'function') {
+        window.__BIRO_NATIVE__.syncState(payload);
+      } else if (window.webkit?.messageHandlers?.biroBridge) {
+        window.webkit.messageHandlers.biroBridge.postMessage({ type: 'state', payload });
+      }
+    } catch {
+      // non-fatal
     }
-  } catch {
-    // non-fatal
-  }
+  });
 }
 
 function initPlatformBridge() {

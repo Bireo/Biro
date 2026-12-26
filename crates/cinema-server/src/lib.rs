@@ -4304,6 +4304,16 @@ fn build_ai_status_value(state: &AppState) -> Value {
         .unwrap_or_default();
     let whisper_ready =
         state.packs.find_whisper_cli().is_some() && state.packs.find_whisper_model().is_some();
+    let vapoursynth_ready = state.packs.has_vapoursynth_runtime();
+    let has_rife_model = state.packs.find_rife_model().is_some();
+    let mut rife_script = state.packs.find_rife_script();
+    if rife_script.is_none() && vapoursynth_ready && has_rife_model {
+        state.packs.normalize_installed_vapoursynth();
+        rife_script = state.packs.find_rife_script();
+    }
+    let rife_pack_installed = rife_script.is_some()
+        || (vapoursynth_ready && has_rife_model)
+        || state.packs.is_pack_installed("ai-sr-rife-dml");
     state.ai_gpu.status_json(ai_engine::AiStatusInputs {
         dll_path: state.packs.find_onnxruntime_dll(),
         slbr_path: state.packs.find_slbr_model(),
@@ -4312,12 +4322,13 @@ fn build_ai_status_value(state: &AppState) -> Value {
         tspan_path: state.packs.find_tspan_model(),
         propainter_dir: state.packs.find_propainter_dir(),
         mpv_path: state.packs.find_mpv_exe(),
-        rife_script: state.packs.find_rife_script(),
+        rife_script,
+        rife_pack_installed,
         shaders_installed,
         l4_span_script: state.packs.find_l4_span_script(),
         l4_realesrgan_script: state.packs.find_l4_realesrgan_script(),
         l4_animejanai_script: state.packs.find_l4_animejanai_script(),
-        vapoursynth_ready: state.packs.has_vapoursynth_runtime(),
+        vapoursynth_ready,
         tensorrt_ready: state.packs.has_tensorrt_runtime(),
         whisper_ready,
         vram_mb: hw.vram_mb,

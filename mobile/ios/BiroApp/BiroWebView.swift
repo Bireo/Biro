@@ -179,17 +179,53 @@ enum BiroWebViewFactory {
         webView.allowsBackForwardNavigationGestures = false
         webView.navigationDelegate = coordinator
 
+        let edgeBack = UIScreenEdgePanGestureRecognizer(
+            target: coordinator,
+            action: #selector(BiroWebCoordinator.handleLeftEdgeBack(_:))
+        )
+        edgeBack.edges = .left
+        edgeBack.delegate = coordinator
+        webView.addGestureRecognizer(edgeBack)
+
         bridgeState.webView = webView
         webView.load(URLRequest(url: url))
         return webView
     }
 }
 
-final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, UIGestureRecognizerDelegate {
     let bridgeState: BiroWebBridgeState
 
     init(bridgeState: BiroWebBridgeState) {
         self.bridgeState = bridgeState
+    }
+
+    @objc func handleLeftEdgeBack(_ recognizer: UIScreenEdgePanGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        guard !bridgeState.playerOpen else { return }
+        let hostView = recognizer.view
+        let translation = recognizer.translation(in: hostView)
+        let velocity = recognizer.velocity(in: hostView)
+        if (translation.x > 48 || velocity.x > 360) && translation.x > 16 && abs(translation.x) >= abs(translation.y) * 0.5 {
+            bridgeState.webView?.evaluateJavaScript(
+                "window.__biroGoBack && window.__biroGoBack();",
+                completionHandler: nil
+            )
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer is UIScreenEdgePanGestureRecognizer {
+            return !bridgeState.playerOpen
+        }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        return true
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -228,9 +264,9 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             }
         case "haptic":
             let style = (dict["style"] as? String) ?? "light"
+            guard style == "speed" || style == "lock" || style == "medium" else { return }
             DispatchQueue.main.async {
-                let fbStyle: UIImpactFeedbackGenerator.FeedbackStyle = (style == "medium") ? .medium : .light
-                UIImpactFeedbackGenerator(style: fbStyle).impactOccurred()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
         case "orientation":
             let mode = (dict["mode"] as? String) ?? "auto"

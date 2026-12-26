@@ -6,10 +6,10 @@
   `dist-release/<full-version>/`.
   Strictly preserves ONLY the clean installer inside `dist-release/<full-version>/`.
 .EXAMPLE
-  .\scripts\package-windows-installer.ps1 -Version "1.0.8"
+  .\scripts\package-windows-installer.ps1 -Version "1.0.9"
 #>
 param(
-    [string]$Version = "1.0.8"
+    [string]$Version = "1.0.9"
 )
 
 $ErrorActionPreference = "Stop"

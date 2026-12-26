@@ -459,9 +459,6 @@ fn main() {
 
     let window = wb.build(&event_loop).expect("failed to build Windows window");
 
-    #[cfg(target_os = "windows")]
-    window.set_undecorated_shadow(true);
-
     // Center window gracefully on primary monitor before showing
     if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
         let mon_pos = monitor.position();
@@ -603,10 +600,7 @@ fn main() {
                         let max = window.is_maximized();
                         let rounded = !max && !is_fullscreen;
                         #[cfg(target_os = "windows")]
-                        {
-                            window.set_undecorated_shadow(rounded);
-                            apply_dwm_chrome(&window, is_dark, rounded);
-                        }
+                        apply_dwm_chrome(&window, is_dark, rounded);
                         native_host.set_rounded(rounded);
                         native_host.sync_geometry();
                         push_window_state(&webview, max, is_pinned, is_fullscreen, is_mini_pip);
@@ -633,13 +627,9 @@ fn main() {
                         let want = msg.enabled.unwrap_or(!is_fullscreen);
                         is_fullscreen = want;
                         if want {
-                            #[cfg(target_os = "windows")]
-                            window.set_undecorated_shadow(false);
                             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                         } else {
                             window.set_fullscreen(None);
-                            #[cfg(target_os = "windows")]
-                            window.set_undecorated_shadow(!window.is_maximized());
                         }
                         let rounded = !window.is_maximized() && !is_fullscreen;
                         #[cfg(target_os = "windows")]

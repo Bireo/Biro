@@ -41,7 +41,7 @@ class MainActivity : AppCompatActivity() {
     private var isDarkTheme: Boolean = true
 
     companion object {
-        private const val ASSET_VERSION = "1.0.8-r1"
+        private const val ASSET_VERSION = "1.0.9-r1"
     }
 
     @SuppressLint("SetJavaScriptEnabled")

@@ -25,19 +25,21 @@ mod imp {
         DWMWA_WINDOW_CORNER_PREFERENCE,
     };
     use windows::Win32::Graphics::Gdi::{
-        ClientToScreen, FillRect, GetStockObject, BLACK_BRUSH, HBRUSH, HDC,
+        ClientToScreen, FillRect, GetMonitorInfoW, GetStockObject, MonitorFromWindow, BLACK_BRUSH,
+        HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
-        EndDeferWindowPos, GetClientRect, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible,
-        RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
-        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SW_HIDE, WM_ACTIVATE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_NCACTIVATE,
-        WM_NCDESTROY, WM_NCPAINT, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT, WS_POPUP,
+        EndDeferWindowPos, GetClientRect, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindow,
+        IsWindowVisible, IsZoomed, RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW,
+        CS_VREDRAW, GWL_EXSTYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
+        HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_ACTIVATE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE,
+        WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT, WM_SHOWWINDOW, WM_SIZE,
+        WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const SUBCLASS_ID: usize = 0xB180_0001;
@@ -234,6 +236,79 @@ mod imp {
                     }
                 }
                 return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+        }
+
+        // Clean 8-direction border resizing for frameless window (`with_undecorated_shadow(false)`),
+        // skipping maximized and borderless-fullscreen states.
+        if msg == WM_NCHITTEST {
+            unsafe {
+                if !IsZoomed(hwnd).as_bool() {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(hwnd, &mut rc).is_ok() {
+                        let mut is_fullscreen = false;
+                        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        if !hmon.is_invalid() {
+                            let mut mi = MONITORINFO {
+                                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                                ..Default::default()
+                            };
+                            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                                let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+                                let mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+                                let win_w = rc.right - rc.left;
+                                let win_h = rc.bottom - rc.top;
+                                if win_w >= mon_w && win_h >= mon_h {
+                                    is_fullscreen = true;
+                                }
+                            }
+                        }
+
+                        if !is_fullscreen {
+                            const BORDER: i32 = 6;
+                            const CORNER: i32 = 12;
+                            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+
+                            let on_left = x >= rc.left && x < rc.left + BORDER;
+                            let on_right = x <= rc.right && x >= rc.right - BORDER;
+                            let on_top = y >= rc.top && y < rc.top + BORDER;
+                            let on_bottom = y <= rc.bottom && y >= rc.bottom - BORDER;
+
+                            if on_left || on_right || on_top || on_bottom {
+                                let near_left = x >= rc.left && x < rc.left + CORNER;
+                                let near_right = x <= rc.right && x >= rc.right - CORNER;
+                                let near_top = y >= rc.top && y < rc.top + CORNER;
+                                let near_bottom = y <= rc.bottom && y >= rc.bottom - CORNER;
+
+                                if near_top && near_left {
+                                    return LRESULT(HTTOPLEFT as isize);
+                                }
+                                if near_top && near_right {
+                                    return LRESULT(HTTOPRIGHT as isize);
+                                }
+                                if near_bottom && near_left {
+                                    return LRESULT(HTBOTTOMLEFT as isize);
+                                }
+                                if near_bottom && near_right {
+                                    return LRESULT(HTBOTTOMRIGHT as isize);
+                                }
+                                if on_left {
+                                    return LRESULT(HTLEFT as isize);
+                                }
+                                if on_right {
+                                    return LRESULT(HTRIGHT as isize);
+                                }
+                                if on_top {
+                                    return LRESULT(HTTOP as isize);
+                                }
+                                if on_bottom {
+                                    return LRESULT(HTBOTTOM as isize);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

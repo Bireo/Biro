@@ -27,6 +27,10 @@ use tokio::io::AsyncWriteExt;
 const PACK_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Biro/1.0.4";
 
+const BUNDLED_CAS_GLSL: &str = include_str!("../../../assets/shaders/cas.glsl");
+const BUNDLED_LETTERBOX_GLSL: &str = include_str!("../../../assets/shaders/letterbox_purify.glsl");
+const BUNDLED_SPLIT_COMPARE_GLSL: &str = include_str!("../../../assets/shaders/split_compare.glsl");
+
 /// Persisted user & developer download route configuration (`packs_config_v1` in SQLite).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -192,7 +196,7 @@ impl PackManager {
             .pool_max_idle_per_host(12)
             .build()
             .expect("pack http client");
-        Self {
+        let mgr = Self {
             data_dir: Arc::new(RwLock::new(data_dir)),
             http,
             config: Arc::new(RwLock::new(initial_config.unwrap_or_default())),
@@ -200,7 +204,10 @@ impl PackManager {
             cancels: Arc::new(RwLock::new(HashMap::new())),
             last_probes: Arc::new(RwLock::new(default_mirror_stubs())),
             remote_packs: Arc::new(RwLock::new(Vec::new())),
-        }
+        };
+        mgr.ensure_bundled_shaders();
+        mgr.normalize_installed_vapoursynth();
+        mgr
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -214,6 +221,8 @@ impl PackManager {
         if let Ok(mut g) = self.data_dir.write() {
             *g = next;
         }
+        self.ensure_bundled_shaders();
+        self.normalize_installed_vapoursynth();
     }
 
     pub fn get_config(&self) -> PackDownloadConfig {
@@ -233,6 +242,8 @@ impl PackManager {
         if let Ok(mut g) = self.config.write() {
             *g = next.clone();
         }
+        self.ensure_bundled_shaders();
+        self.normalize_installed_vapoursynth();
         next
     }
 
@@ -240,8 +251,43 @@ impl PackManager {
         self.resolve_pack_dir("shaders")
     }
 
+    /// Ensures bundled GLSL shaders (`cas.glsl`, `letterbox_purify.glsl`, `split_compare.glsl`)
+    /// are always present in `shaders_dir()` so L1 CAS sharpening and utility hooks work out of the box.
+    pub fn ensure_bundled_shaders(&self) {
+        let dir = self.shaders_dir();
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        for (name, body) in [
+            ("cas.glsl", BUNDLED_CAS_GLSL),
+            ("letterbox_purify.glsl", BUNDLED_LETTERBOX_GLSL),
+            ("split_compare.glsl", BUNDLED_SPLIT_COMPARE_GLSL),
+        ] {
+            let p = dir.join(name);
+            let needs_write = std::fs::metadata(&p)
+                .map(|m| !m.is_file() || m.len() == 0)
+                .unwrap_or(true);
+            if needs_write {
+                let _ = std::fs::write(&p, body);
+            }
+        }
+    }
+
     pub fn enhancer_dir(&self) -> PathBuf {
         self.resolve_pack_dir("enhancer")
+    }
+
+    pub fn vapoursynth_dir(&self) -> Option<PathBuf> {
+        let vs_dir = self.enhancer_dir().join("vapoursynth");
+        if vs_dir.is_dir() {
+            Some(vs_dir)
+        } else {
+            None
+        }
+    }
+
+    pub fn normalize_installed_vapoursynth(&self) {
+        normalize_vapoursynth_layout(&self.enhancer_dir());
     }
 
     pub fn find_mpv_exe(&self) -> Option<PathBuf> {
@@ -296,9 +342,13 @@ impl PackManager {
     }
 
     pub fn find_rife_script(&self) -> Option<PathBuf> {
-        let model = self.enhancer_dir().join("models").join("rife_v4.25_lite.onnx");
-        let vpy = self.enhancer_dir().join("scripts").join("rife_60fps.vpy");
-        if model.is_file() && vpy.is_file() {
+        let enh = self.enhancer_dir();
+        let vs_models = enh.join("vapoursynth").join("vs-plugins").join("models");
+        let has_model = enh.join("models").join("rife_v4.25_lite.onnx").is_file()
+            || vs_models.join("rife").join("rife_v4.25_lite.onnx").is_file()
+            || vs_models.join("rife_v2").join("rife_v4.25_lite.onnx").is_file();
+        let vpy = enh.join("scripts").join("rife_60fps.vpy");
+        if has_model && vpy.is_file() && self.has_vapoursynth_runtime() {
             Some(vpy)
         } else {
             None
@@ -310,13 +360,14 @@ impl PackManager {
         if !vs_dir.is_dir() {
             return false;
         }
-        let has_vs = vs_dir.join("vsscript.dll").is_file()
-            || vs_dir.join("vapoursynth.dll").is_file()
-            || find_file_recursive(&vs_dir, "vsscript.dll", 2).is_some()
-            || find_file_recursive(&vs_dir, "vapoursynth.dll", 2).is_some();
-        let has_vsort = vs_dir.join("vs-plugins").join("vsort.dll").is_file()
-            || find_file_recursive(&vs_dir, "vsort.dll", 3).is_some();
-        has_vs && has_vsort
+        let has_py = vs_dir.join("python312.dll").is_file();
+        let has_vs = vs_dir.join("vapoursynth.dll").is_file();
+        let has_vsscript =
+            vs_dir.join("VSScript.dll").is_file() || vs_dir.join("vsscript.dll").is_file();
+        let plugins_dir = vs_dir.join("vs-plugins");
+        let has_vsort = plugins_dir.join("vsort.dll").is_file();
+        let has_dml = plugins_dir.join("vsort").join("DirectML.dll").is_file();
+        has_py && has_vs && has_vsscript && has_vsort && has_dml
     }
 
     pub fn find_l4_span_model(&self) -> Option<PathBuf> {
@@ -695,6 +746,18 @@ impl PackManager {
                 let _ = std::fs::remove_dir_all(dir.join("ffmpeg"));
             }
         }
+        // Clean normalized model copies owned by RIFE / L4 packs
+        if pack_id == "rife-lite-onnx" {
+            let p = dir.join("models").join("rife_v4.25_lite.onnx");
+            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        } else if pack_id == "sr-l4-onnx" {
+            let p = dir.join("models").join("animejanai_x2.onnx");
+            if p.is_file() && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
         let mpath = dir.join(manifest_filename(&def.id));
         let _ = std::fs::remove_file(&mpath);
         if let Ok(mut p) = self.progress.write() {
@@ -914,7 +977,8 @@ impl PackManager {
                     if let Some(extract_rel) = asset.extract_to.as_deref().filter(|s| !s.trim().is_empty()) {
                         let target_dir = dir.join(extract_rel);
                         let skip_reextract = reused_local
-                            && ((extract_rel.starts_with("vapoursynth")
+                            && (((extract_rel == "vapoursynth"
+                                || extract_rel == "vapoursynth/vs-plugins")
                                 && self.has_vapoursynth_runtime())
                                 || (extract_rel == "runtime"
                                     && self.find_onnxruntime_dll().is_some()));
@@ -982,17 +1046,30 @@ impl PackManager {
             let _ = std::fs::write(dir.join("manifest.sha256"), &manifest_body);
         }
 
+        if def.id == "shaders-pro" {
+            self.ensure_bundled_shaders();
+        }
+
         if def.generate_vpy {
+            normalize_vapoursynth_layout(&dir);
             let scripts_dir = dir.join("scripts");
             let _ = std::fs::create_dir_all(&scripts_dir);
-            let vpy = generate_default_enhancer_vpy(&dir);
-            let _ = std::fs::write(scripts_dir.join("cinema_pipeline.vpy"), &vpy);
-            let rife_vpy = generate_rife_60fps_vpy(&dir);
-            let _ = std::fs::write(scripts_dir.join("rife_60fps.vpy"), rife_vpy);
-            let span_vpy = generate_l4_span_vpy(&dir);
-            let _ = std::fs::write(scripts_dir.join("sr_l4_span.vpy"), span_vpy);
-            let animejanai_vpy = generate_l4_animejanai_vpy(&dir);
-            let _ = std::fs::write(scripts_dir.join("sr_l4_animejanai.vpy"), animejanai_vpy);
+            write_if_changed(
+                &scripts_dir.join("cinema_pipeline.vpy"),
+                &generate_default_enhancer_vpy(&dir),
+            );
+            write_if_changed(
+                &scripts_dir.join("rife_60fps.vpy"),
+                &generate_rife_60fps_vpy(&dir),
+            );
+            write_if_changed(
+                &scripts_dir.join("sr_l4_span.vpy"),
+                &generate_l4_span_vpy(&dir),
+            );
+            write_if_changed(
+                &scripts_dir.join("sr_l4_animejanai.vpy"),
+                &generate_l4_animejanai_vpy(&dir),
+            );
             // Keep vsmlrt.py mirrored into portable VapourSynth dir if present
             let vs_dir = dir.join("vapoursynth");
             let vsmlrt_src = scripts_dir.join("vsmlrt.py");
@@ -1271,6 +1348,23 @@ pub fn build_candidate_urls(
             ));
         }
         AssetSourceKind::DirectUrl => {
+            // Huawei Cloud Python embed mirror: never wrap in gh-proxy; try Huawei Cloud -> npmmirror -> python.org
+            if let Some(rest) = asset
+                .source_spec
+                .strip_prefix("https://mirrors.huaweicloud.com/python/")
+            {
+                return vec![
+                    ("华为云国内镜像".into(), asset.source_spec.clone()),
+                    (
+                        "NPMMirror Python 镜像".into(),
+                        format!("https://npmmirror.com/mirrors/python/{rest}"),
+                    ),
+                    (
+                        "Python 官方直连".into(),
+                        format!("https://www.python.org/ftp/python/{rest}"),
+                    ),
+                ];
+            }
             if !cfg.custom_github_mirror.is_empty() && asset.source_spec.contains("github") {
                 routes.push((
                     "custom".into(),
@@ -1469,33 +1563,272 @@ fn post_extract_normalize(pack_id: &str, pack_root: &Path, target_dir: &Path) {
             }
         }
     } else if pack_id == "rife-lite-onnx" || pack_id == "sr-l4-onnx" {
-        // Ensure vsmlrt.py is importable from VapourSynth portable directory
-        let vs_dir = pack_root.join("vapoursynth");
-        let vsmlrt_src = pack_root.join("scripts").join("vsmlrt.py");
-        if vs_dir.is_dir() && vsmlrt_src.is_file() {
-            let _ = std::fs::copy(&vsmlrt_src, vs_dir.join("vsmlrt.py"));
+        normalize_vapoursynth_layout(pack_root);
+    }
+}
+
+fn write_if_changed(path: &Path, content: &str) {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == content {
+            return;
         }
-        // Promote vsort.dll & onnxruntime.dll into vapoursynth/vs-plugins if nested
-        let plugins_dir = vs_dir.join("vs-plugins");
-        let _ = std::fs::create_dir_all(&plugins_dir);
-        for dll in ["vsort.dll", "onnxruntime.dll", "DirectML.dll"] {
-            if let Some(found) = find_file_recursive(&plugins_dir, dll, 4) {
-                let dst = plugins_dir.join(dll);
-                if found != dst {
-                    let _ = std::fs::copy(&found, &dst);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, content);
+}
+
+fn copy_if_missing_or_diff_size(src: &Path, dst: &Path) {
+    if !src.is_file() || src == dst {
+        return;
+    }
+    let src_len = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    let dst_len = std::fs::metadata(dst).map(|m| m.len()).ok();
+    if dst_len == Some(src_len) && src_len > 0 {
+        return;
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::copy(src, dst);
+}
+
+/// Normalizes an installed Portable VapourSynth R70 + Python 3.12.10 + VSORT DirectML runtime:
+/// - Extracts `vapoursynth/wheel/VapourSynth-70-cp312-cp312-win_amd64.whl` into `vapoursynth/`
+/// - Copies `Lib/site-packages/vapoursynth.dll` -> `vapoursynth/vapoursynth.dll`
+/// - Removes `vs-plugins/vsort/onnxruntime_providers_cuda.dll` so `vsort.dll` never logs CUDA error 126
+/// - Writes `portable.vs` marker & `python312._pth` and mirrors `scripts/vsmlrt.py` -> `vapoursynth/vsmlrt.py`
+/// - Mirrors `rife_v4.25_lite.onnx` & `animejanaiV3-HD-L3.onnx` into `models/` for legacy & status checks
+/// - Regenerates hardware-verified `.vpy` scripts (`rife_60fps.vpy`, `sr_l4_span.vpy`, `sr_l4_animejanai.vpy`)
+pub fn normalize_vapoursynth_layout(pack_root: &Path) {
+    let vs_dir = pack_root.join("vapoursynth");
+    let downloads_dir = pack_root.join("downloads");
+    if !vs_dir.is_dir() && !downloads_dir.join("VapourSynth64-Portable-R70.zip").is_file() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&vs_dir);
+
+    // 0. Auto-upgrade from legacy v1.0.8 VapourSynth R82 to hardware-verified R70 + Python 3.12.10:
+    //    R82 left a `vapoursynth/vapoursynth/` package dir that shadows R70's `vapoursynth.cp312-win_amd64.pyd`
+    //    and rejects `vsort.dll` (API 3). Clean R82 leftovers whenever R70 is present or cached in downloads/.
+    let r70_zip = downloads_dir.join("VapourSynth64-Portable-R70.zip");
+    let py312_zip = downloads_dir.join("python-3.12.10-embed-amd64.zip");
+    let vsort_7z = downloads_dir.join("VSORT-Windows-x64.v15.16.7z");
+    let wheel_dir = vs_dir.join("wheel");
+    let preferred_whl = wheel_dir.join("VapourSynth-70-cp312-cp312-win_amd64.whl");
+    let has_r70_source = preferred_whl.is_file() || r70_zip.is_file();
+    if has_r70_source {
+        let r82_pkg_dir = vs_dir.join("vapoursynth");
+        if r82_pkg_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&r82_pkg_dir);
+        }
+        let r82_dist = vs_dir.join("vapoursynth-82.dist-info");
+        if r82_dist.is_dir() {
+            let _ = std::fs::remove_dir_all(&r82_dist);
+        }
+        if let Ok(rd) = std::fs::read_dir(&wheel_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.contains("vapoursynth-82") && n.ends_with(".whl"))
+                    .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_file(&p);
                 }
             }
         }
+        if !vs_dir.join("python312.dll").is_file() && py312_zip.is_file() {
+            let _ = extract_archive_to(&py312_zip, &vs_dir);
+        }
+        if !preferred_whl.is_file() && r70_zip.is_file() {
+            let _ = extract_archive_to(&r70_zip, &vs_dir);
+        }
+        let plugins_dir_pre = vs_dir.join("vs-plugins");
+        if !plugins_dir_pre.join("vsort.dll").is_file() && vsort_7z.is_file() {
+            let _ = std::fs::create_dir_all(&plugins_dir_pre);
+            let _ = extract_archive_to(&vsort_7z, &plugins_dir_pre);
+        }
     }
+
+    // 1. Extract VapourSynth R70 cp312 wheel into vapoursynth/ if vapoursynth.dll or .pyd is missing
+    let whl_path = if preferred_whl.is_file() {
+        Some(preferred_whl)
+    } else if let Ok(rd) = std::fs::read_dir(&wheel_dir) {
+        rd.flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.contains("cp312") && n.ends_with(".whl"))
+                        .unwrap_or(false)
+            })
+    } else {
+        None
+    };
+
+    let has_pyd = vs_dir.join("vapoursynth.cp312-win_amd64.pyd").is_file()
+        || vs_dir
+            .join("Lib")
+            .join("site-packages")
+            .join("vapoursynth.cp312-win_amd64.pyd")
+            .is_file();
+    if let Some(whl) = whl_path {
+        if !vs_dir.join("vapoursynth.dll").is_file() || !has_pyd {
+            let _ = extract_archive_to(&whl, &vs_dir);
+        }
+    }
+
+    // Copy vapoursynth/Lib/site-packages/vapoursynth.dll -> vapoursynth/vapoursynth.dll
+    let sp_vs_dll = vs_dir
+        .join("Lib")
+        .join("site-packages")
+        .join("vapoursynth.dll");
+    let root_vs_dll = vs_dir.join("vapoursynth.dll");
+    if sp_vs_dll.is_file() {
+        copy_if_missing_or_diff_size(&sp_vs_dll, &root_vs_dll);
+    } else if !root_vs_dll.is_file() {
+        if let Some(found) = find_file_recursive(&vs_dir, "vapoursynth.dll", 4) {
+            copy_if_missing_or_diff_size(&found, &root_vs_dll);
+        }
+    }
+
+    // Ensure VSScript.dll is present at vapoursynth root if nested
+    if !vs_dir.join("VSScript.dll").is_file() && !vs_dir.join("vsscript.dll").is_file() {
+        if let Some(found) = find_file_recursive(&vs_dir, "VSScript.dll", 3) {
+            copy_if_missing_or_diff_size(&found, &vs_dir.join("VSScript.dll"));
+        }
+    }
+
+    // 2. Keep vsort/DirectML.dll, vsort/onnxruntime.dll, vsort/onnxruntime_providers_shared.dll
+    //    and remove onnxruntime_providers_cuda.dll so vsort.dll never logs CUDA error 126.
+    let plugins_dir = vs_dir.join("vs-plugins");
+    if plugins_dir.is_dir() {
+        if !plugins_dir.join("vsort.dll").is_file() {
+            if let Some(found) = find_file_recursive(&plugins_dir, "vsort.dll", 3) {
+                copy_if_missing_or_diff_size(&found, &plugins_dir.join("vsort.dll"));
+            }
+        }
+        for cuda_dll in [
+            plugins_dir.join("vsort").join("onnxruntime_providers_cuda.dll"),
+            plugins_dir.join("onnxruntime_providers_cuda.dll"),
+        ] {
+            if cuda_dll.is_file() {
+                let _ = std::fs::remove_file(&cuda_dll);
+            }
+        }
+    }
+
+    // 3. Write portable.vs marker, python312._pth, and mirror scripts/vsmlrt.py -> vapoursynth/vsmlrt.py
+    let portable_marker = vs_dir.join("portable.vs");
+    if !portable_marker.is_file() {
+        let _ = std::fs::write(&portable_marker, "");
+    }
+    write_if_changed(
+        &vs_dir.join("python312._pth"),
+        "python312.zip\n.\n..\\scripts\nimport site\n",
+    );
+    let vsmlrt_src = pack_root.join("scripts").join("vsmlrt.py");
+    if vsmlrt_src.is_file() {
+        copy_if_missing_or_diff_size(&vsmlrt_src, &vs_dir.join("vsmlrt.py"));
+    }
+
+    // 4. Normalize extracted vs-mlrt ONNX models into both vs-plugins/models/ and pack_root/models/
+    let vs_models = plugins_dir.join("models");
+    let pack_models = pack_root.join("models");
+    let rife_7z = downloads_dir.join("rife_v4.25_lite.7z");
+    if rife_7z.is_file()
+        && !vs_models.join("rife").join("rife_v4.25_lite.onnx").is_file()
+        && !vs_models.join("rife_v2").join("rife_v4.25_lite.onnx").is_file()
+    {
+        let _ = std::fs::create_dir_all(&vs_models);
+        let _ = extract_archive_to(&rife_7z, &vs_models);
+    }
+    let contrib_7z = downloads_dir.join("contrib-models.v15.16.7z");
+    if contrib_7z.is_file() && !pack_models.join("animejanai_x2.onnx").is_file() {
+        let _ = std::fs::create_dir_all(&vs_models);
+        let _ = extract_archive_to(&contrib_7z, &vs_models);
+    }
+    if vs_models.is_dir() {
+        // Ensure vsmlrt.RIFE(model=v4_25_lite) ALWAYS finds vs-plugins/models/rife/rife_v4.25_lite.onnx
+        let rife_src = [
+            vs_models.join("rife").join("rife_v4.25_lite.onnx"),
+            vs_models.join("rife_v2").join("rife_v4.25_lite.onnx"),
+            vs_models
+                .join("models")
+                .join("rife")
+                .join("rife_v4.25_lite.onnx"),
+            vs_models
+                .join("models")
+                .join("rife_v2")
+                .join("rife_v4.25_lite.onnx"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| find_file_recursive(&vs_models, "rife_v4.25_lite.onnx", 5));
+        if let Some(src) = rife_src {
+            let canonical_vs_rife = vs_models.join("rife").join("rife_v4.25_lite.onnx");
+            if src != canonical_vs_rife {
+                copy_if_missing_or_diff_size(&src, &canonical_vs_rife);
+            }
+            copy_if_missing_or_diff_size(&src, &pack_models.join("rife_v4.25_lite.onnx"));
+        }
+
+        // Copy contrib-models animejanaiV3-HD-L3.onnx -> models/animejanai_x2.onnx
+        let anime_src = [
+            vs_models
+                .join("models")
+                .join("RealESRGANv2")
+                .join("animejanaiV3-HD-L3.onnx"),
+            vs_models
+                .join("RealESRGANv2")
+                .join("animejanaiV3-HD-L3.onnx"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| find_file_recursive(&vs_models, "animejanaiV3-HD-L3.onnx", 5));
+        if let Some(src) = anime_src {
+            copy_if_missing_or_diff_size(&src, &pack_models.join("animejanai_x2.onnx"));
+        }
+    }
+
+    // 5. Write fresh hardware-verified .vpy scripts
+    let scripts_dir = pack_root.join("scripts");
+    write_if_changed(
+        &scripts_dir.join("cinema_pipeline.vpy"),
+        &generate_default_enhancer_vpy(pack_root),
+    );
+    write_if_changed(
+        &scripts_dir.join("rife_60fps.vpy"),
+        &generate_rife_60fps_vpy(pack_root),
+    );
+    write_if_changed(
+        &scripts_dir.join("sr_l4_span.vpy"),
+        &generate_l4_span_vpy(pack_root),
+    );
+    write_if_changed(
+        &scripts_dir.join("sr_l4_animejanai.vpy"),
+        &generate_l4_animejanai_vpy(pack_root),
+    );
 }
 
 fn generate_rife_60fps_vpy(pack_dir: &Path) -> String {
     let pack_str = pack_dir.to_string_lossy().replace('\\', "/");
     format!(
-        "# Auto-generated by Biro Real GPU RIFE v4.25 Lite Pipeline (DirectML FP16)\n\
+        "# Auto-generated by Biro Real GPU RIFE v4.25 Lite Pipeline (DirectML FP16, mod-128 safe)\n\
          import sys, os\n\
-         sys.path.insert(0, r\"{pack_str}/scripts\")\n\
-         sys.path.insert(0, r\"{pack_str}/vapoursynth\")\n\
+         _PACK_DIR = r\"{pack_str}\"\n\
+         for _d in (\n\
+             _PACK_DIR + \"/vapoursynth\",\n\
+             _PACK_DIR + \"/vapoursynth/vs-plugins\",\n\
+             _PACK_DIR + \"/vapoursynth/vs-plugins/vsort\",\n\
+         ):\n\
+             if os.path.isdir(_d) and hasattr(os, \"add_dll_directory\"):\n\
+                 os.add_dll_directory(_d)\n\
+         sys.path.insert(0, _PACK_DIR + \"/scripts\")\n\
+         sys.path.insert(0, _PACK_DIR + \"/vapoursynth\")\n\
          import vapoursynth as vs\n\
          import vsmlrt\n\
          core = vs.core\n\
@@ -1509,13 +1842,20 @@ fn generate_rife_60fps_vpy(pack_dir: &Path) -> String {
                  if h > 1080:\n\
                      nw = int(round(w * 1080 / h)) & ~1\n\
                      clip = clip.resize.Spline36(nw, 1080)\n\
+                     w, h = clip.width, clip.height\n\
                  rgb = clip.resize.Bicubic(format=vs.RGBH, matrix_in_s='709')\n\
+                 pad_r = (128 - w % 128) % 128\n\
+                 pad_b = (128 - h % 128) % 128\n\
+                 if pad_r > 0 or pad_b > 0:\n\
+                     rgb = core.std.AddBorders(rgb, right=pad_r, bottom=pad_b)\n\
                  interp = vsmlrt.RIFE(\n\
                      rgb,\n\
                      multi=2,\n\
                      model=vsmlrt.RIFEModel.v4_25_lite,\n\
                      backend=vsmlrt.Backend.ORT_DML(fp16=True, device_id=0, num_streams=2),\n\
                  )\n\
+                 if pad_r > 0 or pad_b > 0:\n\
+                     interp = core.std.Crop(interp, right=pad_r, bottom=pad_b)\n\
                  clip = interp.resize.Bicubic(format=vs.YUV420P8, matrix_s='709')\n\
              clip.set_output()\n"
     )
@@ -1526,13 +1866,21 @@ fn generate_l4_sr_vpy(pack_dir: &Path, model_filename: &str, label: &str) -> Str
     format!(
         "# Auto-generated by Biro L4 ONNX Super-Resolution ({label}, DirectML FP16/FP32 Safe)\n\
          import sys, os\n\
-         sys.path.insert(0, r\"{pack_str}/scripts\")\n\
-         sys.path.insert(0, r\"{pack_str}/vapoursynth\")\n\
+         _PACK_DIR = r\"{pack_str}\"\n\
+         for _d in (\n\
+             _PACK_DIR + \"/vapoursynth\",\n\
+             _PACK_DIR + \"/vapoursynth/vs-plugins\",\n\
+             _PACK_DIR + \"/vapoursynth/vs-plugins/vsort\",\n\
+         ):\n\
+             if os.path.isdir(_d) and hasattr(os, \"add_dll_directory\"):\n\
+                 os.add_dll_directory(_d)\n\
+         sys.path.insert(0, _PACK_DIR + \"/scripts\")\n\
+         sys.path.insert(0, _PACK_DIR + \"/vapoursynth\")\n\
          import vapoursynth as vs\n\
          import vsmlrt\n\
          core = vs.core\n\
          core.num_threads = 4\n\
-         MODEL_PATH = r\"{pack_str}/models/{model_filename}\"\n\
+         MODEL_PATH = _PACK_DIR + \"/models/{model_filename}\"\n\
          clip = globals().get('video_in')\n\
          if clip is not None:\n\
              w, h = clip.width, clip.height\n\
@@ -1717,23 +2065,23 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
         },
         PackDefinition {
             id: "rife-lite-onnx".into(),
-            name: "真 AI 补帧引擎包（RIFE v4.25 + VapourSynth DirectML）".into(),
-            version: "4.25-dml".into(),
+            name: "真 AI 补帧引擎包（RIFE v4.25 + VapourSynth R70 DirectML）".into(),
+            version: "4.25-r70-dml".into(),
             category: "AI 补帧".into(),
-            description: "含 RIFE v4.25 Lite 光流模型、VapourSynth 便携运行时与 VS-ORT DirectML GPU 插件，在独显上以原生管线实现无果冻 60fps 补帧。".into(),
+            description: "含官方 vsort 原生 RIFE v4.25 Lite 光流模型、Python 3.12.10 + VapourSynth R70 便携运行时与 VS-ORT DirectML GPU 插件，在独显上以原生管线实现无果冻 60fps 补帧。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 4096,
-            approx_total_bytes: 112 * 1024 * 1024,
+            approx_total_bytes: 122_130_000,
             generate_vpy: true,
             assets: vec![
                 PackAssetSpec {
-                    rel_path: "models/rife_v4.25_lite.onnx".into(),
-                    source_kind: AssetSourceKind::HuggingFaceFile,
-                    source_spec: "t9749/rife-4.25-lite-onnx/rife_v425lite.onnx".into(),
-                    approx_bytes: 22_677_513,
-                    min_bytes: 1_000_000,
+                    rel_path: "downloads/rife_v4.25_lite.7z".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://github.com/AmusementClub/vs-mlrt/releases/download/external-models/rife_v4.25_lite.7z".into(),
+                    approx_bytes: 21_915_000,
+                    min_bytes: 5_000_000,
                     expected_sha256: None,
-                    extract_to: None,
+                    extract_to: Some("vapoursynth/vs-plugins/models".into()),
                 },
                 PackAssetSpec {
                     rel_path: "scripts/vsmlrt.py".into(),
@@ -1745,10 +2093,19 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     extract_to: None,
                 },
                 PackAssetSpec {
-                    rel_path: "downloads/VapourSynth64-Portable-R82.zip".into(),
+                    rel_path: "downloads/python-3.12.10-embed-amd64.zip".into(),
                     source_kind: AssetSourceKind::DirectUrl,
-                    source_spec: "https://github.com/vapoursynth/vapoursynth/releases/download/R82/VapourSynth64-Portable-R82.zip".into(),
-                    approx_bytes: 31_770_000,
+                    source_spec: "https://mirrors.huaweicloud.com/python/3.12.10/python-3.12.10-embed-amd64.zip".into(),
+                    approx_bytes: 11_500_000,
+                    min_bytes: 5_000_000,
+                    expected_sha256: None,
+                    extract_to: Some("vapoursynth".into()),
+                },
+                PackAssetSpec {
+                    rel_path: "downloads/VapourSynth64-Portable-R70.zip".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://github.com/vapoursynth/vapoursynth/releases/download/R70/VapourSynth64-Portable-R70.zip".into(),
+                    approx_bytes: 29_500_000,
                     min_bytes: 5_000_000,
                     expected_sha256: None,
                     extract_to: Some("vapoursynth".into()),
@@ -1828,13 +2185,13 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
         },
         PackDefinition {
             id: "sr-l4-onnx".into(),
-            name: "L4 发烧级神经超分包（SPAN x2 + 2x-AnimeJaNai ONNX + DirectML）".into(),
-            version: "2.1-dml".into(),
+            name: "L4 发烧级神经超分包（SPAN x2 + 2x-AnimeJaNai V3 HD L3 + DirectML）".into(),
+            version: "2.2-r70-dml".into(),
             category: "L4 超分".into(),
-            description: "6GB+ 独显专属自包含 L4 ONNX 神经超分包：含真实世界 SPAN x2、二次元 Real-CUGAN Pro 2x 模型及 VapourSynth + VS-ORT DirectML 运行时（若已安装 RIFE 包将自动复用共享运行时零重复下载）。".into(),
+            description: "6GB+ 独显专属自包含 L4 ONNX 神经超分包：含真实世界 SPAN x2、二次元 2x-AnimeJaNai V3 HD L3 官方 vsort 原生模型及 Python 3.12.10 + VapourSynth R70 + VS-ORT DirectML 运行时（若已安装 RIFE 包将自动复用共享运行时零重复下载）。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 6144,
-            approx_total_bytes: 97_807_782,
+            approx_total_bytes: 110_992_053,
             generate_vpy: true,
             assets: vec![
                 PackAssetSpec {
@@ -1847,13 +2204,13 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     extract_to: None,
                 },
                 PackAssetSpec {
-                    rel_path: "models/animejanai_x2.onnx".into(),
-                    source_kind: AssetSourceKind::HuggingFaceFile,
-                    source_spec: "Hoshino-Yumetsuki/Real-CUGAN-ONNX/weights_pro/pro-conservative-up2x.onnx".into(),
-                    approx_bytes: 5_167_729,
-                    min_bytes: 1_000_000,
+                    rel_path: "downloads/contrib-models.v15.16.7z".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://github.com/AmusementClub/vs-mlrt/releases/download/v15.16/contrib-models.v15.16.7z".into(),
+                    approx_bytes: 9_122_000,
+                    min_bytes: 2_000_000,
                     expected_sha256: None,
-                    extract_to: None,
+                    extract_to: Some("vapoursynth/vs-plugins/models".into()),
                 },
                 PackAssetSpec {
                     rel_path: "scripts/vsmlrt.py".into(),
@@ -1865,10 +2222,19 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     extract_to: None,
                 },
                 PackAssetSpec {
-                    rel_path: "downloads/VapourSynth64-Portable-R82.zip".into(),
+                    rel_path: "downloads/python-3.12.10-embed-amd64.zip".into(),
                     source_kind: AssetSourceKind::DirectUrl,
-                    source_spec: "https://github.com/vapoursynth/vapoursynth/releases/download/R82/VapourSynth64-Portable-R82.zip".into(),
-                    approx_bytes: 31_770_000,
+                    source_spec: "https://mirrors.huaweicloud.com/python/3.12.10/python-3.12.10-embed-amd64.zip".into(),
+                    approx_bytes: 11_500_000,
+                    min_bytes: 5_000_000,
+                    expected_sha256: None,
+                    extract_to: Some("vapoursynth".into()),
+                },
+                PackAssetSpec {
+                    rel_path: "downloads/VapourSynth64-Portable-R70.zip".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://github.com/vapoursynth/vapoursynth/releases/download/R70/VapourSynth64-Portable-R70.zip".into(),
+                    approx_bytes: 29_500_000,
                     min_bytes: 5_000_000,
                     expected_sha256: None,
                     extract_to: Some("vapoursynth".into()),
@@ -1948,6 +2314,32 @@ mod tests {
         assert_eq!(hf_urls.len(), 2);
         assert!(hf_urls[0].1.starts_with("https://hf-mirror.com/"));
         assert!(hf_urls[1].1.starts_with("https://huggingface.co/"));
+
+        // Huawei Cloud Python embed mirror: never wrapped in gh-proxy; Huawei -> npmmirror -> python.org
+        let py_asset = PackAssetSpec {
+            rel_path: "downloads/python-3.12.10-embed-amd64.zip".into(),
+            source_kind: AssetSourceKind::DirectUrl,
+            source_spec: "https://mirrors.huaweicloud.com/python/3.12.10/python-3.12.10-embed-amd64.zip".into(),
+            approx_bytes: 11_500_000,
+            min_bytes: 5_000_000,
+            expected_sha256: None,
+            extract_to: Some("vapoursynth".into()),
+        };
+        let py_urls = build_candidate_urls(&py_asset, &cfg, &default_mirror_stubs());
+        assert_eq!(py_urls.len(), 3);
+        assert_eq!(
+            py_urls[0].1,
+            "https://mirrors.huaweicloud.com/python/3.12.10/python-3.12.10-embed-amd64.zip"
+        );
+        assert_eq!(
+            py_urls[1].1,
+            "https://npmmirror.com/mirrors/python/3.12.10/python-3.12.10-embed-amd64.zip"
+        );
+        assert_eq!(
+            py_urls[2].1,
+            "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip"
+        );
+        assert!(!py_urls.iter().any(|(_, u)| u.contains("gh-proxy.com")));
     }
 
     #[test]
@@ -1992,10 +2384,22 @@ mod tests {
         assert_eq!(l4.min_vram_mb, 6144);
         assert!(l4.generate_vpy);
         assert!(l4.assets.iter().any(|a| a.rel_path == "models/span_x2_fp16.onnx"));
-        assert!(l4.assets.iter().any(|a| a.rel_path == "models/animejanai_x2.onnx"));
+        assert!(l4.assets.iter().any(|a| a.rel_path == "downloads/contrib-models.v15.16.7z"));
+        assert!(l4.assets.iter().any(|a| a.rel_path == "downloads/python-3.12.10-embed-amd64.zip"));
+        assert!(l4.assets.iter().any(|a| a.rel_path == "downloads/VapourSynth64-Portable-R70.zip"));
+
+        let rife = defs.iter().find(|p| p.id == "rife-lite-onnx").expect("rife-lite-onnx pack");
+        assert!(rife.assets.iter().any(|a| a.rel_path == "downloads/rife_v4.25_lite.7z"));
+        assert!(rife.assets.iter().any(|a| a.rel_path == "downloads/VapourSynth64-Portable-R70.zip"));
 
         let tmp_dir = std::env::temp_dir().join(format!("biro-l4-pack-test-{}", uuid::Uuid::new_v4()));
         let mgr = PackManager::new(tmp_dir.clone(), None);
+        // Bundled cas.glsl must be auto-seeded into shaders_dir
+        let cas_path = mgr.shaders_dir().join("cas.glsl");
+        assert!(cas_path.is_file(), "cas.glsl should be seeded on PackManager startup");
+        let cas_body = std::fs::read_to_string(&cas_path).unwrap();
+        assert!(cas_body.contains("//!HOOK MAIN") && cas_body.contains("//!BIND HOOKED"));
+
         let enh = mgr.enhancer_dir();
         std::fs::create_dir_all(enh.join("models")).unwrap();
         std::fs::create_dir_all(enh.join("scripts")).unwrap();
@@ -2005,32 +2409,86 @@ mod tests {
         assert!(mgr.find_l4_span_script().is_none());
 
         std::fs::write(enh.join("models").join("span_x2_fp16.onnx"), b"fake-onnx").unwrap();
-        std::fs::write(enh.join("models").join("animejanai_x2.onnx"), b"fake-onnx").unwrap();
-        std::fs::write(enh.join("scripts").join("sr_l4_span.vpy"), generate_l4_span_vpy(&enh)).unwrap();
-        std::fs::write(
-            enh.join("scripts").join("sr_l4_animejanai.vpy"),
-            generate_l4_animejanai_vpy(&enh),
-        )
-        .unwrap();
+        std::fs::write(enh.join("scripts").join("vsmlrt.py"), b"# vsmlrt").unwrap();
 
         // Models exist, but VapourSynth runtime missing -> scripts not yet launch-ready
         assert!(mgr.find_l4_span_model().is_some());
-        assert!(mgr.find_l4_animejanai_model().is_some());
         assert!(mgr.find_l4_span_script().is_none());
-        assert!(mgr.find_l4_animejanai_script().is_none());
+        assert!(mgr.find_rife_script().is_none());
 
-        // Add VapourSynth + VS-ORT DLLs -> full L4 script readiness unlocked
-        std::fs::create_dir_all(enh.join("vapoursynth").join("vs-plugins")).unwrap();
-        std::fs::write(enh.join("vapoursynth").join("vsscript.dll"), b"dll").unwrap();
-        std::fs::write(
-            enh.join("vapoursynth").join("vs-plugins").join("vsort.dll"),
-            b"dll",
+        // Populate extracted VapourSynth R70 + Python 3.12 + VSORT + model archives layout
+        let vs_dir = enh.join("vapoursynth");
+        let vsort_dir = vs_dir.join("vs-plugins").join("vsort");
+        std::fs::create_dir_all(vs_dir.join("Lib").join("site-packages")).unwrap();
+        std::fs::create_dir_all(&vsort_dir).unwrap();
+        std::fs::create_dir_all(vs_dir.join("vs-plugins").join("models").join("rife")).unwrap();
+        std::fs::create_dir_all(
+            vs_dir
+                .join("vs-plugins")
+                .join("models")
+                .join("models")
+                .join("RealESRGANv2"),
         )
         .unwrap();
 
+        std::fs::write(vs_dir.join("python312.dll"), b"py").unwrap();
+        std::fs::write(vs_dir.join("VSScript.dll"), b"vss").unwrap();
+        std::fs::write(
+            vs_dir.join("Lib").join("site-packages").join("vapoursynth.dll"),
+            b"vsdll",
+        )
+        .unwrap();
+        std::fs::write(vs_dir.join("vs-plugins").join("vsort.dll"), b"vsort").unwrap();
+        std::fs::write(vsort_dir.join("DirectML.dll"), b"dml").unwrap();
+        std::fs::write(vsort_dir.join("onnxruntime_providers_cuda.dll"), b"cuda").unwrap();
+        std::fs::write(
+            vs_dir
+                .join("vs-plugins")
+                .join("models")
+                .join("rife")
+                .join("rife_v4.25_lite.onnx"),
+            b"rife-onnx",
+        )
+        .unwrap();
+        std::fs::write(
+            vs_dir
+                .join("vs-plugins")
+                .join("models")
+                .join("models")
+                .join("RealESRGANv2")
+                .join("animejanaiV3-HD-L3.onnx"),
+            b"anime-onnx",
+        )
+        .unwrap();
+
+        // Incomplete before normalization (vapoursynth.dll still inside Lib/site-packages)
+        assert!(!mgr.has_vapoursynth_runtime());
+
+        // Run normalization -> promotes DLLs, deletes CUDA provider, writes markers + fresh .vpy scripts
+        mgr.normalize_installed_vapoursynth();
         assert!(mgr.has_vapoursynth_runtime());
+        assert!(!vsort_dir.join("onnxruntime_providers_cuda.dll").exists());
+        assert!(vs_dir.join("portable.vs").is_file());
+        assert_eq!(
+            std::fs::read_to_string(vs_dir.join("python312._pth")).unwrap(),
+            "python312.zip\n.\n..\\scripts\nimport site\n"
+        );
+        assert!(vs_dir.join("vsmlrt.py").is_file());
+        assert!(enh.join("models").join("rife_v4.25_lite.onnx").is_file());
+        assert!(mgr.find_l4_animejanai_model().is_some());
         assert!(mgr.find_l4_span_script().is_some());
         assert!(mgr.find_l4_animejanai_script().is_some());
+        let rife_vpy_path = mgr.find_rife_script().expect("rife script ready");
+        let rife_vpy_src = std::fs::read_to_string(&rife_vpy_path).unwrap();
+        assert!(rife_vpy_src.contains("add_dll_directory"));
+        assert!(rife_vpy_src.contains("pad_r = (128 - w % 128) % 128"));
+        assert!(rife_vpy_src.contains("pad_b = (128 - h % 128) % 128"));
+        assert!(rife_vpy_src.contains("core.std.AddBorders"));
+        assert!(rife_vpy_src.contains("core.std.Crop"));
+
+        let span_vpy_src = std::fs::read_to_string(mgr.find_l4_span_script().unwrap()).unwrap();
+        assert!(span_vpy_src.contains("add_dll_directory"));
+        assert!(span_vpy_src.contains("tiles = (640, 360) if h > 720 else None"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -2042,7 +2500,11 @@ mod tests {
         assert!(l4
             .assets
             .iter()
-            .any(|a| a.rel_path == "downloads/VapourSynth64-Portable-R82.zip"));
+            .any(|a| a.rel_path == "downloads/python-3.12.10-embed-amd64.zip"));
+        assert!(l4
+            .assets
+            .iter()
+            .any(|a| a.rel_path == "downloads/VapourSynth64-Portable-R70.zip"));
         assert!(l4
             .assets
             .iter()
@@ -2056,23 +2518,27 @@ mod tests {
         std::fs::create_dir_all(enh.join("models")).unwrap();
         std::fs::create_dir_all(enh.join("scripts")).unwrap();
 
-        let shared_vs = enh.join("downloads/VapourSynth64-Portable-R82.zip");
+        let shared_py = enh.join("downloads/python-3.12.10-embed-amd64.zip");
+        let shared_vs = enh.join("downloads/VapourSynth64-Portable-R70.zip");
         let shared_vsort = enh.join("downloads/VSORT-Windows-x64.v15.16.7z");
+        let rife_archive = enh.join("downloads/rife_v4.25_lite.7z");
         let rife_only = enh.join("models/rife_v4.25_lite.onnx");
         let l4_only = enh.join("models/span_x2_fp16.onnx");
-        for p in [&shared_vs, &shared_vsort, &rife_only, &l4_only] {
+        for p in [&shared_py, &shared_vs, &shared_vsort, &rife_archive, &rife_only, &l4_only] {
             std::fs::write(p, b"payload").unwrap();
         }
         let h = compute_file_sha256(&shared_vs).unwrap();
         assert_eq!(h.len(), 64);
 
         // Both manifests installed
-        std::fs::write(enh.join(manifest_filename("rife-lite-onnx")), format!("{h}  models/rife_v4.25_lite.onnx\n")).unwrap();
+        std::fs::write(enh.join(manifest_filename("rife-lite-onnx")), format!("{h}  downloads/rife_v4.25_lite.7z\n")).unwrap();
         std::fs::write(enh.join(manifest_filename("sr-l4-onnx")), format!("{h}  models/span_x2_fp16.onnx\n")).unwrap();
 
-        // Uninstall RIFE -> RIFE-only file removed, shared VapourSynth + L4 files preserved
+        // Uninstall RIFE -> RIFE-only files removed, shared VapourSynth + L4 files preserved
         mgr.uninstall_pack("rife-lite-onnx").unwrap();
+        assert!(!rife_archive.exists());
         assert!(!rife_only.exists());
+        assert!(shared_py.exists());
         assert!(shared_vs.exists());
         assert!(shared_vsort.exists());
         assert!(l4_only.exists());
@@ -2080,6 +2546,7 @@ mod tests {
         // Uninstall L4 -> now shared archives are no longer needed and get cleaned up
         mgr.uninstall_pack("sr-l4-onnx").unwrap();
         assert!(!l4_only.exists());
+        assert!(!shared_py.exists());
         assert!(!shared_vs.exists());
         assert!(!shared_vsort.exists());
 

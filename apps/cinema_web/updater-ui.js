@@ -56,7 +56,7 @@ function writeStorage(key, val) {
 }
 
 let state = {
-  current_version: '1.0.7',
+  current_version: '1.0.9',
   latest_version: '',
   has_update: false,
   stage: 'idle', // 'idle' | 'checking' | 'downloading' | 'verifying' | 'ready' | 'installing' | 'error'
@@ -301,17 +301,18 @@ export async function checkForUpdates({ force = false, silent = true } = {}) {
     const qs = new URLSearchParams({
       force: force ? '1' : '0',
       platform,
+      _t: String(Date.now()),
     });
     const res = await doGet(`/api/updater/check?${qs.toString()}`, { timeoutMs: 14000, retries: 1 });
     if (res && res.ok === false) {
-      const errMsg = res.error || '检查更新失败';
+      const errMsg = res.error || '服务端返回异常';
       state = {
         ...state,
         checked_at: Date.now(),
         ...(wasBusy ? {} : { stage: silent ? 'idle' : 'error', error: silent ? '' : errMsg }),
       };
       notify();
-      if (!silent) toast(errMsg);
+      if (!silent) toast(`检查更新失败：${errMsg}`);
       return getUpdaterState();
     }
 
@@ -326,20 +327,22 @@ export async function checkForUpdates({ force = false, silent = true } = {}) {
 
     if (!silent) {
       if (state.has_update && state.latest_version) {
-        toast(`发现新版本 Biro v${state.latest_version}`);
+        toast(`发现新版本 v${state.latest_version}，可一键无感升级`);
+      } else if (state.error) {
+        toast(`检查更新失败：${state.error}`);
       } else {
-        toast(`已是最新版本 Biro v${state.current_version}`);
+        toast(`当前 v${state.current_version} 已是最新版本`);
       }
     }
     return getUpdaterState();
   } catch (err) {
-    const msg = err?.message || '检查更新失败';
+    const msg = err?.message || '网络异常，请稍后重试';
     state = {
       ...state,
       ...(wasBusy ? {} : { stage: silent ? 'idle' : 'error', error: silent ? '' : msg }),
     };
     notify();
-    if (!silent) toast('检查更新失败，请稍后重试');
+    if (!silent) toast(`检查更新失败：${msg}`);
     return getUpdaterState();
   }
 }

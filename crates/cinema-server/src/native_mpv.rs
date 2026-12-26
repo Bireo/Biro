@@ -136,9 +136,18 @@ fn lut_eq_params(lut: &str) -> (i32, i32, i32, i32) {
     }
 }
 
+fn format_vapoursynth_vf(vpy: &Path) -> String {
+    let escaped = vpy
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('"', "\\\"");
+    format!("vapoursynth=file=\"{escaped}\"")
+}
+
 #[derive(Debug, Clone)]
 pub struct NativeLaunchEnv<'a> {
     pub shaders_dir: &'a Path,
+    pub vapoursynth_dir: Option<&'a Path>,
     pub rife_vpy: Option<&'a Path>,
     pub l4_span_vpy: Option<&'a Path>,
     pub l4_animejanai_vpy: Option<&'a Path>,
@@ -157,6 +166,7 @@ pub struct ResolvedNativeLaunchPlan {
     pub embedded: bool,
     pub active_shaders: Vec<String>,
     pub shader_paths: Vec<PathBuf>,
+    pub vf_entries: Vec<String>,
     pub backend: String,
     pub warnings: Vec<String>,
     pub args: Vec<String>,
@@ -404,11 +414,16 @@ pub fn resolve_native_launch_plan(
         args.push(format!("--af={af}"));
     }
 
+    let uses_vapoursynth = active_l4_vpy.is_some() || active_rife_vpy.is_some();
+
     // On Windows, native D3D11 + DXGI Flip-Model + d3d11va avoids hybrid-GPU Vulkan init latency
     // and CUDA->Vulkan stride corruption on non-mod16 streams while keeping full libplacebo/GLSL shader support.
+    // When VapourSynth (RIFE 60fps / L4 ONNX) is active, use d3d11va-copy so mpv passes hardware-decoded
+    // YUV frames directly into VapourSynth DirectML without zero-copy D3D11 surface rejection.
     let wants_vulkan = hwdec_req == "vulkan" && effective_super_res != "rtx_vsr" && !req.rtx_hdr;
     let gpu_api: String;
     let effective_hwdec: String;
+    let mut vf_entries: Vec<String> = Vec::new();
     if hwdec_req == "sw" {
         gpu_api = "d3d11".to_string();
         args.push("--gpu-api=d3d11".to_string());
@@ -423,28 +438,45 @@ pub fn resolve_native_launch_plan(
     } else {
         gpu_api = "d3d11".to_string();
         args.push("--gpu-api=d3d11".to_string());
-        args.push("--hwdec=d3d11va".to_string());
         args.push("--d3d11-flip=yes".to_string());
-        effective_hwdec = "d3d11va (D3D11 零拷贝硬解)".to_string();
-        let mut opts = Vec::new();
-        if effective_super_res == "rtx_vsr" {
-            opts.push("scaling-mode=nvidia");
-        }
-        if req.rtx_hdr {
-            opts.push("nvidia-true-hdr");
-        }
-        if !opts.is_empty() {
-            args.push(format!("--vf=d3d11vpp={}", opts.join(":")));
+        if uses_vapoursynth {
+            args.push("--hwdec=d3d11va-copy".to_string());
+            effective_hwdec = "d3d11va-copy (D3D11 + VapourSynth DirectML)".to_string();
+        } else {
+            args.push("--hwdec=d3d11va".to_string());
+            effective_hwdec = "d3d11va (D3D11 零拷贝硬解)".to_string();
+            let mut opts = Vec::new();
+            if effective_super_res == "rtx_vsr" {
+                opts.push("scaling-mode=nvidia");
+                opts.push("scale=2");
+            }
+            if req.rtx_hdr {
+                opts.push("nvidia-true-hdr");
+            }
+            if !opts.is_empty() {
+                let d3d_vf = format!("d3d11vpp={}", opts.join(":"));
+                args.push(format!("--vf={d3d_vf}"));
+                vf_entries.push(d3d_vf);
+            }
         }
     }
 
-    let mut vs_env_dir: Option<PathBuf> = None;
+    // Always pre-mount VapourSynth env when vapoursynth_dir exists so live IPC vf hot-swap needs zero restarts
+    let mut vs_env_dir: Option<PathBuf> = env
+        .vapoursynth_dir
+        .filter(|p| p.is_dir())
+        .map(|p| p.to_path_buf());
+
     let backend = if let Some(vpy) = active_l4_vpy {
-        args.push(format!("--vf-append=vapoursynth={}", vpy.to_string_lossy()));
-        vs_env_dir = vpy
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("vapoursynth"));
+        let vf = format_vapoursynth_vf(vpy);
+        args.push(format!("--vf-append={vf}"));
+        vf_entries.push(vf);
+        if vs_env_dir.is_none() {
+            vs_env_dir = vpy
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("vapoursynth"));
+        }
         if !shader_paths.is_empty() {
             let joined = shader_paths
                 .iter()
@@ -469,7 +501,7 @@ pub fn resolve_native_launch_plan(
                 .join(";");
             args.push(format!("--glsl-shaders={joined}"));
         }
-        "mpv gpu-next (D3D11 + RTX VSR/HDR)".to_string()
+        "mpv gpu-next (D3D11 + RTX VSR 2x/HDR)".to_string()
     } else {
         if !shader_paths.is_empty() {
             let joined = shader_paths
@@ -489,7 +521,9 @@ pub fn resolve_native_launch_plan(
     };
 
     if let Some(vpy) = active_rife_vpy {
-        args.push(format!("--vf-append=vapoursynth={}", vpy.to_string_lossy()));
+        let vf = format_vapoursynth_vf(vpy);
+        args.push(format!("--vf-append={vf}"));
+        vf_entries.push(vf);
         args.push("--video-sync=display-resample".to_string());
         if vs_env_dir.is_none() {
             vs_env_dir = vpy
@@ -503,8 +537,6 @@ pub fn resolve_native_launch_plan(
         args.push("--tscale=oversample".to_string());
     }
 
-    let uses_vapoursynth = active_l4_vpy.is_some() || active_rife_vpy.is_some();
-
     Ok(ResolvedNativeLaunchPlan {
         tier,
         effective_super_res,
@@ -515,6 +547,7 @@ pub fn resolve_native_launch_plan(
         embedded,
         active_shaders,
         shader_paths,
+        vf_entries,
         backend,
         warnings,
         args,
@@ -525,6 +558,7 @@ pub fn resolve_native_launch_plan(
 struct RunningMpv {
     child: Child,
     info: NativePlayerSessionInfo,
+    vs_env_mounted: bool,
 }
 
 #[derive(Clone, Default)]
@@ -585,12 +619,26 @@ impl NativeMpvController {
         let mut cmd = Command::new(mpv_exe);
         cmd.args(&plan.args);
 
-        // Ensure Portable VapourSynth DLLs are visible to mpv when L4 ONNX or RIFE is active
+        // Always mount Portable VapourSynth DLLs + Python home when vapoursynth dir exists
+        // so live IPC vf hot-swapping into RIFE / L4 ONNX works with zero mpv restarts.
+        let mut vs_env_mounted = false;
         if let Some(vs_dir) = &plan.vs_env_dir {
             if vs_dir.is_dir() {
+                let plugins_dir = vs_dir.join("vs-plugins");
+                let vsort_dir = plugins_dir.join("vsort");
                 let old_path = std::env::var("PATH").unwrap_or_default();
-                cmd.env("PATH", format!("{};{}", vs_dir.to_string_lossy(), old_path));
+                cmd.env(
+                    "PATH",
+                    format!(
+                        "{};{};{};{}",
+                        vs_dir.to_string_lossy(),
+                        plugins_dir.to_string_lossy(),
+                        vsort_dir.to_string_lossy(),
+                        old_path
+                    ),
+                );
                 cmd.env("PYTHONHOME", vs_dir);
+                vs_env_mounted = true;
             }
         }
 
@@ -637,6 +685,7 @@ impl NativeMpvController {
             *g = Some(RunningMpv {
                 child,
                 info: info.clone(),
+                vs_env_mounted,
             });
         }
         Ok(info)
@@ -646,15 +695,16 @@ impl NativeMpvController {
         send_mpv_ipc_json(&json!({ "command": command }))
     }
 
-    /// Hot-updates GLSL shaders, deband, LUT eq, split-compare, speed, volume, or mute over IPC
-    /// without restarting mpv. Returns `needs_relaunch: true` only when GPU API (`d3d11` <-> `vulkan`),
-    /// VapourSynth filter graph (L4 ONNX / RIFE), RTX VSR/HDR, or hwdec mode changes.
+    /// Hot-updates GLSL shaders, `vf` chains (RTX VSR 2x, RTX True HDR, VapourSynth RIFE / L4 ONNX),
+    /// deband, LUT eq, split-compare, speed, volume, or mute over IPC without restarting mpv.
+    /// Returns `needs_relaunch: true` only when `gpu_api` or `hwdec_mode` changes (or if VapourSynth
+    /// was installed after mpv launched without `PYTHONHOME`/`PATH` pre-mounted).
     pub fn hot_update(
         &self,
         env: &NativeLaunchEnv<'_>,
         upd: &NativeHotUpdateReq,
     ) -> Result<Value, String> {
-        let cur = {
+        let (cur, vs_env_mounted) = {
             let mut guard = self.inner.lock().map_err(|_| "锁不可用".to_string())?;
             let Some(run) = guard.as_mut() else {
                 return Ok(json!({ "applied": false, "running": false, "needs_relaunch": false }));
@@ -663,7 +713,7 @@ impl NativeMpvController {
                 *guard = None;
                 return Ok(json!({ "applied": false, "running": false, "needs_relaunch": false }));
             }
-            run.info.clone()
+            (run.info.clone(), run.vs_env_mounted)
         };
 
         let next_sr = upd.super_res.clone().unwrap_or_else(|| cur.super_res.clone());
@@ -696,11 +746,12 @@ impl NativeMpvController {
         };
         let plan = resolve_native_launch_plan(env, &probe_req)?;
 
-        // Never restart mpv for super-res / RTX VSR / RTX HDR / LUT / audio DSP / display-resample changes!
-        // Only relaunch when GPU API, VapourSynth filter graph, or hardware decode backend changes.
+        // Zero-restart live IPC switching across Off / CAS / Anime4K / ArtCNN / RTX VSR 2x / RTX HDR /
+        // VapourSynth RIFE 60fps / L4 SPAN / L4 AnimeJaNai!
+        // Only relaunch when gpu_api or hwdec_mode changes (or VS env wasn't mounted yet at launch).
         let structural_change = plan.gpu_api != cur.gpu_api
-            || plan.uses_vapoursynth != cur.uses_vapoursynth
-            || next_hwdec != cur.hwdec_mode;
+            || next_hwdec != cur.hwdec_mode
+            || (plan.uses_vapoursynth && !vs_env_mounted);
         if structural_change {
             return Ok(json!({
                 "applied": false,
@@ -710,20 +761,23 @@ impl NativeMpvController {
             }));
         }
 
-        // Apply live D3D11VPP (RTX VSR / RTX HDR) filter chain without restarting mpv
-        if (upd.super_res.is_some() || upd.rtx_hdr.is_some()) && plan.gpu_api == "d3d11" {
-            let mut opts = Vec::new();
-            if plan.effective_super_res == "rtx_vsr" {
-                opts.push("scaling-mode=nvidia");
+        // Apply live `hwdec` + `vf` filter chain (empty, d3d11vpp RTX VSR 2x/HDR, and/or vapoursynth=file="...")
+        // without restarting mpv.exe. Switch hwdec between d3d11va-copy (for VapourSynth) and d3d11va (for d3d11vpp).
+        if upd.super_res.is_some() || upd.rtx_hdr.is_some() || upd.interp.is_some() {
+            if plan.gpu_api == "d3d11" && next_hwdec != "sw" {
+                let target_hwdec = if plan.uses_vapoursynth {
+                    "d3d11va-copy"
+                } else {
+                    "d3d11va"
+                };
+                if !plan.uses_vapoursynth {
+                    let _ = self.send_command(json!(["set_property", "vf", ""]));
+                    let _ = self.send_command(json!(["set_property", "hwdec", target_hwdec]));
+                } else {
+                    let _ = self.send_command(json!(["set_property", "hwdec", target_hwdec]));
+                }
             }
-            if next_rtx_hdr {
-                opts.push("nvidia-true-hdr");
-            }
-            let vf_str = if opts.is_empty() {
-                String::new()
-            } else {
-                format!("d3d11vpp={}", opts.join(":"))
-            };
+            let vf_str = plan.vf_entries.join(",");
             let _ = self.send_command(json!(["set_property", "vf", vf_str]));
         }
 
@@ -757,14 +811,14 @@ impl NativeMpvController {
             let _ = self.send_command(json!(["set_property", "gamma", g]));
             let _ = self.send_command(json!(["set_property", "brightness", b]));
         }
-        if upd.interp.is_some() {
-            let smooth = plan.effective_interp == "display_resample";
-            let _ = self.send_command(json!([
-                "set_property",
-                "video-sync",
-                if smooth { "display-resample" } else { "audio" }
-            ]));
-            let _ = self.send_command(json!(["set_property", "interpolation", smooth]));
+        if upd.interp.is_some() || plan.effective_interp != cur.effective_interp {
+            let (sync_mode, interp_flag) = match plan.effective_interp.as_str() {
+                "rife_60fps" => ("display-resample", false),
+                "display_resample" => ("display-resample", true),
+                _ => ("audio", false),
+            };
+            let _ = self.send_command(json!(["set_property", "video-sync", sync_mode]));
+            let _ = self.send_command(json!(["set_property", "interpolation", interp_flag]));
         }
         if let Some(spd) = upd.speed.filter(|v| v.is_finite()) {
             let _ = self.send_command(json!(["set_property", "speed", spd.clamp(0.25, 4.0)]));
@@ -783,11 +837,13 @@ impl NativeMpvController {
                 run.info.effective_super_res = plan.effective_super_res;
                 run.info.interp = next_interp;
                 run.info.effective_interp = plan.effective_interp;
+                run.info.uses_vapoursynth = plan.uses_vapoursynth;
                 run.info.rtx_hdr = next_rtx_hdr;
                 run.info.deband = next_deband;
                 run.info.lut = next_lut;
                 run.info.audio_dsp = next_audio_dsp;
                 run.info.active_shaders = plan.active_shaders;
+                run.info.backend = plan.backend;
                 run.info.warnings = plan.warnings;
                 Some(run.info.clone())
             } else {
@@ -992,6 +1048,7 @@ mod tests {
         let shaders = temp_shaders_dir();
         let env = NativeLaunchEnv {
             shaders_dir: &shaders,
+            vapoursynth_dir: None,
             rife_vpy: None,
             l4_span_vpy: None,
             l4_animejanai_vpy: None,
@@ -1026,6 +1083,7 @@ mod tests {
         let shaders = temp_shaders_dir();
         let env = NativeLaunchEnv {
             shaders_dir: &shaders,
+            vapoursynth_dir: None,
             rife_vpy: None,
             l4_span_vpy: None,
             l4_animejanai_vpy: None,
@@ -1081,6 +1139,7 @@ mod tests {
         let shaders = temp_shaders_dir();
         let env = NativeLaunchEnv {
             shaders_dir: &shaders,
+            vapoursynth_dir: Some(&shaders),
             rife_vpy: None,
             l4_span_vpy: None,
             l4_animejanai_vpy: None,
@@ -1088,11 +1147,27 @@ mod tests {
             is_discrete_gpu: true,
         };
 
+        let vsr_only = resolve_native_launch_plan(&env, &mk_req("rtx_vsr", "off", false)).unwrap();
+        assert_eq!(vsr_only.tier, "L3");
+        assert!(vsr_only.args.iter().any(|a| a == "--vf=d3d11vpp=scaling-mode=nvidia:scale=2"));
+        assert_eq!(vsr_only.vf_entries, vec!["d3d11vpp=scaling-mode=nvidia:scale=2"]);
+        // Pre-mounts vapoursynth_dir even when VapourSynth filter is inactive
+        assert_eq!(vsr_only.vs_env_dir.as_deref(), Some(shaders.as_path()));
+
         let vsr = resolve_native_launch_plan(&env, &mk_req("rtx_vsr", "off", true)).unwrap();
         assert_eq!(vsr.tier, "L3");
         assert_eq!(vsr.effective_super_res, "rtx_vsr");
-        assert!(vsr.args.iter().any(|a| a == "--vf=d3d11vpp=scaling-mode=nvidia:nvidia-true-hdr"));
+        assert!(vsr.args.iter().any(|a| a == "--vf=d3d11vpp=scaling-mode=nvidia:scale=2:nvidia-true-hdr"));
+        assert_eq!(
+            vsr.vf_entries,
+            vec!["d3d11vpp=scaling-mode=nvidia:scale=2:nvidia-true-hdr"]
+        );
         assert!(vsr.active_shaders.is_empty());
+
+        let cas = resolve_native_launch_plan(&env, &mk_req("cas_light", "off", false)).unwrap();
+        assert_eq!(cas.tier, "L1");
+        assert_eq!(cas.active_shaders, vec!["cas.glsl"]);
+        assert!(cas.vf_entries.is_empty());
 
         let art = resolve_native_launch_plan(&env, &mk_req("art_cnn_c4_f32", "display_resample", false)).unwrap();
         assert_eq!(art.tier, "L3");
@@ -1113,6 +1188,7 @@ mod tests {
         // 6GB dGPU with L4 pack installed: L4 SPAN works, L4 + RIFE downgrades RIFE to display_resample
         let env_6gb = NativeLaunchEnv {
             shaders_dir: &shaders,
+            vapoursynth_dir: None,
             rife_vpy: Some(&rife_vpy),
             l4_span_vpy: Some(&span_vpy),
             l4_animejanai_vpy: None,
@@ -1123,11 +1199,15 @@ mod tests {
         assert_eq!(plan_6gb.tier, "L4");
         assert_eq!(plan_6gb.effective_super_res, "span_onnx");
         assert_eq!(plan_6gb.effective_interp, "display_resample");
-        assert!(plan_6gb.args.iter().any(|a| a.contains("sr_l4_span.vpy")));
+        assert!(plan_6gb.args.iter().any(|a| a == r#"--vf-append=vapoursynth=file="C:/Biro/enhancer-pack/scripts/sr_l4_span.vpy""#));
+        assert_eq!(
+            plan_6gb.vf_entries,
+            vec![r#"vapoursynth=file="C:/Biro/enhancer-pack/scripts/sr_l4_span.vpy""#]
+        );
         assert!(!plan_6gb.args.iter().any(|a| a.contains("rife_60fps.vpy")));
         assert!(plan_6gb.warnings.iter().any(|w| w.contains("互斥")));
 
-        // 12GB dGPU (>=10240 MB): L4 SPAN + RIFE allowed concurrently
+        // 12GB dGPU (>=10240 MB): L4 SPAN + RIFE allowed concurrently with escaped file="..." paths
         let env_12gb = NativeLaunchEnv {
             vram_mb: 12288,
             ..env_6gb
@@ -1136,8 +1216,8 @@ mod tests {
         assert_eq!(plan_12gb.tier, "L4");
         assert_eq!(plan_12gb.effective_super_res, "span_onnx");
         assert_eq!(plan_12gb.effective_interp, "rife_60fps");
-        assert!(plan_12gb.args.iter().any(|a| a.contains("sr_l4_span.vpy")));
-        assert!(plan_12gb.args.iter().any(|a| a.contains("rife_60fps.vpy")));
+        assert!(plan_12gb.args.iter().any(|a| a == r#"--vf-append=vapoursynth=file="C:/Biro/enhancer-pack/scripts/sr_l4_span.vpy""#));
+        assert!(plan_12gb.args.iter().any(|a| a == r#"--vf-append=vapoursynth=file="C:/Biro/enhancer-pack/scripts/rife_60fps.vpy""#));
         assert!(plan_12gb.warnings.is_empty());
 
         let _ = std::fs::remove_dir_all(&shaders);
@@ -1151,6 +1231,7 @@ mod tests {
         // Pack missing on 6GB+ GPU -> smooth fallback to L3 ArtCNN / Anime4K L (zero error)
         let env_missing = NativeLaunchEnv {
             shaders_dir: &shaders,
+            vapoursynth_dir: None,
             rife_vpy: None,
             l4_span_vpy: None,
             l4_animejanai_vpy: None,
@@ -1171,6 +1252,7 @@ mod tests {
         // <6GB GPU even with L4 script present -> blocked & downgraded to L3
         let env_4gb = NativeLaunchEnv {
             shaders_dir: &shaders,
+            vapoursynth_dir: None,
             rife_vpy: None,
             l4_span_vpy: Some(&span_vpy),
             l4_animejanai_vpy: None,

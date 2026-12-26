@@ -4125,6 +4125,8 @@ async fn api_packs_list(State(state): State<AppState>) -> Json<Value> {
 }
 
 fn build_ai_status_value(state: &AppState) -> Value {
+    state.packs.ensure_bundled_shaders();
+    state.packs.normalize_installed_vapoursynth();
     let shaders_installed = state
         .packs
         .list_status()
@@ -4252,13 +4254,17 @@ async fn api_native_player_launch(
         req.stream_url = format!("http://127.0.0.1:{port}{}", req.stream_url);
     }
 
+    state.packs.ensure_bundled_shaders();
+    state.packs.normalize_installed_vapoursynth();
     let shaders_dir = state.packs.shaders_dir();
+    let vs_dir = state.packs.vapoursynth_dir();
     let rife_vpy = state.packs.find_rife_script();
     let l4_span_vpy = state.packs.find_l4_span_script();
     let l4_animejanai_vpy = state.packs.find_l4_animejanai_script();
     let hw = state.core.hardware_profile().unwrap_or_default();
     let env = native_mpv::NativeLaunchEnv {
         shaders_dir: &shaders_dir,
+        vapoursynth_dir: vs_dir.as_deref(),
         rife_vpy: rife_vpy.as_deref(),
         l4_span_vpy: l4_span_vpy.as_deref(),
         l4_animejanai_vpy: l4_animejanai_vpy.as_deref(),
@@ -4275,13 +4281,16 @@ async fn api_native_player_hot_update(
     State(state): State<AppState>,
     Json(req): Json<native_mpv::NativeHotUpdateReq>,
 ) -> Json<Value> {
+    state.packs.ensure_bundled_shaders();
     let shaders_dir = state.packs.shaders_dir();
+    let vs_dir = state.packs.vapoursynth_dir();
     let rife_vpy = state.packs.find_rife_script();
     let l4_span_vpy = state.packs.find_l4_span_script();
     let l4_animejanai_vpy = state.packs.find_l4_animejanai_script();
     let hw = state.core.hardware_profile().unwrap_or_default();
     let env = native_mpv::NativeLaunchEnv {
         shaders_dir: &shaders_dir,
+        vapoursynth_dir: vs_dir.as_deref(),
         rife_vpy: rife_vpy.as_deref(),
         l4_span_vpy: l4_span_vpy.as_deref(),
         l4_animejanai_vpy: l4_animejanai_vpy.as_deref(),

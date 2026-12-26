@@ -16,15 +16,6 @@ on:
           - all
           - android
           - ios
-      macos_runner:
-        description: "macOS runner label for iOS IPA build"
-        required: false
-        default: "macos-15"
-        type: choice
-        options:
-          - macos-15
-          - macos-14
-          - macos-latest
 
 jobs:
   android-apk:
@@ -78,16 +69,21 @@ jobs:
 
   ios-ipa:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
-      - name: Show Xcode & Swift Versions (iOS 26 SDK check)
+      - name: Verify Xcode 26+ & Swift 6.2+ (Native iOS 26 Liquid Glass SDK Guard)
         run: |
           xcodebuild -version
           swift --version
+          XCODE_MAJOR="$(xcodebuild -version | awk '/^Xcode /{split($2,a,"."); print a[1]}')"
+          if [ -z "$XCODE_MAJOR" ] || [ "$XCODE_MAJOR" -lt 26 ]; then
+            echo "ERROR: Native iOS 26 Liquid Glass requires Xcode 26+, found: $XCODE_MAJOR"
+            exit 1
+          fi
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Compile Rust Core for iOS/iPadOS (aarch64-apple-ios)

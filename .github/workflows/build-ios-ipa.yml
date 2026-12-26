@@ -16,6 +16,15 @@ on:
           - all
           - android
           - ios
+      macos_runner:
+        description: "macOS runner label for iOS IPA build"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-14
+          - macos-latest
 
 jobs:
   android-apk:
@@ -69,7 +78,7 @@ jobs:
 
   ios-ipa:
     if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
-    runs-on: macos-latest
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

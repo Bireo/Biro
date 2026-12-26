@@ -23,6 +23,11 @@ uint16_t biro_mobile_start_server(
  */
 void biro_mobile_stop_server(void);
 
+/**
+ * Returns the last startup error as a null-terminated UTF-8 string (empty on success).
+ */
+const char *biro_mobile_last_error(void);
+
 #ifdef __cplusplus
 }
 #endif

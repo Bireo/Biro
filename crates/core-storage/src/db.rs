@@ -103,6 +103,7 @@ impl LocalDatabase {
             }
         }
         let conn = Connection::open(path)?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_meta(key, value) VALUES('version', '1')",

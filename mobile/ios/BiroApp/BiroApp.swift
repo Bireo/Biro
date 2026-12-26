@@ -212,12 +212,19 @@ struct BiroRootView: View {
         bridgeState.startupError = nil
         DispatchQueue.global(qos: .userInitiated).async {
             let fm = FileManager.default
-            guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            let baseDir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+            guard let rootDir = baseDir else {
                 DispatchQueue.main.async { bridgeState.startupError = "无法访问应用数据目录" }
                 return
             }
-            let dataDir = appSupport.appendingPathComponent("Biro", isDirectory: true)
-            try? fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+            let dataDir = rootDir.appendingPathComponent("Biro", isDirectory: true)
+            do {
+                try fm.createDirectory(at: dataDir, withIntermediateDirectories: true)
+            } catch {
+                DispatchQueue.main.async { bridgeState.startupError = "数据目录创建失败: \(error.localizedDescription)" }
+                return
+            }
 
             guard let webRoot = Bundle.main.url(forResource: "web", withExtension: nil) else {
                 DispatchQueue.main.async { bridgeState.startupError = "缺少内置前端资源包 (web)" }
@@ -246,11 +253,18 @@ struct BiroRootView: View {
                 }
             }
 
+            var detailErr = ""
+            if port == 0, let errPtr = biro_mobile_last_error() {
+                detailErr = String(cString: errPtr).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
             DispatchQueue.main.async {
                 if port > 0, let url = URL(string: "http://127.0.0.1:\(port)/") {
                     bridgeState.serverUrl = url
                 } else {
-                    bridgeState.startupError = "本地回环核心端口绑定失败"
+                    bridgeState.startupError = detailErr.isEmpty
+                        ? "本地回环核心端口绑定失败"
+                        : "核心启动异常: \(detailErr)"
                 }
             }
         }

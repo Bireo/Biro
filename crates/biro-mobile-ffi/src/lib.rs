@@ -1,7 +1,7 @@
 //! Mobile FFI bridge embedding the full Biro Rust `cinema-server` inside native Android (JNI)
 //! and iOS/iPadOS (Swift C FFI) applications on loopback `127.0.0.1:<port>`.
 
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, CStr, CString};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -14,6 +14,20 @@ struct RunningServer {
 fn server_slot() -> &'static Mutex<Option<RunningServer>> {
     static SLOT: OnceLock<Mutex<Option<RunningServer>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn last_error_slot() -> &'static Mutex<CString> {
+    static ERR_SLOT: OnceLock<Mutex<CString>> = OnceLock::new();
+    ERR_SLOT.get_or_init(|| Mutex::new(CString::new("").unwrap()))
+}
+
+fn set_last_error(msg: &str) {
+    let clean = msg.replace('\0', " ");
+    if let Ok(mut guard) = last_error_slot().lock() {
+        if let Ok(cs) = CString::new(clean) {
+            *guard = cs;
+        }
+    }
 }
 
 fn init_tracing_once() {
@@ -100,15 +114,22 @@ pub unsafe extern "C" fn biro_mobile_start_server(
     device_name: *const c_char,
 ) -> u16 {
     if data_dir.is_null() || web_root.is_null() {
+        set_last_error("invalid null path pointer");
         return 0;
     }
     let data_str = match unsafe { CStr::from_ptr(data_dir) }.to_str() {
         Ok(s) => s,
-        Err(_) => return 0,
+        Err(_) => {
+            set_last_error("invalid utf-8 data_dir");
+            return 0;
+        }
     };
     let web_str = match unsafe { CStr::from_ptr(web_root) }.to_str() {
         Ok(s) => s,
-        Err(_) => return 0,
+        Err(_) => {
+            set_last_error("invalid utf-8 web_root");
+            return 0;
+        }
     };
     let dev_str = if device_name.is_null() {
         "Biro-iOS"
@@ -119,11 +140,24 @@ pub unsafe extern "C" fn biro_mobile_start_server(
     };
 
     match start_server_inner(data_str, web_str, preferred_port, dev_str) {
-        Ok(port) => port,
+        Ok(port) => {
+            set_last_error("");
+            port
+        }
         Err(err) => {
             tracing::error!("biro_mobile_start_server failed: {err}");
+            set_last_error(&err);
             0
         }
+    }
+}
+
+/// Returns the last startup error as a null-terminated UTF-8 C string (empty if none).
+#[unsafe(no_mangle)]
+pub extern "C" fn biro_mobile_last_error() -> *const c_char {
+    match last_error_slot().lock() {
+        Ok(guard) => guard.as_ptr(),
+        Err(_) => c"error lock poisoned".as_ptr(),
     }
 }
 

@@ -216,8 +216,19 @@ pub async fn start_embedded_server(
 
     let db = LocalDatabase::open(data_dir.join("cinema.db"))
         .map_err(|e| format!("failed to open cinema.db: {e}"))?;
-    let cache_mgr = LruCacheManager::new(&eff_storage.cache_dir, db, initial_quota_bytes)
-        .map_err(|e| format!("failed to open lru cache: {e}"))?;
+    let cache_mgr = match LruCacheManager::new(&eff_storage.cache_dir, db.clone(), initial_quota_bytes) {
+        Ok(mgr) => mgr,
+        Err(first_err) => {
+            let fallback_cache = data_dir.join("cache");
+            tracing::warn!(
+                "cache dir {:?} unavailable ({first_err}); falling back to {:?}",
+                eff_storage.cache_dir,
+                fallback_cache
+            );
+            LruCacheManager::new(&fallback_cache, db, initial_quota_bytes)
+                .map_err(|e| format!("failed to open lru cache: {e}"))?
+        }
+    };
     let _ = cache_mgr.reconcile_disk_entries();
     let _ = cache_mgr.enforce_quota();
     let img_cache = Arc::new(Mutex::new(cache_mgr));

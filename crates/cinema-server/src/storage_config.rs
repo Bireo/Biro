@@ -49,6 +49,7 @@ pub struct MigrationSummary {
 
 /// Fixed bootstrap pointer file path:
 /// - Windows: `%LOCALAPPDATA%\Biro\storage_location.json` (fallback: `<temp>/Biro/storage_location.json`)
+/// - iOS: `$HOME/Library/Application Support/Biro/storage_location.json` (sandbox-writable)
 /// - Unix/macOS: `$HOME/.config/Biro/storage_location.json` (fallback: `<temp>/Biro/storage_location.json`)
 pub fn bootstrap_config_path() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -62,7 +63,20 @@ pub fn bootstrap_config_path() -> PathBuf {
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "ios")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Biro")
+                    .join("storage_location.json");
+            }
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "ios")))]
     {
         if let Ok(home) = std::env::var("HOME") {
             let trimmed = home.trim();
@@ -81,6 +95,7 @@ pub fn bootstrap_config_path() -> PathBuf {
 
 /// Default Biro data root directory:
 /// - Windows: `%LOCALAPPDATA%\Biro\data` (fallback: `<temp>/Biro/data`)
+/// - iOS: `$HOME/Library/Application Support/Biro` (sandbox-writable; `$HOME/` root is read-only on iOS!)
 /// - Unix/macOS: `$HOME/.local/share/Biro/data` (fallback: `<temp>/Biro/data`)
 pub fn default_data_root() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -92,7 +107,19 @@ pub fn default_data_root() -> PathBuf {
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "ios")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("Biro");
+            }
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "ios")))]
     {
         if let Ok(home) = std::env::var("HOME") {
             let trimmed = home.trim();
@@ -225,11 +252,10 @@ pub fn resolve_effective_paths(
             .filter(|p| is_non_empty_path(p))
         {
             trim_path_if_utf8(env_dir)
-        } else if !paths_equivalent(active_data_root, &default_root)
-            && active_data_root.join("cinema.db").is_file()
-            && !default_root.join("cinema.db").is_file()
-            && is_legacy_temp_data_dir(active_data_root)
-        {
+        } else if is_non_empty_path(active_data_root) {
+            // Always honor the caller/sandbox-provided active_data_root when no custom data_root is set.
+            // Critical on iOS/Android where the host passes the app sandbox directory (e.g. Library/Application Support/Biro)
+            // and $HOME root is read-only (EPERM).
             active_data_root.to_path_buf()
         } else {
             default_root.clone()
@@ -937,5 +963,14 @@ mod tests {
         assert_eq!(eff_changed.cache_dir, tmp.path().join("custom_cache"));
         assert_eq!(eff_changed.packs_dir, next);
         assert_eq!(eff_changed.torrent_dir, tmp.path().join("custom_torrents"));
+
+        // Empty default config MUST keep cache/packs/torrents strictly inside active_data_root
+        // (prevents escaping into read-only $HOME/.local/share on iOS sandboxes).
+        let eff_sandbox = resolve_effective_paths(&active, &StoragePathsConfig::default());
+        assert!(!eff_sandbox.restart_required_for_db);
+        assert_eq!(eff_sandbox.configured_data_root, active);
+        assert_eq!(eff_sandbox.cache_dir, active.join("cache"));
+        assert_eq!(eff_sandbox.packs_dir, active);
+        assert_eq!(eff_sandbox.torrent_dir, active.join("torrents"));
     }
 }

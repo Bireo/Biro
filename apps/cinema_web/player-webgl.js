@@ -1300,24 +1300,147 @@ vec3 sampleBicubicClean(sampler2D tex, vec2 uv) {
   return clamp(res, max(vec3(0.0), mn), min(vec3(1.0), mx));
 }
 
-// AMD FidelityFX CAS (Contrast Adaptive Sharpening) for L1 Pure CAS & float-FBO fallback
+// ==================== Authentic AMD FidelityFX Super Resolution 1.0 (EASU 12-tap + RCAS) ====================
+float fsrLuma(vec3 c) {
+  return c.g * 0.5 + (c.r + c.b) * 0.25;
+}
+
+void fsrEasuSet(
+  inout vec2 dir,
+  inout float len,
+  vec2 pp,
+  float w,
+  float lA, float lB, float lC, float lD, float lE
+) {
+  float dc = lD - lC;
+  float cb = lC - lB;
+  float lenX = max(abs(dc), abs(cb));
+  float dirX = lD - lB;
+  dir.x += dirX * w;
+  lenX = clamp(abs(dirX) / max(lenX, 1e-5), 0.0, 1.0);
+  len += (lenX * lenX) * w;
+
+  float ec = lE - lC;
+  float ca = lC - lA;
+  float lenY = max(abs(ec), abs(ca));
+  float dirY = lE - lA;
+  dir.y += dirY * w;
+  lenY = clamp(abs(dirY) / max(lenY, 1e-5), 0.0, 1.0);
+  len += (lenY * lenY) * w;
+}
+
+void fsrEasuTap(
+  inout vec3 aC,
+  inout float aW,
+  vec2 off,
+  vec2 dir,
+  vec2 len2,
+  float lob,
+  float clp,
+  vec3 c
+) {
+  vec2 v = vec2(off.x * dir.x + off.y * dir.y, -off.x * dir.y + off.y * dir.x) * len2;
+  float d2 = min(dot(v, v), clp);
+  float wB = 0.4 * d2 - 1.0;
+  float wA = lob * d2 - 1.0;
+  float w = (1.5625 * wB * wB - 0.5625) * (wA * wA);
+  aC += c * w;
+  aW += w;
+}
+
+vec3 sampleFsrEasu(sampler2D tex, vec2 uv) {
+  vec2 pp = uv * u_srcSize - vec2(0.5);
+  vec2 fp = floor(pp);
+  pp -= fp;
+  vec2 base = (fp + vec2(0.5)) * u_srcTexel;
+  vec2 t = u_srcTexel;
+
+  vec3 b = texture(tex, base + vec2( 0.0, -1.0) * t).rgb;
+  vec3 c = texture(tex, base + vec2( 1.0, -1.0) * t).rgb;
+  vec3 e = texture(tex, base + vec2(-1.0,  0.0) * t).rgb;
+  vec3 f = texture(tex, base + vec2( 0.0,  0.0) * t).rgb;
+  vec3 g = texture(tex, base + vec2( 1.0,  0.0) * t).rgb;
+  vec3 h = texture(tex, base + vec2( 2.0,  0.0) * t).rgb;
+  vec3 i = texture(tex, base + vec2(-1.0,  1.0) * t).rgb;
+  vec3 j = texture(tex, base + vec2( 0.0,  1.0) * t).rgb;
+  vec3 k = texture(tex, base + vec2( 1.0,  1.0) * t).rgb;
+  vec3 l = texture(tex, base + vec2( 2.0,  1.0) * t).rgb;
+  vec3 n = texture(tex, base + vec2( 0.0,  2.0) * t).rgb;
+  vec3 o = texture(tex, base + vec2( 1.0,  2.0) * t).rgb;
+
+  float bL = fsrLuma(b), cL = fsrLuma(c);
+  float eL = fsrLuma(e), fL = fsrLuma(f), gL = fsrLuma(g), hL = fsrLuma(h);
+  float iL = fsrLuma(i), jL = fsrLuma(j), kL = fsrLuma(k), lL = fsrLuma(l);
+  float nL = fsrLuma(n), oL = fsrLuma(o);
+
+  vec2 dir = vec2(0.0);
+  float len = 0.0;
+  fsrEasuSet(dir, len, pp, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);
+  fsrEasuSet(dir, len, pp, pp.x * (1.0 - pp.y),         cL, fL, gL, hL, kL);
+  fsrEasuSet(dir, len, pp, (1.0 - pp.x) * pp.y,         fL, iL, jL, kL, nL);
+  fsrEasuSet(dir, len, pp, pp.x * pp.y,                 gL, jL, kL, lL, oL);
+
+  float dirR = dot(dir, dir);
+  dir = dirR < (1.0 / 32768.0) ? vec2(1.0, 0.0) : dir * inversesqrt(dirR);
+
+  len *= 0.5;
+  len *= len;
+  float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+  vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);
+  float lob = 0.5 + ((0.25 - 0.04) - 0.5) * len;
+  float clp = 1.0 / lob;
+
+  vec3 min4 = min(min(f, g), min(j, k));
+  vec3 max4 = max(max(f, g), max(j, k));
+
+  vec3 aC = vec3(0.0);
+  float aW = 0.0;
+  fsrEasuTap(aC, aW, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, b);
+  fsrEasuTap(aC, aW, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, c);
+  fsrEasuTap(aC, aW, vec2(-1.0,  1.0) - pp, dir, len2, lob, clp, i);
+  fsrEasuTap(aC, aW, vec2( 0.0,  1.0) - pp, dir, len2, lob, clp, j);
+  fsrEasuTap(aC, aW, vec2( 0.0,  0.0) - pp, dir, len2, lob, clp, f);
+  fsrEasuTap(aC, aW, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, e);
+  fsrEasuTap(aC, aW, vec2( 1.0,  1.0) - pp, dir, len2, lob, clp, k);
+  fsrEasuTap(aC, aW, vec2( 2.0,  1.0) - pp, dir, len2, lob, clp, l);
+  fsrEasuTap(aC, aW, vec2( 2.0,  0.0) - pp, dir, len2, lob, clp, h);
+  fsrEasuTap(aC, aW, vec2( 1.0,  0.0) - pp, dir, len2, lob, clp, g);
+  fsrEasuTap(aC, aW, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, o);
+  fsrEasuTap(aC, aW, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);
+
+  return clamp(aC / max(aW, 1e-5), min4, max4);
+}
+
+// AMD FidelityFX FSR 1.0: EASU Edge-Adaptive Spatial Upsampling + RCAS Anti-Ringing Sharpening
 vec3 applyFallbackSR(vec2 uv, float s) {
   vec2 t = u_srcTexel;
-  vec3 e = sampleBicubicClean(u_clean, uv);
-  vec3 b = texture(u_clean, uv + vec2( 0.0,  t.y)).rgb;
+  vec3 e = sampleFsrEasu(u_clean, uv);
+  vec3 b = texture(u_clean, uv + vec2( 0.0, -t.y)).rgb;
   vec3 d = texture(u_clean, uv + vec2(-t.x,  0.0)).rgb;
   vec3 f = texture(u_clean, uv + vec2( t.x,  0.0)).rgb;
-  vec3 h = texture(u_clean, uv + vec2( 0.0, -t.y)).rgb;
-  vec3 mnRGB = min(min(min(d, e), min(f, b)), h);
-  vec3 mxRGB = max(max(max(d, e), max(f, b)), h);
-  vec3 rcpMxRGB = vec3(1.0) / max(mxRGB, vec3(1e-4));
-  vec3 ampRGB = sqrt(clamp(min(mnRGB, 1.0 - mxRGB) * rcpMxRGB, vec3(0.0), vec3(1.0)));
-  // s in [0.5, 1.5] -> sharpness in [0.0, 1.0] -> peak in [-1/9, -1/5.5] (1 + 4*w >= 0.27)
-  float sharpness = clamp(s - 0.5, 0.0, 1.0);
-  float peak = -1.0 / mix(9.0, 5.5, sharpness);
-  vec3 wRGB = ampRGB * peak;
-  vec3 rcpWeightRGB = vec3(1.0) / (1.0 + 4.0 * wRGB);
-  return clamp(((b + d + f + h) * wRGB + e) * rcpWeightRGB, 0.0, 1.0);
+  vec3 h = texture(u_clean, uv + vec2( 0.0,  t.y)).rgb;
+
+  // RCAS noise-aware anti-ringing sharpening (zero halos, razor-crisp edges!)
+  float bL = b.g + 0.5 * (b.r + b.b);
+  float dL = d.g + 0.5 * (d.r + d.b);
+  float eL = e.g + 0.5 * (e.r + e.b);
+  float fL = f.g + 0.5 * (f.r + f.b);
+  float hL = h.g + 0.5 * (h.r + h.b);
+  float nz = 0.25 * (bL + dL + fL + hL) - eL;
+  float mxL = max(max(bL, dL), max(eL, max(fL, hL)));
+  float mnL = min(min(bL, dL), min(eL, min(fL, hL)));
+  nz = clamp(abs(nz) / max(mxL - mnL, 1e-5), 0.0, 1.0);
+  nz = -0.45 * nz + 1.0;
+
+  vec3 mn4 = min(min(b, d), min(f, h));
+  vec3 mx4 = max(max(b, d), max(f, h));
+  vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-5));
+  vec3 hitMax = (1.0 - max(mx4, e)) / max(4.0 * mn4 - 4.0, vec3(-1e-5));
+  vec3 lobeRGB = max(-hitMin, hitMax);
+  // Map user strength s in [0.5, 1.5] -> RCAS sharpness in [0.45, 1.0]
+  float sharp = clamp(0.45 + (s - 0.5) * 0.55, 0.35, 1.0);
+  float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharp * nz;
+  return clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
 }
 
 // Skin-Tone-Protected Perceptual Vibrance (enriches skies/armor/foliage without turning faces orange!)
@@ -3450,14 +3573,16 @@ export class WebGLCinemaPipeline {
 
     const srMap = {
       off: 0,
-      cas_light: 1,       // L1 pure GPU CAS sharpening in pFinal (zero CNN overhead)
-      anime4k_small: 5,   // L2 lightweight 4-layer Anime4K Restore-CNN (S) with mobile resolution cap
+      fsr_easu: 1,        // Authentic AMD FidelityFX FSR 1.0 (EASU 12-tap + RCAS)
+      cas_light: 1,       // Legacy alias -> upgraded cleanly to AMD FSR 1.0!
+      anime4k_small: 5,   // Lightweight 4-layer Anime4K Restore-CNN (S) with mobile resolution cap
       anime4k_medium: 2,
       anime4k_large: 2,
       animejanai_onnx: 2, // WebGL2 fallback for L4 anime
       art_cnn_c4_f16: 3,
       art_cnn_c4_f32: 4,
       span_onnx: 4,       // WebGL2 fallback for L4 live-action
+      real_esrgan_onnx: 4, // WebGL2 fallback for L4 Real-ESRGAN / APISR
       ultra_4k: 4,
       rtx_vsr: 4, // When RTX direct passthrough cannot engage (iGPU / split-compare / LUT / MEMC), runs Dual-CNN 4K!
     };
@@ -3987,17 +4112,18 @@ export class WebGLCinemaPipeline {
     const isMobile = deviceClass === 'phone' || deviceClass === 'ipad';
     const rtxDirect = !isMobile && this.isHardwareRtxDirectActive();
     const srKey = this.config.super_res || 'off';
+    const isFsrKey = srKey === 'fsr_easu' || srKey === 'cas_light';
     const srTier = rtxDirect
       ? 'L3'
-      : srKey === 'cas_light'
-        ? 'L1'
+      : isFsrKey
+        ? 'FSR'
         : srKey !== 'off'
           ? 'L2'
           : 'off';
     const mobileResCap =
       srKey === 'off' || rtxDirect
         ? ''
-        : srKey === 'cas_light'
+        : isFsrKey
           ? deviceClass === 'phone'
             ? '1080p'
             : deviceClass === 'ipad'
@@ -4009,26 +4135,24 @@ export class WebGLCinemaPipeline {
               ? '900p'
               : '1080p';
     const neuralOut = this._cachedNeuralOut;
-    const neuralActive = Boolean(srKey !== 'off' && srKey !== 'cas_light' && !rtxDirect && this.neuralSr?.supported && neuralOut);
+    const neuralActive = Boolean(srKey !== 'off' && !isFsrKey && !rtxDirect && this.neuralSr?.supported && neuralOut);
     const rawNeuralModel = neuralActive ? (this.neuralSr?.lastActiveModel || 'Neural CNN') : 'off';
     const neuralModel = !neuralActive
       ? 'off'
       : isMobile
         ? srKey === 'anime4k_small' || /Anime4K/i.test(rawNeuralModel)
           ? 'Anime4K Restore-CNN (S)'
-          : 'L2 移动神经超分'
+          : '影院神经超分'
         : rawNeuralModel;
     const srLabel =
       srKey === 'off'
         ? '原生直通'
-        : srKey === 'cas_light'
-          ? isMobile
-            ? 'L1 CAS 清晰锐化'
-            : 'L1 CAS'
+        : isFsrKey
+          ? 'AMD FSR 1.0 (EASU+RCAS)'
           : isMobile
-            ? `L2 轻超分 (${deviceClass === 'phone' ? '720p' : '900p'} CNN)`
+            ? `影院超分 (${deviceClass === 'phone' ? '720p' : '900p'} CNN)`
             : rtxDirect
-              ? 'L3 RTX 硬件直通'
+              ? 'NVIDIA RTX 硬件直通'
               : neuralModel;
     const purifyActive = this._isPurifyPassActive();
     const ocrActiveCount =

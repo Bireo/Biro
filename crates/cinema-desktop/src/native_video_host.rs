@@ -25,8 +25,9 @@ mod imp {
         DWMWA_WINDOW_CORNER_PREFERENCE,
     };
     use windows::Win32::Graphics::Gdi::{
-        ClientToScreen, FillRect, GetMonitorInfoW, GetStockObject, MonitorFromWindow, BLACK_BRUSH,
-        HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        ClientToScreen, FillRect, GetMonitorInfoW, GetStockObject, MonitorFromWindow, RedrawWindow,
+        BLACK_BRUSH, HBRUSH, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, RDW_ERASE, RDW_INVALIDATE,
+        RDW_UPDATENOW,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -124,6 +125,7 @@ mod imp {
                     let _ = SetWindowPos(vid, Some(band), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
                 }
 
+                let was_hidden = !IsWindowVisible(vid).as_bool();
                 let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
                 if self.dcomp_active {
                     // Scheme 2 (dcomp-atomic): atomic Deferred Window Position immediately below HWND_UI
@@ -142,6 +144,14 @@ mod imp {
                         // Automatic Scheme 1 fallback if BeginDeferWindowPos fails transiently
                         let _ = SetWindowPos(vid, Some(ui), tl.x, tl.y, w, h, flags);
                     }
+                    if was_hidden {
+                        let _ = RedrawWindow(
+                            Some(vid),
+                            None,
+                            None,
+                            RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW,
+                        );
+                    }
                     if let Ok(guard) = self.dcomp_device.lock() {
                         if let Some(dev) = guard.as_ref() {
                             let _ = dev.Commit();
@@ -153,6 +163,14 @@ mod imp {
                 } else {
                     // Scheme 1 (owned-overlay): classic SetWindowPos Z-lock directly under HWND_UI
                     let _ = SetWindowPos(vid, Some(ui), tl.x, tl.y, w, h, flags);
+                    if was_hidden {
+                        let _ = RedrawWindow(
+                            Some(vid),
+                            None,
+                            None,
+                            RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW,
+                        );
+                    }
                 }
             }
             self.syncing.store(false, Ordering::Release);

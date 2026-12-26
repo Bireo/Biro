@@ -519,12 +519,12 @@ body.biro-mobile.theme-light .mobile-tab-item.active {
   color: #0a84ff;
 }
 
-/* ---------- 3. Immersive PC-Parity Home Hero (Full-Bleed Poster Backdrop + Floating 2:3 Glass Mini Poster!) ---------- */
+/* ---------- 3. Immersive PC-Parity Home Hero (Full-Bleed Backdrop + Cohesive Lower-Right 2:3 Glass Mini Poster!) ---------- */
 body.biro-mobile .hero-section {
-  height: 54dvh;
-  min-height: 348px;
-  max-height: 448px;
-  margin-bottom: 2px;
+  height: 53dvh;
+  min-height: 364px;
+  max-height: 452px;
+  margin-bottom: 4px;
 }
 body.biro-mobile .hero-portrait-stage {
   inset: 0;
@@ -534,33 +534,38 @@ body.biro-mobile .hero-portrait-stage {
   mask-image: none;
 }
 body.biro-mobile .hero-section.is-portrait-hero .hero-portrait-stage {
-  opacity: 0.92;
+  opacity: 0.94;
 }
 body.biro-mobile .hero-vignette {
   background:
-    linear-gradient(90deg, rgba(8, 10, 14, 0.82) 0%, rgba(8, 10, 14, 0.36) 52%, rgba(8, 10, 14, 0.14) 100%),
-    linear-gradient(180deg, rgba(5, 6, 8, 0.44) 0%, rgba(5, 6, 8, 0.04) 24%, rgba(5, 6, 8, 0.36) 58%, rgba(10, 11, 14, 0.94) 86%, var(--bg-canvas) 100%);
+    linear-gradient(90deg, rgba(6, 8, 12, 0.84) 0%, rgba(6, 8, 12, 0.42) 54%, rgba(6, 8, 12, 0.14) 100%),
+    linear-gradient(180deg, rgba(5, 6, 8, 0.48) 0%, rgba(5, 6, 8, 0.04) 26%, rgba(5, 6, 8, 0.44) 60%, rgba(10, 11, 14, 0.96) 88%, var(--bg-canvas) 100%);
 }
 body.biro-mobile.theme-light .hero-vignette {
   background:
-    linear-gradient(90deg, rgba(245, 245, 247, 0.84) 0%, rgba(245, 245, 247, 0.38) 54%, rgba(245, 245, 247, 0.10) 100%),
-    linear-gradient(180deg, rgba(245, 245, 247, 0.44) 0%, rgba(245, 245, 247, 0.04) 24%, rgba(245, 245, 247, 0.42) 56%, rgba(245, 245, 247, 0.95) 86%, var(--bg-canvas) 100%);
+    linear-gradient(90deg, rgba(245, 245, 247, 0.86) 0%, rgba(245, 245, 247, 0.42) 54%, rgba(245, 245, 247, 0.10) 100%),
+    linear-gradient(180deg, rgba(245, 245, 247, 0.44) 0%, rgba(245, 245, 247, 0.04) 26%, rgba(245, 245, 247, 0.46) 60%, rgba(245, 245, 247, 0.96) 88%, var(--bg-canvas) 100%);
 }
 
-/* Collector's 2:3 Glass Mini Poster on the Right (PC Signature Adapted for Phone & Wide Mobile!) */
+/* Cohesive Lower-Right 2:3 Glass Mini Poster Card — anchored harmoniously beside Title & Actions (PC Signature!) */
 body.biro-mobile .hero-portrait-card,
 body.biro-mobile .hero-portrait-card-prev {
   display: block !important;
   right: 14px;
-  top: 44%;
-  height: 152px;
+  top: auto;
+  bottom: 34px;
+  transform: none;
+  height: clamp(136px, 20dvh, 158px);
   width: auto;
   aspect-ratio: 2 / 3;
-  border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.30);
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
   box-shadow:
-    0 16px 38px rgba(0, 0, 0, 0.62),
+    0 18px 42px rgba(0, 0, 0, 0.68),
     0 0 0 0.5px rgba(255, 255, 255, 0.20) inset;
+}
+body.biro-mobile .hero-portrait-card:hover {
+  transform: translateY(-2px) scale(1.015);
 }
 body.biro-mobile .hero-portrait-card img,
 body.biro-mobile .hero-portrait-card-prev img {
@@ -573,7 +578,9 @@ body.biro-mobile .hero-portrait-card-prev img {
   body.biro-mobile .hero-portrait-card,
   body.biro-mobile .hero-portrait-card-prev {
     right: 28px;
-    top: 46%;
+    top: 50%;
+    bottom: auto;
+    transform: translate3d(0, -50%, 0);
     height: clamp(180px, 40dvh, 256px);
     border-radius: 15px;
   }
@@ -581,8 +588,8 @@ body.biro-mobile .hero-portrait-card-prev img {
 
 body.biro-mobile .hero-content {
   left: 14px;
-  right: 128px;
-  bottom: 24px;
+  right: 132px;
+  bottom: 32px;
   max-width: 460px;
 }
 @media (min-width: 560px) {
@@ -633,20 +640,20 @@ body.biro-mobile .hero-meta-row .spec-badge:not(.rating),
 body.biro-mobile .hero-overview {
   display: none !important;
 }
-/* Compact Single Hero Action Row (NEVER stretches to 1000px!) */
+/* Compact Single Hero Action Row (NEVER stretches to 1000px or collides with mini poster!) */
 body.biro-mobile .hero-actions {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   flex-wrap: nowrap;
 }
 body.biro-mobile .hero-actions .btn-primary-cinema {
-  flex: 0 1 156px;
-  min-width: 104px;
-  max-width: 172px;
+  flex: 1 1 auto;
+  min-width: 96px;
+  max-width: 156px;
   height: 36px;
   min-height: 36px;
-  padding: 0 14px;
+  padding: 0 12px;
   font-size: 12.5px;
   font-weight: 700;
   border-radius: 999px;
@@ -706,7 +713,7 @@ body.biro-mobile .hero-dot.active {
 /* ---------- 4. Dense Compact Home Rails ---------- */
 body.biro-mobile .rails-wrap {
   padding-top: 6px;
-  padding-bottom: calc(76px + var(--m-safe-bot));
+  padding-bottom: calc(110px + var(--m-safe-bot));
 }
 body.biro-mobile .rail-section {
   margin-bottom: 16px;
@@ -830,7 +837,43 @@ body.biro-mobile .home-tab-chip {
 /* ---------- 5. Compact Mobile Catalog, Calendar & Library ---------- */
 body.biro-mobile .page-shell,
 body.biro-mobile .settings-page-shell {
-  padding: calc(56px + var(--m-safe-top)) 14px calc(78px + var(--m-safe-bot));
+  padding: calc(58px + var(--m-safe-top)) 14px calc(114px + var(--m-safe-bot));
+}
+body.biro-mobile .calendar-page-header {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  margin-bottom: 14px !important;
+}
+body.biro-mobile .calendar-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+}
+body.biro-mobile .calendar-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+body.biro-mobile .calendar-days-bar {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 0;
+}
+body.biro-mobile .calendar-days-bar::-webkit-scrollbar {
+  display: none;
+}
+body.biro-mobile .calendar-days-bar .filter-pill {
+  flex: 1 0 auto;
+  text-align: center;
+  padding: 6px 10px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 body.biro-mobile .page-header {
   margin-bottom: 10px !important;
@@ -926,28 +969,54 @@ body.biro-mobile .drawer-toggle-btn {
   border-radius: 999px;
   white-space: nowrap;
 }
+body.biro-mobile .catalog-drawer-pad {
+  padding-top: 9px;
+  margin-top: 8px;
+  gap: 7px;
+}
 body.biro-mobile .catalog-drawer .facet-row {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 5px;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+body.biro-mobile .catalog-drawer .facet-row-mobile-only {
+  display: flex;
 }
 body.biro-mobile .catalog-drawer .facet-label {
+  flex: 0 0 30px;
   font-size: 11px;
+  font-weight: 600;
+  color: var(--text-tertiary);
 }
 body.biro-mobile .catalog-drawer .facet-pills {
+  flex: 1 1 auto;
+  min-width: 0;
   flex-wrap: nowrap;
   overflow-x: auto;
-  width: 100%;
   scrollbar-width: none;
-  padding-bottom: 2px;
+  gap: 5px;
+  padding: 1px 14px 1px 0;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 90%, transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 90%, transparent 100%);
 }
 body.biro-mobile .catalog-drawer .facet-pills::-webkit-scrollbar {
   display: none;
 }
 body.biro-mobile .catalog-drawer .filter-pill {
   white-space: nowrap;
-  padding: 4px 9px;
-  font-size: 11px;
+  padding: 4.5px 10px;
+  font-size: 11.5px;
+}
+body.biro-mobile .catalog-drawer-foot {
+  padding-top: 8px;
+  margin-top: 2px;
+  border-top: 0.5px solid var(--hairline);
+  justify-content: space-between;
+  align-items: center;
+}
+body.biro-mobile .catalog-drawer-foot .search-lq-toggle {
+  font-size: 11.5px;
+  gap: 8px;
 }
 
 body.biro-mobile .poster-grid {
@@ -1265,7 +1334,7 @@ body.biro-ipad .search-body {
   padding: 14px 18px 20px;
 }
 
-/* ---------- 8. Precision Compact iOS Grouped Settings (Centered & High-Contrast Active States!) ---------- */
+/* ---------- 8. Precision Compact iOS Grouped Settings (Apple Cleanliness & Zero Clipping!) ---------- */
 body.biro-mobile .settings-page-shell {
   max-width: 760px;
   margin: 0 auto;
@@ -1276,14 +1345,13 @@ body.biro-mobile .settings-workspace {
 }
 body.biro-mobile .settings-sidebar {
   position: static;
-  display: inline-flex;
-  align-self: flex-start;
-  flex-direction: row;
-  overflow-x: auto;
-  scrollbar-width: none;
-  padding: 4px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
+  padding: 3px;
   gap: 3px;
-  border-radius: 999px;
+  border-radius: 12px;
+  overflow: hidden;
 }
 body.biro-mobile .settings-sidebar::-webkit-scrollbar {
   display: none;
@@ -1293,14 +1361,21 @@ body.biro-mobile .settings-head {
   display: none;
 }
 body.biro-mobile .settings-nav-btn {
-  width: auto;
+  width: 100%;
+  justify-content: center;
   white-space: nowrap;
-  padding: 6px 12px;
+  padding: 8px 6px;
   font-size: 12px;
-  border-radius: 999px;
+  font-weight: 600;
+  border-radius: 9px;
+  gap: 5px;
+}
+body.biro-mobile .settings-nav-btn svg {
+  width: 14px;
+  height: 14px;
 }
 body.biro-mobile .settings-group-title {
-  font-size: 11px;
+  font-size: 11.5px;
   margin: 0 0 6px 4px;
 }
 body.biro-mobile .settings-group {
@@ -1314,33 +1389,60 @@ body.biro-mobile .setting-row {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 11px 13px;
+  min-height: 48px;
+  padding: 11px 14px;
 }
 body.biro-mobile .setting-row.col,
 body.biro-mobile .setting-row:has(.seg-row.wrap),
 body.biro-mobile .setting-row:has(.form-row) {
   flex-direction: column;
   align-items: stretch;
-  gap: 8px;
+  gap: 9px;
 }
 body.biro-mobile .setting-row-label {
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 500;
-}
-body.biro-mobile .setting-row-desc {
-  font-size: 10.5px;
   line-height: 1.3;
-  margin-top: 1.5px;
-  display: -webkit-box;
-  -webkit-line-clamp: 1;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
-/* Compact 2–3 Option Segmented Track */
+/* Clean Apple iOS Settings: hide noisy secondary grey micro-text on mobile */
+body.biro-mobile .settings-page-shell .setting-row-desc {
+  display: none;
+}
+body.biro-mobile .settings-page-shell .form-row {
+  gap: 8px;
+  align-items: center;
+}
+body.biro-mobile .settings-page-shell .cinema-input {
+  height: 38px;
+  padding: 0 12px;
+  font-size: 13.5px;
+  border-radius: 10px;
+}
+body.biro-mobile .settings-page-shell .action-btn {
+  height: 36px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+body.biro-mobile .settings-page-shell .settings-fold summary {
+  padding: 12px 14px;
+  font-size: 13.5px;
+}
+body.biro-mobile .settings-page-shell .settings-fold-body {
+  padding: 0 14px 14px;
+}
+/* Compact 2–3 Option Segmented Track — mathematically centered, ZERO vertical text clipping! */
 body.biro-mobile .setting-row .seg-row:not(.wrap) {
   display: flex;
+  align-items: center;
   gap: 3px;
   padding: 3px;
+  height: 36px;
+  box-sizing: border-box;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.08);
   flex-shrink: 0;
@@ -1350,12 +1452,19 @@ body.biro-mobile.theme-light .setting-row .seg-row:not(.wrap) {
 }
 body.biro-mobile .setting-row .seg-row:not(.wrap) .seg-btn {
   flex: 1 1 0;
-  border-color: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  min-height: 30px;
+  line-height: 1;
+  border: none;
   background: transparent;
   color: var(--text-secondary);
   border-radius: 8px;
-  padding: 5.5px 10px;
-  font-size: 12px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  font-weight: 500;
   white-space: nowrap;
 }
 body.biro-mobile .setting-row .seg-row:not(.wrap) .seg-btn.active {

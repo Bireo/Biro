@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import WebKit
 
 /// Authentic iOS 26+ Liquid Glass modifier using Apple's official `.glassEffect` API
 /// on Xcode 26 / iOS 26+ with optical Q-bounce specular `.ultraThinMaterial` fallback on iOS 16–18.
@@ -11,8 +12,6 @@ struct BiroLiquidGlassModifier<S: InsettableShape>: ViewModifier {
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            // Pure Apple iOS 26 / iOS 27+ native Liquid Glass: avoid heavy dark tint wash so
-            // optical refraction, specular caustics, and interactive touch deformation stay vivid.
             content
                 .glassEffect(
                     interactive ? .regular.interactive() : .regular,
@@ -36,8 +35,8 @@ struct BiroLiquidGlassModifier<S: InsettableShape>: ViewModifier {
                         shape.fill(
                             LinearGradient(
                                 colors: [
-                                    Color(red: 0.12, green: 0.15, blue: 0.22).opacity(0.74),
-                                    Color(red: 0.05, green: 0.07, blue: 0.11).opacity(0.66)
+                                    Color(red: 0.14, green: 0.16, blue: 0.22).opacity(0.76),
+                                    Color(red: 0.06, green: 0.08, blue: 0.12).opacity(0.68)
                                 ],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
@@ -49,51 +48,29 @@ struct BiroLiquidGlassModifier<S: InsettableShape>: ViewModifier {
                     shape.strokeBorder(
                         LinearGradient(
                             colors: [
-                                Color.white.opacity(0.36),
-                                Color.white.opacity(0.14),
-                                Color(red: 0.45, green: 0.68, blue: 1.0).opacity(0.18)
+                                Color.white.opacity(0.32),
+                                Color.white.opacity(0.12)
                             ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
+                            startPoint: .top,
+                            endPoint: .bottom
                         ),
-                        lineWidth: 0.95
+                        lineWidth: 0.75
                     )
                 }
-                .shadow(color: Color.black.opacity(0.48), radius: 18, x: 0, y: 10)
+                .shadow(color: Color.black.opacity(0.42), radius: 18, x: 0, y: 8)
                 .environment(\.colorScheme, .dark)
         } else {
             content
                 .background {
                     ZStack {
                         shape.fill(.ultraThinMaterial)
-                        shape.fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(0.82),
-                                    Color(red: 0.94, green: 0.96, blue: 1.0).opacity(0.68),
-                                    Color(red: 0.87, green: 0.93, blue: 1.0).opacity(0.48)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
+                        shape.fill(Color.white.opacity(0.76))
                     }
                 }
                 .overlay {
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.98),
-                                Color.white.opacity(0.58),
-                                Color(red: 0.68, green: 0.78, blue: 0.95).opacity(0.48)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1.05
-                    )
+                    shape.strokeBorder(Color.white.opacity(0.92), lineWidth: 0.85)
                 }
-                .shadow(color: Color.black.opacity(0.11), radius: 18, x: 0, y: 8)
+                .shadow(color: Color.black.opacity(0.10), radius: 16, x: 0, y: 6)
                 .environment(\.colorScheme, .light)
         }
     }
@@ -139,6 +116,196 @@ extension View {
         #else
         self
         #endif
+    }
+}
+
+/// Authentic Apple iOS 26+ Native `UITabBarController` Shell hosting ONE persistent `WKWebView`.
+/// Recompiling with Xcode 26 automatically activates Apple's 100% genuine system Liquid Glass
+/// floating capsule tab bar — complete with real continuous linear finger-drag lens scrubbing,
+/// optical refraction magnification, adaptive dark/light specular rim, and ZERO double borders!
+struct BiroNativeLiquidTabShell: UIViewControllerRepresentable {
+    let url: URL
+    let isIpad: Bool
+    @ObservedObject var bridgeState: BiroWebBridgeState
+    let showTabBar: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(bridgeState: bridgeState)
+    }
+
+    func makeUIViewController(context: Context) -> UITabBarController {
+        let tabController = BiroPersistentWebTabController()
+        tabController.delegate = context.coordinator
+
+        let tabs: [(key: String, title: String, icon: String, selectedIcon: String)] = [
+            ("home", "发现", "sparkles", "sparkles"),
+            ("all", "分类", "square.grid.2x2", "square.grid.2x2.fill"),
+            ("calendar", "新番", "calendar", "calendar"),
+            ("library", "片库", "film.stack", "film.stack.fill"),
+            ("profile", "我的", "person", "person.fill")
+        ]
+
+        let vcs: [UIViewController] = tabs.enumerated().map { idx, item in
+            let vc = UIViewController()
+            vc.view.backgroundColor = .clear
+            vc.view.isUserInteractionEnabled = false
+            vc.edgesForExtendedLayout = .all
+            vc.extendedLayoutIncludesOpaqueBars = true
+            let img = UIImage(systemName: item.icon)
+            let selImg = UIImage(systemName: item.selectedIcon)
+            vc.tabBarItem = UITabBarItem(title: item.title, image: img, selectedImage: selImg)
+            vc.tabBarItem.tag = idx
+            return vc
+        }
+
+        tabController.viewControllers = vcs
+        tabController.selectedIndex = context.coordinator.indexForTab(bridgeState.activeTab)
+
+        // Mount ONE persistent Biro WKWebView full-bleed inside the UITabBarController root view
+        // directly beneath the native system UITabBar so tab switches NEVER reload the webview
+        // and the native iOS 26 Liquid Glass tab bar refracts live scrolling posters underneath!
+        let webView = BiroWebViewFactory.createWebView(
+            url: url,
+            isIpad: isIpad,
+            bridgeState: bridgeState,
+            coordinator: context.coordinator.webCoordinator
+        )
+        tabController.attachPersistentWebView(webView)
+        tabController.applyTheme(isDark: bridgeState.isDarkTheme)
+        tabController.setBarVisible(showTabBar, animated: false)
+        context.coordinator.tabController = tabController
+        return tabController
+    }
+
+    func updateUIViewController(_ uiViewController: UITabBarController, context: Context) {
+        guard let host = uiViewController as? BiroPersistentWebTabController else { return }
+        host.applyTheme(isDark: bridgeState.isDarkTheme)
+        host.setBarVisible(showTabBar, animated: true)
+
+        let targetIdx = context.coordinator.indexForTab(bridgeState.activeTab)
+        if host.selectedIndex != targetIdx {
+            context.coordinator.suppressNextDelegate = true
+            host.selectedIndex = targetIdx
+            context.coordinator.suppressNextDelegate = false
+        }
+    }
+
+    final class Coordinator: NSObject, UITabBarControllerDelegate {
+        let bridgeState: BiroWebBridgeState
+        let webCoordinator: BiroWebCoordinator
+        weak var tabController: BiroPersistentWebTabController?
+        var suppressNextDelegate = false
+
+        private let tabKeys = ["home", "all", "calendar", "library", "profile"]
+
+        init(bridgeState: BiroWebBridgeState) {
+            self.bridgeState = bridgeState
+            self.webCoordinator = BiroWebCoordinator(bridgeState: bridgeState)
+        }
+
+        func indexForTab(_ tab: String) -> Int {
+            let norm = tab == "settings" ? "profile" : tab
+            return tabKeys.firstIndex(of: norm) ?? 0
+        }
+
+        func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
+            guard !suppressNextDelegate else { return }
+            let idx = tabBarController.selectedIndex
+            guard idx >= 0 && idx < tabKeys.count else { return }
+            let key = tabKeys[idx]
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            bridgeState.navigateTo(key)
+        }
+    }
+}
+
+/// Custom UITabBarController subclass keeping the single WKWebView full-bleed behind the native UITabBar.
+final class BiroPersistentWebTabController: UITabBarController {
+    private weak var persistentWebView: UIView?
+    private var lastBarVisible: Bool = true
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = UIColor(red: 0.02, green: 0.024, blue: 0.032, alpha: 1.0)
+        // On iOS 26+, leave UITabBarAppearance untouched so Apple renders the 100% genuine
+        // floating Liquid Glass capsule with real continuous drag refraction lens!
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            tabBar.tintColor = .systemBlue
+        } else {
+            let appearance = UITabBarAppearance()
+            appearance.configureWithDefaultBackground()
+            tabBar.standardAppearance = appearance
+            tabBar.scrollEdgeAppearance = appearance
+            tabBar.tintColor = .systemBlue
+        }
+        #else
+        let appearance = UITabBarAppearance()
+        appearance.configureWithDefaultBackground()
+        tabBar.standardAppearance = appearance
+        tabBar.scrollEdgeAppearance = appearance
+        tabBar.tintColor = .systemBlue
+        #endif
+    }
+
+    func attachPersistentWebView(_ webView: UIView) {
+        persistentWebView = webView
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        view.insertSubview(webView, belowSubview: tabBar)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: view.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        // Keep WKWebView behind the native UITabBar so touches hit web content everywhere except the bar itself
+        if let wv = persistentWebView {
+            view.bringSubviewToFront(wv)
+            view.bringSubviewToFront(tabBar)
+        }
+    }
+
+    func applyTheme(isDark: Bool) {
+        overrideUserInterfaceStyle = isDark ? .dark : .light
+        let bg = isDark
+            ? UIColor(red: 0.02, green: 0.024, blue: 0.032, alpha: 1.0)
+            : UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
+        view.backgroundColor = bg
+        if let wv = persistentWebView as? WKWebView {
+            wv.backgroundColor = bg
+            wv.scrollView.backgroundColor = bg
+        }
+        tabBar.tintColor = isDark
+            ? UIColor(red: 0.16, green: 0.62, blue: 1.0, alpha: 1.0)
+            : UIColor.systemBlue
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            // Preserve Apple's native iOS 26 adaptive glass contrast for unselected icons
+            tabBar.unselectedItemTintColor = nil
+        } else {
+            tabBar.unselectedItemTintColor = isDark
+                ? UIColor.white.withAlphaComponent(0.72)
+                : UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 0.72)
+        }
+        #else
+        tabBar.unselectedItemTintColor = isDark
+            ? UIColor.white.withAlphaComponent(0.72)
+            : UIColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 0.72)
+        #endif
+    }
+
+    func setBarVisible(_ visible: Bool, animated: Bool) {
+        guard visible != lastBarVisible || !animated else { return }
+        lastBarVisible = visible
+        if #available(iOS 18.0, *) {
+            setTabBarHidden(!visible, animated: animated)
+        } else {
+            tabBar.isHidden = !visible
+        }
     }
 }
 
@@ -226,7 +393,7 @@ struct BiroIpadLiquidGlassNavPill: View {
                             .background {
                                 if selected {
                                     Capsule()
-                                        .fill(isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.08))
+                                        .fill(isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.08))
                                         .matchedGeometryEffect(id: "ipadNavLens", in: ipadGlassNS)
                                 }
                             }
@@ -247,24 +414,22 @@ struct BiroJellyButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(
-                x: configuration.isPressed ? 0.91 : 1.0,
-                y: configuration.isPressed ? 0.95 : 1.0
+                x: configuration.isPressed ? 0.92 : 1.0,
+                y: configuration.isPressed ? 0.96 : 1.0
             )
             .animation(.spring(response: 0.28, dampingFraction: 0.58), value: configuration.isPressed)
     }
 }
 
-/// Native iOS Floating Liquid Glass Tab Bar with Optical Refractive Lens Thumb & Q-Bounce Drag Scrubbing.
-/// - On iOS 26+: uses Apple's native `GlassEffectContainer` + `.glassEffect(.regular.interactive(), in: Capsule())`
-///   and `.glassEffectID` optical lens morphing!
-/// - On iOS 16–18: renders high-craft Q-bounce imitation Liquid Glass with velocity-based jelly stretch & overshoot.
+/// Smooth Linear-Scrubbing Floating Glass Tab Bar Fallback for iOS 16–18
+/// (On iOS 26+, `BiroNativeLiquidTabShell` mounts Apple's genuine system `UITabBarController` Liquid Glass!).
 struct BiroLiquidGlassTabBar: View {
     let activeTab: String
     let isDark: Bool
     let onSelect: (String) -> Void
 
-    @Namespace private var glassNS
-    @State private var dragIndex: Int? = nil
+    @State private var dragThumbX: CGFloat? = nil
+    @State private var dragHoverIndex: Int? = nil
     @State private var dragStretch: CGFloat = 1.0
     @State private var lastDragX: CGFloat? = nil
 
@@ -277,147 +442,95 @@ struct BiroLiquidGlassTabBar: View {
     ]
 
     private var activeIndex: Int {
-        if let d = dragIndex { return d }
+        if let d = dragHoverIndex { return d }
         let normalized = activeTab == "settings" ? "profile" : activeTab
         return items.firstIndex(where: { $0.key == normalized }) ?? 0
     }
 
-    @ViewBuilder
-    private func lensThumb(width: CGFloat, height: CGFloat) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            Capsule()
-                .fill(isDark ? Color.white.opacity(0.15) : Color.white.opacity(0.52))
-                .overlay(
-                    Capsule()
-                        .strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(isDark ? 0.42 : 0.92),
-                                    Color.white.opacity(isDark ? 0.10 : 0.34)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: 0.85
-                        )
-                )
-                .glassEffect(.clear.interactive(), in: Capsule())
-                .glassEffectID("biroActiveTabLens", in: glassNS)
-                .frame(width: width, height: height)
-        } else {
-            fallbackLensThumb(width: width, height: height)
-        }
-        #else
-        fallbackLensThumb(width: width, height: height)
-        #endif
-    }
-
-    private func fallbackLensThumb(width: CGFloat, height: CGFloat) -> some View {
-        Capsule()
-            .fill(
-                isDark
-                    ? LinearGradient(
-                        colors: [Color.white.opacity(0.28), Color.white.opacity(0.11)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    : LinearGradient(
-                        colors: [Color.white.opacity(0.98), Color.white.opacity(0.86)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(
-                        isDark ? Color.white.opacity(0.38) : Color.white,
-                        lineWidth: 1.0
-                    )
-            )
-            .shadow(
-                color: Color.black.opacity(isDark ? 0.30 : 0.11),
-                radius: 9,
-                x: 0,
-                y: 3
-            )
-            .frame(width: width, height: height)
-    }
-
     var body: some View {
-        BiroGlassContainer(spacing: 8) {
-            GeometryReader { geo in
-                let inset: CGFloat = 5
-                let innerW = max(1, geo.size.width - inset * 2)
-                let itemW = innerW / CGFloat(items.count)
-                let thumbH = max(1, geo.size.height - inset * 2)
+        GeometryReader { geo in
+            let inset: CGFloat = 4
+            let innerW = max(1, geo.size.width - inset * 2)
+            let itemW = innerW / CGFloat(items.count)
+            let thumbH = max(1, geo.size.height - inset * 2)
+            let maxThumbX = max(0, innerW - itemW)
+            let currentX = dragThumbX ?? (CGFloat(activeIndex) * itemW)
 
-                ZStack(alignment: .leading) {
-                    lensThumb(width: itemW, height: thumbH)
-                        .scaleEffect(
-                            x: dragIndex != nil ? dragStretch : 1.0,
-                            y: dragIndex != nil ? (1.0 / max(1.0, dragStretch)) : 1.0
-                        )
-                        .offset(x: CGFloat(activeIndex) * itemW)
-                        .animation(.spring(response: 0.36, dampingFraction: 0.64), value: activeIndex)
-                        .animation(.spring(response: 0.24, dampingFraction: 0.62), value: dragStretch)
+            ZStack(alignment: .leading) {
+                // Soft borderless inner selection pill matching Apple iOS 26 Liquid Glass aesthetics
+                Capsule()
+                    .fill(isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.08))
+                    .frame(width: itemW, height: thumbH)
+                    .scaleEffect(
+                        x: dragThumbX != nil ? dragStretch : 1.0,
+                        y: dragThumbX != nil ? 1.04 : 1.0
+                    )
+                    .offset(x: max(0, min(maxThumbX, currentX)))
+                    .animation(
+                        dragThumbX != nil
+                            ? .interactiveSpring(response: 0.14, dampingFraction: 0.86)
+                            : .spring(response: 0.34, dampingFraction: 0.76),
+                        value: currentX
+                    )
 
-                    HStack(spacing: 0) {
-                        ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
-                            let selected = activeIndex == idx
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                onSelect(item.key)
-                            } label: {
-                                VStack(spacing: 2.5) {
-                                    Image(systemName: selected ? item.iconFill : item.icon)
-                                        .font(.system(size: 17, weight: selected ? .semibold : .medium))
-                                        .scaleEffect(selected ? 1.10 : 1.0)
-                                        .animation(.spring(response: 0.32, dampingFraction: 0.56), value: selected)
-                                    Text(item.title)
-                                        .font(.system(size: 10, weight: selected ? .semibold : .medium))
-                                }
-                                .foregroundStyle(
-                                    selected
-                                        ? (isDark ? Color(red: 0.49, green: 0.77, blue: 1.0) : Color(red: 0.04, green: 0.52, blue: 1.0))
-                                        : (isDark ? Color.white.opacity(0.64) : Color(red: 0.07, green: 0.08, blue: 0.10).opacity(0.56))
-                                )
-                                .frame(width: itemW, height: thumbH)
-                                .contentShape(Rectangle())
+                HStack(spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                        let selected = activeIndex == idx
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onSelect(item.key)
+                        } label: {
+                            VStack(spacing: 2.5) {
+                                Image(systemName: selected ? item.iconFill : item.icon)
+                                    .font(.system(size: 18, weight: selected ? .semibold : .medium))
+                                Text(item.title)
+                                    .font(.system(size: 10, weight: selected ? .semibold : .medium))
                             }
-                            .buttonStyle(.plain)
+                            .foregroundStyle(
+                                selected
+                                    ? (isDark ? Color(red: 0.25, green: 0.65, blue: 1.0) : Color(red: 0.0, green: 0.48, blue: 1.0))
+                                    : (isDark ? Color.white.opacity(0.74) : Color(red: 0.06, green: 0.07, blue: 0.10))
+                            )
+                            .frame(width: itemW, height: thumbH)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
-                .padding(inset)
-                .contentShape(Capsule())
-                .gesture(
-                    DragGesture(minimumDistance: 4)
-                        .onChanged { value in
-                            let raw = Int(floor((value.location.x - inset) / max(1, itemW)))
-                            let clamped = max(0, min(items.count - 1, raw))
-                            let dx = lastDragX.map { abs(value.location.x - $0) } ?? 0
-                            lastDragX = value.location.x
-                            dragStretch = min(1.16, 1.05 + dx * 0.008)
-                            if dragIndex != clamped {
-                                dragIndex = clamped
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            }
-                        }
-                        .onEnded { value in
-                            let raw = Int(floor((value.location.x - inset) / max(1, itemW)))
-                            let clamped = max(0, min(items.count - 1, raw))
-                            dragIndex = nil
-                            dragStretch = 1.0
-                            lastDragX = nil
-                            onSelect(items[clamped].key)
-                        }
-                )
             }
-            .frame(maxWidth: 332, maxHeight: 54)
-            .frame(height: 54)
-            .biroLiquidGlass(in: Capsule(), isDark: isDark, interactive: true)
-            .padding(.horizontal, 22)
+            .padding(inset)
+            .contentShape(Capsule())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 3)
+                    .onChanged { value in
+                        // True continuous linear scrubbing tracking the finger 1:1!
+                        let centeredX = value.location.x - inset - itemW * 0.5
+                        let clampedX = max(0, min(maxThumbX, centeredX))
+                        let dx = lastDragX.map { abs(value.location.x - $0) } ?? 0
+                        lastDragX = value.location.x
+                        dragThumbX = clampedX
+                        dragStretch = min(1.14, 1.04 + dx * 0.006)
+                        let idx = max(0, min(items.count - 1, Int(round(clampedX / max(1, itemW)))))
+                        if dragHoverIndex != idx {
+                            dragHoverIndex = idx
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
+                    }
+                    .onEnded { value in
+                        let centeredX = value.location.x - inset - itemW * 0.5
+                        let clampedX = max(0, min(maxThumbX, centeredX))
+                        let idx = max(0, min(items.count - 1, Int(round(clampedX / max(1, itemW)))))
+                        dragThumbX = nil
+                        dragHoverIndex = nil
+                        dragStretch = 1.0
+                        lastDragX = nil
+                        onSelect(items[idx].key)
+                    }
+            )
         }
+        .frame(maxWidth: 344, maxHeight: 58)
+        .frame(height: 58)
+        .biroLiquidGlass(in: Capsule(), isDark: isDark, interactive: true)
+        .padding(.horizontal, 18)
     }
 }

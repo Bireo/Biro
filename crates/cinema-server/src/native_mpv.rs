@@ -72,6 +72,9 @@ pub struct NativeLaunchReq {
     /// `"native" | "spatial_hrtf" | "night_dialogue_boost" | "spatial_night_combo"`
     #[serde(default)]
     pub audio_dsp: String,
+    /// `"auto" | "tensorrt" | "directml"` — preferred VapourSynth ML inference backend.
+    #[serde(default)]
+    pub vs_backend: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -94,6 +97,8 @@ pub struct NativeHotUpdateReq {
     pub split_compare: Option<Option<f64>>,
     #[serde(default)]
     pub audio_dsp: Option<String>,
+    #[serde(default)]
+    pub vs_backend: Option<String>,
     #[serde(default)]
     pub speed: Option<f64>,
     #[serde(default)]
@@ -150,7 +155,9 @@ pub struct NativeLaunchEnv<'a> {
     pub vapoursynth_dir: Option<&'a Path>,
     pub rife_vpy: Option<&'a Path>,
     pub l4_span_vpy: Option<&'a Path>,
+    pub l4_realesrgan_vpy: Option<&'a Path>,
     pub l4_animejanai_vpy: Option<&'a Path>,
+    pub tensorrt_ready: bool,
     pub vram_mb: u64,
     pub is_discrete_gpu: bool,
 }
@@ -194,6 +201,7 @@ pub struct NativePlayerSessionInfo {
     pub audio_dsp: String,
     pub active_shaders: Vec<String>,
     pub backend: String,
+    pub vs_backend: String,
     pub warnings: Vec<String>,
 }
 
@@ -215,16 +223,17 @@ pub fn resolve_native_launch_plan(
 
     let (tier, mut effective_super_res) = match req.super_res.as_str() {
         "off" | "" => ("off".to_string(), "off".to_string()),
-        "cas_light" => ("L1".to_string(), "cas_light".to_string()),
+        "fsr_easu" | "cas_light" => ("FSR".to_string(), "fsr_easu".to_string()),
         "anime4k_small" => ("L2".to_string(), "anime4k_small".to_string()),
         "anime4k_medium" => ("L3".to_string(), "anime4k_medium".to_string()),
         "anime4k_large" => ("L3".to_string(), "anime4k_large".to_string()),
         "art_cnn_c4_f16" | "dlss_detail" => ("L3".to_string(), "art_cnn_c4_f16".to_string()),
         "art_cnn_c4_f32" | "ultra_4k" => ("L3".to_string(), "art_cnn_c4_f32".to_string()),
         "rtx_vsr" => ("L3".to_string(), "rtx_vsr".to_string()),
-        "span_onnx" | "animejanai_onnx" | "anime_janai_onnx" => {
+        "span_onnx" | "real_esrgan_onnx" | "animejanai_onnx" | "anime_janai_onnx" => {
             let is_span = req.super_res == "span_onnx";
-            let l3_fallback = if is_span {
+            let is_esrgan = req.super_res == "real_esrgan_onnx";
+            let l3_fallback = if is_span || is_esrgan {
                 "art_cnn_c4_f32"
             } else {
                 "anime4k_large"
@@ -232,27 +241,29 @@ pub fn resolve_native_launch_plan(
             // DXGI reports ~5994 MB on real 6GB discrete GPUs (RTX 3060 Laptop, etc.)
             if !(env.is_discrete_gpu && env.vram_mb >= 5600) {
                 warnings.push(
-                    "当前显卡不满足 L4 ONNX 超分硬性要求（需 >=6GB 独立显卡），已平滑回落至 L3 着色器超分"
+                    "当前显卡不满足 AI 旗舰 ONNX 超分要求（需 >=6GB 独立显卡），已平滑回落至影院超分"
                         .into(),
                 );
                 ("L3".to_string(), l3_fallback.to_string())
-            } else if let Some(vpy) = if is_span {
+            } else if let Some(vpy) = if is_esrgan {
+                env.l4_realesrgan_vpy.or(env.l4_span_vpy)
+            } else if is_span {
                 env.l4_span_vpy
             } else {
                 env.l4_animejanai_vpy
             } {
                 active_l4_vpy = Some(vpy);
-                (
-                    "L4".to_string(),
-                    if is_span {
-                        "span_onnx".to_string()
-                    } else {
-                        "animejanai_onnx".to_string()
-                    },
-                )
+                let eff_key = if is_esrgan && env.l4_realesrgan_vpy.is_some() {
+                    "real_esrgan_onnx"
+                } else if is_span || is_esrgan {
+                    "span_onnx"
+                } else {
+                    "animejanai_onnx"
+                };
+                ("L4".to_string(), eff_key.to_string())
             } else {
                 warnings.push(
-                    "未安装 L4 超分扩展包或 VapourSynth 运行时，已平滑回落至 L3 着色器超分".into(),
+                    "未安装 AI 旗舰超分扩展包或 VapourSynth 运行时，已平滑回落至影院超分".into(),
                 );
                 ("L3".to_string(), l3_fallback.to_string())
             }
@@ -278,7 +289,7 @@ pub fn resolve_native_launch_plan(
     }
     if effective_super_res != "rtx_vsr" && active_l4_vpy.is_none() {
         let list: &[&str] = match effective_super_res.as_str() {
-            "cas_light" => &["cas.glsl"],
+            "fsr_easu" | "cas_light" => &["FSR.glsl"],
             "anime4k_small" => &[
                 "Anime4K_Clamp_Highlights.glsl",
                 "Anime4K_Restore_CNN_S.glsl",
@@ -619,25 +630,40 @@ impl NativeMpvController {
         let mut cmd = Command::new(mpv_exe);
         cmd.args(&plan.args);
 
-        // Always mount Portable VapourSynth DLLs + Python home when vapoursynth dir exists
-        // so live IPC vf hot-swapping into RIFE / L4 ONNX works with zero mpv restarts.
+        // Always mount Portable VapourSynth + VS-ORT + optional NVIDIA TensorRT (vstrt) DLLs
+        // so live IPC vf hot-swapping into RIFE / Real-ESRGAN / SPAN / AnimeJaNai works with zero restarts.
         let mut vs_env_mounted = false;
+        let requested_vs_backend = match req.vs_backend.trim().to_ascii_lowercase().as_str() {
+            "tensorrt" | "trt" => "tensorrt",
+            "directml" | "dml" => "directml",
+            _ => "auto",
+        };
+        let effective_vs_backend = if requested_vs_backend == "directml" {
+            "directml".to_string()
+        } else if env.tensorrt_ready {
+            "tensorrt".to_string()
+        } else {
+            "directml".to_string()
+        };
         if let Some(vs_dir) = &plan.vs_env_dir {
             if vs_dir.is_dir() {
                 let plugins_dir = vs_dir.join("vs-plugins");
                 let vsort_dir = plugins_dir.join("vsort");
+                let vstrt_dir = plugins_dir.join("vstrt");
                 let old_path = std::env::var("PATH").unwrap_or_default();
                 cmd.env(
                     "PATH",
                     format!(
-                        "{};{};{};{}",
+                        "{};{};{};{};{}",
                         vs_dir.to_string_lossy(),
                         plugins_dir.to_string_lossy(),
+                        vstrt_dir.to_string_lossy(),
                         vsort_dir.to_string_lossy(),
                         old_path
                     ),
                 );
                 cmd.env("PYTHONHOME", vs_dir);
+                cmd.env("BIRO_VS_BACKEND", &effective_vs_backend);
                 vs_env_mounted = true;
             }
         }
@@ -678,6 +704,7 @@ impl NativeMpvController {
             audio_dsp: req.audio_dsp.clone(),
             active_shaders: plan.active_shaders,
             backend: plan.backend,
+            vs_backend: effective_vs_backend,
             warnings: plan.warnings,
         };
 
@@ -725,6 +752,7 @@ impl NativeMpvController {
         let next_lb = upd.clean_letterbox.unwrap_or(false);
         let next_split = upd.split_compare.flatten();
         let next_audio_dsp = upd.audio_dsp.clone().unwrap_or_else(|| cur.audio_dsp.clone());
+        let next_vs_backend = upd.vs_backend.clone().unwrap_or_else(|| cur.vs_backend.clone());
 
         let probe_req = NativeLaunchReq {
             stream_url: String::new(),
@@ -743,15 +771,24 @@ impl NativeMpvController {
             clean_letterbox: next_lb,
             split_compare: next_split,
             audio_dsp: next_audio_dsp.clone(),
+            vs_backend: next_vs_backend.clone(),
         };
         let plan = resolve_native_launch_plan(env, &probe_req)?;
 
-        // Zero-restart live IPC switching across Off / CAS / Anime4K / ArtCNN / RTX VSR 2x / RTX HDR /
-        // VapourSynth RIFE 60fps / L4 SPAN / L4 AnimeJaNai!
-        // Only relaunch when gpu_api or hwdec_mode changes (or VS env wasn't mounted yet at launch).
+        let desired_eff_backend = if next_vs_backend.eq_ignore_ascii_case("directml") {
+            "directml"
+        } else if env.tensorrt_ready {
+            "tensorrt"
+        } else {
+            "directml"
+        };
+        // Zero-restart live IPC switching across Off / FSR / Anime4K / ArtCNN / RTX VSR 2x / RTX HDR /
+        // VapourSynth RIFE 60fps / Real-ESRGAN / SPAN / AnimeJaNai!
+        // Only relaunch when gpu_api, hwdec_mode, or BIRO_VS_BACKEND (TensorRT <-> DirectML) changes.
         let structural_change = plan.gpu_api != cur.gpu_api
             || next_hwdec != cur.hwdec_mode
-            || (plan.uses_vapoursynth && !vs_env_mounted);
+            || (plan.uses_vapoursynth && !vs_env_mounted)
+            || (plan.uses_vapoursynth && desired_eff_backend != cur.vs_backend);
         if structural_change {
             return Ok(json!({
                 "applied": false,
@@ -778,7 +815,19 @@ impl NativeMpvController {
                 }
             }
             let vf_str = plan.vf_entries.join(",");
-            let _ = self.send_command(json!(["set_property", "vf", vf_str]));
+            let vf_res = self.send_command(json!(["set_property", "vf", vf_str]));
+            let vf_failed = vf_res
+                .as_ref()
+                .map(|v| v.get("error").and_then(|e| e.as_str()) != Some("success"))
+                .unwrap_or(true);
+            if vf_failed && !plan.vf_entries.is_empty() {
+                return Ok(json!({
+                    "applied": false,
+                    "running": true,
+                    "needs_relaunch": true,
+                    "warnings": plan.warnings,
+                }));
+            }
         }
 
         // Apply live GLSL shader chain update if SR / letterbox / split changed
@@ -890,8 +939,12 @@ impl NativeMpvController {
             "core-idle",
             "video-params/w",
             "video-params/h",
+            "video-out-params/w",
+            "video-out-params/h",
             "estimated-vf-fps",
             "hwdec-current",
+            "vf",
+            "glsl-shaders",
             "aid",
             "sid",
             "track-list",
@@ -916,8 +969,12 @@ impl NativeMpvController {
             "core_idle": props.get("core-idle").cloned().unwrap_or(Value::Null),
             "video_w": props.get("video-params/w").cloned().unwrap_or(Value::Null),
             "video_h": props.get("video-params/h").cloned().unwrap_or(Value::Null),
+            "video_out_w": props.get("video-out-params/w").cloned().unwrap_or(Value::Null),
+            "video_out_h": props.get("video-out-params/h").cloned().unwrap_or(Value::Null),
             "fps": props.get("estimated-vf-fps").cloned().unwrap_or(Value::Null),
             "hwdec_current": props.get("hwdec-current").cloned().unwrap_or(Value::Null),
+            "active_vf": props.get("vf").cloned().unwrap_or(Value::Null),
+            "active_shaders": props.get("glsl-shaders").cloned().unwrap_or(Value::Null),
             "aid": props.get("aid").cloned().unwrap_or(Value::Null),
             "sid": props.get("sid").cloned().unwrap_or(Value::Null),
             "tracks": tracks,
@@ -1040,6 +1097,7 @@ mod tests {
             clean_letterbox: false,
             split_compare: None,
             audio_dsp: String::new(),
+            vs_backend: "auto".into(),
         }
     }
 
@@ -1051,7 +1109,9 @@ mod tests {
             vapoursynth_dir: None,
             rife_vpy: None,
             l4_span_vpy: None,
+            l4_realesrgan_vpy: None,
             l4_animejanai_vpy: None,
+            tensorrt_ready: false,
             vram_mb: 8192,
             is_discrete_gpu: true,
         };
@@ -1086,7 +1146,9 @@ mod tests {
             vapoursynth_dir: None,
             rife_vpy: None,
             l4_span_vpy: None,
+            l4_realesrgan_vpy: None,
             l4_animejanai_vpy: None,
+            tensorrt_ready: false,
             vram_mb: 6144,
             is_discrete_gpu: true,
         };
@@ -1120,6 +1182,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("biro-mpv-plan-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         for f in [
+            "FSR.glsl",
             "cas.glsl",
             "ArtCNN_C4F16.glsl",
             "ArtCNN_C4F32.glsl",
@@ -1142,7 +1205,9 @@ mod tests {
             vapoursynth_dir: Some(&shaders),
             rife_vpy: None,
             l4_span_vpy: None,
+            l4_realesrgan_vpy: None,
             l4_animejanai_vpy: None,
+            tensorrt_ready: false,
             vram_mb: 6144,
             is_discrete_gpu: true,
         };
@@ -1164,10 +1229,10 @@ mod tests {
         );
         assert!(vsr.active_shaders.is_empty());
 
-        let cas = resolve_native_launch_plan(&env, &mk_req("cas_light", "off", false)).unwrap();
-        assert_eq!(cas.tier, "L1");
-        assert_eq!(cas.active_shaders, vec!["cas.glsl"]);
-        assert!(cas.vf_entries.is_empty());
+        let fsr = resolve_native_launch_plan(&env, &mk_req("fsr_easu", "off", false)).unwrap();
+        assert_eq!(fsr.tier, "FSR");
+        assert_eq!(fsr.active_shaders, vec!["FSR.glsl"]);
+        assert!(fsr.vf_entries.is_empty());
 
         let art = resolve_native_launch_plan(&env, &mk_req("art_cnn_c4_f32", "display_resample", false)).unwrap();
         assert_eq!(art.tier, "L3");
@@ -1191,7 +1256,9 @@ mod tests {
             vapoursynth_dir: None,
             rife_vpy: Some(&rife_vpy),
             l4_span_vpy: Some(&span_vpy),
+            l4_realesrgan_vpy: None,
             l4_animejanai_vpy: None,
+            tensorrt_ready: false,
             vram_mb: 6144,
             is_discrete_gpu: true,
         };
@@ -1234,7 +1301,9 @@ mod tests {
             vapoursynth_dir: None,
             rife_vpy: None,
             l4_span_vpy: None,
+            l4_realesrgan_vpy: None,
             l4_animejanai_vpy: None,
+            tensorrt_ready: false,
             vram_mb: 6144,
             is_discrete_gpu: true,
         };
@@ -1242,7 +1311,7 @@ mod tests {
         assert_eq!(fb_span.tier, "L3");
         assert_eq!(fb_span.effective_super_res, "art_cnn_c4_f32");
         assert_eq!(fb_span.active_shaders, vec!["ArtCNN_C4F32.glsl"]);
-        assert!(fb_span.warnings.iter().any(|w| w.contains("未安装 L4 超分扩展包")));
+        assert!(fb_span.warnings.iter().any(|w| w.contains("未安装 AI 旗舰超分扩展包")));
 
         let fb_anime = resolve_native_launch_plan(&env_missing, &mk_req("animejanai_onnx", "off", false)).unwrap();
         assert_eq!(fb_anime.tier, "L3");
@@ -1255,7 +1324,9 @@ mod tests {
             vapoursynth_dir: None,
             rife_vpy: None,
             l4_span_vpy: Some(&span_vpy),
+            l4_realesrgan_vpy: None,
             l4_animejanai_vpy: None,
+            tensorrt_ready: false,
             vram_mb: 4096,
             is_discrete_gpu: true,
         };

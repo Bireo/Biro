@@ -564,25 +564,27 @@ function renderEpisodesPopover(anchorEl, { replace = false } = {}) {
   );
 }
 
-/* ==================== Dedicated Quality & Audio Panel (Phone Thermal-Guarded vs iPad Silicon) ==================== */
+/* ==================== Dedicated Quality & Audio Panel (Phone FSR vs iPad Silicon) ==================== */
 function getTouchSrKey(sr) {
   if (!sr || sr === 'off') return 'off';
-  if (sr === 'cas_light') return 'cas_light';
+  if (sr === 'fsr_easu' || sr === 'cas_light') return 'fsr_easu';
   if (isIpadShell()) {
-    if (sr === 'art_cnn_c4_f16' || sr === 'art_cnn_c4_f32') return 'art_cnn_c4_f16';
     return 'anime4k_medium';
   }
-  return 'anime4k_small';
+  return 'fsr_easu';
 }
 
 function applyTouchSuperRes(nextVal) {
   if (!ctx) return;
   const allowed = isIpadShell()
-    ? ['off', 'cas_light', 'anime4k_medium', 'art_cnn_c4_f16']
-    : ['off', 'cas_light', 'anime4k_small'];
+    ? ['off', 'fsr_easu', 'anime4k_medium']
+    : ['off', 'fsr_easu'];
   const safeVal = allowed.includes(nextVal) ? nextVal : 'off';
 
-  const hadWm = safeVal !== 'off' && (ctx.state.player.enhancement?.purify?.watermark_mode || 'off') !== 'off';
+  // AMD FSR 1.0 co-runs cleanly alongside Watermark Purification; only pause WM for heavier iPad neural SR
+  const hadWm =
+    safeVal === 'anime4k_medium' &&
+    (ctx.state.player.enhancement?.purify?.watermark_mode || 'off') !== 'off';
   if (hadWm) {
     ctx.setWatermarkMode('off');
   }
@@ -590,17 +592,13 @@ function applyTouchSuperRes(nextVal) {
   ctx.setEnhancementField('super_res', safeVal);
 
   if (hadWm) {
-    ctx.showGestureToast('为防发热掉帧，已自动暂停去水印', 1700);
-  } else if (safeVal === 'cas_light') {
-    ctx.showGestureToast('已开启清晰锐化 (CAS)', 1200);
-  } else if (safeVal === 'anime4k_small') {
-    ctx.showGestureToast('已开启动漫轻超分 · 温控护航', 1400);
+    ctx.showGestureToast('已开启影院超分（已暂停去水印保持满帧）', 1700);
+  } else if (safeVal === 'fsr_easu') {
+    ctx.showGestureToast('已开启 AMD FSR 1.0 超分', 1200);
   } else if (safeVal === 'anime4k_medium') {
-    ctx.showGestureToast('已开启 L2 动漫超分', 1300);
-  } else if (safeVal === 'art_cnn_c4_f16') {
-    ctx.showGestureToast('已开启 L2 细节超清', 1300);
+    ctx.showGestureToast('已开启影院超分', 1300);
   } else {
-    ctx.showGestureToast('已切回原画省电', 1100);
+    ctx.showGestureToast('已切回原画', 1100);
   }
   refreshMobilePlayerUi();
 }
@@ -615,26 +613,24 @@ function buildQualityPopoverHtml() {
 
   const srOpts = isIpad
     ? [
-        ['off', '原画'],
-        ['cas_light', 'L1 锐化'],
-        ['anime4k_medium', 'L2 动漫'],
-        ['art_cnn_c4_f16', 'L2 超清'],
+        ['off', '关闭'],
+        ['fsr_easu', 'FSR'],
+        ['anime4k_medium', '影院超分'],
       ]
     : [
-        ['off', '原画省电'],
-        ['cas_light', '清晰锐化 (CAS)'],
-        ['anime4k_small', '动漫轻超分'],
+        ['off', '关闭'],
+        ['fsr_easu', 'FSR'],
       ];
 
   const srHint = isIpad
     ? srKey === 'off'
-      ? '硬解直出'
-      : 'Apple Silicon 加速'
-    : srKey === 'anime4k_small'
-      ? '≤720p 温控护航'
-      : srKey === 'cas_light'
-        ? '轻量零发热'
-        : '硬解省电';
+      ? '原画直通'
+      : srKey === 'fsr_easu'
+        ? 'AMD FSR 1.0'
+        : 'Apple Silicon 加速'
+    : srKey === 'fsr_easu'
+      ? 'AMD FSR 1.0'
+      : '原画省电';
 
   return `
     <div class="m-pop-scroll">
@@ -1212,8 +1208,8 @@ export function refreshMobilePlayerUi() {
     qualBtn.classList.toggle('active', qualActive);
     if (srKey === 'art_cnn_c4_f16') qualBtn.textContent = '✦ 超清';
     else if (srKey === 'anime4k_medium') qualBtn.textContent = '✦ 动漫';
-    else if (srKey === 'anime4k_small') qualBtn.textContent = '✦ 超分';
-    else if (srKey === 'cas_light') qualBtn.textContent = '✦ 锐化';
+    else if (srKey === 'anime4k_medium' || srKey === 'anime4k_small') qualBtn.textContent = '✦ 超分';
+    else if (srKey === 'fsr_easu' || srKey === 'cas_light') qualBtn.textContent = '✦ FSR';
     else qualBtn.textContent = isIpad ? '✦ 画质' : '画质';
   }
 

@@ -56,7 +56,7 @@ function writeStorage(key, val) {
 }
 
 let state = {
-  current_version: '1.0.11',
+  current_version: '1.0.12',
   latest_version: '',
   has_update: false,
   stage: 'idle', // 'idle' | 'checking' | 'downloading' | 'verifying' | 'ready' | 'installing' | 'error'
@@ -68,6 +68,8 @@ let state = {
   notes: [],
   release_url: '',
   web_url: '',
+  asset: null,
+  platforms: null,
   mirrors_resolved: [],
   local_path: '',
   platform: detectUpdaterPlatform(),
@@ -143,7 +145,27 @@ export function subscribeUpdater(fn) {
   return () => listeners.delete(fn);
 }
 
-function mergePayload(data, { preserveActiveDownload = false } = {}) {
+function unwrapUpdaterPayload(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  // Rust cinema-server wraps snapshots in `{ ok: true, state: { ... } }`, whereas
+  // static web mode returns flat fields. Normalize both cleanly!
+  if (raw.state && typeof raw.state === 'object') {
+    return { ...raw, ...raw.state };
+  }
+  return raw;
+}
+
+function parseCheckedAtMs(val) {
+  if (!val) return 0;
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  const asNum = Number(val);
+  if (Number.isFinite(asNum) && asNum > 0) return asNum;
+  const parsed = Date.parse(String(val));
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
+function mergePayload(rawData, { preserveActiveDownload = false } = {}) {
+  const data = unwrapUpdaterPayload(rawData);
   if (!data || typeof data !== 'object') return;
   const next = { ...state };
   if (data.current_version) next.current_version = String(data.current_version);
@@ -155,10 +177,12 @@ function mergePayload(data, { preserveActiveDownload = false } = {}) {
   if (data.notes !== undefined) next.notes = normalizeNotes(data.notes);
   if (data.release_url !== undefined) next.release_url = String(data.release_url || '');
   if (data.web_url !== undefined) next.web_url = String(data.web_url || '');
+  if (data.asset !== undefined) next.asset = data.asset;
+  if (data.platforms !== undefined) next.platforms = data.platforms;
   if (data.mirrors_resolved !== undefined) next.mirrors_resolved = data.mirrors_resolved;
   if (data.local_path !== undefined) next.local_path = String(data.local_path || '');
   if (data.active_mirror !== undefined) next.active_mirror = String(data.active_mirror || '');
-  if (data.checked_at) next.checked_at = Number(data.checked_at) || Date.now();
+  if (data.checked_at) next.checked_at = parseCheckedAtMs(data.checked_at);
 
   const busyNow = preserveActiveDownload && (state.stage === 'downloading' || state.stage === 'verifying');
   if (!busyNow) {
@@ -305,7 +329,7 @@ export async function checkForUpdates({ force = false, silent = true } = {}) {
     });
     const res = await doGet(`/api/updater/check?${qs.toString()}`, { timeoutMs: 14000, retries: 1 });
     if (res && res.ok === false) {
-      const errMsg = res.error || '服务端返回异常';
+      const errMsg = res.error || res.state?.error || '服务端返回异常';
       state = {
         ...state,
         checked_at: Date.now(),

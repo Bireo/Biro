@@ -248,6 +248,8 @@ function resolveUpdaterUrls(u) {
     }
   };
   visit(u.mirrors_resolved);
+  visit(u.platforms);
+  visit(u.asset, u.platform);
   visit(u.assets);
   if (u.download_url) assign(u.download_url, u.platform);
   if (u.platform === 'windows' && out.windows) out.primary = out.windows;
@@ -269,7 +271,7 @@ function getUpdaterCardSig(u) {
 }
 
 function renderAboutVersionHtml(u) {
-  const cur = u.current_version || '1.0.11';
+  const cur = u.current_version || '1.0.12';
   const badge =
     u.has_update && u.latest_version
       ? `<span class="meta-pill gold">发现新版本 v${esc(u.latest_version)}</span>`
@@ -301,7 +303,7 @@ function renderUpdaterMirrorLabel(u) {
 }
 
 function renderUpdaterCardInnerHtml(u) {
-  const cur = u.current_version || '1.0.11';
+  const cur = u.current_version || '1.0.12';
   const stage = u.stage || 'idle';
   const checking = stage === 'checking';
   const isDownloading = stage === 'downloading' || stage === 'verifying';
@@ -529,7 +531,7 @@ export function renderProfilePage(ctx, initialSubpage = null) {
             <img class="brand-icon-light" src="./assets/biro-logo-light.png" alt="Biro" />
           </div>
           <div style="min-width:0">
-            <h1 class="me-title">${esc(state.settings.deviceName || 'Biro 影院')}</h1>
+            <h1 class="me-title">${esc(resolveDisplayDeviceName(state.settings.deviceName))}</h1>
             <p class="me-subtitle">${enabledVods} 个片源 · ${favCount} 部收藏</p>
           </div>
         </div>
@@ -1745,6 +1747,28 @@ export function renderDetailHubPanel(ctx) {
 // 4. Clean Apple / Infuse Settings Page ("设置")
 // ==========================================================================
 
+function getPlatformDefaultDeviceName() {
+  const nat = window.__BIRO_NATIVE__;
+  if (nat?.platform === 'ipados' || nat?.isIpad) return 'Biro iPad';
+  if (nat?.platform === 'ios') return 'Biro iPhone';
+  if (nat?.platform === 'android') return nat?.isTablet ? 'Biro Android 平板' : 'Biro Android';
+  if (document.body?.classList?.contains('biro-ipad')) return 'Biro iPad';
+  if (document.body?.classList?.contains('biro-mobile')) return 'Biro 移动端';
+  return 'Biro 桌面端';
+}
+
+function resolveDisplayDeviceName(raw) {
+  const trimmed = String(raw || '').trim();
+  const isTouch =
+    Boolean(window.__BIRO_NATIVE__?.platform) ||
+    document.body?.classList?.contains('biro-mobile') ||
+    document.body?.classList?.contains('biro-ipad');
+  if (!trimmed || (isTouch && (trimmed === 'Biro 桌面端' || trimmed === 'Biro 影院'))) {
+    return getPlatformDefaultDeviceName();
+  }
+  return trimmed;
+}
+
 export function renderRevampedSettingsPage(ctx) {
   const {
     main,
@@ -1791,7 +1815,7 @@ export function renderRevampedSettingsPage(ctx) {
         <div class="settings-group">
           <div class="setting-row">
             <div class="setting-row-label">外观主题</div>
-            <div class="seg-row" data-glider-group style="width:176px">
+            <div class="seg-row" data-glider-group style="width:168px">
               <button class="seg-btn ${s.theme === 'dark' ? 'active' : ''}" data-set-theme="dark">深色</button>
               <button class="seg-btn ${s.theme === 'light' ? 'active' : ''}" data-set-theme="light">浅色</button>
             </div>
@@ -1799,7 +1823,7 @@ export function renderRevampedSettingsPage(ctx) {
           <div class="setting-row col">
             <div class="setting-row-label">本机名称</div>
             <div class="form-row">
-              <input class="cinema-input" id="setDeviceName" value="${esc(s.deviceName || 'Biro 影院')}" placeholder="例如：客厅影院" />
+              <input class="cinema-input" id="setDeviceName" value="${esc(resolveDisplayDeviceName(s.deviceName))}" placeholder="例如：客厅影院" />
               <button class="action-btn" id="saveDeviceNameBtn" type="button">保存</button>
             </div>
           </div>
@@ -1820,7 +1844,7 @@ export function renderRevampedSettingsPage(ctx) {
               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
                 <div>
                   <div class="setting-row-label">减弱动态效果</div>
-                  <div class="setting-row-desc">降低动画幅度与轮播耗电</div>
+                  ${!isTouchUi ? '<div class="setting-row-desc">降低动画幅度与轮播耗电</div>' : ''}
                 </div>
                 <label class="ios-switch sm"><input type="checkbox" data-set-bool="reducedMotion" ${s.reducedMotion ? 'checked' : ''} /><i></i></label>
               </div>
@@ -1838,26 +1862,40 @@ export function renderRevampedSettingsPage(ctx) {
         anime_clear: '动漫',
         night_warm: '暖光',
       };
+      const isIpadUi = document.body.classList.contains('biro-ipad');
       const curMobileSr =
-        s.defaultSuperRes === 'anime4k_small'
-          ? 'anime4k_small'
-          : s.defaultSuperRes && s.defaultSuperRes !== 'off'
-            ? 'cas_light'
-            : 'off';
+        !s.defaultSuperRes || s.defaultSuperRes === 'off'
+          ? 'off'
+          : s.defaultSuperRes === 'fsr_easu' || s.defaultSuperRes === 'cas_light'
+            ? 'fsr_easu'
+            : isIpadUi
+              ? 'anime4k_medium'
+              : 'fsr_easu';
+      const pcSrOptions = [
+        ['off', '关闭'],
+        ['fsr_easu', 'FSR'],
+        ['art_cnn_c4_f32', '影院超分'],
+        ['real_esrgan_onnx', 'AI 旗舰'],
+      ];
+      const curPcSr =
+        !s.defaultSuperRes || s.defaultSuperRes === 'off'
+          ? 'off'
+          : s.defaultSuperRes === 'fsr_easu' || s.defaultSuperRes === 'cas_light'
+            ? 'fsr_easu'
+            : ['real_esrgan_onnx', 'span_onnx', 'animejanai_onnx', 'rtx_vsr'].includes(s.defaultSuperRes)
+              ? 'real_esrgan_onnx'
+              : 'art_cnn_c4_f32';
       return `
         <div class="settings-group">
           ${
             isTouchUi
               ? `
           <div class="setting-row col">
-            <div>
-              <div class="setting-row-label">默认画质增强</div>
-              <div class="setting-row-desc">零模型下载 · L2 限 720p/900p 并自动掉帧回落 L1</div>
-            </div>
+            <div class="setting-row-label">默认画质超分</div>
             <div class="seg-row wrap">
-              <button class="seg-btn ${curMobileSr === 'off' ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="off">原画省电</button>
-              <button class="seg-btn ${curMobileSr === 'cas_light' ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="cas_light">L1 锐化</button>
-              <button class="seg-btn ${curMobileSr === 'anime4k_small' ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="anime4k_small">L2 轻超分</button>
+              <button class="seg-btn ${curMobileSr === 'off' ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="off">关闭</button>
+              <button class="seg-btn ${curMobileSr === 'fsr_easu' ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="fsr_easu">FSR</button>
+              ${isIpadUi ? `<button class="seg-btn ${curMobileSr === 'anime4k_medium' ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="anime4k_medium">影院超分</button>` : ''}
             </div>
           </div>
           <div class="setting-row col">
@@ -1872,8 +1910,8 @@ export function renderRevampedSettingsPage(ctx) {
           <div class="setting-row col">
             <div class="setting-row-label">默认 AI 超分</div>
             <div class="seg-row wrap">
-              ${Object.entries(SR_LABELS)
-                .map(([val, lbl]) => `<button class="seg-btn ${s.defaultSuperRes === val ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="${val}">${lbl}</button>`)
+              ${pcSrOptions
+                .map(([val, lbl]) => `<button class="seg-btn ${curPcSr === val ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="${val}">${lbl}</button>`)
                 .join('')}
             </div>
           </div>
@@ -2014,7 +2052,7 @@ export function renderRevampedSettingsPage(ctx) {
       ? `扩展包 ${formatMb(Number(spSizes.packs_bytes || 0))} · 缓存 ${formatMb(Number(spSizes.cache_bytes ?? used ?? 0))} · 磁力 ${formatMb(Number(spSizes.torrent_bytes || 0))}`
       : '读取中…';
 
-    if (cachedStoragePaths === null && !storagePathsFetching && !storagePathsFetchedOnce) {
+    if (!isTouchUi && cachedStoragePaths === null && !storagePathsFetching && !storagePathsFetchedOnce) {
       storagePathsFetching = true;
       storagePathsFetchedOnce = true;
       fetchStoragePaths(apiGet)
@@ -2028,13 +2066,74 @@ export function renderRevampedSettingsPage(ctx) {
         });
     }
 
+    const storagePathsHtml = isTouchUi
+      ? ''
+      : `
+        <div class="setting-row col" id="storagePathsSettingRow">
+          <div class="storage-row-head">
+            <div class="setting-row-label">数据与插件保存路径</div>
+            <div class="storage-size-pills">${esc(storageSizeBadge)}</div>
+          </div>
+          <div class="setting-row-desc storage-path-readout" title="${esc(effectiveRoot || '正在读取当前数据目录…')}">
+            <span>${effectiveRoot ? esc(effectiveRoot) : '正在读取当前数据目录…'}</span>
+            ${
+              sp?.restart_required_for_db
+                ? '<span class="storage-restart-note">（数据库新路径将在下次启动生效，缓存与扩展包已即时切换）</span>'
+                : ''
+            }
+          </div>
+          <div class="form-row storage-form-row">
+            <input class="cinema-input" id="setStorageDataRoot" value="${esc(rootInputVal)}" placeholder="${esc(sp?.default_data_root || '输入数据与插件保存目录路径')}" />
+            <button class="action-btn outline" id="btnBrowseStorageRoot" type="button">浏览</button>
+            <button class="action-btn" id="btnApplyStorageRoot" type="button">保存</button>
+            <button class="action-btn outline" id="btnOpenStorageRoot" type="button">打开</button>
+          </div>
+          <div class="storage-actions-row">
+            <span class="storage-sub-label">切换时自动复制迁移已有插件与缓存</span>
+            <label class="ios-switch sm"><input type="checkbox" id="setStorageMigrateChk" checked /><i></i></label>
+          </div>
+          <details class="settings-fold storage-sub-fold" id="storageSubPathsFold" ${storageSubPathsOpen ? 'open' : ''}>
+            <summary>分项自定义路径（扩展包 / 海报缓存 / 磁力缓存）</summary>
+            <div class="settings-fold-body">
+              <div class="storage-sub-group">
+                <label class="storage-sub-label" for="setStoragePacksDir">扩展包/插件目录</label>
+                <div class="form-row storage-form-row">
+                  <input class="cinema-input" id="setStoragePacksDir" value="${esc(spCfg.packs_dir || '')}" placeholder="${esc(sp?.packs_dir || '默认跟随总目录')}" />
+                  <button class="action-btn outline" id="btnBrowseStoragePacks" data-browse-storage="packs" type="button">浏览</button>
+                  <button class="action-btn outline" id="btnOpenStoragePacks" data-open-storage="packs" type="button">打开</button>
+                </div>
+              </div>
+              <div class="storage-sub-group">
+                <label class="storage-sub-label" for="setStorageCacheDir">海报与封面缓存</label>
+                <div class="form-row storage-form-row">
+                  <input class="cinema-input" id="setStorageCacheDir" value="${esc(spCfg.cache_dir || '')}" placeholder="${esc(sp?.cache_dir || '默认跟随总目录')}" />
+                  <button class="action-btn outline" id="btnBrowseStorageCache" data-browse-storage="cache" type="button">浏览</button>
+                  <button class="action-btn outline" id="btnOpenStorageCache" data-open-storage="cache" type="button">打开</button>
+                </div>
+              </div>
+              <div class="storage-sub-group">
+                <label class="storage-sub-label" for="setStorageTorrentDir">磁力临时缓存</label>
+                <div class="form-row storage-form-row">
+                  <input class="cinema-input" id="setStorageTorrentDir" value="${esc(spCfg.torrent_dir || '')}" placeholder="${esc(sp?.torrent_dir || '默认跟随总目录')}" />
+                  <button class="action-btn outline" id="btnBrowseStorageTorrent" data-browse-storage="torrent" type="button">浏览</button>
+                  <button class="action-btn outline" id="btnOpenStorageTorrent" data-open-storage="torrent" type="button">打开</button>
+                </div>
+              </div>
+              <div class="storage-actions-row storage-sub-actions">
+                <button class="action-btn" id="btnSaveStorageSubPaths" type="button">保存分项路径</button>
+                <button class="action-btn outline" id="btnResetStoragePaths" type="button">恢复默认路径</button>
+              </div>
+            </div>
+          </details>
+        </div>`;
+
     return `
       <div class="settings-group">
         <div class="setting-row col">
           <div style="display:flex;justify-content:space-between;align-items:baseline">
             <div>
               <div class="setting-row-label">海报缓存 · ${formatMb(used)} / ${formatMb(quota)}</div>
-              <div class="setting-row-desc">超过上限自动按旧到新清理</div>
+              ${!isTouchUi ? '<div class="setting-row-desc">超过上限自动按旧到新清理</div>' : ''}
             </div>
             <span style="font-size:12px;color:var(--text-tertiary)">${c?.entry_count ?? 0} 张</span>
           </div>
@@ -2051,8 +2150,12 @@ export function renderRevampedSettingsPage(ctx) {
         <div class="setting-row ${autoClearOn ? 'col' : ''}">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%">
             <div>
-              <div class="setting-row-label">定时清理全部缓存</div>
-              <div class="setting-row-desc">${autoClearOn ? `已开启 · ${intervalLabelMap[intervalDays] || `每 ${intervalDays} 天`}自动清空全部缓存` : '开启后按设定周期自动清空所有海报与封面缓存'}</div>
+              <div class="setting-row-label">定时清理缓存</div>
+              ${
+                !isTouchUi
+                  ? `<div class="setting-row-desc">${autoClearOn ? `已开启 · ${intervalLabelMap[intervalDays] || `每 ${intervalDays} 天`}自动清空全部缓存` : '开启后按设定周期自动清空所有海报与封面缓存'}</div>`
+                  : ''
+              }
             </div>
             <label class="ios-switch sm"><input type="checkbox" id="setAutoClearCacheChk" ${autoClearOn ? 'checked' : ''} /><i></i></label>
           </div>
@@ -2074,65 +2177,9 @@ export function renderRevampedSettingsPage(ctx) {
               : ''
           }
         </div>
-        <div class="setting-row col" id="storagePathsSettingRow">
-          <div class="storage-row-head">
-            <div class="setting-row-label">数据与插件保存路径</div>
-            <div class="storage-size-pills">${esc(storageSizeBadge)}</div>
-          </div>
-          <div class="setting-row-desc storage-path-readout" title="${esc(effectiveRoot || '正在读取当前数据目录…')}">
-            <span>${effectiveRoot ? esc(effectiveRoot) : '正在读取当前数据目录…'}</span>
-            ${
-              sp?.restart_required_for_db
-                ? '<span class="storage-restart-note">（数据库新路径将在下次启动生效，缓存与扩展包已即时切换）</span>'
-                : ''
-            }
-          </div>
-          <div class="form-row storage-form-row">
-            <input class="cinema-input" id="setStorageDataRoot" value="${esc(rootInputVal)}" placeholder="${esc(sp?.default_data_root || '输入数据与插件保存目录路径')}" />
-            ${!isTouchUi ? '<button class="action-btn outline" id="btnBrowseStorageRoot" type="button">浏览</button>' : ''}
-            <button class="action-btn" id="btnApplyStorageRoot" type="button">保存</button>
-            ${!isTouchUi ? '<button class="action-btn outline" id="btnOpenStorageRoot" type="button">打开</button>' : ''}
-          </div>
-          <div class="storage-actions-row">
-            <span class="storage-sub-label">切换时自动复制迁移已有插件与缓存</span>
-            <label class="ios-switch sm"><input type="checkbox" id="setStorageMigrateChk" checked /><i></i></label>
-          </div>
-          <details class="settings-fold storage-sub-fold" id="storageSubPathsFold" ${storageSubPathsOpen ? 'open' : ''}>
-            <summary>分项自定义路径（扩展包 / 海报缓存 / 磁力缓存）</summary>
-            <div class="settings-fold-body">
-              <div class="storage-sub-group">
-                <label class="storage-sub-label" for="setStoragePacksDir">扩展包/插件目录</label>
-                <div class="form-row storage-form-row">
-                  <input class="cinema-input" id="setStoragePacksDir" value="${esc(spCfg.packs_dir || '')}" placeholder="${esc(sp?.packs_dir || '默认跟随总目录')}" />
-                  ${!isTouchUi ? '<button class="action-btn outline" id="btnBrowseStoragePacks" data-browse-storage="packs" type="button">浏览</button>' : ''}
-                  ${!isTouchUi ? '<button class="action-btn outline" id="btnOpenStoragePacks" data-open-storage="packs" type="button">打开</button>' : ''}
-                </div>
-              </div>
-              <div class="storage-sub-group">
-                <label class="storage-sub-label" for="setStorageCacheDir">海报与封面缓存</label>
-                <div class="form-row storage-form-row">
-                  <input class="cinema-input" id="setStorageCacheDir" value="${esc(spCfg.cache_dir || '')}" placeholder="${esc(sp?.cache_dir || '默认跟随总目录')}" />
-                  ${!isTouchUi ? '<button class="action-btn outline" id="btnBrowseStorageCache" data-browse-storage="cache" type="button">浏览</button>' : ''}
-                  ${!isTouchUi ? '<button class="action-btn outline" id="btnOpenStorageCache" data-open-storage="cache" type="button">打开</button>' : ''}
-                </div>
-              </div>
-              <div class="storage-sub-group">
-                <label class="storage-sub-label" for="setStorageTorrentDir">磁力临时缓存</label>
-                <div class="form-row storage-form-row">
-                  <input class="cinema-input" id="setStorageTorrentDir" value="${esc(spCfg.torrent_dir || '')}" placeholder="${esc(sp?.torrent_dir || '默认跟随总目录')}" />
-                  ${!isTouchUi ? '<button class="action-btn outline" id="btnBrowseStorageTorrent" data-browse-storage="torrent" type="button">浏览</button>' : ''}
-                  ${!isTouchUi ? '<button class="action-btn outline" id="btnOpenStorageTorrent" data-open-storage="torrent" type="button">打开</button>' : ''}
-                </div>
-              </div>
-              <div class="storage-actions-row storage-sub-actions">
-                <button class="action-btn" id="btnSaveStorageSubPaths" type="button">保存分项路径</button>
-                <button class="action-btn outline" id="btnResetStoragePaths" type="button">恢复默认路径</button>
-              </div>
-            </div>
-          </details>
-        </div>
+        ${storagePathsHtml}
         <details class="settings-fold">
-          <summary>WebDAV 多端进度同步与局域网发现</summary>
+          <summary>WebDAV 进度同步与局域网发现</summary>
           <div class="settings-fold-body">
             <input class="cinema-input" id="syncWebdavUrl" placeholder="WebDAV 目录地址" />
             <div class="form-row">
@@ -2149,16 +2196,20 @@ export function renderRevampedSettingsPage(ctx) {
         </details>
       </div>
 
-      <div class="settings-group-title" style="margin-top:18px">软件更新</div>
+      <div class="settings-group-title" style="margin-top:16px">软件更新</div>
       <div class="settings-group" id="biroUpdaterCard" data-updater-sig="${esc(getUpdaterCardSig(updaterState))}">
         ${renderUpdaterCardInnerHtml(updaterState)}
       </div>
 
       <div class="settings-group" style="margin-top:14px">
-        <div class="setting-row">
-          <div class="setting-row-label">图形处理器</div>
-          <span style="font-size:12.5px;color:var(--text-secondary)">${esc(hw?.gpu_name || '自动适配')}</span>
-        </div>
+        ${
+          !isTouchUi
+            ? `<div class="setting-row">
+                 <div class="setting-row-label">图形处理器</div>
+                 <span style="font-size:12.5px;color:var(--text-secondary)">${esc(hw?.gpu_name || '自动适配')}</span>
+               </div>`
+            : ''
+        }
         <div class="setting-row">
           <div class="setting-row-label">版本</div>
           <div id="biroAboutVersionMeta">${renderAboutVersionHtml(updaterState)}</div>
@@ -2201,7 +2252,7 @@ export function renderRevampedSettingsPage(ctx) {
     });
 
     $('#saveDeviceNameBtn', root)?.addEventListener('click', async () => {
-      await updateSettings({ deviceName: $('#setDeviceName', root)?.value.trim() || 'Biro 影院' });
+      await updateSettings({ deviceName: $('#setDeviceName', root)?.value.trim() || getPlatformDefaultDeviceName() });
     });
 
     const dmRange = $('#setDmOpacityRange', root);

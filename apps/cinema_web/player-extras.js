@@ -411,6 +411,24 @@ export class SubtitleController {
     return track;
   }
 
+  async loadVttText(label, vttText) {
+    const clean = String(vttText || '').trim();
+    if (!clean) throw new Error('字幕内容为空');
+    const trackId = `ai_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const track = {
+      id: trackId,
+      label: label || 'AI 字幕',
+      language: 'zh',
+      kind: 'local',
+      streamIndex: null,
+      vtt: clean,
+    };
+    this.tracks.push(track);
+    this._vttCache.set(trackId, clean);
+    await this.selectTrack(trackId);
+    return track;
+  }
+
   async selectTrack(trackId, tokenPrefix = null) {
     if (tokenPrefix) {
       this._tokenPrefix = extractMediaTokenPrefix(tokenPrefix) || tokenPrefix;
@@ -927,8 +945,12 @@ export class NativeMpvRemoteController {
     this.eof = false;
     this.videoW = 0;
     this.videoH = 0;
+    this.outW = 0;
+    this.outH = 0;
     this.fps = 0;
     this.hwdecCurrent = '';
+    this.activeVf = [];
+    this.activeShaders = [];
     this.tracks = [];
     this.activeAid = null;
     this.activeSid = null;
@@ -1110,6 +1132,17 @@ export class NativeMpvRemoteController {
     return res;
   }
 
+  async addSubtitleUrl(url, title = 'Whisper AI 字幕') {
+    if (!url) return { ok: false };
+    let absUrl = url;
+    try {
+      absUrl = new URL(url, window.location.href).href;
+    } catch {}
+    const res = await this.sendCommand(['sub-add', absUrl, 'select', title]);
+    this._schedulePoll(450);
+    return res;
+  }
+
   async stopNativePlayer() {
     const snapshot = {
       timePos: this.timePos,
@@ -1201,8 +1234,12 @@ export class NativeMpvRemoteController {
       if (typeof data.muted === 'boolean') this.muted = data.muted;
       if (data.video_w != null && Number.isFinite(Number(data.video_w))) this.videoW = Number(data.video_w);
       if (data.video_h != null && Number.isFinite(Number(data.video_h))) this.videoH = Number(data.video_h);
+      if (data.video_out_w != null && Number.isFinite(Number(data.video_out_w))) this.outW = Number(data.video_out_w);
+      if (data.video_out_h != null && Number.isFinite(Number(data.video_out_h))) this.outH = Number(data.video_out_h);
       if (data.fps != null && Number.isFinite(Number(data.fps))) this.fps = Math.round(Number(data.fps));
       if (typeof data.hwdec_current === 'string') this.hwdecCurrent = data.hwdec_current;
+      if (Array.isArray(data.active_vf)) this.activeVf = data.active_vf;
+      if (Array.isArray(data.active_shaders)) this.activeShaders = data.active_shaders;
 
       const eofNow = Boolean(data.eof);
       this.eof = eofNow;
@@ -1389,8 +1426,12 @@ export class NativeMpvRemoteController {
       eof: this.eof,
       videoW: this.videoW,
       videoH: this.videoH,
+      outW: this.outW,
+      outH: this.outH,
       fps: this.fps,
       hwdecCurrent: this.hwdecCurrent,
+      activeVf: this.activeVf,
+      activeShaders: this.activeShaders,
       tracks: this.tracks,
       activeAid: this.activeAid,
       activeSid: this.activeSid,

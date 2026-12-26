@@ -122,8 +122,19 @@ struct BiroRootView: View {
                 .ignoresSafeArea()
 
             if let url = bridgeState.serverUrl {
-                BiroWebView(url: url, isIpad: isIpad, bridgeState: bridgeState)
+                if isLiquidGlassOS && !isIpad {
+                    // Authentic Apple iOS 26+ UITabBarController Liquid Glass floating capsule
+                    BiroNativeLiquidTabShell(
+                        url: url,
+                        isIpad: false,
+                        bridgeState: bridgeState,
+                        showTabBar: showNativeTabBar
+                    )
                     .ignoresSafeArea()
+                } else {
+                    BiroWebView(url: url, isIpad: isIpad, bridgeState: bridgeState)
+                        .ignoresSafeArea()
+                }
             } else if let err = bridgeState.startupError {
                 VStack(spacing: 14) {
                     Text("Biro 核心服务启动失败")
@@ -199,8 +210,8 @@ struct BiroRootView: View {
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            // Native iOS 26 / 27+ Liquid Glass Floating Tab Bar (iPhone; Q-bounce fallback on iOS 16–18)
-            if bridgeState.serverUrl != nil && showNativeTabBar {
+            // iOS 16–18 continuous linear-drag fallback tab bar (iOS 26+ uses native UITabBarController above)
+            if bridgeState.serverUrl != nil && !isLiquidGlassOS && showNativeTabBar {
                 BiroLiquidGlassTabBar(
                     activeTab: bridgeState.activeTab,
                     isDark: bridgeState.isDarkTheme

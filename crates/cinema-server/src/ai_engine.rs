@@ -92,8 +92,11 @@ pub struct AiStatusInputs {
     pub rife_script: Option<PathBuf>,
     pub shaders_installed: bool,
     pub l4_span_script: Option<PathBuf>,
+    pub l4_realesrgan_script: Option<PathBuf>,
     pub l4_animejanai_script: Option<PathBuf>,
     pub vapoursynth_ready: bool,
+    pub tensorrt_ready: bool,
+    pub whisper_ready: bool,
     pub vram_mb: u64,
     pub is_discrete_gpu: bool,
     pub gpu_name: String,
@@ -746,6 +749,7 @@ impl AiGpuEngine {
         let loaded = guard.as_ref().and_then(|g| g.as_ref());
         let mpv_ready = inputs.mpv_path.is_some();
         let l4_span_ready = mpv_ready && inputs.l4_span_script.is_some();
+        let l4_realesrgan_ready = mpv_ready && inputs.l4_realesrgan_script.is_some();
         let l4_animejanai_ready = mpv_ready && inputs.l4_animejanai_script.is_some();
         // DXGI reports ~5994 MB for 6GB dGPUs (e.g. RTX 3060 Laptop) due to WDDM reservation.
         let l4_hw_eligible = inputs.is_discrete_gpu && inputs.vram_mb >= 5600;
@@ -784,9 +788,13 @@ impl AiGpuEngine {
             "shaders_pro_ready": inputs.shaders_installed,
             "rife_gpu_ready": mpv_ready && inputs.rife_script.is_some(),
             "l4_span_ready": l4_span_ready,
+            "l4_realesrgan_ready": l4_realesrgan_ready,
             "l4_animejanai_ready": l4_animejanai_ready,
-            "l4_sr_ready": l4_span_ready || l4_animejanai_ready,
+            "l4_sr_ready": l4_span_ready || l4_realesrgan_ready || l4_animejanai_ready,
             "vapoursynth_ready": inputs.vapoursynth_ready,
+            "tensorrt_ready": inputs.tensorrt_ready,
+            "whisper_ready": inputs.whisper_ready && inputs.ffmpeg_path.is_some(),
+            "whisper_model_ready": inputs.whisper_ready,
             "vram_mb": inputs.vram_mb,
             "is_discrete_gpu": inputs.is_discrete_gpu,
             "gpu_name": inputs.gpu_name,

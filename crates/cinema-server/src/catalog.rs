@@ -197,6 +197,7 @@ impl LiveCatalogCache {
             .connect_timeout(Duration::from_millis(2000))
             .timeout(Duration::from_secs(6))
             .tcp_nodelay(true)
+            .danger_accept_invalid_certs(true)
             .pool_max_idle_per_host(32)
             .build()
             .expect("http client");
@@ -242,8 +243,8 @@ impl LiveCatalogCache {
         } else {
             rec.fails = rec.fails.saturating_add(1).min(12);
             rec.consecutive_fails = rec.consecutive_fails.saturating_add(1).min(20);
-            if rec.consecutive_fails >= 3 {
-                rec.cooldown_until = Some(Instant::now() + Duration::from_secs(120));
+            if rec.consecutive_fails >= 2 {
+                rec.cooldown_until = Some(Instant::now() + Duration::from_secs(180));
             }
         }
         if let Some(ms) = latency_ms.filter(|&v| v > 0 && v < 30_000) {
@@ -382,19 +383,20 @@ impl LiveCatalogCache {
             .cloned()
             .collect();
 
-        // Concurrently pull Chinese-first multi-source VOD sub-categories (国漫, 日漫, 国产剧, 动作/科幻电影, 大陆综艺)
+        // Concurrently pull Chinese-first multi-source VOD sub-categories from verified live stations
         let mut futs = Vec::new();
         for src in enabled.iter() {
             let queries: Vec<&str> = match src.id.as_str() {
-                "vod:jisu" => vec![
+                "vod:hongniu" => vec![
+                    "ac=detail&t=12&pg=1", // 国产剧
+                    "ac=detail&t=36&pg=1", // 中国动漫
+                    "ac=detail&t=37&pg=1", // 日本动漫
+                    "ac=detail&t=5&pg=1",  // 动作片
+                    "ac=detail&t=8&pg=1",  // 科幻片
+                ],
+                "vod:huya" | "vod:jinying" => vec![
                     "ac=detail&t=24&pg=1", // 国漫
                     "ac=detail&t=25&pg=1", // 日漫
-                    "ac=detail&t=20&pg=1", // 国产剧
-                    "ac=detail&t=9&pg=1",  // 动作片
-                    "ac=detail&t=12&pg=1", // 科幻片
-                ],
-                "vod:jinying" => vec![
-                    "ac=detail&t=24&pg=1", // 国漫
                     "ac=detail&t=20&pg=1", // 国产剧
                     "ac=detail&t=27&pg=1", // 综艺
                     "ac=detail&t=11&pg=1", // 喜剧片
@@ -404,10 +406,18 @@ impl LiveCatalogCache {
                     "ac=detail&t=2&pg=1",  // 日韩动漫
                     "ac=detail&t=3&pg=1",  // 欧美动漫
                 ],
-                "vod:feifan" => vec![
+                "vod:yinghua" => vec![
+                    "ac=detail&t=30&pg=1", // 国产动漫
+                    "ac=detail&t=31&pg=1", // 日本动漫
+                ],
+                "vod:ikun" => vec![
+                    "ac=detail&t=23&pg=1", // 国产剧
+                    "ac=detail&t=31&pg=1", // 大陆综艺
+                    "ac=detail&t=6&pg=1",  // 动作片
+                ],
+                "vod:maotai" => vec![
                     "ac=detail&t=13&pg=1", // 国产剧
                     "ac=detail&t=25&pg=1", // 大陆综艺
-                    "ac=detail&t=6&pg=1",  // 动作片
                 ],
                 _ => vec![],
             };
@@ -574,7 +584,12 @@ impl LiveCatalogCache {
             }
         }
 
-        let calendar = calendar_res.unwrap_or_default();
+        let calendar = merge_or_fallback_calendar(
+            calendar_res.unwrap_or_default(),
+            &cn_anime,
+            &jp_anime,
+            &anime,
+        );
         {
             let mut cidx = self.item_index.write().await;
             for day in &calendar {
@@ -1741,10 +1756,10 @@ impl LiveCatalogCache {
     }
 }
 
-/// Exact MacCMS v10 `type_id` router per verified station for full paginated sub-category browsing!
+/// Exact MacCMS v10 `type_id` router per verified live station for full paginated sub-category browsing!
 fn resolve_vod_type_ids(source_id: &str, kind: &str, sub: &str) -> Vec<&'static str> {
     match source_id {
-        "vod:jisu" | "vod:jinying" => match (kind, sub) {
+        "vod:huya" | "vod:jinying" => match (kind, sub) {
             ("all", "全部") => vec!["2", "1", "24", "25", "27"],
             ("all", "国漫") | ("anime", "国漫") => vec!["24"],
             ("all", "日漫") | ("anime", "日漫") => vec!["25"],
@@ -1771,6 +1786,121 @@ fn resolve_vod_type_ids(source_id: &str, kind: &str, sub: &str) -> Vec<&'static 
             ("variety", _) | ("all", "大陆综艺") | ("all", "日韩综艺") => vec!["27"],
             _ => vec![],
         },
+        "vod:hongniu" => match (kind, sub) {
+            ("all", "全部") => vec!["1", "2", "36", "37", "39"],
+            ("all", "国漫") | ("anime", "国漫") => vec!["36"],
+            ("all", "日漫") | ("anime", "日漫") => vec!["37"],
+            ("all", "欧美动漫") | ("anime", "欧美动漫") => vec!["38"],
+            ("all", "动漫电影") | ("anime", "动漫电影") => vec!["20"],
+            ("anime", "全部") => vec!["36", "37", "38"],
+            ("all", "国产剧") | ("series", "国产剧") => vec!["12"],
+            ("all", "港台剧") | ("series", "港台剧") => vec!["13", "16"],
+            ("all", "日剧") | ("series", "日剧") => vec!["14"],
+            ("all", "欧美剧") | ("series", "欧美剧") => vec!["15"],
+            ("all", "泰剧") | ("series", "泰剧") => vec!["17"],
+            ("all", "韩剧") | ("series", "韩剧") => vec!["18"],
+            ("series", "全部") => vec!["12", "18", "15", "14"],
+            ("movie", "动作片") | ("all", "动作片") => vec!["5"],
+            ("movie", "喜剧片") | ("all", "喜剧片") => vec!["6"],
+            ("movie", "爱情片") | ("all", "爱情片") => vec!["7"],
+            ("movie", "科幻片") | ("all", "科幻片") => vec!["8"],
+            ("movie", "恐怖片") | ("all", "恐怖片") => vec!["9"],
+            ("movie", "剧情片") | ("all", "剧情片") => vec!["10"],
+            ("movie", "战争片") | ("all", "战争片") => vec!["11"],
+            ("movie", "纪录片") | ("all", "纪录片") => vec!["19"],
+            ("movie", "全部") | ("movie", "华语电影") | ("all", "华语电影") => vec!["1"],
+            ("all", "大陆综艺") | ("variety", "大陆综艺") => vec!["39"],
+            ("all", "日韩综艺") | ("variety", "日韩综艺") => vec!["40"],
+            ("variety", "港台综艺") => vec!["41"],
+            ("variety", "欧美综艺") => vec!["42"],
+            ("variety", "全部") => vec!["39", "40", "41"],
+            _ => vec![],
+        },
+        "vod:suoni" => match (kind, sub) {
+            ("all", "全部") => vec!["1", "13", "25", "29", "30"],
+            ("all", "国漫") | ("anime", "国漫") => vec!["29"],
+            ("all", "日漫") | ("anime", "日漫") => vec!["30"],
+            ("all", "欧美动漫") | ("anime", "欧美动漫") => vec!["31"],
+            ("anime", "全部") => vec!["29", "30", "31"],
+            ("all", "国产剧") | ("series", "国产剧") => vec!["13"],
+            ("all", "欧美剧") | ("series", "欧美剧") => vec!["14"],
+            ("all", "韩剧") | ("series", "韩剧") => vec!["15"],
+            ("all", "日剧") | ("series", "日剧") => vec!["16"],
+            ("all", "港台剧") | ("series", "港台剧") => vec!["17", "18"],
+            ("all", "泰剧") | ("series", "泰剧") => vec!["19"],
+            ("series", "全部") => vec!["13", "15", "14"],
+            ("all", "大陆综艺") | ("variety", "大陆综艺") => vec!["25"],
+            ("all", "日韩综艺") | ("variety", "日韩综艺") => vec!["26"],
+            ("variety", "港台综艺") => vec!["27"],
+            ("variety", "欧美综艺") => vec!["28"],
+            ("variety", "全部") => vec!["25", "26", "27"],
+            ("movie", "动作片") => vec!["6"],
+            ("movie", "喜剧片") => vec!["7"],
+            ("movie", "爱情片") => vec!["8"],
+            ("movie", "科幻片") => vec!["9"],
+            ("movie", "恐怖片") => vec!["10"],
+            ("movie", "剧情片") => vec!["11"],
+            ("movie", "战争片") => vec!["12"],
+            ("movie", "纪录片") => vec!["20"],
+            ("movie", "全部") | ("movie", "华语电影") => vec!["1"],
+            _ => vec![],
+        },
+        "vod:maotai" => match (kind, sub) {
+            ("all", "全部") => vec!["1", "13", "25", "30", "31"],
+            ("all", "国漫") | ("anime", "国漫") => vec!["30"],
+            ("all", "日漫") | ("anime", "日漫") => vec!["31"],
+            ("all", "欧美动漫") | ("anime", "欧美动漫") => vec!["32"],
+            ("all", "动漫电影") | ("anime", "动漫电影") => vec!["20"],
+            ("anime", "全部") => vec!["30", "31", "32"],
+            ("all", "国产剧") | ("series", "国产剧") => vec!["13"],
+            ("all", "港台剧") | ("series", "港台剧") => vec!["14", "23"],
+            ("all", "欧美剧") | ("series", "欧美剧") => vec!["15"],
+            ("all", "韩剧") | ("series", "韩剧") => vec!["16"],
+            ("all", "泰剧") | ("series", "泰剧") => vec!["21"],
+            ("all", "日剧") | ("series", "日剧") => vec!["22"],
+            ("series", "全部") => vec!["13", "16", "15"],
+            ("all", "大陆综艺") | ("variety", "大陆综艺") => vec!["25"],
+            ("all", "日韩综艺") | ("variety", "日韩综艺") => vec!["26"],
+            ("variety", "港台综艺") => vec!["27"],
+            ("variety", "全部") => vec!["25", "26"],
+            ("movie", "全部") | ("movie", "华语电影") => vec!["1"],
+            _ => vec![],
+        },
+        "vod:ikun" => match (kind, sub) {
+            ("all", "全部") => vec!["1", "23", "31", "35", "37"],
+            ("all", "国漫") | ("anime", "国漫") => vec!["35"],
+            ("all", "欧美动漫") | ("anime", "欧美动漫") => vec!["36"],
+            ("all", "日漫") | ("anime", "日漫") => vec!["37"],
+            ("anime", "全部") => vec!["35", "37", "36"],
+            ("all", "国产剧") | ("series", "国产剧") => vec!["23"],
+            ("all", "港台剧") | ("series", "港台剧") => vec!["24", "27"],
+            ("all", "韩剧") | ("series", "韩剧") => vec!["25"],
+            ("all", "欧美剧") | ("series", "欧美剧") => vec!["26"],
+            ("all", "日剧") | ("series", "日剧") => vec!["28"],
+            ("all", "泰剧") | ("series", "泰剧") => vec!["30"],
+            ("series", "全部") => vec!["23", "25", "26"],
+            ("all", "大陆综艺") | ("variety", "大陆综艺") => vec!["31"],
+            ("variety", "港台综艺") => vec!["32"],
+            ("all", "日韩综艺") | ("variety", "日韩综艺") => vec!["33"],
+            ("variety", "全部") => vec!["31", "33"],
+            ("movie", "悬疑片") => vec!["17"],
+            ("movie", "全部") | ("movie", "华语电影") => vec!["1"],
+            _ => vec![],
+        },
+        "vod:yinghua" => match (kind, sub) {
+            ("all", "国漫") | ("anime", "国漫") => vec!["30"],
+            ("all", "日漫") | ("anime", "日漫") => vec!["31"],
+            ("all", "欧美动漫") | ("anime", "欧美动漫") => vec!["32"],
+            ("all", "动漫电影") | ("anime", "动漫电影") => vec!["22"],
+            ("anime", "全部") => vec!["30", "31", "32"],
+            ("all", "国产剧") | ("series", "国产剧") => vec!["13"],
+            ("all", "韩剧") | ("series", "韩剧") => vec!["16"],
+            ("all", "日剧") | ("series", "日剧") => vec!["23"],
+            ("all", "欧美剧") | ("series", "欧美剧") => vec!["24"],
+            ("all", "大陆综艺") | ("variety", "大陆综艺") => vec!["26"],
+            ("variety", "全部") => vec!["26", "27"],
+            _ => vec![],
+        },
         "vod:modu" => match (kind, sub) {
             ("all", "国漫") | ("anime", "国漫") => vec!["1"],
             ("all", "日漫") | ("anime", "日漫") => vec!["2"],
@@ -1780,36 +1910,6 @@ fn resolve_vod_type_ids(source_id: &str, kind: &str, sub: &str) -> Vec<&'static 
             ("all", "全部") => vec!["1", "2", "7", "8"],
             ("movie", "悬疑片") => vec!["21"],
             ("variety", _) => vec!["9"],
-            _ => vec![],
-        },
-        "vod:feifan" => match (kind, sub) {
-            ("all", "国产剧") | ("series", "国产剧") => vec!["13"],
-            ("all", "港台剧") | ("series", "港台剧") => vec!["14", "21"],
-            ("all", "韩剧") | ("series", "韩剧") => vec!["15"],
-            ("all", "欧美剧") | ("series", "欧美剧") => vec!["16"],
-            ("all", "日剧") | ("series", "日剧") => vec!["22"],
-            ("all", "泰剧") | ("series", "泰剧") => vec!["24"],
-            ("series", "全部") => vec!["13", "15", "16"],
-            ("all", "大陆综艺") | ("variety", "大陆综艺") => vec!["25"],
-            ("variety", "港台综艺") => vec!["26"],
-            ("all", "日韩综艺") | ("variety", "日韩综艺") => vec!["27"],
-            ("variety", "欧美综艺") => vec!["28"],
-            ("variety", "全部") => vec!["25", "27", "26"],
-            ("movie", "动作片") => vec!["6"],
-            ("movie", "喜剧片") => vec!["7"],
-            ("movie", "爱情片") => vec!["8"],
-            ("movie", "科幻片") => vec!["9"],
-            ("movie", "恐怖片") => vec!["10"],
-            ("movie", "剧情片") => vec!["11"],
-            ("movie", "战争片") => vec!["12"],
-            ("movie", "全部") | ("movie", "华语电影") => vec!["1"],
-            ("all", "全部") => vec!["1", "13", "25"],
-            _ => vec![],
-        },
-        "vod:guangsu" => match (kind, sub) {
-            ("movie", "全部") => vec!["1"],
-            ("series", "国产剧") => vec!["13"],
-            ("anime", "动漫电影") => vec!["20"],
             _ => vec![],
         },
         _ => vec![],
@@ -2078,4 +2178,131 @@ mod tests {
         let short = vod::normalize_dedup_title(&strip_deep_search_title("鬼灭之刃 无限城篇"));
         assert!(fuzzy_title_matches(&cand, &target, &short));
     }
+
+    #[test]
+    fn calendar_fallback_always_builds_seven_days() {
+        let sample: Vec<WebMediaCard> = (0..14)
+            .map(|i| WebMediaCard {
+                id: format!("vod:test:{i}"),
+                kind: "anime".into(),
+                sub_category: Some(if i % 2 == 0 { "国漫".into() } else { "日漫".into() }),
+                region: Some(if i % 2 == 0 { "中国大陆".into() } else { "日本".into() }),
+                heat_score: 90.0 - i as f32,
+                title: format!("测试新番第{i}部"),
+                original_title: None,
+                year: Some("2026".into()),
+                rating: Some(8.5),
+                overview: "测试简介".into(),
+                genres: vec!["动漫".into()],
+                poster_url: Some(format!("https://example.com/{i}.jpg")),
+                backdrop_url: None,
+                clear_logo_url: None,
+                runtime: None,
+                cast: vec![],
+                director: vec![],
+                awards: None,
+                badges: vec![],
+                source_label: "高清资源".into(),
+                local_path: None,
+            })
+            .collect();
+        let days = merge_or_fallback_calendar(vec![], &sample[..7], &sample[7..], &sample);
+        assert_eq!(days.len(), 7, "must always return 7 weekdays");
+        for (idx, d) in days.iter().enumerate() {
+            assert_eq!(d.weekday_id as usize, idx + 1);
+            assert!(!d.items.is_empty(), "weekday {} must not be empty", d.weekday_cn);
+        }
+    }
+}
+
+fn merge_or_fallback_calendar(
+    fetched: Vec<CalendarDayDto>,
+    cn_anime: &[WebMediaCard],
+    jp_anime: &[WebMediaCard],
+    anime: &[WebMediaCard],
+) -> Vec<CalendarDayDto> {
+    const WEEKDAYS: [(u8, &str); 7] = [
+        (1, "星期一"),
+        (2, "星期二"),
+        (3, "星期三"),
+        (4, "星期四"),
+        (5, "星期五"),
+        (6, "星期六"),
+        (7, "星期日"),
+    ];
+
+    let mut by_day: std::collections::HashMap<u8, Vec<WebMediaCard>> =
+        std::collections::HashMap::new();
+    for d in fetched {
+        if (1..=7).contains(&d.weekday_id) && !d.items.is_empty() {
+            by_day
+                .entry(d.weekday_id)
+                .or_default()
+                .extend(d.items.into_iter().take(18));
+        }
+    }
+
+    // Build deduplicated live anime pool for guaranteed fallback when api.bgm.tv fails or times out
+    let mut pool: Vec<WebMediaCard> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for card in jp_anime.iter().chain(cn_anime.iter()).chain(anime.iter()) {
+        if seen_ids.insert(card.id.clone()) {
+            pool.push(card.clone());
+        }
+    }
+
+    // Pre-bucket pool deterministically across 7 days so each weekday has a stable curated lineup
+    let mut fallback_buckets: [Vec<WebMediaCard>; 7] = Default::default();
+    for (idx, card) in pool.iter().enumerate() {
+        let mut h: u64 = 5381;
+        for b in card.title.as_bytes() {
+            h = h.wrapping_mul(33).wrapping_add(*b as u64);
+        }
+        let slot = ((h as usize).wrapping_add(idx)) % 7;
+        if fallback_buckets[slot].len() < 12 {
+            fallback_buckets[slot].push(card.clone());
+        }
+    }
+
+    // Ensure no bucket is starved when pool is non-empty
+    if !pool.is_empty() {
+        let target_min = pool.len().min(6);
+        for (slot, bucket) in fallback_buckets.iter_mut().enumerate() {
+            let mut cursor = slot;
+            let mut guard = 0;
+            while bucket.len() < target_min && guard < pool.len() * 2 {
+                let cand = &pool[cursor % pool.len()];
+                if !bucket.iter().any(|x| x.id == cand.id) {
+                    bucket.push(cand.clone());
+                }
+                cursor += 1;
+                guard += 1;
+            }
+        }
+    }
+
+    WEEKDAYS
+        .iter()
+        .enumerate()
+        .map(|(idx, (wid, cn))| {
+            let items = match by_day.remove(wid) {
+                Some(list) if !list.is_empty() => list,
+                _ => fallback_buckets[idx]
+                    .iter()
+                    .map(|c| {
+                        let mut item = c.clone();
+                        if item.runtime.is_none() {
+                            item.runtime = Some(format!("{cn}连载"));
+                        }
+                        item
+                    })
+                    .collect(),
+            };
+            CalendarDayDto {
+                weekday_id: *wid,
+                weekday_cn: (*cn).to_string(),
+                items,
+            }
+        })
+        .collect()
 }

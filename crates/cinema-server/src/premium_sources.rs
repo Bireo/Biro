@@ -3105,13 +3105,21 @@ impl PremiumHubManager {
                 let Ok(cands) = client.fetch_streams(&addon.id, &mt, &iid).await else {
                     return out;
                 };
-                for c in cands.into_iter().take(6) {
+                for c in cands.into_iter().take(8) {
                     let is_http = c.url.starts_with("http://") || c.url.starts_with("https://");
                     let is_magnet = c.url.starts_with("magnet:");
                     if !is_http && !is_magnet {
                         continue;
                     }
+                    // Filter out dead 0-seeder Torrentio/Stremio magnets so unplayable torrents never pollute player lines
+                    let seeders = parse_stremio_seeders(&c.label);
+                    if is_magnet && seeders == Some(0) {
+                        continue;
+                    }
                     let (q_tag, q_score) = classify_quality_tag(&c.label);
+                    let seeder_bonus: i32 = seeders
+                        .map(|n| (n.min(200) as i32) / 2)
+                        .unwrap_or(0);
                     let final_url = if is_http {
                         wrap_mediaflow_stream_url(&c.url, &proxy_url, &proxy_pw)
                     } else {
@@ -3127,7 +3135,7 @@ impl PremiumHubManager {
                         passcode: None,
                         provider: Some(addon.id.clone()),
                         magnet: if is_magnet { Some(c.url) } else { None },
-                        score: (if is_http { 920 } else { 840 }) + q_score,
+                        score: (if is_http { 920 } else { 840 }) + q_score + seeder_bonus,
                     });
                 }
                 out
@@ -3311,12 +3319,12 @@ impl PremiumHubManager {
         }
 
         // Fast Step 1: Resolve torrent file list with `list_only=true` (ZERO disk allocation for 200GB+ season packs!)
-        // so we can pass `&only_files={file_idx}` directly on add and skip multi-episode disk hashing completely!
+        // Capped at 3.8s so dead/low-seeder magnets never stall player failover past frontend timeout!
         let mut preselected_only_files: Option<(usize, String, u64)> = None;
         if let Ok(lo_resp) = self
             .http
             .post(format!("{base}/torrents?list_only=true"))
-            .timeout(Duration::from_secs(8))
+            .timeout(Duration::from_millis(3800))
             .body(enriched_magnet.clone())
             .send()
             .await
@@ -3359,7 +3367,7 @@ impl PremiumHubManager {
         let add_http_resp = self
             .http
             .post(&add_url)
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_millis(5500))
             .body(enriched_magnet)
             .send()
             .await
@@ -3434,10 +3442,10 @@ impl PremiumHubManager {
             ));
         };
 
-        // Poll GET /torrents/{torrent_id} up to 8 × 400ms (3.2s) until files metadata resolves.
+        // Poll GET /torrents/{torrent_id} up to 6 × 350ms (2.1s) until files metadata resolves.
         if files.is_empty() {
-            for _ in 0..8 {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(350)).await;
                 if let Ok(r) = self
                     .http
                     .get(format!("{base}/torrents/{torrent_id}"))
@@ -4778,23 +4786,40 @@ impl PremiumHubManager {
             });
         }
 
-        // Convert top Stremio/rqbit 4K magnets into selectable Player lines (lazy-resolved via /api/hub/rqbit/stream)
+        // Only inject `biro-hub://magnet` entries into the player line dropdown when rqbit is actually
+        // enabled AND reachable/available (prevents unplayable magnet lines from failing on click!).
+        // Still return `magnets_top` in `magnet_hits` for the detail-page drawer.
         let magnets_top: Vec<PremiumStreamItem> = magnets.into_iter().take(8).collect();
-        for (idx, m) in magnets_top.iter().take(4).enumerate() {
-            if let Some(mag) = &m.magnet {
-                let addon_name = m.label.split('·').next().unwrap_or("Stremio").trim();
-                let lazy_url = format!("biro-hub://magnet?magnet={}", urlencoding_simple(mag));
-                playable.push(WebPlayableStream {
-                    id: format!("hub:magnet:{idx}"),
-                    label: format!("✦ 磁力 #{} · {} · {addon_name}", idx + 1, m.quality),
-                    quality: m.quality.clone(),
-                    url: lazy_url,
-                    format: "mp4".into(),
-                    specs: vec![m.quality.clone(), "磁力流".into(), "无水印".into()],
-                    bitrate_label: "P2P 原盘".into(),
-                    source_kind: "magnet".into(),
-                    note: "自动唤醒本机 rqbit 引擎边下边播，停播自动清理".into(),
-                });
+        let rqbit_base = cfg.stremio_magnet.rqbit_url.trim().trim_end_matches('/');
+        let rqbit_ready_for_player = cfg.stremio_magnet.rqbit_enabled
+            && (!rqbit_base.is_empty()
+                && (!(rqbit_base.contains("127.0.0.1") || rqbit_base.contains("localhost"))
+                    || has_local_rqbit_binary()
+                    || self
+                        .http
+                        .get(format!("{rqbit_base}/torrents"))
+                        .timeout(Duration::from_millis(450))
+                        .send()
+                        .await
+                        .map(|r| r.status().is_success())
+                        .unwrap_or(false)));
+        if rqbit_ready_for_player {
+            for (idx, m) in magnets_top.iter().take(4).enumerate() {
+                if let Some(mag) = &m.magnet {
+                    let addon_name = m.label.split('·').next().unwrap_or("Stremio").trim();
+                    let lazy_url = format!("biro-hub://magnet?magnet={}", urlencoding_simple(mag));
+                    playable.push(WebPlayableStream {
+                        id: format!("hub:magnet:{idx}"),
+                        label: format!("✦ 磁力 #{} · {} · {addon_name}", idx + 1, m.quality),
+                        quality: m.quality.clone(),
+                        url: lazy_url,
+                        format: "mp4".into(),
+                        specs: vec![m.quality.clone(), "磁力流".into(), "无水印".into()],
+                        bitrate_label: "P2P 原盘".into(),
+                        source_kind: "magnet".into(),
+                        note: "自动唤醒本机 rqbit 引擎边下边播，停播自动清理".into(),
+                    });
+                }
             }
         }
 
@@ -4810,6 +4835,38 @@ impl PremiumHubManager {
 
         (playable, pansou_top, magnets_top)
     }
+}
+
+fn parse_stremio_seeders(label: &str) -> Option<u32> {
+    // Torrentio / MediaFusion / Comet embed seeder count as `👤 142` or `👤0`
+    let idx = label.find('👤')?;
+    let rest = &label[idx + '👤'.len_utf8()..];
+    let digits: String = rest
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+fn has_local_rqbit_binary() -> bool {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(&local_app).join("Biro").join("tools").join("rqbit.exe"));
+        candidates.push(PathBuf::from(&local_app).join("Biro").join("tools").join("rqbit"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("rqbit.exe"));
+            candidates.push(dir.join("tools").join("rqbit.exe"));
+            candidates.push(dir.join("rqbit"));
+        }
+    }
+    candidates.into_iter().any(|p| p.is_file())
 }
 
 fn is_audio_risk_filename(name: &str) -> bool {
@@ -6128,5 +6185,10 @@ mod tests {
         ];
         let (_, ep1) = pick_best_video_for_episode(&pack_entries, Some(1)).unwrap();
         assert_eq!(ep1.get("idx").and_then(|v| v.as_u64()), Some(0));
+
+        // Torrentio / Stremio seeder count parsing (filters out 0-seeder dead magnets)
+        assert_eq!(parse_stremio_seeders("Torrentio 4k DV | 👤 142 💾 18.4 GB"), Some(142));
+        assert_eq!(parse_stremio_seeders("MediaFusion 👤0 💾 12 GB"), Some(0));
+        assert_eq!(parse_stremio_seeders("Direct HTTPS Stream"), None);
     }
 }

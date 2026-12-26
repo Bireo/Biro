@@ -86,47 +86,29 @@ pub fn poster_cdn_score(url: &str) -> i32 {
     }
 }
 
+/// Built-in curated mainstream MacCMS VOD sources (empirically live-verified API + M3U8 + TS segments).
+/// Strictly clean mainstream cinema/anime/variety stations — zero adult sites and zero dead/403 CDNs.
 pub fn default_vod_sources() -> Vec<VodSourceConfig> {
     vec![
+        VodSourceConfig {
+            id: "vod:hongniu".into(),
+            name: "红牛影源".into(),
+            api_url: "https://www.hongniuzy2.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: true,
+            priority: 1,
+            last_latency_ms: Some(290),
+            status: "在线 · 无广秒播".into(),
+        },
         VodSourceConfig {
             id: "vod:jinying".into(),
             name: "金鹰高清".into(),
             api_url: "https://jyzyapi.com/provide/vod/".into(),
             enabled: true,
             ad_free: true,
-            priority: 1,
-            last_latency_ms: Some(215),
-            status: "在线 · 无广秒播".into(),
-        },
-        VodSourceConfig {
-            id: "vod:jisu".into(),
-            name: "极速极清".into(),
-            api_url: "https://jszyapi.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: true,
             priority: 2,
-            last_latency_ms: Some(360),
+            last_latency_ms: Some(450),
             status: "在线 · 无广秒播".into(),
-        },
-        VodSourceConfig {
-            id: "vod:hongniu".into(),
-            name: "红牛影源".into(),
-            api_url: "http://hongniuzy2.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: true,
-            priority: 3,
-            last_latency_ms: Some(380),
-            status: "在线 · 无广稳定".into(),
-        },
-        VodSourceConfig {
-            id: "vod:guangsu".into(),
-            name: "光速影院".into(),
-            api_url: "https://api.guangsuapi.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: true,
-            priority: 4,
-            last_latency_ms: Some(480),
-            status: "在线 · 无广高速".into(),
         },
         VodSourceConfig {
             id: "vod:huya".into(),
@@ -134,39 +116,9 @@ pub fn default_vod_sources() -> Vec<VodSourceConfig> {
             api_url: "https://huyazy.net/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: true,
-            priority: 5,
-            last_latency_ms: Some(570),
+            priority: 3,
+            last_latency_ms: Some(540),
             status: "在线 · 无广稳定".into(),
-        },
-        VodSourceConfig {
-            id: "vod:feifan".into(),
-            name: "非凡 1080P".into(),
-            api_url: "https://ffzy5.tv/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 6,
-            last_latency_ms: Some(690),
-            status: "在线 · 1080P 去广".into(),
-        },
-        VodSourceConfig {
-            id: "vod:modu".into(),
-            name: "魔都 1080P".into(),
-            api_url: "https://www.mdzyapi.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 7,
-            last_latency_ms: Some(590),
-            status: "在线 · 1080P 番剧".into(),
-        },
-        VodSourceConfig {
-            id: "vod:dytt".into(),
-            name: "电影天堂 1080P".into(),
-            api_url: "http://caiji.dyttzyapi.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 8,
-            last_latency_ms: Some(550),
-            status: "在线 · 1080P 电影".into(),
         },
         VodSourceConfig {
             id: "vod:iqiyi".into(),
@@ -174,9 +126,9 @@ pub fn default_vod_sources() -> Vec<VodSourceConfig> {
             api_url: "https://iqiyizyapi.com/api.php/provide/vod".into(),
             enabled: true,
             ad_free: false,
-            priority: 9,
-            last_latency_ms: Some(980),
-            status: "在线 · 剧集综艺".into(),
+            priority: 4,
+            last_latency_ms: Some(440),
+            status: "在线 · 极速切片".into(),
         },
         VodSourceConfig {
             id: "vod:ikun".into(),
@@ -184,69 +136,99 @@ pub fn default_vod_sources() -> Vec<VodSourceConfig> {
             api_url: "https://ikunzyapi.com/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: false,
-            priority: 10,
-            last_latency_ms: Some(435),
+            priority: 5,
+            last_latency_ms: Some(580),
             status: "在线 · 快速检索".into(),
         },
         VodSourceConfig {
-            id: "vod:haohua".into(),
-            name: "豪华高清".into(),
-            api_url: "https://hhzyapi.com/api.php/provide/vod/".into(),
+            id: "vod:maotai".into(),
+            name: "茅台高清".into(),
+            api_url: "https://caiji.maotaizy.cc/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: true,
-            priority: 11,
-            last_latency_ms: Some(497),
-            status: "在线 · 12万+片库".into(),
+            priority: 6,
+            last_latency_ms: Some(720),
+            status: "在线 · 热门高清".into(),
         },
         VodSourceConfig {
-            id: "vod:baofeng".into(),
-            name: "暴风 1080P".into(),
-            api_url: "https://bfzyapi.com/api.php/provide/vod/".into(),
+            id: "vod:niuniu".into(),
+            name: "牛牛高清".into(),
+            api_url: "https://api.niuniuzy.me/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: false,
-            priority: 12,
-            last_latency_ms: Some(615),
-            status: "在线 · 17万+全库".into(),
+            priority: 7,
+            last_latency_ms: Some(710),
+            status: "在线 · 全库高速".into(),
+        },
+        VodSourceConfig {
+            id: "vod:yaya".into(),
+            name: "鸭鸭高清".into(),
+            api_url: "https://cj.yayazy.net/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 8,
+            last_latency_ms: Some(860),
+            status: "在线 · 全库稳定".into(),
+        },
+        VodSourceConfig {
+            id: "vod:shandian".into(),
+            name: "闪电高清".into(),
+            api_url: "https://sdzyapi.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 9,
+            last_latency_ms: Some(760),
+            status: "在线 · 全库极速".into(),
         },
         VodSourceConfig {
             id: "vod:suoni".into(),
             name: "索尼高清".into(),
-            api_url: "https://suoniapi.com/api.php/provide/vod/".into(),
+            api_url: "https://suonizy.net/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: false,
-            priority: 13,
-            last_latency_ms: Some(709),
+            priority: 10,
+            last_latency_ms: Some(840),
             status: "在线 · 15万+片库".into(),
         },
         VodSourceConfig {
-            id: "vod:liangzi".into(),
-            name: "量子高清".into(),
-            api_url: "https://cj.lziapi.com/api.php/provide/vod/".into(),
+            id: "vod:wujin".into(),
+            name: "无尽高清".into(),
+            api_url: "https://api.wujinapi.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 11,
+            last_latency_ms: Some(910),
+            status: "在线 · 12万+片库".into(),
+        },
+        VodSourceConfig {
+            id: "vod:kuaiche".into(),
+            name: "快车高清".into(),
+            api_url: "https://caiji.kuaichezy.org/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 12,
+            last_latency_ms: Some(910),
+            status: "在线 · 高速多线".into(),
+        },
+        VodSourceConfig {
+            id: "vod:modu".into(),
+            name: "魔都 1080P".into(),
+            api_url: "https://www.mdzyapi.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 13,
+            last_latency_ms: Some(725),
+            status: "在线 · 1080P 番剧".into(),
+        },
+        VodSourceConfig {
+            id: "vod:yinghua".into(),
+            name: "樱花动漫".into(),
+            api_url: "https://m3u8.apiyhzy.com/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: false,
             priority: 14,
-            last_latency_ms: Some(775),
-            status: "在线 · 17万+片库".into(),
-        },
-        VodSourceConfig {
-            id: "vod:tianya".into(),
-            name: "天涯高清".into(),
-            api_url: "https://tyyszy.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: true,
-            priority: 15,
-            last_latency_ms: Some(779),
-            status: "在线 · 高清稳定".into(),
-        },
-        VodSourceConfig {
-            id: "vod:zuida".into(),
-            name: "最大高清".into(),
-            api_url: "https://api.zuidapi.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 16,
-            last_latency_ms: Some(821),
-            status: "在线 · 12万+片库".into(),
+            last_latency_ms: Some(525),
+            status: "在线 · 动漫专精".into(),
         },
         VodSourceConfig {
             id: "vod:ruyi".into(),
@@ -254,19 +236,9 @@ pub fn default_vod_sources() -> Vec<VodSourceConfig> {
             api_url: "https://cj.rycjapi.com/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: true,
-            priority: 17,
-            last_latency_ms: Some(850),
+            priority: 15,
+            last_latency_ms: Some(780),
             status: "在线 · 稳定流畅".into(),
-        },
-        VodSourceConfig {
-            id: "vod:subo".into(),
-            name: "速播高清".into(),
-            api_url: "https://subocaiji.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 18,
-            last_latency_ms: Some(1011),
-            status: "在线 · 12万+片库".into(),
         },
         VodSourceConfig {
             id: "vod:360zy".into(),
@@ -274,21 +246,58 @@ pub fn default_vod_sources() -> Vec<VodSourceConfig> {
             api_url: "https://360zy.com/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: false,
-            priority: 19,
-            last_latency_ms: Some(1326),
+            priority: 16,
+            last_latency_ms: Some(690),
             status: "在线 · 热门同步".into(),
         },
         VodSourceConfig {
-            id: "vod:wujin".into(),
-            name: "无尽高清".into(),
-            api_url: "https://api.wujinapi.me/api.php/provide/vod/".into(),
+            id: "vod:liangzi".into(),
+            name: "量子高清".into(),
+            api_url: "https://cj.lziapi.com/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: false,
-            priority: 20,
-            last_latency_ms: Some(1703),
+            priority: 17,
+            last_latency_ms: Some(1180),
+            status: "在线 · 17万+全库".into(),
+        },
+        VodSourceConfig {
+            id: "vod:zuida".into(),
+            name: "最大高清".into(),
+            api_url: "https://api.zuidapi.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 18,
+            last_latency_ms: Some(1250),
             status: "在线 · 12万+片库".into(),
         },
     ]
+}
+
+/// Identifies legacy built-in VOD sources whose upstream CDNs are confirmed dead/403/404/socket-reset
+/// so persisted `vod_sources_v2` configs auto-prune them while keeping user custom sources intact.
+pub fn is_deprecated_dead_vod_source(id: &str, api_url: &str) -> bool {
+    if id.starts_with("vod:custom:") {
+        return false;
+    }
+    let low = api_url.trim().to_ascii_lowercase();
+    matches!(
+        id,
+        "vod:jisu"
+            | "vod:guangsu"
+            | "vod:feifan"
+            | "vod:dytt"
+            | "vod:haohua"
+            | "vod:baofeng"
+            | "vod:tianya"
+            | "vod:subo"
+    ) || low.contains("jszyapi.com")
+        || low.contains("guangsuapi.com")
+        || low.contains("ffzy5.tv")
+        || low.contains("dyttzyapi.com")
+        || low.contains("hhzyapi.com")
+        || low.contains("bfzyapi.com")
+        || low.contains("tyyszy.com")
+        || low.contains("subocaiji.com")
 }
 
 // Strict NSFW / blocked category terms
@@ -1266,12 +1275,17 @@ pub async fn sync_ziyuanzhan_clean_sources(
         .map(|s| s.api_url.trim_end_matches('/').to_lowercase())
         .collect();
 
-    // Whitelist of reputable mainstream cinema site keywords (strictly avoiding adult-only & unstable sites)
+    // Whitelist of reputable mainstream cinema site keywords (strictly avoiding adult-only & dead-CDN sites)
     let reputable = [
-        "极速", "金鹰", "光速", "红牛", "豪华", "非凡", "魔都", "量子", "卧龙", "虎牙", "索尼",
-        "无尽", "最大", "360", "速播", "电影天堂", "爱奇艺", "爱坤",
+        "金鹰", "红牛", "魔都", "量子", "虎牙", "索尼", "无尽", "最大", "360", "爱奇艺", "爱坤",
+        "茅台", "牛牛", "鸭鸭", "闪电", "樱花", "快车", "如意",
     ];
-    let blocked_names = ["麻豆", "成人", "福利", "伦理", "色", "18", "AV", "JKUN", "155", "奶香", "玉兔", "森林", "鲨鱼", "辣椒", "乐播", "番号"];
+    let blocked_names = [
+        "麻豆", "成人", "福利", "伦理", "色", "18", "AV", "JKUN", "155", "奶香", "玉兔", "森林",
+        "鲨鱼", "辣椒", "乐播", "番号", "精品", "大奶", "桃花", "杏吧", "奥斯卡", "小鸡", "黑料",
+        "番茄", "艾旦", "鸡坤", "探探", "花魁", "非凡", "暴风", "极速", "光速", "豪华", "速播",
+        "电影天堂", "天涯",
+    ];
 
     let mut added = Vec::new();
     let mut next_prio = (existing.len() as u8).saturating_add(1);
@@ -1393,5 +1407,21 @@ mod tests {
         rank_vod_lines(&mut lines, &health);
         assert_eq!(lines[0].source_id, "fast_4k");
         assert_eq!(lines[2].source_id, "slow_wm");
+    }
+
+    #[test]
+    fn default_sources_contain_no_deprecated_dead_stations_and_keep_custom() {
+        let defs = default_vod_sources();
+        assert!(defs.len() >= 16);
+        for s in &defs {
+            assert!(
+                !is_deprecated_dead_vod_source(&s.id, &s.api_url),
+                "default source {} must not be deprecated",
+                s.id
+            );
+        }
+        assert!(is_deprecated_dead_vod_source("vod:feifan", "https://ffzy5.tv/api.php/provide/vod/"));
+        assert!(is_deprecated_dead_vod_source("vod:baofeng", "https://bfzyapi.com/api.php/provide/vod/"));
+        assert!(!is_deprecated_dead_vod_source("vod:custom:abc", "https://ffzy5.tv/api.php/provide/vod/"));
     }
 }

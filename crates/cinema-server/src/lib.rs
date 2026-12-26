@@ -16,6 +16,7 @@ pub mod storage_config;
 mod subtitles;
 pub mod updater;
 mod vod;
+mod whisper_sub;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -123,6 +124,8 @@ struct AppState {
     ai_gpu: ai_engine::AiGpuEngine,
     /// PC-only offline cinema-grade clean export job manager (P1 stroke mask + FFmpeg / ProPainter).
     purify_export: alpha_deblend::PurifyExportManager,
+    /// Offline local Whisper AI subtitle transcription & bilingual translation job manager.
+    whisper: whisper_sub::WhisperSubManager,
     /// Real Native mpv GPU-Next (libplacebo / Vulkan / RTX VSR / VapourSynth RIFE) launcher & IPC controller.
     native_mpv: native_mpv::NativeMpvController,
     /// Multi-thread 2 MiB aligned HTTP Range prefetch & bounded LRU ring-buffer engine.
@@ -256,19 +259,21 @@ pub async fn start_embedded_server(
         .expect("img http client");
 
     let stream_http = Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .connect_timeout(Duration::from_millis(2200))
         .timeout(Duration::from_secs(16))
         .tcp_nodelay(true)
+        .danger_accept_invalid_certs(true)
         .pool_max_idle_per_host(64)
         .build()
         .expect("stream http client");
 
     let media_http = Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .connect_timeout(Duration::from_secs(6))
         .read_timeout(Duration::from_secs(30))
         .tcp_nodelay(true)
+        .danger_accept_invalid_certs(true)
         .pool_max_idle_per_host(64)
         .build()
         .expect("media streaming http client");
@@ -279,19 +284,44 @@ pub async fn start_embedded_server(
         .flatten()
         .and_then(|v| serde_json::from_value::<Vec<vod::VodSourceConfig>>(v).ok())
         .map(|mut list| {
-            // Auto-merge newly curated verified default sources without disturbing user toggles/custom sites
-            let existing: std::collections::HashSet<String> = list
+            // Auto-migrate persisted VOD list:
+            // 1. Prune confirmed-dead legacy built-in CDNs (keeping all user custom sources intact)
+            // 2. Upgrade built-in endpoints to verified live mirrors & merge newly verified defaults
+            let before_len = list.len();
+            list.retain(|s| !vod::is_deprecated_dead_vod_source(&s.id, &s.api_url));
+            let mut changed = list.len() != before_len;
+
+            let defaults = vod::default_vod_sources();
+            let def_by_id: HashMap<String, vod::VodSourceConfig> = defaults
                 .iter()
-                .map(|s| s.api_url.trim().to_ascii_lowercase())
+                .cloned()
+                .map(|d| (d.id.clone(), d))
                 .collect();
-            let mut added = false;
-            for def in vod::default_vod_sources() {
-                if !existing.contains(&def.api_url.trim().to_ascii_lowercase()) {
-                    list.push(def);
-                    added = true;
+            for existing_src in list.iter_mut() {
+                if let Some(def) = def_by_id.get(&existing_src.id) {
+                    if existing_src.api_url != def.api_url || existing_src.priority != def.priority {
+                        existing_src.api_url = def.api_url.clone();
+                        existing_src.priority = def.priority;
+                        existing_src.status = def.status.clone();
+                        changed = true;
+                    }
                 }
             }
-            if added {
+
+            let existing_urls: std::collections::HashSet<String> = list
+                .iter()
+                .map(|s| s.api_url.trim().trim_end_matches('/').to_ascii_lowercase())
+                .collect();
+            let existing_ids: std::collections::HashSet<String> =
+                list.iter().map(|s| s.id.clone()).collect();
+            for def in defaults {
+                let norm = def.api_url.trim().trim_end_matches('/').to_ascii_lowercase();
+                if !existing_ids.contains(&def.id) && !existing_urls.contains(&norm) {
+                    list.push(def);
+                    changed = true;
+                }
+            }
+            if changed {
                 let _ = core.set_setting("vod_sources_v2", &json!(list));
             }
             list
@@ -376,6 +406,7 @@ pub async fn start_embedded_server(
         hub: hub_mgr,
         ai_gpu: ai_engine::AiGpuEngine::new(),
         purify_export: alpha_deblend::PurifyExportManager::new(),
+        whisper: whisper_sub::WhisperSubManager::new(),
         native_mpv: native_mpv::NativeMpvController::new(),
         media_prefetch: Arc::new(media_prefetch::MediaPrefetchEngine::new()),
         updater: updater::UpdateManager::new(data_dir.join("updates")),
@@ -499,6 +530,15 @@ pub async fn start_embedded_server(
             "/api/subtitles/convert",
             post(api_subtitles_convert)
                 .layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
+        )
+        .route("/api/subtitles/whisper/start", post(api_whisper_sub_start))
+        .route(
+            "/api/subtitles/whisper/status/{job_id}",
+            get(api_whisper_sub_status),
+        )
+        .route(
+            "/api/subtitles/whisper/vtt/{job_id}",
+            get(api_whisper_sub_vtt),
         )
         // Hardware DXGI, Player Plan, Hints, Watchdog & Watch Progress
         .route("/api/hardware", get(api_hardware))
@@ -2730,8 +2770,64 @@ struct FastestStreamReq {
     raw: bool,
 }
 
-/// Races up to 4 candidate M3U8 lines concurrently, caches the fastest winning manifest in RAM
-/// keyed by `(url, clean_enabled)`, AND prefetches its post-clean first 2 `.ts` segments into RAM!
+fn build_cdn_referer_origin(raw_url: &str) -> Option<(String, String)> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" || origin.is_empty() {
+        return None;
+    }
+    Some((format!("{origin}/"), origin))
+}
+
+/// Fetches an HLS M3U8 manifest with automatic anti-hotlink `Referer`/`Origin` fallback
+/// so CDNs that enforce same-origin Referer checks (e.g. 360zy, regional CDN nodes) succeed reliably.
+async fn fetch_m3u8_with_referer_fallback(
+    client: &Client,
+    raw_url: &str,
+    timeout: Duration,
+) -> Option<(Url, String)> {
+    let mut attempt_referer = false;
+    for attempt in 0..2 {
+        let mut req = client.get(raw_url).timeout(timeout);
+        if attempt_referer {
+            if let Some((ref_hdr, org_hdr)) = build_cdn_referer_origin(raw_url) {
+                req = req
+                    .header(header::REFERER, ref_hdr)
+                    .header(header::ORIGIN, org_hdr);
+            }
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let final_url = resp.url().clone();
+                if let Ok(text) = resp.text().await {
+                    if text.contains("#EXTM3U") {
+                        return Some((final_url, text));
+                    }
+                }
+                if attempt == 0 {
+                    attempt_referer = true;
+                    continue;
+                }
+                return None;
+            }
+            Ok(resp) if matches!(resp.status().as_u16(), 401 | 403 | 502 | 503) && attempt == 0 => {
+                attempt_referer = true;
+                continue;
+            }
+            Err(_) if attempt == 0 => {
+                attempt_referer = true;
+                continue;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Races up to 8 candidate M3U8 lines concurrently with 2-stage reachability verification
+/// (manifest `#EXTM3U` + child playlist / first segment reachability), caches the fastest winning
+/// manifest in RAM, feeds back failing candidates into the circuit breaker immediately, AND
+/// prefetches post-clean first 2 `.ts` segments into RAM!
 async fn api_fastest_stream(
     State(state): State<AppState>,
     Json(req): Json<FastestStreamReq>,
@@ -2741,7 +2837,7 @@ async fn api_fastest_stream(
         .candidates
         .into_iter()
         .enumerate()
-        .take(4)
+        .take(8)
         .filter(|(_, u)| is_allowed_hls_url(u) && u.to_ascii_lowercase().contains(".m3u8"))
         .collect();
 
@@ -2751,31 +2847,70 @@ async fn api_fastest_stream(
 
     let raw_bypass = req.raw;
     let clean_enabled = !raw_bypass && pref_bool(&state, "scrubM3u8Ads", true);
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, String, Url, String, u32)>(4);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, String, Url, String, u32)>(8);
 
     for (idx, raw_url) in candidates {
         let client = state.stream_http.clone();
+        let catalog = state.catalog.clone();
+        let cid = candidate_ids
+            .get(idx)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let tx = tx.clone();
         tokio::spawn(async move {
             let t0 = Instant::now();
-            let Ok(resp) = client
-                .get(&raw_url)
-                .timeout(Duration::from_millis(2800))
-                .send()
-                .await
+            let Some((final_url, text)) =
+                fetch_m3u8_with_referer_fallback(&client, &raw_url, Duration::from_millis(2400))
+                    .await
             else {
+                if let Some(id) = cid {
+                    catalog.record_source_health(&id, false, None).await;
+                }
                 return;
             };
-            if !resp.status().is_success() {
-                return;
-            }
-            let final_url = resp.url().clone();
-            if let Ok(text) = resp.text().await {
-                if text.contains("#EXTM3U") {
-                    let elapsed_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                    let _ = tx.send((idx, raw_url, final_url, text, elapsed_ms)).await;
+
+            // Stage 2 verification: ensure the first child playlist or media segment is actually reachable
+            // so fake-200 playlists pointing at 403/404/dead segment CDNs NEVER win the race!
+            let first_entry = text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+                .and_then(|l| final_url.join(l).ok());
+            if let Some(next_url) = first_entry {
+                let next_str = next_url.to_string();
+                if is_allowed_hls_url(&next_str) {
+                    let is_child_m3u8 = next_str.to_ascii_lowercase().contains(".m3u8");
+                    let stage2_ok = if is_child_m3u8 {
+                        fetch_m3u8_with_referer_fallback(&client, &next_str, Duration::from_millis(1800))
+                            .await
+                            .is_some()
+                    } else {
+                        let mut probe = client
+                            .get(&next_str)
+                            .header(header::RANGE, "bytes=0-63")
+                            .timeout(Duration::from_millis(1800));
+                        if let Some((ref_hdr, org_hdr)) = build_cdn_referer_origin(&next_str) {
+                            probe = probe
+                                .header(header::REFERER, ref_hdr)
+                                .header(header::ORIGIN, org_hdr);
+                        }
+                        probe
+                            .send()
+                            .await
+                            .map(|r| r.status().is_success() || r.status() == StatusCode::PARTIAL_CONTENT)
+                            .unwrap_or(false)
+                    };
+                    if !stage2_ok {
+                        if let Some(id) = cid {
+                            catalog.record_source_health(&id, false, None).await;
+                        }
+                        return;
+                    }
                 }
             }
+
+            let elapsed_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            let _ = tx.send((idx, raw_url, final_url, text, elapsed_ms)).await;
         });
     }
     drop(tx);
@@ -2822,7 +2957,7 @@ async fn api_fastest_stream(
     }
 
     // All raced candidates failed or timed out: feed back failure so circuit breaker demotes dead sources
-    for cid in candidate_ids.iter().take(4) {
+    for cid in candidate_ids.iter().take(8) {
         let trimmed = cid.trim();
         if !trimmed.is_empty() {
             state.catalog.record_source_health(trimmed, false, None).await;
@@ -3005,18 +3140,9 @@ async fn api_hls_proxy(
         }
     }
 
-    let resp = match state
-        .stream_http
-        .get(&q.url)
-        .timeout(Duration::from_secs(7))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return StatusCode::BAD_GATEWAY.into_response(),
-    };
-    let final_url = resp.url().clone();
-    let Ok(text) = resp.text().await else {
+    let Some((final_url, text)) =
+        fetch_m3u8_with_referer_fallback(&state.stream_http, &q.url, Duration::from_secs(6)).await
+    else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
 
@@ -3106,6 +3232,7 @@ async fn proxy_http_stream(
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
     let mut resp_opt = None;
+    let mut use_referer_fallback = false;
     for attempt in 0..3 {
         let mut req = if *method == Method::HEAD {
             client.head(url)
@@ -3115,12 +3242,23 @@ async fn proxy_http_stream(
         for (k, v) in extra_headers {
             req = req.header(k, v);
         }
+        if use_referer_fallback && !extra_headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
+            if let Some((ref_hdr, org_hdr)) = build_cdn_referer_origin(url) {
+                req = req
+                    .header(header::REFERER, ref_hdr)
+                    .header(header::ORIGIN, org_hdr);
+            }
+        }
         if let Some(ref range) = range_hdr {
             req = req.header(header::RANGE, range);
         }
         match req.send().await {
             Ok(r) => {
                 let code = r.status().as_u16();
+                if matches!(code, 401 | 403) && !use_referer_fallback && attempt < 2 {
+                    use_referer_fallback = true;
+                    continue;
+                }
                 if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
                     tokio::time::sleep(Duration::from_millis(if attempt == 0 { 160 } else { 360 })).await;
                     continue;
@@ -3129,6 +3267,7 @@ async fn proxy_http_stream(
                 break;
             }
             Err(_) if attempt < 2 => {
+                use_referer_fallback = true;
                 tokio::time::sleep(Duration::from_millis(if attempt == 0 { 160 } else { 360 })).await;
             }
             Err(_) => break,
@@ -4156,19 +4295,15 @@ async fn api_packs_list(State(state): State<AppState>) -> Json<Value> {
 fn build_ai_status_value(state: &AppState) -> Value {
     state.packs.ensure_bundled_shaders();
     state.packs.normalize_installed_vapoursynth();
-    let shaders_installed = state
-        .packs
-        .list_status()
-        .into_iter()
-        .find(|p| p.id == "shaders-pro")
-        .map(|p| p.installed)
-        .unwrap_or(false);
+    let shaders_installed = state.packs.has_pro_shaders_installed();
     let hw = state.core.hardware_profile().unwrap_or_default();
     let ffmpeg_path = find_ffmpeg_exe(state);
     let ffmpeg_hw_encoders = ffmpeg_path
         .as_deref()
         .map(detect_ffmpeg_hw_encoders)
         .unwrap_or_default();
+    let whisper_ready =
+        state.packs.find_whisper_cli().is_some() && state.packs.find_whisper_model().is_some();
     state.ai_gpu.status_json(ai_engine::AiStatusInputs {
         dll_path: state.packs.find_onnxruntime_dll(),
         slbr_path: state.packs.find_slbr_model(),
@@ -4180,14 +4315,81 @@ fn build_ai_status_value(state: &AppState) -> Value {
         rife_script: state.packs.find_rife_script(),
         shaders_installed,
         l4_span_script: state.packs.find_l4_span_script(),
+        l4_realesrgan_script: state.packs.find_l4_realesrgan_script(),
         l4_animejanai_script: state.packs.find_l4_animejanai_script(),
         vapoursynth_ready: state.packs.has_vapoursynth_runtime(),
+        tensorrt_ready: state.packs.has_tensorrt_runtime(),
+        whisper_ready,
         vram_mb: hw.vram_mb,
         is_discrete_gpu: hw.is_discrete_gpu,
         gpu_name: hw.gpu_name,
         ffmpeg_path,
         ffmpeg_hw_encoders,
     })
+}
+
+async fn api_whisper_sub_start(
+    State(state): State<AppState>,
+    Json(mut req): Json<whisper_sub::WhisperSubStartReq>,
+) -> Json<Value> {
+    let Some(ffmpeg_exe) = find_ffmpeg_exe(&state) else {
+        return Json(json!({
+            "ok": false,
+            "need_pack": "ffmpeg-core",
+            "error": "请先在扩展包中安装「全能解码与无损转封装包 (FFmpeg)」",
+        }));
+    };
+    let Some(whisper_cli) = state.packs.find_whisper_cli() else {
+        return Json(json!({
+            "ok": false,
+            "need_pack": "whisper-ai-sub",
+            "error": "请先在扩展包中安装「Whisper 本地 AI 实时字幕与翻译包」",
+        }));
+    };
+    let Some(whisper_model) = state.packs.find_whisper_model() else {
+        return Json(json!({
+            "ok": false,
+            "need_pack": "whisper-ai-sub",
+            "error": "未找到 Whisper large-v3-turbo 模型文件，请在扩展包中重新校验或下载",
+        }));
+    };
+    if req.stream_url.starts_with('/') {
+        let port = if state.server_port > 0 { state.server_port } else { 8789 };
+        req.stream_url = format!("http://127.0.0.1:{port}{}", req.stream_url);
+    }
+    let job = state.whisper.start_job(
+        ffmpeg_exe,
+        whisper_cli,
+        whisper_model,
+        state.http.clone(),
+        req,
+    );
+    Json(json!({ "ok": true, "job": job }))
+}
+
+async fn api_whisper_sub_status(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+) -> Json<Value> {
+    match state.whisper.get_job(&job_id) {
+        Some(job) => Json(json!({ "ok": true, "job": job })),
+        None => Json(json!({ "ok": false, "error": "未找到字幕生成任务" })),
+    }
+}
+
+async fn api_whisper_sub_vtt(
+    State(state): State<AppState>,
+    Path(job_id): Path<String>,
+) -> Response {
+    match state.whisper.get_job(&job_id).and_then(|j| j.vtt) {
+        Some(vtt) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+            vtt,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, "subtitle not ready").into_response(),
+    }
 }
 
 async fn api_ai_status(State(state): State<AppState>) -> Json<Value> {
@@ -4229,8 +4431,8 @@ async fn api_ai_lama_inpaint(
     let Some(dll) = state.packs.find_onnxruntime_dll() else {
         return Json(json!({
             "ok": false,
-            "need_pack": "migan-roi-onnx",
-            "error": "尚未安装 AI 去水印引擎包，推荐在扩展包中下载「极速 GPU AI 消除引擎包 (MI-GAN DirectML · 约 52MB)」或「LaMa 深度包」",
+            "need_pack": "ai-inpaint-pro",
+            "error": "尚未安装「AI 无痕去水印与画质修复双核包（MI-GAN + LaMa FFC）」，请先在扩展包中一键下载",
         }));
     };
     let slbr = state.packs.find_slbr_model();
@@ -4308,14 +4510,18 @@ async fn api_native_player_launch(
     let vs_dir = state.packs.vapoursynth_dir();
     let rife_vpy = state.packs.find_rife_script();
     let l4_span_vpy = state.packs.find_l4_span_script();
+    let l4_realesrgan_vpy = state.packs.find_l4_realesrgan_script();
     let l4_animejanai_vpy = state.packs.find_l4_animejanai_script();
+    let tensorrt_ready = state.packs.has_tensorrt_runtime();
     let hw = state.core.hardware_profile().unwrap_or_default();
     let env = native_mpv::NativeLaunchEnv {
         shaders_dir: &shaders_dir,
         vapoursynth_dir: vs_dir.as_deref(),
         rife_vpy: rife_vpy.as_deref(),
         l4_span_vpy: l4_span_vpy.as_deref(),
+        l4_realesrgan_vpy: l4_realesrgan_vpy.as_deref(),
         l4_animejanai_vpy: l4_animejanai_vpy.as_deref(),
+        tensorrt_ready,
         vram_mb: hw.vram_mb,
         is_discrete_gpu: hw.is_discrete_gpu,
     };
@@ -4334,14 +4540,18 @@ async fn api_native_player_hot_update(
     let vs_dir = state.packs.vapoursynth_dir();
     let rife_vpy = state.packs.find_rife_script();
     let l4_span_vpy = state.packs.find_l4_span_script();
+    let l4_realesrgan_vpy = state.packs.find_l4_realesrgan_script();
     let l4_animejanai_vpy = state.packs.find_l4_animejanai_script();
+    let tensorrt_ready = state.packs.has_tensorrt_runtime();
     let hw = state.core.hardware_profile().unwrap_or_default();
     let env = native_mpv::NativeLaunchEnv {
         shaders_dir: &shaders_dir,
         vapoursynth_dir: vs_dir.as_deref(),
         rife_vpy: rife_vpy.as_deref(),
         l4_span_vpy: l4_span_vpy.as_deref(),
+        l4_realesrgan_vpy: l4_realesrgan_vpy.as_deref(),
         l4_animejanai_vpy: l4_animejanai_vpy.as_deref(),
+        tensorrt_ready,
         vram_mb: hw.vram_mb,
         is_discrete_gpu: hw.is_discrete_gpu,
     };

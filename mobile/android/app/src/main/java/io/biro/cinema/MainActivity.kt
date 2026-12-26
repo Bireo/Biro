@@ -42,10 +42,12 @@ class MainActivity : AppCompatActivity() {
     private var lastBackTapMs: Long = 0
     private var isPlayerOpen: Boolean = false
     private var isDarkTheme: Boolean = true
+    private var pipAspectW: Int = 16
+    private var pipAspectH: Int = 9
     private var multicastLock: WifiManager.MulticastLock? = null
 
     companion object {
-        private const val ASSET_VERSION = "1.0.11-r1"
+        private const val ASSET_VERSION = "1.0.12-r1"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -204,14 +206,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildPipParams(aspectW: Int, aspectH: Int, autoEnter: Boolean): PictureInPictureParams {
+        val safeW = if (aspectW > 0) aspectW else 16
+        val safeH = if (aspectH > 0) aspectH else 9
+        // Android PictureInPictureParams requires aspect ratio between 1:2.39 and 2.39:1
+        val ratio = safeW.toFloat() / safeH.toFloat()
+        val clamped = when {
+            ratio > 2.35f -> Rational(235, 100)
+            ratio < 0.43f -> Rational(43, 100)
+            else -> Rational(safeW, safeH)
+        }
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(clamped)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(autoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun updatePipParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        try {
+            setPictureInPictureParams(buildPipParams(pipAspectW, pipAspectH, isPlayerOpen))
+        } catch (_: Throwable) {
+        }
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (isPlayerOpen && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (isPlayerOpen && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             try {
-                val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(16, 9))
-                    .build()
-                enterPictureInPictureMode(params)
+                enterPictureInPictureMode(buildPipParams(pipAspectW, pipAspectH, true))
             } catch (_: Throwable) {
             }
         }
@@ -298,6 +324,9 @@ class MainActivity : AppCompatActivity() {
                 enterPip: function(w, h) {
                   try { return Boolean(BiroAndroidBridge.enterPip(Number(w || 16), Number(h || 9))); } catch (e) { return false; }
                 },
+                updatePipState: function(active, w, h) {
+                  try { BiroAndroidBridge.updatePipState(Boolean(active), Number(w || 16), Number(h || 9)); } catch (e) {}
+                },
                 openSystemCast: function() {
                   try { return Boolean(BiroAndroidBridge.openSystemCast()); } catch (e) { return false; }
                 },
@@ -360,6 +389,7 @@ class MainActivity : AppCompatActivity() {
                         rootContainer.setBackgroundColor(bgColor)
                         webView.setBackgroundColor(bgColor)
                         applySystemBars(dark = isDarkTheme || isPlayerOpen, immersive = isPlayerOpen)
+                        updatePipParams()
                     }
                 } catch (_: Throwable) {
                 }
@@ -392,23 +422,27 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun updatePipState(active: Boolean, aspectW: Int, aspectH: Int) {
+            runOnUiThread {
+                isPlayerOpen = active
+                if (aspectW > 0 && aspectH > 0) {
+                    pipAspectW = aspectW
+                    pipAspectH = aspectH
+                }
+                updatePipParams()
+            }
+        }
+
+        @JavascriptInterface
         fun enterPip(aspectW: Int, aspectH: Int): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
-            val safeW = if (aspectW > 0) aspectW else 16
-            val safeH = if (aspectH > 0) aspectH else 9
-            // Android PictureInPictureParams requires aspect ratio between 1:2.39 and 2.39:1
-            val ratio = safeW.toFloat() / safeH.toFloat()
-            val clamped = when {
-                ratio > 2.35f -> Rational(235, 100)
-                ratio < 0.43f -> Rational(43, 100)
-                else -> Rational(safeW, safeH)
+            if (aspectW > 0 && aspectH > 0) {
+                pipAspectW = aspectW
+                pipAspectH = aspectH
             }
             runOnUiThread {
                 try {
-                    val params = PictureInPictureParams.Builder()
-                        .setAspectRatio(clamped)
-                        .build()
-                    enterPictureInPictureMode(params)
+                    enterPictureInPictureMode(buildPipParams(pipAspectW, pipAspectH, true))
                 } catch (_: Throwable) {
                 }
             }

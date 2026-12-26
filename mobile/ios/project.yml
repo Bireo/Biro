@@ -20,8 +20,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Biro"
-        CFBundleShortVersionString: "1.0.11"
-        CFBundleVersion: "11100"
+        CFBundleShortVersionString: "1.0.12"
+        CFBundleVersion: "11200"
         LSRequiresIPhoneOS: true
         UIViewControllerBasedStatusBarAppearance: true
         NSAppTransportSecurity:
@@ -52,14 +52,14 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.biro.cinema
         PRODUCT_NAME: Biro
-        MARKETING_VERSION: "1.0.11"
-        CURRENT_PROJECT_VERSION: "11100"
+        MARKETING_VERSION: "1.0.12"
+        CURRENT_PROJECT_VERSION: "11200"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"
         SWIFT_INCLUDE_PATHS: "$(PROJECT_DIR)/BiroCore"
         LIBRARY_SEARCH_PATHS: "$(PROJECT_DIR)/libs"
-        OTHER_LDFLAGS: "-lbiro_mobile_ffi -lresolv -framework Security -framework SystemConfiguration -framework Vision"
+        OTHER_LDFLAGS: "-lbiro_mobile_ffi -lresolv -framework Security -framework SystemConfiguration -framework Vision -framework AVKit -framework AVFoundation"
         ENABLE_BITCODE: NO
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO

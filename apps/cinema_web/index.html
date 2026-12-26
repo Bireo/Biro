@@ -471,14 +471,13 @@
           </div>
           <div class="seg-row" id="srIntentRow" data-intent-group="super_res">
             <button class="seg-btn active" data-sr-intent="off" data-val="off">关闭</button>
-            <button class="seg-btn" data-sr-intent="sharpen" data-val="cas_light" title="L1 纯 GPU 单遍 CAS 锐化 · 零神经开销">锐化</button>
-            <button class="seg-btn" data-sr-intent="anime" data-val="anime4k_medium" title="自动匹配本机最强动漫模型（L2 Anime4K / 6GB+ 独显装包自动升 L4 动漫 ONNX）">动漫</button>
-            <button class="seg-btn" data-sr-intent="cinema" data-val="art_cnn_c4_f32" title="自动匹配本机最强实拍超分（L2 双阶 4K / 原生 L3 ArtCNN / 6GB+ 独显自动升 L4 SPAN）">超清</button>
-            <button class="seg-btn hidden" data-sr-intent="rtx" data-val="rtx_vsr" id="chipRtxVsr" title="NVIDIA RTX 独显硬件超分">RTX</button>
+            <button class="seg-btn" data-sr-intent="fsr" data-val="fsr_easu" title="AMD FidelityFX FSR 1.0（EASU + RCAS 全显卡通吃超分）">FSR</button>
+            <button class="seg-btn" data-sr-intent="cinema" data-val="art_cnn_c4_f32" id="chipSrCinema" title="影院神经超分（实拍 ArtCNN C4F32 / 动漫自动 Anime4K v4 L）">影院超分</button>
+            <button class="seg-btn" data-sr-intent="flagship" data-val="real_esrgan_onnx" id="chipSrFlagship" title="AI 旗舰超分（Real-ESRGAN / SPAN / 2x-AnimeJaNai / RTX）">AI 旗舰</button>
           </div>
           <div class="sr-strength-row hidden" id="srStrengthRow">
             <div class="pop-label" style="margin-bottom:4px">
-              <span>锐度细节强度</span>
+              <span>清晰度强度</span>
               <span class="pop-hint-val" id="srStrengthVal">100%</span>
             </div>
             <input type="range" class="cinema-range" id="srStrengthRange" min="50" max="150" step="5" value="100" />
@@ -521,6 +520,30 @@
             <button class="seg-btn" data-val="night_dialogue_boost">人声</button>
           </div>
         </div>
+
+        <details class="advanced-fold" id="aiEngineTuneFold" style="margin-top:12px">
+          <summary><span>引擎微调</span><span class="pop-hint-val" id="aiEngineTuneSummary">自动</span></summary>
+          <div style="display:flex;flex-direction:column;gap:10px;padding-top:10px">
+            <div>
+              <div class="pop-label" style="margin-bottom:6px"><span>旗舰模型</span></div>
+              <div class="seg-row wrap" id="flagshipModelRow">
+                <button class="seg-btn active" data-flagship-model="auto" type="button">自动</button>
+                <button class="seg-btn" data-flagship-model="real_esrgan_onnx" type="button">Real-ESRGAN</button>
+                <button class="seg-btn" data-flagship-model="span_onnx" type="button">SPAN</button>
+                <button class="seg-btn" data-flagship-model="animejanai_onnx" type="button">AnimeJaNai</button>
+                <button class="seg-btn" data-flagship-model="rtx_vsr" id="chipTuneRtx" type="button">RTX</button>
+              </div>
+            </div>
+            <div>
+              <div class="pop-label" style="margin-bottom:6px"><span>推理后端</span></div>
+              <div class="seg-row" id="vsBackendRow">
+                <button class="seg-btn active" data-vs-backend="auto" type="button">自动</button>
+                <button class="seg-btn" data-vs-backend="tensorrt" type="button">TensorRT</button>
+                <button class="seg-btn" data-vs-backend="directml" type="button">DirectML</button>
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
 
       <!-- Popover 2: Slim Decode & Native GPU Engine (Unified with Quality Workbench Style) -->
@@ -596,6 +619,18 @@
                 <button class="seg-btn" id="btnSubDelayPlus" type="button">+0.5s</button>
               </div>
             </div>
+          </div>
+        </div>
+
+        <div class="pop-section" id="whisperSubSection" style="padding-top:10px;border-top:0.5px solid var(--hairline)">
+          <div class="pop-label">
+            <span>本地 AI 字幕 (Whisper)</span>
+            <span class="pop-hint-val" id="whisperSubStatus">就绪</span>
+          </div>
+          <div class="seg-row" id="whisperSubActions">
+            <button class="seg-btn" data-whisper-mode="bilingual" type="button">✦ 双语字幕</button>
+            <button class="seg-btn" data-whisper-mode="zh" type="button">中文字幕</button>
+            <button class="seg-btn" data-whisper-mode="original" type="button">原语字幕</button>
           </div>
         </div>
 

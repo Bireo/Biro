@@ -24,9 +24,9 @@ pub const GITHUB_REPO: &str = "Bireo/Biro";
 
 const MANIFEST_URLS: &[&str] = &[
     "https://bireo.github.io/Biro/update.json",
-    "https://gh-proxy.com/https://raw.githubusercontent.com/Bireo/Biro/main/docs/update.json",
     "https://gh-proxy.org/https://raw.githubusercontent.com/Bireo/Biro/main/docs/update.json",
-    "https://fastly.jsdelivr.net/gh/Bireo/Biro@main/docs/update.json",
+    "https://gh-proxy.com/https://raw.githubusercontent.com/Bireo/Biro/main/docs/update.json",
+    "https://hk.gh-proxy.org/https://raw.githubusercontent.com/Bireo/Biro/main/docs/update.json",
     "https://cdn.jsdelivr.net/gh/Bireo/Biro@main/docs/update.json",
     "https://raw.githubusercontent.com/Bireo/Biro/main/docs/update.json",
 ];
@@ -521,15 +521,24 @@ impl UpdateManager {
     }
 
     async fn fetch_manifest_raced(&self) -> Result<UpdateManifest, String> {
+        let bust = Utc::now().timestamp();
         let mut set = JoinSet::new();
         for &url in MANIFEST_URLS {
             let client = self.client.clone();
-            let u = url.to_string();
+            // Cache-bust GitHub Pages & raw/proxy URLs so stale edge POPs never mask fresh releases.
+            // (jsDelivr rejects arbitrary query params on some POPs, so rely on Cache-Control there.)
+            let u = if url.contains("jsdelivr.net") {
+                url.to_string()
+            } else {
+                format!("{url}?_t={bust}")
+            };
             set.spawn(async move {
                 let resp = client
                     .get(&u)
                     .timeout(MANIFEST_TIMEOUT)
                     .header("Accept", "application/json")
+                    .header("Cache-Control", "no-cache, no-store, max-age=0")
+                    .header("Pragma", "no-cache")
                     .send()
                     .await
                     .map_err(|e| format!("{u}: {e}"))?;
@@ -551,7 +560,7 @@ impl UpdateManager {
         let mut best: Option<(String, UpdateManifest)> = None;
         let mut grace_deadline: Option<tokio::time::Instant> = None;
 
-        // Pick the highest semver across live mirrors so a fast stale CDN edge (e.g. jsDelivr @main)
+        // Pick the highest semver across live mirrors so a fast stale CDN edge
         // never masks a freshly published release on GitHub Pages / gh-proxy!
         loop {
             let next_res = if let Some(deadline) = grace_deadline {
@@ -576,16 +585,16 @@ impl UpdateManager {
                     }
                     if let Some((_, cur)) = &best {
                         if is_newer_version(&cur.version, APP_VERSION) {
-                            // Fresh newer version confirmed; wait at most 350ms for any even-newer mirror
-                            let soon = tokio::time::Instant::now() + Duration::from_millis(350);
+                            // Fresh newer version confirmed; wait at most 400ms for any even-newer mirror
+                            let soon = tokio::time::Instant::now() + Duration::from_millis(400);
                             grace_deadline = Some(match grace_deadline {
                                 Some(d) => d.min(soon),
                                 None => soon,
                             });
                         } else if grace_deadline.is_none() {
-                            // First responder matched current version — wait up to 1.2s for fresher mirrors
+                            // First responder matched/trailed current version — wait up to 4.0s for fresher mirrors!
                             grace_deadline =
-                                Some(tokio::time::Instant::now() + Duration::from_millis(1200));
+                                Some(tokio::time::Instant::now() + Duration::from_millis(4000));
                         }
                     }
                 }
@@ -595,7 +604,20 @@ impl UpdateManager {
         }
         set.abort_all();
 
+        // If static mirrors only returned <= APP_VERSION, double-check GitHub Releases API once
+        // so freshly published tags are discovered even if every CDN edge is lagging.
         if let Some((src, manifest)) = best {
+            if !is_newer_version(&manifest.version, APP_VERSION) {
+                if let Ok(api_manifest) = self.fetch_manifest_from_github_api().await {
+                    if is_newer_version(&api_manifest.version, &manifest.version) {
+                        info!(
+                            "updater manifest upgraded from GitHub Releases API (v{} > stale {} v{})",
+                            api_manifest.version, src, manifest.version
+                        );
+                        return Ok(api_manifest);
+                    }
+                }
+            }
             info!("updater manifest loaded from {src} (v{})", manifest.version);
             return Ok(manifest);
         }

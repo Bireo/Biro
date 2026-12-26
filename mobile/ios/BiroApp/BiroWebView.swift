@@ -32,11 +32,35 @@ struct BiroWebView: UIViewRepresentable {
     let isIpad: Bool
     @ObservedObject var bridgeState: BiroWebBridgeState
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(bridgeState: bridgeState)
+    func makeCoordinator() -> BiroWebCoordinator {
+        BiroWebCoordinator(bridgeState: bridgeState)
     }
 
     func makeUIView(context: Context) -> WKWebView {
+        BiroWebViewFactory.createWebView(
+            url: url,
+            isIpad: isIpad,
+            bridgeState: bridgeState,
+            coordinator: context.coordinator
+        )
+    }
+
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        let bg = bridgeState.isDarkTheme
+            ? UIColor(red: 0.02, green: 0.024, blue: 0.032, alpha: 1.0)
+            : UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
+        uiView.backgroundColor = bg
+        uiView.scrollView.backgroundColor = bg
+    }
+}
+
+enum BiroWebViewFactory {
+    static func createWebView(
+        url: URL,
+        isIpad: Bool,
+        bridgeState: BiroWebBridgeState,
+        coordinator: BiroWebCoordinator
+    ) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
@@ -50,6 +74,7 @@ struct BiroWebView: UIViewRepresentable {
         let nativeIpadNav = liquidGlass && isIpad
         let nativeDetailBack = liquidGlass
         let nativeSearchBtn = liquidGlass && !isIpad
+        let nativePipSupported = BiroNativePipManager.shared.isSupported
 
         let initScript = """
         (function() {
@@ -71,6 +96,7 @@ struct BiroWebView: UIViewRepresentable {
             nativeIpadNav: \(nativeIpadNav ? "true" : "false"),
             nativeDetailBack: \(nativeDetailBack ? "true" : "false"),
             nativeSearchBtn: \(nativeSearchBtn ? "true" : "false"),
+            iosNativePip: \(nativePipSupported ? "true" : "false"),
             ocrEngine: 'apple-vision-ane',
             syncState: function(payload) {
               try {
@@ -90,6 +116,25 @@ struct BiroWebView: UIViewRepresentable {
             openExternalUrl: function(url) {
               try {
                 window.webkit.messageHandlers.biroBridge.postMessage({ type: 'openUrl', url: String(url || '') });
+              } catch (e) {}
+            },
+            enterIosPip: function(streamUrl, startSec, rate) {
+              if (!streamUrl) return false;
+              try {
+                window.webkit.messageHandlers.biroBridge.postMessage({
+                  type: 'enterPip',
+                  url: String(streamUrl),
+                  startSec: Number(startSec || 0),
+                  rate: Number(rate || 1)
+                });
+                return true;
+              } catch (e) {
+                return false;
+              }
+            },
+            stopIosPip: function() {
+              try {
+                window.webkit.messageHandlers.biroBridge.postMessage({ type: 'stopPip' });
               } catch (e) {}
             },
             ocrProbe: function(imageB64, crop) {
@@ -121,7 +166,7 @@ struct BiroWebView: UIViewRepresentable {
 
         let userScript = WKUserScript(source: initScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         config.userContentController.addUserScript(userScript)
-        config.userContentController.add(context.coordinator, name: "biroBridge")
+        config.userContentController.add(coordinator, name: "biroBridge")
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
@@ -132,105 +177,135 @@ struct BiroWebView: UIViewRepresentable {
         webView.scrollView.showsVerticalScrollIndicator = false
         webView.scrollView.showsHorizontalScrollIndicator = false
         webView.allowsBackForwardNavigationGestures = false
-        webView.navigationDelegate = context.coordinator
+        webView.navigationDelegate = coordinator
 
         bridgeState.webView = webView
         webView.load(URLRequest(url: url))
         return webView
     }
+}
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {
-        let bg = bridgeState.isDarkTheme
-            ? UIColor(red: 0.02, green: 0.024, blue: 0.032, alpha: 1.0)
-            : UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
-        uiView.backgroundColor = bg
-        uiView.scrollView.backgroundColor = bg
+final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+    let bridgeState: BiroWebBridgeState
+
+    init(bridgeState: BiroWebBridgeState) {
+        self.bridgeState = bridgeState
     }
 
-    final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
-        let bridgeState: BiroWebBridgeState
-
-        init(bridgeState: BiroWebBridgeState) {
-            self.bridgeState = bridgeState
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "biroBridge",
+              let dict = message.body as? [String: Any],
+              let type = dict["type"] as? String else {
+            return
         }
 
-        func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "biroBridge",
-                  let dict = message.body as? [String: Any],
-                  let type = dict["type"] as? String else {
+        switch type {
+        case "state":
+            if let payload = dict["payload"] as? [String: Any] {
+                DispatchQueue.main.async {
+                    if let tab = payload["tab"] as? String {
+                        self.bridgeState.activeTab = tab
+                    }
+                    if let view = payload["view"] as? String {
+                        self.bridgeState.activeView = view
+                    }
+                    if let theme = payload["theme"] as? String {
+                        self.bridgeState.isDarkTheme = (theme != "light")
+                    }
+                    if let playerOpen = payload["playerOpen"] as? Bool {
+                        self.bridgeState.playerOpen = playerOpen
+                    }
+                    if let searchOpen = payload["searchOpen"] as? Bool {
+                        self.bridgeState.searchOpen = searchOpen
+                    }
+                    if let detailOpen = payload["detailOpen"] as? Bool {
+                        self.bridgeState.detailOpen = detailOpen
+                    }
+                    if let modalOpen = payload["modalOpen"] as? Bool {
+                        self.bridgeState.modalOpen = modalOpen
+                    }
+                }
+            }
+        case "haptic":
+            let style = (dict["style"] as? String) ?? "light"
+            DispatchQueue.main.async {
+                let fbStyle: UIImpactFeedbackGenerator.FeedbackStyle = (style == "medium") ? .medium : .light
+                UIImpactFeedbackGenerator(style: fbStyle).impactOccurred()
+            }
+        case "orientation":
+            let mode = (dict["mode"] as? String) ?? "auto"
+            DispatchQueue.main.async {
+                BiroOrientationManager.shared.apply(mode: mode)
+            }
+        case "openUrl":
+            if let urlStr = dict["url"] as? String,
+               let u = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                DispatchQueue.main.async {
+                    UIApplication.shared.open(u, options: [:], completionHandler: nil)
+                }
+            }
+        case "enterPip":
+            guard let urlStr = dict["url"] as? String,
+                  let streamUrl = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                 return
             }
-
-            switch type {
-            case "state":
-                if let payload = dict["payload"] as? [String: Any] {
+            let startSec = (dict["startSec"] as? Double) ?? 0
+            let rate = Float((dict["rate"] as? Double) ?? 1.0)
+            DispatchQueue.main.async {
+                guard let hostView = self.bridgeState.webView?.window ?? self.bridgeState.webView else {
+                    return
+                }
+                let ok = BiroNativePipManager.shared.start(
+                    streamUrl: streamUrl,
+                    startSec: startSec,
+                    rate: rate,
+                    in: hostView
+                ) { [weak self] active, sec, wasPlaying in
                     DispatchQueue.main.async {
-                        if let tab = payload["tab"] as? String {
-                            self.bridgeState.activeTab = tab
-                        }
-                        if let view = payload["view"] as? String {
-                            self.bridgeState.activeView = view
-                        }
-                        if let theme = payload["theme"] as? String {
-                            self.bridgeState.isDarkTheme = (theme != "light")
-                        }
-                        if let playerOpen = payload["playerOpen"] as? Bool {
-                            self.bridgeState.playerOpen = playerOpen
-                        }
-                        if let searchOpen = payload["searchOpen"] as? Bool {
-                            self.bridgeState.searchOpen = searchOpen
-                        }
-                        if let detailOpen = payload["detailOpen"] as? Bool {
-                            self.bridgeState.detailOpen = detailOpen
-                        }
-                        if let modalOpen = payload["modalOpen"] as? Bool {
-                            self.bridgeState.modalOpen = modalOpen
-                        }
+                        let js = String(
+                            format: "window.__biroNativePipChanged && window.__biroNativePipChanged(%@, %.3f, %@);",
+                            active ? "true" : "false",
+                            sec,
+                            wasPlaying ? "true" : "false"
+                        )
+                        self?.bridgeState.webView?.evaluateJavaScript(js, completionHandler: nil)
                     }
                 }
-            case "haptic":
-                let style = (dict["style"] as? String) ?? "light"
-                DispatchQueue.main.async {
-                    let fbStyle: UIImpactFeedbackGenerator.FeedbackStyle = (style == "medium") ? .medium : .light
-                    UIImpactFeedbackGenerator(style: fbStyle).impactOccurred()
+                if !ok {
+                    self.bridgeState.webView?.evaluateJavaScript(
+                        "window.__biroNativePipChanged && window.__biroNativePipChanged(false, 0, true);",
+                        completionHandler: nil
+                    )
                 }
-            case "orientation":
-                let mode = (dict["mode"] as? String) ?? "auto"
-                DispatchQueue.main.async {
-                    BiroOrientationManager.shared.apply(mode: mode)
-                }
-            case "openUrl":
-                if let urlStr = dict["url"] as? String,
-                   let u = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                    DispatchQueue.main.async {
-                        UIApplication.shared.open(u, options: [:], completionHandler: nil)
-                    }
-                }
-            case "ocr":
-                guard let reqId = dict["id"] as? Int,
-                      let b64 = dict["imageB64"] as? String else { return }
-                let crop = dict["crop"] as? [Double]
-                BiroVisionOcr.recognize(base64Image: b64, crop: crop) { lines in
-                    guard let jsonData = try? JSONSerialization.data(withJSONObject: lines),
-                          let jsonStr = String(data: jsonData, encoding: .utf8) else {
-                        DispatchQueue.main.async {
-                            self.bridgeState.webView?.evaluateJavaScript(
-                                "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve(\(reqId), []);",
-                                completionHandler: nil
-                            )
-                        }
-                        return
-                    }
+            }
+        case "stopPip":
+            DispatchQueue.main.async {
+                BiroNativePipManager.shared.stop()
+            }
+        case "ocr":
+            guard let reqId = dict["id"] as? Int,
+                  let b64 = dict["imageB64"] as? String else { return }
+            let crop = dict["crop"] as? [Double]
+            BiroVisionOcr.recognize(base64Image: b64, crop: crop) { lines in
+                guard let jsonData = try? JSONSerialization.data(withJSONObject: lines),
+                      let jsonStr = String(data: jsonData, encoding: .utf8) else {
                     DispatchQueue.main.async {
                         self.bridgeState.webView?.evaluateJavaScript(
-                            "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve(\(reqId), \(jsonStr));",
+                            "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve(\(reqId), []);",
                             completionHandler: nil
                         )
                     }
+                    return
                 }
-            default:
-                break
+                DispatchQueue.main.async {
+                    self.bridgeState.webView?.evaluateJavaScript(
+                        "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve(\(reqId), \(jsonStr));",
+                        completionHandler: nil
+                    )
+                }
             }
+        default:
+            break
         }
     }
 }

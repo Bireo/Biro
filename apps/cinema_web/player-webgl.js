@@ -22,7 +22,7 @@
 //        (臻彩影院, 通透动漫, 胶片暗调, 护眼暖光, 电影映射, 臻彩 HDR, RTX HDR).
 //   4. Tear-Free Edge-Aware Optical Flow MEMC (320x180 bilateral flow + 4-tap joint-bilateral upsample).
 
-import { WebGLNeuralSR } from '/assets/player-neural-sr.js';
+import { WebGLNeuralSR } from './player-neural-sr.js';
 
 const VERT_SRC = `#version 300 es
 in vec2 a_pos;

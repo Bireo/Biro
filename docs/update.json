@@ -1,0 +1,60 @@
+{
+  "version": "1.0.7",
+  "tag": "v1.0.7",
+  "released_at": "2026-12-26T08:15:00Z",
+  "repo": "Bireo/Biro",
+  "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.7",
+  "web_url": "https://bireo.github.io/Biro/",
+  "notes": [
+    "新增全端自动更新系统：支持国内多镜像测速免梯子高速拉取与 SHA-256 校验，Windows 无感静默升级并自动重启，Android 无损覆盖安装，iOS/iPadOS 国内加速直链与 AltStore 导入",
+    "修复桌面端内嵌原生 mpv 播放时底层页面透底与置顶 Z 序问题",
+    "新增 GitHub Pages 在线影院站点，打开浏览器即可免费在线观看并一键下载全端客户端"
+  ],
+  "mirrors": [
+    {
+      "id": "gh_proxy_com",
+      "label": "国内加速节点 1 (gh-proxy.com)",
+      "prefix": "https://gh-proxy.com/"
+    },
+    {
+      "id": "gh_proxy_org",
+      "label": "国内加速节点 2 (gh-proxy.org)",
+      "prefix": "https://gh-proxy.org/"
+    },
+    {
+      "id": "hk_gh_proxy",
+      "label": "香港加速节点 (hk.gh-proxy.org)",
+      "prefix": "https://hk.gh-proxy.org/"
+    },
+    {
+      "id": "moeyy",
+      "label": "国内加速节点 3 (moeyy)",
+      "prefix": "https://github.moeyy.xyz/"
+    },
+    {
+      "id": "official",
+      "label": "GitHub 官方直连",
+      "prefix": ""
+    }
+  ],
+  "platforms": {
+    "windows": {
+      "filename": "Biro_1.0.7_x64-setup.exe",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.7/Biro_1.0.7_x64-setup.exe",
+      "size": 0,
+      "sha256": ""
+    },
+    "android": {
+      "filename": "Biro-Android-1.0.7.apk",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.7/Biro-Android-1.0.7.apk",
+      "size": 0,
+      "sha256": ""
+    },
+    "ios": {
+      "filename": "Biro-iOS-1.0.7.ipa",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.7/Biro-iOS-1.0.7.ipa",
+      "size": 0,
+      "sha256": ""
+    }
+  }
+}

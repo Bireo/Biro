@@ -6,10 +6,10 @@
   `dist-release/<full-version>/`.
   Strictly preserves ONLY the clean installer inside `dist-release/<full-version>/`.
 .EXAMPLE
-  .\scripts\package-windows-installer.ps1 -Version "1.0.6"
+  .\scripts\package-windows-installer.ps1 -Version "1.0.7"
 #>
 param(
-    [string]$Version = "1.0.6"
+    [string]$Version = "1.0.7"
 )
 
 $ErrorActionPreference = "Stop"
@@ -144,6 +144,9 @@ Section "Install"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Biro" "UninstallString" '"`$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Biro" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Biro" "NoRepair" 1
+
+  IfSilent 0 +2
+    Exec '"`$INSTDIR\Biro.exe"'
 SectionEnd
 
 Section "Uninstall"

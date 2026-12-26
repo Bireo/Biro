@@ -1,6 +1,6 @@
-import { WebGLCinemaPipeline } from '/assets/player-webgl.js';
-import { CinemaAudioDsp } from '/assets/player-audio.js';
-import { DanmakuOverlay } from '/assets/player-danmaku.js';
+import { WebGLCinemaPipeline } from './player-webgl.js';
+import { CinemaAudioDsp } from './player-audio.js';
+import { DanmakuOverlay } from './player-danmaku.js';
 import {
   SubtitleController,
   AudioTrackController,
@@ -10,9 +10,9 @@ import {
   DlnaRemoteController,
   LanHandoffController,
   PlayerAutoPilot,
-} from '/assets/player-extras.js';
-import { WebCodecsPlayer, probeWebCodecs4kSupport } from '/assets/player-webcodecs.js';
-import { DecodeArbiter, buildOptimalDecodeLadder } from '/assets/decode-arbiter.js';
+} from './player-extras.js';
+import { WebCodecsPlayer, probeWebCodecs4kSupport } from './player-webcodecs.js';
+import { DecodeArbiter, buildOptimalDecodeLadder } from './decode-arbiter.js';
 import {
   initMobileUi,
   syncMobileTabBarThumb,
@@ -21,7 +21,7 @@ import {
   resetMobilePlayerState,
   isMobilePlayerLocked,
   isMobilePopoverOpen,
-} from '/assets/mobile-ui.js';
+} from './mobile-ui.js';
 import {
   fetchHubState,
   renderProfilePage,
@@ -30,7 +30,13 @@ import {
   cleanupHubOnPlayerClose,
   closeHubSheet,
   isHubSubpageOpen,
-} from '/assets/hub-ui.js';
+} from './hub-ui.js';
+import { initAutoUpdater } from './updater-ui.js';
+import {
+  createStaticWebApi,
+  rewriteStaticImageUrl,
+  mountStaticWebClientDownloadButton,
+} from './web-static-api.js';
 
 // ==================== Constants & Labels ====================
 
@@ -481,15 +487,29 @@ function upgradeImageUrl(url, { hero = false } = {}) {
   return out;
 }
 
+function isStaticWebRuntime() {
+  if (typeof window === 'undefined') return false;
+  if (window.__BIRO_STATIC_WEB__ === true) return true;
+  return /\.github\.io$/i.test(window.location?.hostname || '');
+}
+
+let staticWebApiInstance = null;
+function getStaticWebApi() {
+  if (!staticWebApiInstance) staticWebApiInstance = createStaticWebApi();
+  return staticWebApiInstance;
+}
+
 function imgProxy(url, { hero = false, w = 440 } = {}) {
   if (!url) return '';
-  if (url.startsWith('/')) return url;
-  const hdUrl = upgradeImageUrl(url, { hero });
-  if (hero) {
-    // Bypass downscaler completely: serve full-resolution original backdrop (matches Rust warm-up key)
-    return `/api/img?url=${encodeURIComponent(hdUrl)}&w=1920&raw=true`;
+  if (url.startsWith('/')) {
+    return isStaticWebRuntime() && url.startsWith('/api/img') ? rewriteStaticImageUrl(url) : url;
   }
-  return `/api/img?url=${encodeURIComponent(hdUrl)}&w=${w}`;
+  const hdUrl = upgradeImageUrl(url, { hero });
+  const proxied = hero
+    ? // Bypass downscaler completely: serve full-resolution original backdrop (matches Rust warm-up key)
+      `/api/img?url=${encodeURIComponent(hdUrl)}&w=1920&raw=true`
+    : `/api/img?url=${encodeURIComponent(hdUrl)}&w=${w}`;
+  return isStaticWebRuntime() ? rewriteStaticImageUrl(proxied) : proxied;
 }
 
 function formatTime(sec) {
@@ -544,6 +564,7 @@ function showGestureToast(msg, ms = 1200) {
 }
 
 async function probeServerHealth(timeoutMs = 2200) {
+  if (isStaticWebRuntime()) return true;
   const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
@@ -557,6 +578,9 @@ async function probeServerHealth(timeoutMs = 2200) {
 }
 
 async function apiGet(path, { timeoutMs = 16000, retries = 2 } = {}) {
+  if (isStaticWebRuntime() && String(path).startsWith('/api/')) {
+    return await getStaticWebApi().get(path);
+  }
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -591,6 +615,9 @@ async function apiGet(path, { timeoutMs = 16000, retries = 2 } = {}) {
 }
 
 async function apiPost(path, body, { timeoutMs = 25000 } = {}) {
+  if (isStaticWebRuntime() && String(path).startsWith('/api/')) {
+    return await getStaticWebApi().post(path, body);
+  }
   const useTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
   const ctrl = useTimeout && typeof AbortController === 'function' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
@@ -15863,6 +15890,18 @@ async function init() {
   bindCustomContextMenu();
   bindPlayerControls();
   lanHandoff.start();
+  initAutoUpdater({
+    apiGet,
+    apiPost,
+    showToast,
+    openUpdateSettings: () => openSettingsPage('system', { pushNav: true }),
+  });
+  if (isStaticWebRuntime()) {
+    getStaticWebApi()
+      .get('/api/updater/check')
+      .then((m) => mountStaticWebClientDownloadButton(m))
+      .catch(() => mountStaticWebClientDownloadButton());
+  }
   renderHome();
   requestAnimationFrame(() => {
     updateNavGlider();

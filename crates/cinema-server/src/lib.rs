@@ -13,6 +13,7 @@ mod packs;
 mod premium_sources;
 pub mod storage_config;
 mod subtitles;
+pub mod updater;
 mod vod;
 
 use axum::body::Body;
@@ -127,6 +128,8 @@ struct AppState {
     active_data_root: PathBuf,
     /// Persistent user storage location config (unified data root + optional cache/packs/torrent overrides).
     storage_cfg: Arc<RwLock<storage_config::StoragePathsConfig>>,
+    /// Full-platform auto-updater manager (China-accessible manifest racing + mirror failover + SHA-256).
+    updater: updater::UpdateManager,
     /// Bound HTTP port of this embedded server (for passing local proxied streams to native mpv).
     server_port: u16,
 }
@@ -360,6 +363,7 @@ pub async fn start_embedded_server(
         ai_gpu: ai_engine::AiGpuEngine::new(),
         native_mpv: native_mpv::NativeMpvController::new(),
         media_prefetch: Arc::new(media_prefetch::MediaPrefetchEngine::new()),
+        updater: updater::UpdateManager::new(data_dir.join("updates")),
         active_data_root: data_dir,
         storage_cfg: Arc::new(RwLock::new(storage_cfg_initial)),
         server_port: bound_addr.port(),
@@ -546,6 +550,12 @@ pub async fn start_embedded_server(
         )
         .route("/api/storage/pick-folder", post(api_storage_pick_folder))
         .route("/api/storage/open-folder", post(api_storage_open_folder))
+        // Full-Platform Auto-Updater (Windows NSIS / Android APK / iOS / Web)
+        .route("/api/updater/check", get(api_updater_check))
+        .route("/api/updater/status", get(api_updater_status))
+        .route("/api/updater/download", post(api_updater_download))
+        .route("/api/updater/cancel", post(api_updater_cancel))
+        .route("/api/updater/install", post(api_updater_install))
         .with_state(state);
 
     let handle = tokio::spawn(async move {
@@ -4840,6 +4850,53 @@ async fn api_purify_classify_lines(
     Json(req): Json<ocr_purify::ClassifyLinesRequest>,
 ) -> Json<ocr_purify::OcrProbeResponse> {
     Json(ocr_purify::classify_external_lines(req))
+}
+
+// ======================== Auto-Updater API ========================
+
+#[derive(Deserialize, Default)]
+struct UpdaterCheckQuery {
+    force: Option<String>,
+    platform: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct UpdaterDownloadReq {
+    platform: Option<String>,
+    mirror: Option<String>,
+}
+
+async fn api_updater_check(
+    State(state): State<AppState>,
+    Query(q): Query<UpdaterCheckQuery>,
+) -> Json<Value> {
+    let force = parse_bool_flag(q.force.as_deref());
+    let snap = state.updater.check_for_updates(force, q.platform).await;
+    Json(json!({ "ok": snap.error.is_none(), "state": snap }))
+}
+
+async fn api_updater_status(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "ok": true, "state": state.updater.get_state() }))
+}
+
+async fn api_updater_download(
+    State(state): State<AppState>,
+    req: Option<Json<UpdaterDownloadReq>>,
+) -> Json<Value> {
+    let body = req.map(|Json(v)| v).unwrap_or_default();
+    let custom_mirror = body.mirror.or_else(|| {
+        let cfg = state.packs.get_config();
+        (!cfg.custom_github_mirror.trim().is_empty()).then_some(cfg.custom_github_mirror)
+    });
+    Json(state.updater.start_download(body.platform, custom_mirror).await)
+}
+
+async fn api_updater_cancel(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "ok": true, "state": state.updater.cancel_download() }))
+}
+
+async fn api_updater_install(State(state): State<AppState>) -> Json<Value> {
+    Json(state.updater.trigger_install())
 }
 
 fn media_item_to_card(m: core_domain::MediaItem) -> WebMediaCard {

@@ -1,6 +1,16 @@
 // Biro Personal Center ("我的") + Focused Channel Sheets + Clean Apple/Infuse Settings
 // Zero visual clutter on landing screens; every capability stays 1 click away in a focused sheet.
 
+import {
+  getUpdaterState,
+  subscribeUpdater,
+  checkForUpdates,
+  startAppUpdateDownload,
+  cancelAppUpdateDownload,
+  installDownloadedUpdate,
+  openExternalLink,
+} from './updater-ui.js';
+
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
@@ -150,6 +160,265 @@ let cachedStoragePaths = null;
 let storagePathsFetching = false;
 let storagePathsFetchedOnce = false;
 let storageSubPathsOpen = false;
+let unsubscribeSettingsUpdater = null;
+
+const AUTO_CHECK_UPDATE_KEY = 'biro_auto_check_update';
+
+function isAutoCheckUpdateEnabled() {
+  try {
+    return localStorage.getItem(AUTO_CHECK_UPDATE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function formatUpdaterBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatUpdaterSpeed(bps) {
+  const n = Number(bps) || 0;
+  if (n <= 0) return '';
+  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB/s`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB/s`;
+}
+
+async function copyTextToClipboard(text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function classifyUrlPlatform(url, hint = '') {
+  const h = String(hint || '').toLowerCase();
+  if (h.includes('win')) return 'windows';
+  if (h.includes('android') || h.includes('apk')) return 'android';
+  if (h.includes('ios') || h.includes('ipad') || h.includes('ipa')) return 'ios';
+  const low = String(url || '').toLowerCase();
+  if (/\.exe(\?|$)|\.msi(\?|$)|win64|x64-setup/.test(low)) return 'windows';
+  if (/\.apk(\?|$)|android/.test(low)) return 'android';
+  if (/\.ipa(\?|$)|ios|ipad/.test(low)) return 'ios';
+  return '';
+}
+
+function resolveUpdaterUrls(u) {
+  const out = { windows: '', android: '', ios: '', primary: '', release: u.release_url || u.web_url || '' };
+  const assign = (url, hint) => {
+    const clean = String(url || '').trim();
+    if (!clean) return;
+    if (!out.primary) out.primary = clean;
+    const plat = classifyUrlPlatform(clean, hint);
+    if (plat && !out[plat]) out[plat] = clean;
+  };
+  const visit = (val, hint = '') => {
+    if (!val) return;
+    if (typeof val === 'string') return assign(val, hint);
+    if (Array.isArray(val)) {
+      val.forEach((item) => visit(item, hint));
+      return;
+    }
+    if (typeof val === 'object') {
+      if (val.url || val.download_url || val.href) {
+        assign(val.url || val.download_url || val.href, val.platform || val.kind || val.filename || val.name || hint);
+      }
+      for (const key of ['windows', 'win', 'android', 'apk', 'ios', 'ipad', 'ipa']) {
+        if (val[key]) visit(val[key], key);
+      }
+    }
+  };
+  visit(u.mirrors_resolved);
+  visit(u.assets);
+  if (u.download_url) assign(u.download_url, u.platform);
+  if (u.platform === 'windows' && out.windows) out.primary = out.windows;
+  else if (u.platform === 'android' && out.android) out.primary = out.android;
+  else if ((u.platform === 'ios' || u.platform === 'ipad') && out.ios) out.primary = out.ios;
+  return out;
+}
+
+function getUpdaterCardSig(u) {
+  return [
+    u.stage || 'idle',
+    u.has_update ? '1' : '0',
+    u.current_version || '',
+    u.latest_version || '',
+    u.error || '',
+    (u.notes || []).length,
+    u.platform || '',
+  ].join('|');
+}
+
+function renderAboutVersionHtml(u) {
+  const cur = u.current_version || '1.0.7';
+  const badge =
+    u.has_update && u.latest_version
+      ? `<span class="meta-pill gold">发现新版本 v${esc(u.latest_version)}</span>`
+      : `<span class="meta-pill ok">已是最新</span>`;
+  return `<div class="update-version-pills"><span class="meta-pill">Biro v${esc(cur)}</span>${badge}</div>`;
+}
+
+function renderUpdaterProgressText(u) {
+  const pct = Math.round(Math.max(0, Math.min(100, Number(u.percent) || 0)));
+  const parts = [`${pct}%`];
+  if (u.downloaded_bytes > 0) {
+    const totalStr = u.total_bytes > 0 ? formatUpdaterBytes(u.total_bytes) : '计算中';
+    parts.push(`${formatUpdaterBytes(u.downloaded_bytes)} / ${totalStr}`);
+  }
+  const spd = formatUpdaterSpeed(u.speed_bps);
+  if (spd) parts.push(spd);
+  return parts.join(' · ');
+}
+
+function renderUpdaterMirrorLabel(u) {
+  const stageLabels = {
+    downloading: '正在高速下载',
+    verifying: '正在校验安装包',
+    ready: '安装包已就绪',
+    installing: '正在无感升级并重启',
+  };
+  const base = stageLabels[u.stage] || '国内加速节点';
+  return u.active_mirror ? `${base} · ${u.active_mirror}` : base;
+}
+
+function renderUpdaterCardInnerHtml(u) {
+  const cur = u.current_version || '1.0.7';
+  const stage = u.stage || 'idle';
+  const checking = stage === 'checking';
+  const isDownloading = stage === 'downloading' || stage === 'verifying';
+  const showProgress = isDownloading || stage === 'ready' || stage === 'installing';
+  const showDetails = Boolean(u.has_update) || showProgress || Boolean(u.error);
+  const autoCheck = isAutoCheckUpdateEnabled();
+  const urls = resolveUpdaterUrls(u);
+  const plat = u.platform || 'web';
+
+  let statusPill = `<span class="meta-pill ok">已是最新</span>`;
+  if (checking) {
+    statusPill = `<span class="meta-pill">检查中…</span>`;
+  } else if (u.has_update && u.latest_version) {
+    statusPill = `<span class="meta-pill gold">发现新版本 v${esc(u.latest_version)}</span>`;
+  }
+
+  let actionsHtml = '';
+  if (plat === 'windows') {
+    if (isDownloading) {
+      actionsHtml = `<button class="action-btn outline" id="btnCancelAppUpdate" type="button">取消下载</button>`;
+    } else if (stage === 'ready') {
+      actionsHtml = `<button class="action-btn" id="btnInstallAppUpdate" type="button">立即重启完成更新</button>`;
+    } else if (stage === 'installing') {
+      actionsHtml = `<button class="action-btn" type="button" disabled>正在无感升级…</button>`;
+    } else if (u.has_update) {
+      actionsHtml = `
+        <button class="action-btn" id="btnStartAppUpdate" type="button">一键无感更新</button>
+        ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">发布说明 ↗</button>` : ''}
+      `;
+    }
+  } else if (plat === 'android') {
+    if (isDownloading) {
+      actionsHtml = `<button class="action-btn outline" id="btnCancelAppUpdate" type="button">取消下载</button>`;
+    } else if (stage === 'ready') {
+      actionsHtml = `<button class="action-btn" id="btnInstallAppUpdate" type="button">安装更新</button>`;
+    } else if (u.has_update) {
+      actionsHtml = `
+        <button class="action-btn" id="btnStartAppUpdate" type="button">下载并无损升级 APK</button>
+        ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">发布说明 ↗</button>` : ''}
+      `;
+    }
+  } else if (plat === 'ios' || plat === 'ipad') {
+    const ipaUrl = urls.ios || urls.primary || urls.release;
+    const altUrl = ipaUrl ? `altstore://install?url=${encodeURIComponent(ipaUrl)}` : '';
+    actionsHtml = `
+      <button class="action-btn" data-updater-open="${esc(ipaUrl)}" type="button" ${ipaUrl ? '' : 'disabled'}>高速下载 IPA</button>
+      <button class="action-btn outline" data-updater-open="${esc(altUrl)}" type="button" ${altUrl ? '' : 'disabled'}>AltStore 导入</button>
+      <button class="action-btn outline" data-updater-copy="${esc(ipaUrl)}" type="button" ${ipaUrl ? '' : 'disabled'}>复制国内加速链接</button>
+    `;
+  } else {
+    const winUrl = urls.windows || urls.release;
+    const apkUrl = urls.android || urls.release;
+    const ipaUrl = urls.ios || urls.release;
+    actionsHtml = `
+      <div class="update-web-caption">下载桌面 / 移动端客户端</div>
+      <div class="update-actions-row">
+        <button class="action-btn" data-updater-open="${esc(winUrl)}" type="button" ${winUrl ? '' : 'disabled'}>Windows (.exe)</button>
+        <button class="action-btn outline" data-updater-open="${esc(apkUrl)}" type="button" ${apkUrl ? '' : 'disabled'}>Android (.apk)</button>
+        <button class="action-btn outline" data-updater-open="${esc(ipaUrl)}" type="button" ${ipaUrl ? '' : 'disabled'}>iOS / iPadOS (.ipa)</button>
+        ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">GitHub Release ↗</button>` : ''}
+      </div>
+    `;
+  }
+
+  const pct = Math.max(0, Math.min(100, Number(u.percent) || 0));
+
+  return `
+    <div class="setting-row">
+      <div class="update-card-head-main">
+        <div class="setting-row-label">当前版本 Biro v${esc(cur)}</div>
+        <div class="update-version-pills" style="margin-top:4px">${statusPill}</div>
+      </div>
+      <button class="action-btn outline" id="btnCheckAppUpdate" type="button" ${checking || isDownloading ? 'disabled' : ''}>${checking ? '检查中…' : '检查更新'}</button>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-row-label">启动时自动检测更新</div>
+        <div class="setting-row-desc">后台静默检查国内镜像新版本，不打断观影</div>
+      </div>
+      <label class="ios-switch sm"><input type="checkbox" id="chkAutoCheckUpdate" ${autoCheck ? 'checked' : ''} /><i></i></label>
+    </div>
+    ${
+      showDetails
+        ? `<div class="setting-row col update-detail-row">
+            ${
+              u.notes && u.notes.length
+                ? `<ul class="update-card-notes">${u.notes.map((line) => `<li>${esc(line)}</li>`).join('')}</ul>`
+                : ''
+            }
+            ${
+              showProgress
+                ? `<div class="update-progress-wrap">
+                    <div class="update-mirror-meta">
+                      <span data-updater-mirror-label>${esc(renderUpdaterMirrorLabel(u))}</span>
+                      <span data-updater-stats>${esc(renderUpdaterProgressText(u))}</span>
+                    </div>
+                    <div class="update-progress-track">
+                      <span class="update-progress-fill ${stage === 'verifying' ? 'is-verifying' : ''}" style="width:${pct.toFixed(1)}%"></span>
+                    </div>
+                  </div>`
+                : u.active_mirror
+                  ? `<div class="update-mirror-meta"><span>加速节点 · ${esc(u.active_mirror)}</span></div>`
+                  : ''
+            }
+            ${u.error ? `<div class="update-error-msg">${esc(u.error)}</div>` : ''}
+            ${
+              actionsHtml
+                ? plat === 'web'
+                  ? actionsHtml
+                  : `<div class="update-actions-row">${actionsHtml}</div>`
+                : ''
+            }
+          </div>`
+        : ''
+    }
+  `;
+}
 
 export function getCachedHubState() {
   return hubCache;
@@ -256,8 +525,8 @@ export function renderProfilePage(ctx, initialSubpage = null) {
       <header class="me-header">
         <div class="me-identity">
           <div class="me-avatar">
-            <img class="brand-icon-dark" src="/assets/biro-logo-dark.png" alt="Biro" />
-            <img class="brand-icon-light" src="/assets/biro-logo-light.png" alt="Biro" />
+            <img class="brand-icon-dark" src="./assets/biro-logo-dark.png" alt="Biro" />
+            <img class="brand-icon-light" src="./assets/biro-logo-light.png" alt="Biro" />
           </div>
           <div style="min-width:0">
             <h1 class="me-title">${esc(state.settings.deviceName || 'Biro 影院')}</h1>
@@ -1732,6 +2001,7 @@ export function renderRevampedSettingsPage(ctx) {
     const quotaMb = Math.round(quota / (1024 * 1024));
     const pct = Math.min(100, quota > 0 ? (used / quota) * 100 : 0);
     const hw = state.hardware;
+    const updaterState = getUpdaterState();
     const autoClearOn = Boolean(policy.auto_clear_enabled);
     const intervalDays = Number(policy.auto_clear_interval_days) || 7;
     const intervalLabelMap = { 1: '每天', 3: '每 3 天', 7: '每 7 天', 30: '每 30 天' };
@@ -1879,6 +2149,11 @@ export function renderRevampedSettingsPage(ctx) {
         </details>
       </div>
 
+      <div class="settings-group-title" style="margin-top:18px">软件更新</div>
+      <div class="settings-group" id="biroUpdaterCard" data-updater-sig="${esc(getUpdaterCardSig(updaterState))}">
+        ${renderUpdaterCardInnerHtml(updaterState)}
+      </div>
+
       <div class="settings-group" style="margin-top:14px">
         <div class="setting-row">
           <div class="setting-row-label">图形处理器</div>
@@ -1886,7 +2161,7 @@ export function renderRevampedSettingsPage(ctx) {
         </div>
         <div class="setting-row">
           <div class="setting-row-label">版本</div>
-          <span class="meta-pill">Biro v1.0.6</span>
+          <div id="biroAboutVersionMeta">${renderAboutVersionHtml(updaterState)}</div>
         </div>
       </div>
     `;
@@ -2180,6 +2455,74 @@ export function renderRevampedSettingsPage(ctx) {
         renderRevampedSettingsPage(ctx);
       }
     });
+
+    const bindUpdaterCardEvents = (cardEl) => {
+      if (!cardEl) return;
+      $('#btnCheckAppUpdate', cardEl)?.addEventListener('click', () => {
+        checkForUpdates({ force: true, silent: false });
+      });
+      $('#chkAutoCheckUpdate', cardEl)?.addEventListener('change', (e) => {
+        const on = Boolean(e.target.checked);
+        try {
+          localStorage.setItem(AUTO_CHECK_UPDATE_KEY, on ? '1' : '0');
+        } catch {}
+        showToast(on ? '已开启启动时自动检测更新' : '已关闭启动时自动检测更新');
+      });
+      $('#btnStartAppUpdate', cardEl)?.addEventListener('click', () => {
+        startAppUpdateDownload('auto');
+      });
+      $('#btnCancelAppUpdate', cardEl)?.addEventListener('click', () => {
+        cancelAppUpdateDownload();
+      });
+      $('#btnInstallAppUpdate', cardEl)?.addEventListener('click', () => {
+        installDownloadedUpdate();
+      });
+      $$('[data-updater-open]', cardEl).forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const url = btn.dataset.updaterOpen;
+          if (url) openExternalLink(url);
+        });
+      });
+      $$('[data-updater-copy]', cardEl).forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const url = btn.dataset.updaterCopy;
+          const ok = await copyTextToClipboard(url);
+          showToast(ok ? '已复制国内加速链接' : '复制失败，请手动长按复制');
+        });
+      });
+    };
+
+    const updaterCard = $('#biroUpdaterCard', root);
+    if (updaterCard) {
+      bindUpdaterCardEvents(updaterCard);
+      unsubscribeSettingsUpdater?.();
+      unsubscribeSettingsUpdater = subscribeUpdater((u) => {
+        if (!updaterCard.isConnected) {
+          unsubscribeSettingsUpdater?.();
+          unsubscribeSettingsUpdater = null;
+          return;
+        }
+        const verMeta = $('#biroAboutVersionMeta', root);
+        if (verMeta) verMeta.innerHTML = renderAboutVersionHtml(u);
+
+        const nextSig = getUpdaterCardSig(u);
+        if (updaterCard.dataset.updaterSig === nextSig && u.stage === 'downloading') {
+          const fill = $('.update-progress-fill', updaterCard);
+          if (fill) fill.style.width = `${Math.max(0, Math.min(100, Number(u.percent) || 0)).toFixed(1)}%`;
+          const mirrorLbl = $('[data-updater-mirror-label]', updaterCard);
+          if (mirrorLbl) mirrorLbl.textContent = renderUpdaterMirrorLabel(u);
+          const statsLbl = $('[data-updater-stats]', updaterCard);
+          if (statsLbl) statsLbl.textContent = renderUpdaterProgressText(u);
+          return;
+        }
+        updaterCard.dataset.updaterSig = nextSig;
+        updaterCard.innerHTML = renderUpdaterCardInnerHtml(u);
+        bindUpdaterCardEvents(updaterCard);
+      });
+    } else {
+      unsubscribeSettingsUpdater?.();
+      unsubscribeSettingsUpdater = null;
+    }
   };
 
   const existing = $('#settingsShell', main);

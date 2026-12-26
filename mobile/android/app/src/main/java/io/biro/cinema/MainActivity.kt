@@ -2,10 +2,13 @@ package io.biro.cinema
 
 import android.annotation.SuppressLint
 import android.app.PictureInPictureParams
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Rational
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -18,6 +21,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -37,7 +41,7 @@ class MainActivity : AppCompatActivity() {
     private var isDarkTheme: Boolean = true
 
     companion object {
-        private const val ASSET_VERSION = "1.0.6-r3"
+        private const val ASSET_VERSION = "1.0.7-r1"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -226,6 +230,12 @@ class MainActivity : AppCompatActivity() {
                 },
                 setOrientation: function(mode) {
                   try { BiroAndroidBridge.setOrientation(mode || 'auto'); } catch (e) {}
+                },
+                installApk: function(localPath) {
+                  try { return Boolean(BiroAndroidBridge.installApk(String(localPath || ''))); } catch (e) { return false; }
+                },
+                openExternalUrl: function(url) {
+                  try { BiroAndroidBridge.openExternalUrl(String(url || '')); } catch (e) {}
                 }
               };
               if (window.__biroRefreshPlatform) window.__biroRefreshPlatform();
@@ -305,6 +315,69 @@ class MainActivity : AppCompatActivity() {
                     "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                     else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun installApk(localPath: String): Boolean {
+            val apkFile = File(localPath)
+            if (!apkFile.exists() || !apkFile.isFile) {
+                runOnUiThread {
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('biro-toast',{detail:'未找到已下载的 APK 安装包'}));",
+                        null,
+                    )
+                }
+                return false
+            }
+            runOnUiThread {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                        val permIntent = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName"),
+                        ).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(permIntent)
+                        webView.evaluateJavascript(
+                            "window.dispatchEvent(new CustomEvent('biro-toast',{detail:'请允许安装未知应用后返回再次点击安装'}));",
+                            null,
+                        )
+                        return@runOnUiThread
+                    }
+                    val uri = FileProvider.getUriForFile(
+                        this@MainActivity,
+                        "${packageName}.fileprovider",
+                        apkFile,
+                    )
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                } catch (_: Throwable) {
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('biro-toast',{detail:'唤起系统安装器失败，请稍后重试'}));",
+                        null,
+                    )
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun openExternalUrl(url: String) {
+            val trimmed = url.trim()
+            if (trimmed.isEmpty()) return
+            runOnUiThread {
+                try {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                } catch (_: Throwable) {
                 }
             }
         }

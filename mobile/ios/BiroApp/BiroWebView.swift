@@ -87,6 +87,11 @@ struct BiroWebView: UIViewRepresentable {
                 window.webkit.messageHandlers.biroBridge.postMessage({ type: 'orientation', mode: mode || 'auto' });
               } catch (e) {}
             },
+            openExternalUrl: function(url) {
+              try {
+                window.webkit.messageHandlers.biroBridge.postMessage({ type: 'openUrl', url: String(url || '') });
+              } catch (e) {}
+            },
             ocrProbe: function(imageB64, crop) {
               return new Promise(function(resolve) {
                 const id = ocrSeq++;
@@ -193,6 +198,13 @@ struct BiroWebView: UIViewRepresentable {
                 let mode = (dict["mode"] as? String) ?? "auto"
                 DispatchQueue.main.async {
                     BiroOrientationManager.shared.apply(mode: mode)
+                }
+            case "openUrl":
+                if let urlStr = dict["url"] as? String,
+                   let u = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    DispatchQueue.main.async {
+                        UIApplication.shared.open(u, options: [:], completionHandler: nil)
+                    }
                 }
             case "ocr":
                 guard let reqId = dict["id"] as? Int,

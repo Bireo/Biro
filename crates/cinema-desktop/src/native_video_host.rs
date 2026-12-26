@@ -29,11 +29,12 @@ mod imp {
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
         BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
-        EndDeferWindowPos, GetClientRect, IsIconic, IsWindow, IsWindowVisible, RegisterClassExW,
-        SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-        WM_ACTIVATE, WM_EXITSIZEMOVE, WM_MOVE, WM_NCDESTROY, WM_SHOWWINDOW, WM_SIZE,
-        WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+        EndDeferWindowPos, GetClientRect, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible,
+        RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE,
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SW_HIDE, WM_ACTIVATE, WM_EXITSIZEMOVE, WM_MOVE, WM_NCDESTROY, WM_SHOWWINDOW, WM_SIZE,
+        WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     const SUBCLASS_ID: usize = 0xB180_0001;
@@ -108,6 +109,14 @@ mod imp {
                     let _ = ShowWindow(vid, SW_HIDE);
                     self.syncing.store(false, Ordering::Release);
                     return;
+                }
+
+                // Keep HWND_VIDEO in the exact same topmost Z-order band as HWND_UI (for Pin / Mini-PiP)
+                let ui_topmost = (GetWindowLongPtrW(ui, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                let vid_topmost = (GetWindowLongPtrW(vid, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0) != 0;
+                if ui_topmost != vid_topmost {
+                    let band = if ui_topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                    let _ = SetWindowPos(vid, Some(band), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
                 }
 
                 let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
@@ -219,8 +228,7 @@ mod imp {
 
         if !state_ptr.is_null() {
             match msg {
-                WM_WINDOWPOSCHANGING
-                | WM_WINDOWPOSCHANGED
+                WM_WINDOWPOSCHANGED
                 | WM_MOVE
                 | WM_SIZE
                 | WM_SHOWWINDOW

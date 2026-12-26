@@ -6231,9 +6231,25 @@ body.native-embedded-active #playerStage {
   background: transparent !important;
 }
 
+/* Strictly remove all underlying non-player views from the WebView2 compositor tree so HWND_VIDEO (mpv)
+   shines through cleanly with ZERO page bleed-through and ZERO transparent-swapchain mask/tile artifacts. */
+body.native-embedded-active #appMain,
+body.native-embedded-active #topNav,
+body.native-embedded-active #winDock,
+body.native-embedded-active #mobileTabBar,
+body.native-embedded-active #searchBackdrop,
+body.native-embedded-active #searchIsland,
+body.native-embedded-active #topProgressBar,
+body.native-embedded-active #lanHandoffBanner,
+body.native-embedded-active #pipFloatingReturnPill {
+  display: none !important;
+}
+
 body.native-embedded-active #cinemaVideo,
-body.native-embedded-active #webglCanvas {
+body.native-embedded-active #webglCanvas,
+body.native-embedded-active #webcodecsCanvas {
   opacity: 0 !important;
+  visibility: hidden !important;
   pointer-events: none !important;
 }
 

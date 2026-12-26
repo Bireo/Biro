@@ -6507,6 +6507,9 @@ function startEmbeddedHudTicker() {
     if (!state.player.isDraggingSeek) {
       const cur = mpvRemote.getDisplayTime() || 0;
       const dur = mpvRemote.duration || 0;
+      if ((mpvRemote.videoW > 0 || cur > 0.05) && !$('#playerLoader')?.classList.contains('hidden')) {
+        $('#playerLoader')?.classList.add('hidden');
+      }
       const curEl = $('#timeCurrent');
       const totEl = $('#timeTotal');
       if (curEl) curEl.textContent = formatTime(cur);
@@ -6545,6 +6548,9 @@ function startEmbeddedHudTicker() {
 function enterEmbeddedNativeHost() {
   const host = getNativeHostInfo();
   if (!isWindowsDesktop() || !host.supported || !(Number(host.wid) > 0)) return false;
+  if (!state.player.nativeEmbedded) {
+    state.player._embeddedSavedScrollY = window.scrollY || document.documentElement.scrollTop || 0;
+  }
   state.player.nativeEmbedded = true;
   document.documentElement.classList.add('native-embedded-active');
   document.body.classList.add('native-embedded-active');
@@ -6556,10 +6562,22 @@ function enterEmbeddedNativeHost() {
 
 function exitEmbeddedNativeHost({ stopMpv = false, suppressResume = false } = {}) {
   stopEmbeddedHudTicker();
+  clearTimeout(state.player._embeddedLoaderTimer);
   const wasEmbedded = Boolean(state.player.nativeEmbedded);
+  const savedY = state.player._embeddedSavedScrollY || 0;
+  state.player._embeddedSavedScrollY = 0;
   state.player.nativeEmbedded = false;
   document.documentElement.classList.remove('native-embedded-active');
   document.body.classList.remove('native-embedded-active');
+  if (wasEmbedded && savedY > 0) {
+    requestAnimationFrame(() => {
+      try {
+        window.scrollTo({ top: savedY, behavior: 'instant' });
+      } catch {
+        window.scrollTo(0, savedY);
+      }
+    });
+  }
   if (wasEmbedded && isWindowsDesktop()) {
     desktopIpc('exit_native_video');
   }
@@ -8924,6 +8942,9 @@ async function launchNativeGpuPlayback({
 
   state.player._suppressMpvStopResume = true;
   if (canEmbed) {
+    const lt = $('#loaderText');
+    if (lt) lt.textContent = '正在启动原生 GPU-Next 影院引擎…';
+    $('#playerLoader')?.classList.remove('hidden');
     enterEmbeddedNativeHost();
   }
   try {
@@ -8944,6 +8965,11 @@ async function launchNativeGpuPlayback({
       clean_letterbox: enh.purify?.clean_letterbox_ads !== false,
       split_compare: enh.split_compare_ratio != null ? enh.split_compare_ratio : null,
     });
+    if (!state.player.open) {
+      if (canEmbed) exitEmbeddedNativeHost({ stopMpv: true, suppressResume: true });
+      state.player._suppressMpvStopResume = false;
+      return false;
+    }
     if (res.ok && res.session) {
       const embedded = Boolean(canEmbed && res.session.embedded);
       videoEl?.pause();
@@ -8965,7 +8991,10 @@ async function launchNativeGpuPlayback({
       });
       if (embedded) {
         startEmbeddedHudTicker();
-        $('#playerLoader')?.classList.add('hidden');
+        clearTimeout(state.player._embeddedLoaderTimer);
+        state.player._embeddedLoaderTimer = setTimeout(() => {
+          $('#playerLoader')?.classList.add('hidden');
+        }, 4200);
         syncPlayPauseIcons();
         syncEnhancementUi();
       }

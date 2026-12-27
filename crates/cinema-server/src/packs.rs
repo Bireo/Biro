@@ -130,7 +130,7 @@ pub struct MirrorProbeResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackInstallProgress {
     pub pack_id: String,
-    /// `"idle"` | `"downloading"` | `"verifying"` | `"completed"` | `"cancelled"` | `"failed"`
+    /// `"idle"` | `"downloading"` | `"verifying"` | `"merging"` | `"extracting"` | `"completed"` | `"cancelled"` | `"failed"`
     pub status: String,
     pub current_file: String,
     pub active_mirror: String,
@@ -1296,18 +1296,48 @@ impl PackManager {
                             }
                             self.set_progress(PackInstallProgress {
                                 pack_id: def.id.clone(),
-                                status: "verifying".into(),
+                                status: "extracting".into(),
                                 current_file: asset.rel_path.clone(),
-                                active_mirror: "正在解压至本地引擎目录…".into(),
+                                active_mirror: "本地解压部署".into(),
                                 files_done: idx,
                                 files_total,
                                 downloaded_bytes: completed_bytes,
                                 total_bytes: def.approx_total_bytes.max(completed_bytes),
                                 speed_bps: 0,
-                                message: format!("正在解压 {}…", asset.rel_path),
+                                message: format!("正在解压 {}（已用 0 秒）…", asset.rel_path),
                                 error: None,
                             });
-                            if let Err(e) = extract_archive_to(&dst, &target_dir) {
+                            let dst_clone = dst.clone();
+                            let target_clone = target_dir.clone();
+                            let mut ex_task = tokio::task::spawn_blocking(move || {
+                                extract_archive_to(&dst_clone, &target_clone)
+                            });
+                            let ex_started = Instant::now();
+                            let ex_res = loop {
+                                tokio::select! {
+                                    res = &mut ex_task => break res,
+                                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                                        let secs = ex_started.elapsed().as_secs();
+                                        self.set_progress(PackInstallProgress {
+                                            pack_id: def.id.clone(),
+                                            status: "extracting".into(),
+                                            current_file: asset.rel_path.clone(),
+                                            active_mirror: "本地解压部署".into(),
+                                            files_done: idx,
+                                            files_total,
+                                            downloaded_bytes: completed_bytes,
+                                            total_bytes: def.approx_total_bytes.max(completed_bytes),
+                                            speed_bps: 0,
+                                            message: format!("正在解压 {}（已耗时 {secs} 秒）…", asset.rel_path),
+                                            error: None,
+                                        });
+                                    }
+                                }
+                            };
+                            let ex_outcome = ex_res
+                                .map_err(|e| format!("解压任务中断: {e}"))
+                                .and_then(|inner| inner);
+                            if let Err(e) = ex_outcome {
                                 self.cleanup_failed_install(&dir, &def, &newly_written_files);
                                 self.set_progress(PackInstallProgress {
                                     pack_id: def.id,
@@ -1358,18 +1388,55 @@ impl PackManager {
             let target_plugins = dir.join("vapoursynth").join("vs-plugins");
             self.set_progress(PackInstallProgress {
                 pack_id: def.id.clone(),
-                status: "verifying".into(),
+                status: "merging".into(),
                 current_file: "vsmlrt-windows-x64-tensorrt.v15.16.7z".into(),
-                active_mirror: "正在合并并解压 NVIDIA TensorRT FP16 引擎…".into(),
+                active_mirror: "合并分卷并部署".into(),
                 files_done: files_total,
                 files_total,
                 downloaded_bytes: completed_bytes,
                 total_bytes: def.approx_total_bytes.max(completed_bytes),
                 speed_bps: 0,
-                message: "正在合并分卷并部署 TensorRT FP16 运行时（首次约需 20–40 秒）…".into(),
+                message: "正在合并 2.5GB 分卷并解压 TensorRT FP16 引擎（已耗时 0 秒 · 预计约 30–60 秒）…".into(),
                 error: None,
             });
-            if let Err(e) = extract_split_7z_to(&[p1, p2], &target_plugins) {
+            let plugins_clone = target_plugins.clone();
+            let mut split_task = tokio::task::spawn_blocking(move || {
+                extract_split_7z_to(&[p1, p2], &plugins_clone)
+            });
+            let split_started = Instant::now();
+            let split_res = loop {
+                tokio::select! {
+                    res = &mut split_task => break res,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        let secs = split_started.elapsed().as_secs();
+                        let stage = if secs < 10 { "merging" } else { "extracting" };
+                        let label = if secs < 10 { "合并分卷" } else { "解压部署" };
+                        let est = 45u64.saturating_sub(secs);
+                        let eta_text = if est > 3 {
+                            format!("预计剩余约 {est} 秒")
+                        } else {
+                            "即将完成".to_string()
+                        };
+                        self.set_progress(PackInstallProgress {
+                            pack_id: def.id.clone(),
+                            status: stage.into(),
+                            current_file: "vsmlrt-windows-x64-tensorrt.v15.16.7z".into(),
+                            active_mirror: label.into(),
+                            files_done: files_total,
+                            files_total,
+                            downloaded_bytes: completed_bytes,
+                            total_bytes: def.approx_total_bytes.max(completed_bytes),
+                            speed_bps: 0,
+                            message: format!("正在{label} TensorRT FP16 引擎（已耗时 {secs} 秒 · {eta_text}）…"),
+                            error: None,
+                        });
+                    }
+                }
+            };
+            let split_outcome = split_res
+                .map_err(|e| format!("分卷解压任务中断: {e}"))
+                .and_then(|inner| inner);
+            if let Err(e) = split_outcome {
                 self.cleanup_failed_install(&dir, &def, &newly_written_files);
                 self.set_progress(PackInstallProgress {
                     pack_id: def.id,

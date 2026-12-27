@@ -5217,7 +5217,9 @@ async function fetchPacksStatus({ silent = false } = {}) {
         updateNativeGpuBadge();
       }
       const anyBusy = state.packsData.packs.some(
-        (p) => p.progress && (p.progress.status === 'downloading' || p.progress.status === 'verifying')
+        (p) =>
+          p.progress &&
+          ['downloading', 'verifying', 'merging', 'extracting'].includes(p.progress.status)
       );
       if (anyBusy && $('#resourcePacksHost')) {
         if (!state.packsData.pollTimer) {
@@ -5249,6 +5251,21 @@ function formatBytesHuman(bytes) {
   if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
   if (b >= 1024) return `${(b / 1024).toFixed(0)} KB`;
   return `${b} B`;
+}
+
+function formatEtaShort(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s >= 3600) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return `${h} 小时 ${m} 分`;
+  }
+  if (s >= 60) {
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m} 分 ${r} 秒`;
+  }
+  return `${Math.max(1, s)} 秒`;
 }
 
 function renderResourcePacksInnerHtml() {
@@ -5284,19 +5301,40 @@ function renderResourcePacksInnerHtml() {
     ? visiblePacks
         .map((p) => {
           const prog = p.progress;
-          const isBusy = prog && (prog.status === 'downloading' || prog.status === 'verifying');
+          const busyStatuses = ['downloading', 'verifying', 'merging', 'extracting'];
+          const isBusy = prog && busyStatuses.includes(prog.status);
           const pct =
             isBusy && prog.total_bytes > 0
               ? Math.min(100, Math.round((prog.downloaded_bytes * 100) / prog.total_bytes))
               : p.installed
                 ? 100
                 : 0;
+          const stageLabelMap = {
+            downloading: '下载中',
+            verifying: '校验中',
+            merging: '合并中',
+            extracting: '解压中',
+          };
+          const stageLabel = isBusy ? stageLabelMap[prog.status] || '处理中' : '';
           const statusTag = isBusy
-            ? `<span class="meta-pill warn">下载中 ${pct}%</span>`
+            ? `<span class="meta-pill warn">${esc(stageLabel)} ${prog.status === 'downloading' ? `${pct}%` : '· 进行中'}</span>`
             : p.installed
               ? `<span class="meta-pill ok">已安装 · ${formatBytesHuman(p.installed_bytes)}</span>`
               : `<span class="meta-pill">未安装 · 约 ${formatBytesHuman(p.approx_total_bytes)}</span>`;
-          const speedStr = isBusy && prog.speed_bps > 0 ? ` · ${formatBytesHuman(prog.speed_bps)}/s` : '';
+          let liveStats = '';
+          if (isBusy && prog.status === 'downloading') {
+            const parts = [];
+            if (prog.total_bytes > 0) {
+              parts.push(`${formatBytesHuman(prog.downloaded_bytes)} / ${formatBytesHuman(prog.total_bytes)}`);
+            }
+            if (prog.speed_bps > 0) {
+              parts.push(`${formatBytesHuman(prog.speed_bps)}/s`);
+              const rem = Math.max(0, (prog.total_bytes || 0) - (prog.downloaded_bytes || 0));
+              if (rem > 0) parts.push(`预计剩余 ${formatEtaShort(rem / prog.speed_bps)}`);
+              else parts.push('正在校验落盘…');
+            }
+            liveStats = parts.length ? ` · ${parts.join(' · ')}` : '';
+          }
           return `
             <div class="pack-card" data-pack-card="${esc(p.id)}">
               <div class="pack-card-head">
@@ -5325,7 +5363,7 @@ function renderResourcePacksInnerHtml() {
                   ? `<div class="pack-progress-box">
                        <div class="pack-progress-track"><span style="width:${pct}%"></span></div>
                        <div class="pack-progress-meta">
-                         <span>${esc(prog.message || '')}${esc(speedStr)}</span>
+                         <span>${esc(prog.message || '')}${esc(liveStats)}</span>
                          <span>${esc(prog.active_mirror || '')}</span>
                        </div>
                        ${prog.error ? `<div class="pack-progress-err">${esc(prog.error)}</div>` : ''}

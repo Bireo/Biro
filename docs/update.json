@@ -1,16 +1,16 @@
 {
-  "version": "1.0.14",
-  "tag": "v1.0.14",
-  "released_at": "2026-12-27T07:05:00.000Z",
+  "version": "1.0.15",
+  "tag": "v1.0.15",
+  "released_at": "2026-12-27T09:56:00.000Z",
   "repo": "Bireo/Biro",
-  "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.14",
+  "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.15",
   "web_url": "https://bireo.github.io/Biro/",
   "notes": [
-    "原生 mpv gpu-next 全程零拷贝锁定与实时物理逆混合去水印：解除 WebGL2 强制驱逐，下线易卡顿闪烁的实时 LaMa/MI-GAN 截图链路及 ai-inpaint-pro 冗余包；新增 alpha_deblend_purify.glsl 零拷贝实时逆混合着色器、osd-dimensions 双射选框映射与 glsl-shader-opts 聚合零重启热更",
-    "RIFE 补帧与 AI 超分/色彩管线深度重构：补齐 SCDetect(0.12) 切镜检测、Fraction 分数刷新率对齐（24→60/120fps + video_player=True + 可选 vivtc）、mod-64 减负填充；动态透传 H.273 色彩属性并保持 10-bit YUV420P10；升级真 3D .cube LUT、线性光防噪 CAS+ 与 DXGI AdapterLuid 独显亲和",
-    "离线半透明台标 16-bit 无损导出：修复静默丢弃 Alpha Matte 的问题，改用 FFmpeg 16-bit gbrp16le 两级 blend (:shortest=1) + ROI overlay 保持区域外 100% 比特无损",
-    "HLS 进度条中插广告开播前自动无痕裁切 v2：8KB 并发 TS 探针（300ms 单超时/450ms 总预算 + LRU 缓存）、抗 PNG/GIF 伪装头同步、33-bit PES PTS 断裂检测、HEVC SPS 分辨率解析、SCTE-35/CUE-OUT 与序号突跳隐形切块、#EXT-X-KEY/#EXT-X-MAP 严格恢复及成对 DISCONTINUITY 智能闭合",
-    "全端超分收敛为 4 档精品（轻量通用 / 实拍影院 / 动漫专线 / 旗舰 AI），扩展包精简为 5 个核心可用包，桌面端新增未装包硬拦截与「🔒 + 去下载」直达提示，彻底杜绝静默降级误导"
+    "桌面端独立可复用播放器窗口（保持原播放器界面结构不变）：播放时主窗口停留在影片简介页，关闭播放器窗口仅停止播放并隐藏窗口，不触发主窗口跳转、重绘或抢焦点；补齐独立窗口内全部快捷键、自定义右键菜单与右上角关闭按钮防后台残留声音",
+    "跨窗口状态权威同步与竞态修复：关闭前 await 刷盘播放进度，新增收藏/续看字段级权威替换避免已删记录回魂；共享 uiPrefs 写入前合并避免覆盖；修复快速播放、片单推荐与空态搜索的窗口路由",
+    "用户数据跨更新持久化与免费备份同步：历史记录、收藏、偏好与设置统一落盘 cinema.db 并固定本地回环端口 18789（冲突自动回退）；支持 JSON 导出/导入备份与免费 WebDAV 快照同步",
+    "扩展包安装校验与卸载清理修复：兼容识别 libvapoursynth.dll / vapoursynth.cp312-win_amd64.pyd（解决已装 RIFE 60 帧与旗舰 AI 仍被锁的问题）；补全 uninstall_pack() 解压目录与历史残留清理；新增下载/校验/合并/解压实时阶段、耗时与 ETA 显示",
+    "修复多处设置跳转目标（扩展包管理、常规外观页等）并整合备份与 WebDAV 控件至设置页；同步构建 Android 与 iOS 1.0.15 安装包"
   ],
   "mirrors": [
     {
@@ -41,22 +41,22 @@
   ],
   "platforms": {
     "windows": {
-      "filename": "Biro_1.0.14_x64-setup.exe",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.14/Biro_1.0.14_x64-setup.exe",
-      "size": 3401560,
-      "sha256": "80f63ca704ba827b25ef2d49bf30adb124d4ed34ffa5e43dec4ae4c0c87016cc"
+      "filename": "Biro_1.0.15_x64-setup.exe",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.15/Biro_1.0.15_x64-setup.exe",
+      "size": 3421307,
+      "sha256": "f9d4eed9e22db399a36046dba6f9eb448f995af4466cf7997496b5d1b3ed64ef"
     },
     "android": {
-      "filename": "Biro-Android-1.0.14.apk",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.14/Biro-Android-1.0.14.apk",
-      "size": 30940010,
-      "sha256": "bbe14bfad7d2aaac34bf3b98b614a689f66388e8758e656a7d20c62696cbbbe6"
+      "filename": "Biro-Android-1.0.15.apk",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.15/Biro-Android-1.0.15.apk",
+      "size": 31012358,
+      "sha256": "8551c75c569f6ced45e794e57ea96e20ba3ac9e21b4f3b4af0d77dea78e26f3b"
     },
     "ios": {
-      "filename": "Biro-iOS-1.0.14.ipa",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.14/Biro-iOS-1.0.14.ipa",
-      "size": 5582577,
-      "sha256": "e84c85bf802650c630ef4a71394dbde8842c019f2f5f6acbaf9502fe9c910b02"
+      "filename": "Biro-iOS-1.0.15.ipa",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.15/Biro-iOS-1.0.15.ipa",
+      "size": 5608116,
+      "sha256": "cb825b3005a6e9a5b8ae3fc3c2aab43d11cc36df03922018f677db012c71b889"
     }
   }
 }

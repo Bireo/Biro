@@ -11,6 +11,308 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const PIPE_PATH: &str = r"\\.\pipe\biro-mpv-ipc";
+const BUNDLED_ALPHA_DEBLEND_GLSL: &str =
+    include_str!("../../../assets/shaders/alpha_deblend_purify.glsl");
+
+fn ensure_alpha_deblend_shader(shaders_dir: &Path) {
+    if !shaders_dir.is_dir() {
+        return;
+    }
+    let dst = shaders_dir.join("alpha_deblend_purify.glsl");
+    if !dst.is_file() {
+        let _ = std::fs::write(&dst, BUNDLED_ALPHA_DEBLEND_GLSL);
+    }
+}
+
+/// Real-time zero-copy `alpha_deblend_purify.glsl` uniform payload (`glsl-shader-opts`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlphaPurifyParams {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Normalized active-video ROI `[x0, y0, x1, y1]` in `[0, 1]`.
+    #[serde(default)]
+    pub roi: [f32; 4],
+    /// Estimated mean watermark alpha in `[0.0, 0.78]`.
+    #[serde(default)]
+    pub alpha: f32,
+    /// Estimated watermark color RGB `[r, g, b]` in `[0.0, 1.0]`.
+    #[serde(default = "default_wm_rgb")]
+    pub w_rgb: [f32; 3],
+    /// ROI edge feathering in pixels `[0.0, 16.0]`.
+    #[serde(default = "default_wm_feather")]
+    pub feather: f32,
+    /// Protect bottom subtitle zone (`uv.y >= 0.76`).
+    #[serde(default = "default_true")]
+    pub protect_bottom_subs: bool,
+}
+
+impl Default for AlphaPurifyParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            roi: [0.0; 4],
+            alpha: 0.0,
+            w_rgb: default_wm_rgb(),
+            feather: default_wm_feather(),
+            protect_bottom_subs: true,
+        }
+    }
+}
+
+fn default_wm_rgb() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_wm_feather() -> f32 {
+    2.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// mpv `osd-dimensions` geometry snapshot (physical pixels inside embedded HWND / window).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct OsdDimensions {
+    pub w: f64,
+    pub h: f64,
+    pub ml: f64,
+    pub mr: f64,
+    pub mt: f64,
+    pub mb: f64,
+}
+
+/// Maps a frontend window selection rectangle `(win_x, win_y, win_w, win_h)`—accepting either
+/// normalized `[0, 1]` viewport coordinates or physical pixel coordinates—bijectively into
+/// active video UV `[x0, y0, x1, y1]` after stripping letterbox/pillarbox black bars.
+/// Returns `None` if dimensions are invalid or the selection has no overlap with the video area.
+#[allow(dead_code)]
+pub fn map_window_rect_to_video_uv(
+    dims: &OsdDimensions,
+    win_x: f64,
+    win_y: f64,
+    win_w: f64,
+    win_h: f64,
+) -> Option<[f64; 4]> {
+    if ![
+        dims.w, dims.h, dims.ml, dims.mr, dims.mt, dims.mb, win_x, win_y, win_w, win_h,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+    {
+        return None;
+    }
+    if dims.w <= 0.0
+        || dims.h <= 0.0
+        || dims.ml < 0.0
+        || dims.mr < 0.0
+        || dims.mt < 0.0
+        || dims.mb < 0.0
+        || win_w <= 0.0
+        || win_h <= 0.0
+    {
+        return None;
+    }
+    let active_w = dims.w - dims.ml - dims.mr;
+    let active_h = dims.h - dims.mt - dims.mb;
+    if active_w <= 1.0 || active_h <= 1.0 {
+        return None;
+    }
+
+    let is_normalized = win_x >= 0.0
+        && win_y >= 0.0
+        && win_w <= 1.0
+        && win_h <= 1.0
+        && (win_x + win_w) <= 1.0001
+        && (win_y + win_h) <= 1.0001;
+
+    let (px0, py0, px1, py1) = if is_normalized {
+        (
+            win_x * dims.w,
+            win_y * dims.h,
+            (win_x + win_w) * dims.w,
+            (win_y + win_h) * dims.h,
+        )
+    } else {
+        (win_x, win_y, win_x + win_w, win_y + win_h)
+    };
+
+    let u0 = ((px0 - dims.ml) / active_w).clamp(0.0, 1.0);
+    let v0 = ((py0 - dims.mt) / active_h).clamp(0.0, 1.0);
+    let u1 = ((px1 - dims.ml) / active_w).clamp(0.0, 1.0);
+    let v1 = ((py1 - dims.mt) / active_h).clamp(0.0, 1.0);
+
+    if u1 <= u0 + 1e-6 || v1 <= v0 + 1e-6 {
+        return None;
+    }
+    Some([u0, v0, u1, v1])
+}
+
+fn parse_osd_dimensions(val: &Value) -> Option<OsdDimensions> {
+    let obj = val.as_object()?;
+    let w = obj.get("w")?.as_f64()?;
+    let h = obj.get("h")?.as_f64()?;
+    let ml = obj.get("ml").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let mr = obj.get("mr").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let mt = obj.get("mt").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let mb = obj.get("mb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if w > 0.0
+        && h > 0.0
+        && [w, h, ml, mr, mt, mb].iter().all(|v| v.is_finite())
+        && ml >= 0.0
+        && mr >= 0.0
+        && mt >= 0.0
+        && mb >= 0.0
+    {
+        Some(OsdDimensions {
+            w,
+            h,
+            ml,
+            mr,
+            mt,
+            mb,
+        })
+    } else {
+        None
+    }
+}
+
+/// Maps any current or legacy super-resolution key into the 4 curated v2.2 preset tiers:
+/// `"light" | "cinema" | "anime" | "flagship" | "off"`.
+#[allow(dead_code)]
+pub fn canonical_sr_tier_group(mode: &str) -> &'static str {
+    match mode {
+        "light" | "fsr_easu" | "cas_light" => "light",
+        "cinema" | "rtx_vsr" | "art_cnn_c4_f32" | "art_cnn_c4_f16" | "dlss_detail" | "ultra_4k" => {
+            "cinema"
+        }
+        "anime" | "anime4k_large" | "anime4k_medium" | "anime4k_small" => "anime",
+        "flagship" | "span_onnx" | "animejanai_onnx" | "anime_janai_onnx" | "real_esrgan_onnx" => {
+            "flagship"
+        }
+        _ => "off",
+    }
+}
+
+/// Resolves a true 3D `.cube` LUT file from `<shaders_dir>/../luts/<lut>.cube`,
+/// `./assets/luts/<lut>.cube`, or `<exe_dir>/assets/luts/<lut>.cube`.
+pub fn resolve_lut_cube_path(shaders_dir: &Path, lut: &str) -> Option<PathBuf> {
+    let key = lut.trim();
+    if key.is_empty()
+        || key.eq_ignore_ascii_case("none")
+        || key.eq_ignore_ascii_case("off")
+        || key.contains("..")
+        || key.contains('/')
+        || key.contains('\\')
+    {
+        return None;
+    }
+    let filename = if key.to_ascii_lowercase().ends_with(".cube") {
+        key.to_string()
+    } else {
+        format!("{key}.cube")
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = shaders_dir.parent() {
+        dirs.push(parent.join("luts"));
+    }
+    dirs.push(PathBuf::from("assets").join("luts"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.join("assets").join("luts"));
+        }
+    }
+    for dir in dirs {
+        let cand = dir.join(&filename);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Aggregates all live `//!PARAM` uniforms (`split_pos`, `letterbox_top/bottom`,
+/// `wm_enabled`, `wm_x0..wm_y1`, `wm_alpha`, `wm_wr..wm_wb`, `wm_feather`, `protect_bottom_subs`)
+/// into a single comma-separated mpv `glsl-shader-opts` string for zero-restart IPC hot-update.
+pub fn build_glsl_shader_opts(
+    split_compare: Option<f64>,
+    letterbox_top: Option<f32>,
+    letterbox_bottom: Option<f32>,
+    alpha_purify: Option<&AlphaPurifyParams>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(sp) = split_compare.filter(|v| v.is_finite()) {
+        parts.push(format!("split_pos={:.3}", sp.clamp(0.05, 0.95)));
+    }
+    if let Some(top) = letterbox_top.filter(|v| v.is_finite()) {
+        parts.push(format!("letterbox_top={:.4}", top.clamp(0.0, 0.22)));
+    }
+    if let Some(bot) = letterbox_bottom.filter(|v| v.is_finite()) {
+        parts.push(format!("letterbox_bottom={:.4}", bot.clamp(0.0, 0.22)));
+    }
+    if let Some(ap) = alpha_purify {
+        let x0 = if ap.roi[0].is_finite() {
+            ap.roi[0].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let y0 = if ap.roi[1].is_finite() {
+            ap.roi[1].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let x1 = if ap.roi[2].is_finite() {
+            ap.roi[2].clamp(x0, 1.0)
+        } else {
+            x0
+        };
+        let y1 = if ap.roi[3].is_finite() {
+            ap.roi[3].clamp(y0, 1.0)
+        } else {
+            y0
+        };
+        let alpha = if ap.alpha.is_finite() {
+            ap.alpha.clamp(0.0, 0.78)
+        } else {
+            0.0
+        };
+        let wr = if ap.w_rgb[0].is_finite() {
+            ap.w_rgb[0].clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let wg = if ap.w_rgb[1].is_finite() {
+            ap.w_rgb[1].clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let wb = if ap.w_rgb[2].is_finite() {
+            ap.w_rgb[2].clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let feather = if ap.feather.is_finite() {
+            ap.feather.clamp(0.0, 16.0)
+        } else {
+            2.0
+        };
+        parts.push(format!("wm_enabled={:.1}", if ap.enabled { 1.0 } else { 0.0 }));
+        parts.push(format!("wm_x0={x0:.5}"));
+        parts.push(format!("wm_y0={y0:.5}"));
+        parts.push(format!("wm_x1={x1:.5}"));
+        parts.push(format!("wm_y1={y1:.5}"));
+        parts.push(format!("wm_alpha={alpha:.4}"));
+        parts.push(format!("wm_wr={wr:.4}"));
+        parts.push(format!("wm_wg={wg:.4}"));
+        parts.push(format!("wm_wb={wb:.4}"));
+        parts.push(format!("wm_feather={feather:.2}"));
+        parts.push(format!(
+            "protect_bottom_subs={:.1}",
+            if ap.protect_bottom_subs { 1.0 } else { 0.0 }
+        ));
+    }
+    parts.join(",")
+}
 
 static GLOBAL_NATIVE_MPV: OnceLock<Mutex<Option<NativeMpvController>>> = OnceLock::new();
 
@@ -66,6 +368,15 @@ pub struct NativeLaunchReq {
     /// Clean wide letterbox black bars via bundled `letterbox_purify.glsl`.
     #[serde(default)]
     pub clean_letterbox: bool,
+    /// Optional top letterbox purification fraction `[0.0..0.22]` (`letterbox_purify.glsl`).
+    #[serde(default)]
+    pub letterbox_top: Option<f32>,
+    /// Optional bottom letterbox purification fraction `[0.0..0.22]` (`letterbox_purify.glsl`).
+    #[serde(default)]
+    pub letterbox_bottom: Option<f32>,
+    /// Optional zero-copy physical inverse alpha deblend watermark shader params.
+    #[serde(default)]
+    pub alpha_purify: Option<AlphaPurifyParams>,
     /// Optional split-screen compare hairline position (`0.05..0.95`).
     #[serde(default)]
     pub split_compare: Option<f64>,
@@ -93,6 +404,12 @@ pub struct NativeHotUpdateReq {
     pub lut: Option<String>,
     #[serde(default)]
     pub clean_letterbox: Option<bool>,
+    #[serde(default)]
+    pub letterbox_top: Option<f32>,
+    #[serde(default)]
+    pub letterbox_bottom: Option<f32>,
+    #[serde(default)]
+    pub alpha_purify: Option<AlphaPurifyParams>,
     #[serde(default)]
     pub split_compare: Option<Option<f64>>,
     #[serde(default)]
@@ -173,6 +490,8 @@ pub struct ResolvedNativeLaunchPlan {
     pub embedded: bool,
     pub active_shaders: Vec<String>,
     pub shader_paths: Vec<PathBuf>,
+    pub shader_opts: String,
+    pub lut_cube_path: Option<PathBuf>,
     pub vf_entries: Vec<String>,
     pub backend: String,
     pub warnings: Vec<String>,
@@ -221,17 +540,25 @@ pub fn resolve_native_launch_plan(
         _ => "auto",
     };
 
+    // 4-tier curated super-resolution mapping (v2.2) with 100% backward compatibility for legacy keys:
+    // 1) Light General:  light / fsr_easu / cas_light
+    // 2) Live Cinema:    cinema / rtx_vsr / art_cnn_c4_f32 (+ legacy art_cnn_c4_f16 / dlss_detail / ultra_4k)
+    // 3) Anime Pro:      anime / anime4k_large (+ legacy anime4k_small / anime4k_medium)
+    // 4) Flagship AI:    flagship / span_onnx / animejanai_onnx (+ legacy real_esrgan_onnx / anime_janai_onnx)
     let (tier, mut effective_super_res) = match req.super_res.as_str() {
         "off" | "" => ("off".to_string(), "off".to_string()),
-        "fsr_easu" | "cas_light" => ("FSR".to_string(), "fsr_easu".to_string()),
+        "light" | "fsr_easu" => ("FSR".to_string(), "fsr_easu".to_string()),
+        "cas_light" => ("FSR".to_string(), "cas_light".to_string()),
         "anime4k_small" => ("L2".to_string(), "anime4k_small".to_string()),
         "anime4k_medium" => ("L3".to_string(), "anime4k_medium".to_string()),
-        "anime4k_large" => ("L3".to_string(), "anime4k_large".to_string()),
+        "anime" | "anime4k_large" => ("L3".to_string(), "anime4k_large".to_string()),
         "art_cnn_c4_f16" | "dlss_detail" => ("L3".to_string(), "art_cnn_c4_f16".to_string()),
-        "art_cnn_c4_f32" | "ultra_4k" => ("L3".to_string(), "art_cnn_c4_f32".to_string()),
+        "cinema" | "art_cnn_c4_f32" | "ultra_4k" => {
+            ("L3".to_string(), "art_cnn_c4_f32".to_string())
+        }
         "rtx_vsr" => ("L3".to_string(), "rtx_vsr".to_string()),
-        "span_onnx" | "real_esrgan_onnx" | "animejanai_onnx" | "anime_janai_onnx" => {
-            let is_span = req.super_res == "span_onnx";
+        "flagship" | "span_onnx" | "real_esrgan_onnx" | "animejanai_onnx" | "anime_janai_onnx" => {
+            let is_span = matches!(req.super_res.as_str(), "flagship" | "span_onnx");
             let is_esrgan = req.super_res == "real_esrgan_onnx";
             let l3_fallback = if is_span || is_esrgan {
                 "art_cnn_c4_f32"
@@ -277,19 +604,33 @@ pub fn resolve_native_launch_plan(
         effective_super_res = "art_cnn_c4_f32".to_string();
     }
 
-    // Collect GLSL shaders when not using RTX VSR or L4 ONNX VapourSynth
+    // Collect GLSL shaders in strict pass order:
+    //   1) Pre-upscale purify: letterbox_purify.glsl, alpha_deblend_purify.glsl
+    //   2) Super-resolution:   FSR / CAS+ / ArtCNN / Anime4K
+    //   3) Output divider:     split_compare.glsl
     let mut active_shaders: Vec<String> = Vec::new();
     let mut shader_paths: Vec<PathBuf> = Vec::new();
-    if req.clean_letterbox {
+    let letterbox_active = req.clean_letterbox
+        || req.letterbox_top.unwrap_or(0.0) > 0.001
+        || req.letterbox_bottom.unwrap_or(0.0) > 0.001;
+    if letterbox_active {
         let lb = env.shaders_dir.join("letterbox_purify.glsl");
         if lb.is_file() {
             active_shaders.push("letterbox_purify.glsl".to_string());
             shader_paths.push(lb);
         }
     }
+    if req.alpha_purify.as_ref().is_some_and(|a| a.enabled) {
+        let ad = env.shaders_dir.join("alpha_deblend_purify.glsl");
+        if ad.is_file() {
+            active_shaders.push("alpha_deblend_purify.glsl".to_string());
+            shader_paths.push(ad);
+        }
+    }
     if effective_super_res != "rtx_vsr" && active_l4_vpy.is_none() {
         let list: &[&str] = match effective_super_res.as_str() {
-            "fsr_easu" | "cas_light" => &["FSR.glsl"],
+            "fsr_easu" => &["FSR.glsl"],
+            "cas_light" => &["cas.glsl"],
             "anime4k_small" => &[
                 "Anime4K_Clamp_Highlights.glsl",
                 "Anime4K_Restore_CNN_S.glsl",
@@ -405,21 +746,33 @@ pub fn resolve_native_launch_plan(
     if req.deband {
         args.push("--deband=yes".to_string());
     }
-    let (c, s, g, b) = lut_eq_params(req.lut.as_str());
-    if c != 0 {
-        args.push(format!("--contrast={c}"));
+    let lut_cube_path = resolve_lut_cube_path(env.shaders_dir, req.lut.as_str());
+    if let Some(cube_path) = &lut_cube_path {
+        args.push(format!("--lut={}", cube_path.to_string_lossy()));
+        args.push("--lut-type=normalized".to_string());
+    } else {
+        let (c, s, g, b) = lut_eq_params(req.lut.as_str());
+        if c != 0 {
+            args.push(format!("--contrast={c}"));
+        }
+        if s != 0 {
+            args.push(format!("--saturation={s}"));
+        }
+        if g != 0 {
+            args.push(format!("--gamma={g}"));
+        }
+        if b != 0 {
+            args.push(format!("--brightness={b}"));
+        }
     }
-    if s != 0 {
-        args.push(format!("--saturation={s}"));
-    }
-    if g != 0 {
-        args.push(format!("--gamma={g}"));
-    }
-    if b != 0 {
-        args.push(format!("--brightness={b}"));
-    }
-    if let Some(sp) = req.split_compare.filter(|v| v.is_finite()) {
-        args.push(format!("--glsl-shader-opts=split_pos={:.3}", sp.clamp(0.05, 0.95)));
+    let shader_opts = build_glsl_shader_opts(
+        req.split_compare,
+        req.letterbox_top,
+        req.letterbox_bottom,
+        req.alpha_purify.as_ref(),
+    );
+    if !shader_opts.is_empty() {
+        args.push(format!("--glsl-shader-opts={shader_opts}"));
     }
     if let Some(af) = audio_dsp_af_filter(req.audio_dsp.as_str()) {
         args.push(format!("--af={af}"));
@@ -536,6 +889,7 @@ pub fn resolve_native_launch_plan(
         args.push(format!("--vf-append={vf}"));
         vf_entries.push(vf);
         args.push("--video-sync=display-resample".to_string());
+        args.push("--blend-subtitles=no".to_string());
         if vs_env_dir.is_none() {
             vs_env_dir = vpy
                 .parent()
@@ -546,6 +900,7 @@ pub fn resolve_native_launch_plan(
         args.push("--video-sync=display-resample".to_string());
         args.push("--interpolation=yes".to_string());
         args.push("--tscale=oversample".to_string());
+        args.push("--blend-subtitles=no".to_string());
     }
 
     Ok(ResolvedNativeLaunchPlan {
@@ -558,6 +913,8 @@ pub fn resolve_native_launch_plan(
         embedded,
         active_shaders,
         shader_paths,
+        shader_opts,
+        lut_cube_path,
         vf_entries,
         backend,
         warnings,
@@ -570,6 +927,11 @@ struct RunningMpv {
     child: Child,
     info: NativePlayerSessionInfo,
     vs_env_mounted: bool,
+    clean_letterbox: bool,
+    letterbox_top: Option<f32>,
+    letterbox_bottom: Option<f32>,
+    split_compare: Option<f64>,
+    alpha_purify: Option<AlphaPurifyParams>,
 }
 
 #[derive(Clone, Default)]
@@ -624,6 +986,7 @@ impl NativeMpvController {
             return Err("尚未安装「原生 GPU-Next 影院内核 (mpv)」，请先在扩展包中一键下载".into());
         }
         self.stop();
+        ensure_alpha_deblend_shader(env.shaders_dir);
 
         let plan = resolve_native_launch_plan(env, req)?;
 
@@ -713,6 +1076,11 @@ impl NativeMpvController {
                 child,
                 info: info.clone(),
                 vs_env_mounted,
+                clean_letterbox: req.clean_letterbox,
+                letterbox_top: req.letterbox_top,
+                letterbox_bottom: req.letterbox_bottom,
+                split_compare: req.split_compare,
+                alpha_purify: req.alpha_purify.clone(),
             });
         }
         Ok(info)
@@ -722,8 +1090,25 @@ impl NativeMpvController {
         send_mpv_ipc_json(&json!({ "command": command }))
     }
 
-    /// Hot-updates GLSL shaders, `vf` chains (RTX VSR 2x, RTX True HDR, VapourSynth RIFE / L4 ONNX),
-    /// deband, LUT eq, split-compare, speed, volume, or mute over IPC without restarting mpv.
+    /// Queries real-time mpv `osd-dimensions` (`w, h, ml, mr, mt, mb`) over Named Pipe IPC
+    /// so UI selection rectangles can be bijectively mapped onto the active video UV area.
+    #[allow(dead_code)]
+    pub fn query_osd_dimensions(&self) -> Option<OsdDimensions> {
+        {
+            let mut guard = self.inner.lock().ok()?;
+            let run = guard.as_mut()?;
+            if let Ok(Some(_)) = run.child.try_wait() {
+                *guard = None;
+                return None;
+            }
+        }
+        let props = query_mpv_properties(&["osd-dimensions"]);
+        props.get("osd-dimensions").and_then(parse_osd_dimensions)
+    }
+
+    /// Hot-updates GLSL shaders, unified `glsl-shader-opts` (split_pos, letterbox, zero-copy
+    /// alpha deblend), `vf` chains (RTX VSR 2x, RTX True HDR, VapourSynth RIFE / L4 ONNX),
+    /// deband, 3D `.cube` LUT / EQ fallback, speed, volume, or mute over IPC without restarting mpv.
     /// Returns `needs_relaunch: true` only when `gpu_api` or `hwdec_mode` changes (or if VapourSynth
     /// was installed after mpv launched without `PYTHONHOME`/`PATH` pre-mounted).
     pub fn hot_update(
@@ -731,7 +1116,16 @@ impl NativeMpvController {
         env: &NativeLaunchEnv<'_>,
         upd: &NativeHotUpdateReq,
     ) -> Result<Value, String> {
-        let (cur, vs_env_mounted) = {
+        ensure_alpha_deblend_shader(env.shaders_dir);
+        let (
+            cur,
+            vs_env_mounted,
+            prev_lb,
+            prev_lb_top,
+            prev_lb_bot,
+            prev_split,
+            prev_alpha_purify,
+        ) = {
             let mut guard = self.inner.lock().map_err(|_| "锁不可用".to_string())?;
             let Some(run) = guard.as_mut() else {
                 return Ok(json!({ "applied": false, "running": false, "needs_relaunch": false }));
@@ -740,7 +1134,15 @@ impl NativeMpvController {
                 *guard = None;
                 return Ok(json!({ "applied": false, "running": false, "needs_relaunch": false }));
             }
-            (run.info.clone(), run.vs_env_mounted)
+            (
+                run.info.clone(),
+                run.vs_env_mounted,
+                run.clean_letterbox,
+                run.letterbox_top,
+                run.letterbox_bottom,
+                run.split_compare,
+                run.alpha_purify.clone(),
+            )
         };
 
         let next_sr = upd.super_res.clone().unwrap_or_else(|| cur.super_res.clone());
@@ -749,8 +1151,17 @@ impl NativeMpvController {
         let next_hwdec = upd.hwdec_mode.clone().unwrap_or_else(|| cur.hwdec_mode.clone());
         let next_deband = upd.deband.unwrap_or(cur.deband);
         let next_lut = upd.lut.clone().unwrap_or_else(|| cur.lut.clone());
-        let next_lb = upd.clean_letterbox.unwrap_or(false);
-        let next_split = upd.split_compare.flatten();
+        let next_lb = upd.clean_letterbox.unwrap_or(prev_lb);
+        let next_lb_top = upd.letterbox_top.or(prev_lb_top);
+        let next_lb_bot = upd.letterbox_bottom.or(prev_lb_bot);
+        let next_split = match upd.split_compare {
+            Some(v) => v,
+            None => prev_split,
+        };
+        let next_alpha_purify = match &upd.alpha_purify {
+            Some(v) => Some(v.clone()),
+            None => prev_alpha_purify,
+        };
         let next_audio_dsp = upd.audio_dsp.clone().unwrap_or_else(|| cur.audio_dsp.clone());
         let next_vs_backend = upd.vs_backend.clone().unwrap_or_else(|| cur.vs_backend.clone());
 
@@ -769,6 +1180,9 @@ impl NativeMpvController {
             deband: next_deband,
             lut: next_lut.clone(),
             clean_letterbox: next_lb,
+            letterbox_top: next_lb_top,
+            letterbox_bottom: next_lb_bot,
+            alpha_purify: next_alpha_purify.clone(),
             split_compare: next_split,
             audio_dsp: next_audio_dsp.clone(),
             vs_backend: next_vs_backend.clone(),
@@ -783,7 +1197,7 @@ impl NativeMpvController {
             "directml"
         };
         // Zero-restart live IPC switching across Off / FSR / Anime4K / ArtCNN / RTX VSR 2x / RTX HDR /
-        // VapourSynth RIFE 60fps / Real-ESRGAN / SPAN / AnimeJaNai!
+        // Alpha Deblend / Letterbox Purify / VapourSynth RIFE 60fps / SPAN / AnimeJaNai!
         // Only relaunch when gpu_api, hwdec_mode, or BIRO_VS_BACKEND (TensorRT <-> DirectML) changes.
         let structural_change = plan.gpu_api != cur.gpu_api
             || next_hwdec != cur.hwdec_mode
@@ -830,35 +1244,49 @@ impl NativeMpvController {
             }
         }
 
-        // Apply live GLSL shader chain update if SR / letterbox / split changed
-        if upd.super_res.is_some() || upd.clean_letterbox.is_some() || upd.split_compare.is_some() {
+        // Apply live GLSL shader chain update when SR / letterbox / alpha_purify / split changed
+        let shader_chain_touched = upd.super_res.is_some()
+            || upd.clean_letterbox.is_some()
+            || upd.letterbox_top.is_some()
+            || upd.letterbox_bottom.is_some()
+            || upd.alpha_purify.is_some()
+            || upd.split_compare.is_some();
+        if shader_chain_touched {
             let shader_list: Vec<String> = plan
                 .shader_paths
                 .iter()
                 .map(|p| p.to_string_lossy().to_string())
                 .collect();
             let _ = self.send_command(json!(["set_property", "glsl-shaders", shader_list]));
+            let _ = self.send_command(json!(["set_property", "glsl-shader-opts", plan.shader_opts]));
         }
         if upd.audio_dsp.is_some() {
             let af_val = audio_dsp_af_filter(next_audio_dsp.as_str()).unwrap_or("");
             let _ = self.send_command(json!(["set_property", "af", af_val]));
         }
-        if let Some(Some(sp)) = upd.split_compare {
-            let _ = self.send_command(json!([
-                "set_property",
-                "glsl-shader-opts",
-                format!("split_pos={:.3}", sp.clamp(0.05, 0.95))
-            ]));
-        }
         if let Some(db) = upd.deband {
             let _ = self.send_command(json!(["set_property", "deband", db]));
         }
         if upd.lut.is_some() {
-            let (c, s, g, b) = lut_eq_params(next_lut.as_str());
-            let _ = self.send_command(json!(["set_property", "contrast", c]));
-            let _ = self.send_command(json!(["set_property", "saturation", s]));
-            let _ = self.send_command(json!(["set_property", "gamma", g]));
-            let _ = self.send_command(json!(["set_property", "brightness", b]));
+            if let Some(cube_path) = &plan.lut_cube_path {
+                let _ = self.send_command(json!(["set_property", "contrast", 0]));
+                let _ = self.send_command(json!(["set_property", "saturation", 0]));
+                let _ = self.send_command(json!(["set_property", "gamma", 0]));
+                let _ = self.send_command(json!(["set_property", "brightness", 0]));
+                let _ = self.send_command(json!([
+                    "set_property",
+                    "lut",
+                    cube_path.to_string_lossy().to_string()
+                ]));
+                let _ = self.send_command(json!(["set_property", "lut-type", "normalized"]));
+            } else {
+                let _ = self.send_command(json!(["set_property", "lut", ""]));
+                let (c, s, g, b) = lut_eq_params(next_lut.as_str());
+                let _ = self.send_command(json!(["set_property", "contrast", c]));
+                let _ = self.send_command(json!(["set_property", "saturation", s]));
+                let _ = self.send_command(json!(["set_property", "gamma", g]));
+                let _ = self.send_command(json!(["set_property", "brightness", b]));
+            }
         }
         if upd.interp.is_some() || plan.effective_interp != cur.effective_interp {
             let (sync_mode, interp_flag) = match plan.effective_interp.as_str() {
@@ -868,6 +1296,9 @@ impl NativeMpvController {
             };
             let _ = self.send_command(json!(["set_property", "video-sync", sync_mode]));
             let _ = self.send_command(json!(["set_property", "interpolation", interp_flag]));
+            if plan.effective_interp != "off" {
+                let _ = self.send_command(json!(["set_property", "blend-subtitles", "no"]));
+            }
         }
         if let Some(spd) = upd.speed.filter(|v| v.is_finite()) {
             let _ = self.send_command(json!(["set_property", "speed", spd.clamp(0.25, 4.0)]));
@@ -894,6 +1325,11 @@ impl NativeMpvController {
                 run.info.active_shaders = plan.active_shaders;
                 run.info.backend = plan.backend;
                 run.info.warnings = plan.warnings;
+                run.clean_letterbox = next_lb;
+                run.letterbox_top = next_lb_top;
+                run.letterbox_bottom = next_lb_bot;
+                run.split_compare = next_split;
+                run.alpha_purify = next_alpha_purify;
                 Some(run.info.clone())
             } else {
                 None
@@ -941,6 +1377,7 @@ impl NativeMpvController {
             "video-params/h",
             "video-out-params/w",
             "video-out-params/h",
+            "osd-dimensions",
             "estimated-vf-fps",
             "hwdec-current",
             "vf",
@@ -955,6 +1392,11 @@ impl NativeMpvController {
             .filter(|v| v.is_array())
             .cloned()
             .unwrap_or_else(|| json!([]));
+        let osd_dimensions = props
+            .get("osd-dimensions")
+            .and_then(parse_osd_dimensions)
+            .map(|d| json!(d))
+            .unwrap_or(Value::Null);
 
         json!({
             "running": true,
@@ -971,6 +1413,7 @@ impl NativeMpvController {
             "video_h": props.get("video-params/h").cloned().unwrap_or(Value::Null),
             "video_out_w": props.get("video-out-params/w").cloned().unwrap_or(Value::Null),
             "video_out_h": props.get("video-out-params/h").cloned().unwrap_or(Value::Null),
+            "osd_dimensions": osd_dimensions,
             "fps": props.get("estimated-vf-fps").cloned().unwrap_or(Value::Null),
             "hwdec_current": props.get("hwdec-current").cloned().unwrap_or(Value::Null),
             "active_vf": props.get("vf").cloned().unwrap_or(Value::Null),
@@ -1095,6 +1538,9 @@ mod tests {
             deband: false,
             lut: String::new(),
             clean_letterbox: false,
+            letterbox_top: None,
+            letterbox_bottom: None,
+            alpha_purify: None,
             split_compare: None,
             audio_dsp: String::new(),
             vs_backend: "auto".into(),
@@ -1184,6 +1630,9 @@ mod tests {
         for f in [
             "FSR.glsl",
             "cas.glsl",
+            "letterbox_purify.glsl",
+            "alpha_deblend_purify.glsl",
+            "split_compare.glsl",
             "ArtCNN_C4F16.glsl",
             "ArtCNN_C4F32.glsl",
             "Anime4K_Clamp_Highlights.glsl",
@@ -1365,5 +1814,160 @@ mod tests {
             ),
             Some(None)
         );
+    }
+
+    #[test]
+    fn maps_window_rect_to_video_uv_for_scope_letterbox_and_4_3_pillarbox() {
+        // 1) 16:9 window (1920x1080) playing 2.39:1 scope (1920x804, mt=138, mb=138)
+        let scope = OsdDimensions {
+            w: 1920.0,
+            h: 1080.0,
+            ml: 0.0,
+            mr: 0.0,
+            mt: 138.0,
+            mb: 138.0,
+        };
+        // Normalized UI box covering exact center-right half of active height
+        let uv_norm = map_window_rect_to_video_uv(&scope, 0.5, 0.5, 0.25, 0.25).unwrap();
+        assert!((uv_norm[0] - 0.5).abs() < 1e-6);
+        assert!((uv_norm[1] - 0.5).abs() < 1e-6);
+        assert!((uv_norm[2] - 0.75).abs() < 1e-6);
+        assert!((uv_norm[3] - (672.0 / 804.0)).abs() < 1e-6);
+        // Pixel box covering full right half of active video
+        let uv_px = map_window_rect_to_video_uv(&scope, 960.0, 138.0, 960.0, 804.0).unwrap();
+        assert!((uv_px[0] - 0.5).abs() < 1e-6);
+        assert!(uv_px[1].abs() < 1e-6);
+        assert!((uv_px[2] - 1.0).abs() < 1e-6);
+        assert!((uv_px[3] - 1.0).abs() < 1e-6);
+        // Box strictly inside top letterbox bar returns None
+        assert_eq!(map_window_rect_to_video_uv(&scope, 0.1, 0.0, 0.5, 0.1), None);
+
+        // 2) 16:9 window (1920x1080) playing 4:3 pillarbox (1440x1080, ml=240, mr=240)
+        let pillar = OsdDimensions {
+            w: 1920.0,
+            h: 1080.0,
+            ml: 240.0,
+            mr: 240.0,
+            mt: 0.0,
+            mb: 0.0,
+        };
+        // Normalized box matching exact active 4:3 video region [0.125..0.875] -> [0..1]
+        let uv_p = map_window_rect_to_video_uv(&pillar, 0.125, 0.0, 0.75, 1.0).unwrap();
+        assert!(uv_p[0].abs() < 1e-6);
+        assert!(uv_p[1].abs() < 1e-6);
+        assert!((uv_p[2] - 1.0).abs() < 1e-6);
+        assert!((uv_p[3] - 1.0).abs() < 1e-6);
+        // Pixel box covering left half of active 4:3 region, bottom half height
+        let uv_p_px = map_window_rect_to_video_uv(&pillar, 240.0, 540.0, 720.0, 540.0).unwrap();
+        assert!(uv_p_px[0].abs() < 1e-6);
+        assert!((uv_p_px[1] - 0.5).abs() < 1e-6);
+        assert!((uv_p_px[2] - 0.5).abs() < 1e-6);
+        assert!((uv_p_px[3] - 1.0).abs() < 1e-6);
+        // Box strictly inside left black pillar returns None
+        assert_eq!(map_window_rect_to_video_uv(&pillar, 0.0, 0.2, 0.1, 0.5), None);
+
+        // parse_osd_dimensions handles standard mpv JSON payload
+        let parsed = parse_osd_dimensions(&json!({
+            "w": 1920, "h": 1080, "ml": 240, "mr": 240, "mt": 0, "mb": 0, "aspect": 1.777
+        }))
+        .unwrap();
+        assert_eq!(parsed, pillar);
+    }
+
+    #[test]
+    fn resolves_3d_cube_lut_rife_subtitle_protection_and_aggregated_shader_opts() {
+        let root = std::env::temp_dir().join(format!("biro-mpv-cube-{}", uuid::Uuid::new_v4()));
+        let shaders = root.join("shaders");
+        let luts = root.join("luts");
+        std::fs::create_dir_all(&shaders).unwrap();
+        std::fs::create_dir_all(&luts).unwrap();
+        for f in [
+            "FSR.glsl",
+            "cas.glsl",
+            "ArtCNN_C4F32.glsl",
+            "letterbox_purify.glsl",
+            "alpha_deblend_purify.glsl",
+            "split_compare.glsl",
+        ] {
+            std::fs::write(shaders.join(f), b"// shader").unwrap();
+        }
+        let cube_file = luts.join("cinema_vivid.cube");
+        std::fs::write(&cube_file, b"LUT_3D_SIZE 2\n0 0 0\n").unwrap();
+        let rife_vpy = root.join("rife_60fps.vpy");
+
+        let env = NativeLaunchEnv {
+            shaders_dir: &shaders,
+            vapoursynth_dir: None,
+            rife_vpy: Some(&rife_vpy),
+            l4_span_vpy: None,
+            l4_realesrgan_vpy: None,
+            l4_animejanai_vpy: None,
+            tensorrt_ready: false,
+            vram_mb: 8192,
+            is_discrete_gpu: true,
+        };
+
+        let mut req = mk_req("cinema", "rife_60fps", false);
+        req.lut = "cinema_vivid".into();
+        req.clean_letterbox = true;
+        req.letterbox_top = Some(0.125);
+        req.letterbox_bottom = Some(0.125);
+        req.split_compare = Some(0.5);
+        req.alpha_purify = Some(AlphaPurifyParams {
+            enabled: true,
+            roi: [0.72, 0.04, 0.96, 0.14],
+            alpha: 0.36,
+            w_rgb: [0.92, 0.90, 0.85],
+            feather: 3.0,
+            protect_bottom_subs: true,
+        });
+
+        let plan = resolve_native_launch_plan(&env, &req).unwrap();
+        // True 3D .cube LUT applied instead of coarse eq args
+        assert_eq!(plan.lut_cube_path.as_deref(), Some(cube_file.as_path()));
+        assert!(plan.args.iter().any(|a| a == &format!("--lut={}", cube_file.to_string_lossy())));
+        assert!(plan.args.iter().any(|a| a == "--lut-type=normalized"));
+        assert!(!plan.args.iter().any(|a| a.starts_with("--contrast=")));
+        // RIFE enforces subtitle protection
+        assert!(plan.args.iter().any(|a| a == "--blend-subtitles=no"));
+        // Strict shader ordering: letterbox -> alpha_deblend -> SR -> split_compare
+        assert_eq!(
+            plan.active_shaders,
+            vec![
+                "letterbox_purify.glsl",
+                "alpha_deblend_purify.glsl",
+                "ArtCNN_C4F32.glsl",
+                "split_compare.glsl",
+            ]
+        );
+        // Aggregated single --glsl-shader-opts string carries all params
+        let opts_arg = plan
+            .args
+            .iter()
+            .find(|a| a.starts_with("--glsl-shader-opts="))
+            .expect("aggregated --glsl-shader-opts expected");
+        for needle in [
+            "split_pos=0.500",
+            "letterbox_top=0.1250",
+            "letterbox_bottom=0.1250",
+            "wm_enabled=1.0",
+            "wm_x0=0.72000",
+            "wm_alpha=0.3600",
+            "wm_wr=0.9200",
+            "protect_bottom_subs=1.0",
+        ] {
+            assert!(opts_arg.contains(needle), "missing {needle} in {opts_arg}");
+        }
+
+        // Verify 4-tier preset group mapping
+        assert_eq!(canonical_sr_tier_group("fsr_easu"), "light");
+        assert_eq!(canonical_sr_tier_group("cas_light"), "light");
+        assert_eq!(canonical_sr_tier_group("rtx_vsr"), "cinema");
+        assert_eq!(canonical_sr_tier_group("art_cnn_c4_f32"), "cinema");
+        assert_eq!(canonical_sr_tier_group("anime4k_large"), "anime");
+        assert_eq!(canonical_sr_tier_group("span_onnx"), "flagship");
+        assert_eq!(canonical_sr_tier_group("animejanai_onnx"), "flagship");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

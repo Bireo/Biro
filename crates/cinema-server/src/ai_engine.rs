@@ -29,6 +29,15 @@ use std::time::Instant;
 const LAMA_SIZE: u32 = 512;
 const MIGAN_MIN_SIZE: u32 = 64;
 const MIGAN_MAX_SIZE: u32 = 512;
+const REALTIME_LAMA_RETIRED_ERR: &str =
+    "实时 AI 去水印已下线，请使用零拷贝原生逆混合或无损导出";
+
+fn is_retired_lama_model_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase().contains("lama"))
+        .unwrap_or(false)
+}
 
 static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 
@@ -669,77 +678,6 @@ fn run_migan_uint8(
     ))
 }
 
-fn run_lama_f32(
-    sess: &mut Session,
-    image_input: &str,
-    mask_input: &str,
-    rgb_orig: &RgbImage,
-    mask_boxes: &[NormalizedMaskBox],
-    mask_b64: Option<&str>,
-    dilate_px: u32,
-    feather_px: u32,
-    opaque_box: bool,
-) -> Result<RgbImage, String> {
-    let (orig_w, orig_h) = rgb_orig.dimensions();
-    let resized = image::imageops::resize(rgb_orig, LAMA_SIZE, LAMA_SIZE, FilterType::Triangle);
-    let plane = (LAMA_SIZE * LAMA_SIZE) as usize;
-    let mut img_vec = vec![0.0f32; plane * 3];
-    for y in 0..LAMA_SIZE as usize {
-        for x in 0..LAMA_SIZE as usize {
-            let p = resized.get_pixel(x as u32, y as u32);
-            let idx = y * (LAMA_SIZE as usize) + x;
-            img_vec[idx] = p[0] as f32 / 255.0;
-            img_vec[plane + idx] = p[1] as f32 / 255.0;
-            img_vec[plane * 2 + idx] = p[2] as f32 / 255.0;
-        }
-    }
-
-    let hole_512 = build_stroke_hole_mask(&resized, mask_boxes, mask_b64, dilate_px, opaque_box);
-    let mask_vec: Vec<f32> = hole_512.iter().map(|&h| if h { 1.0 } else { 0.0 }).collect();
-
-    let img_in = Tensor::from_array(([1usize, 3, LAMA_SIZE as usize, LAMA_SIZE as usize], img_vec))
-        .map_err(|e| format!("构造图像张量失败: {e}"))?;
-    let mask_in = Tensor::from_array(([1usize, 1, LAMA_SIZE as usize, LAMA_SIZE as usize], mask_vec))
-        .map_err(|e| format!("构造遮罩张量失败: {e}"))?;
-    let outputs = sess
-        .run(ort::inputs![image_input => img_in, mask_input => mask_in])
-        .map_err(|e| format!("LaMa 推理失败: {e}"))?;
-    let (_shape, out_data) = outputs[0]
-        .try_extract_tensor::<f32>()
-        .map_err(|e| format!("提取 LaMa 输出张量失败: {e}"))?;
-
-    if out_data.len() < plane * 3 {
-        return Err(format!("LaMa 输出维度异常 ({})", out_data.len()));
-    }
-
-    let mut sample_max: f32 = 0.0;
-    for i in (0..plane.min(4096)).step_by(16) {
-        sample_max = sample_max.max(out_data[i].abs());
-    }
-    let scale = if sample_max <= 1.5 { 255.0 } else { 1.0 };
-
-    let mut out_512 = RgbImage::new(LAMA_SIZE, LAMA_SIZE);
-    for y in 0..LAMA_SIZE as usize {
-        for x in 0..LAMA_SIZE as usize {
-            let idx = y * (LAMA_SIZE as usize) + x;
-            let r = (out_data[idx] * scale).clamp(0.0, 255.0) as u8;
-            let g = (out_data[plane + idx] * scale).clamp(0.0, 255.0) as u8;
-            let b = (out_data[plane * 2 + idx] * scale).clamp(0.0, 255.0) as u8;
-            out_512.put_pixel(x as u32, y as u32, Rgb([r, g, b]));
-        }
-    }
-
-    let pred_full = if orig_w == LAMA_SIZE && orig_h == LAMA_SIZE {
-        out_512
-    } else {
-        image::imageops::resize(&out_512, orig_w, orig_h, FilterType::CatmullRom)
-    };
-    let hole_orig = build_stroke_hole_mask(rgb_orig, mask_boxes, mask_b64, dilate_px, opaque_box);
-    Ok(soft_feathered_composite(
-        rgb_orig, &pred_full, &hole_orig, feather_px,
-    ))
-}
-
 impl AiGpuEngine {
     pub fn new() -> Self {
         Self::default()
@@ -757,12 +695,13 @@ impl AiGpuEngine {
         let l4_rife_concurrent_ok = inputs.vram_mb >= 10_240;
         let slbr_ready = inputs.slbr_path.is_some();
         let migan_ready = inputs.migan_path.is_some();
-        let lama_ready = inputs.lama_path.is_some();
-        let inpaint_ready = inputs.dll_path.is_some() && (slbr_ready || migan_ready || lama_ready);
+        // 208MB FP32 LaMa has been retired from real-time inference to eliminate DirectML 5D FFT
+        // fallback onto 6-thread CPU freeze. Keep field in JSON for API backward compatibility.
+        let _ = inputs.lama_path;
+        let lama_ready = false;
+        let inpaint_ready = inputs.dll_path.is_some() && (slbr_ready || migan_ready);
         let inpaint_engine = if slbr_ready {
             "slbr"
-        } else if lama_ready {
-            "lama"
         } else if migan_ready {
             "migan"
         } else {
@@ -777,6 +716,7 @@ impl AiGpuEngine {
             "inpaint_ready": inpaint_ready,
             "inpaint_engine": inpaint_engine,
             "lama_model_ready": lama_ready,
+            "lama_retired": true,
             "tspan_model_ready": inputs.tspan_path.is_some(),
             "propainter_ready": inputs.propainter_dir.is_some(),
             "offline_export_ready": inputs.ffmpeg_path.is_some(),
@@ -860,15 +800,15 @@ impl AiGpuEngine {
         res.clone()
     }
 
-    /// Auto-selects the best installed GPU neural model:
-    /// SLBR/DENet blind decomposition (preserves semi-transparent pixels!) > LaMa > MI-GAN.
+    /// Auto-selects the best installed real-time DirectML model (`SLBR` > `MI-GAN`).
+    /// Real-time 208MB `lama_fp32.onnx` is retired and strictly rejected before ORT loading.
     #[allow(clippy::too_many_arguments)]
     pub fn inpaint_auto_blocking(
         &self,
         dll_path: &Path,
         slbr_path: Option<&Path>,
         migan_path: Option<&Path>,
-        lama_path: Option<&Path>,
+        _lama_path: Option<&Path>,
         preferred_engine: Option<&str>,
         image_b64: &str,
         mask_boxes: &[NormalizedMaskBox],
@@ -877,16 +817,17 @@ impl AiGpuEngine {
         feather_px: u32,
         opaque_box: bool,
     ) -> Result<LamaInpaintResult, String> {
-        let chosen = match preferred_engine
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("slbr") => slbr_path.or(lama_path).or(migan_path),
-            Some("lama") => lama_path.or(slbr_path).or(migan_path),
-            Some("migan") => migan_path.or(slbr_path).or(lama_path),
-            _ => slbr_path.or(lama_path).or(migan_path),
+        let pref = preferred_engine.map(|s| s.trim().to_ascii_lowercase());
+        if pref.as_deref() == Some("lama") {
+            return Err(REALTIME_LAMA_RETIRED_ERR.to_string());
         }
-        .ok_or_else(|| "尚未安装可用的 AI 去水印模型（SLBR / LaMa / MI-GAN）".to_string())?;
+        let chosen = match pref.as_deref() {
+            Some("slbr") => slbr_path.or(migan_path),
+            Some("migan") => migan_path.or(slbr_path),
+            _ => slbr_path.or(migan_path),
+        }
+        .filter(|p| !is_retired_lama_model_path(p))
+        .ok_or_else(|| REALTIME_LAMA_RETIRED_ERR.to_string())?;
         self.inpaint_roi_blocking(
             dll_path,
             chosen,
@@ -901,6 +842,7 @@ impl AiGpuEngine {
 
     /// Runs REAL GPU neural inpainting / blind decomposition on a cropped ROI patch + pixel-exact
     /// stroke mask with soft feathered compositing (zero damage outside strokes!).
+    /// Strictly refuses `LamaFloat32` (`lama_fp32.onnx`) to prevent DirectML 5D FFT CPU fallback freezes.
     #[allow(clippy::too_many_arguments)]
     pub fn inpaint_roi_blocking(
         &self,
@@ -913,6 +855,9 @@ impl AiGpuEngine {
         feather_px: u32,
         opaque_box: bool,
     ) -> Result<LamaInpaintResult, String> {
+        if is_retired_lama_model_path(model_path) {
+            return Err(REALTIME_LAMA_RETIRED_ERR.to_string());
+        }
         if mask_boxes.is_empty() {
             return Err("未提供需要修复的水印区域坐标".into());
         }
@@ -991,19 +936,16 @@ impl AiGpuEngine {
                 }
             }
 
-            let (session, provider) = match loaded_pair {
-                Some(pair) => pair,
-                None => {
-                    let s = Session::builder(&env)
-                        .map_err(|e| format!("ORT SessionBuilder 失败: {e}"))?
-                        .with_intra_threads(6)
-                        .map_err(|e| format!("设置 ORT 线程数失败: {e}"))?
-                        .commit_from_file(model_path)
-                        .map_err(|e| format!("加载 AI 修复模型失败: {e}"))?;
-                    (s, "ORT-CPU-AVX2".to_string())
-                }
-            };
+            let (session, provider) = loaded_pair.ok_or_else(|| {
+                format!(
+                    "DirectML GPU 初始化失败，已阻止回退至 CPU 推理以防画面卡顿；{}",
+                    REALTIME_LAMA_RETIRED_ERR
+                )
+            })?;
             let (kind, image_input, mask_input) = detect_model_signature(&session, model_path);
+            if kind == InpaintKind::LamaFloat32 {
+                return Err(REALTIME_LAMA_RETIRED_ERR.to_string());
+            }
             *guard = Some(LoadedInpaint {
                 session,
                 model_path: model_path.to_path_buf(),
@@ -1017,71 +959,40 @@ impl AiGpuEngine {
         }
 
         let loaded = guard.as_mut().expect("inpaint session loaded");
-        let execute = |sess: &mut Session,
-                       kind: InpaintKind,
-                       img_name: &str,
-                       mask_name: &str|
-         -> Result<RgbImage, String> {
-            match kind {
-                InpaintKind::SlbrBlindDecomp => {
-                    let hole_orig =
-                        build_stroke_hole_mask(&rgb_orig, mask_boxes, mask_b64, dilate_px, opaque_box);
-                    run_slbr_blind_decomp(sess, img_name, &rgb_orig, &hole_orig, feather_px)
-                }
-                InpaintKind::MiganFloat32Single => run_migan_f32_single(
-                    sess,
-                    img_name,
-                    &rgb_orig,
-                    mask_boxes,
-                    mask_b64,
-                    dilate_px,
-                    feather_px,
-                    opaque_box,
-                ),
-                InpaintKind::MiganUint8 => run_migan_uint8(
-                    sess,
-                    img_name,
-                    mask_name,
-                    &rgb_orig,
-                    mask_boxes,
-                    mask_b64,
-                    dilate_px,
-                    feather_px,
-                    opaque_box,
-                ),
-                InpaintKind::LamaFloat32 => run_lama_f32(
-                    sess,
-                    img_name,
-                    mask_name,
-                    &rgb_orig,
-                    mask_boxes,
-                    mask_b64,
-                    dilate_px,
-                    feather_px,
-                    opaque_box,
-                ),
-            }
-        };
-
         let kind = loaded.kind;
+        if kind == InpaintKind::LamaFloat32 {
+            return Err(REALTIME_LAMA_RETIRED_ERR.to_string());
+        }
         let img_name = loaded.image_input.clone();
         let mask_name = loaded.mask_input.clone();
-        let restored = match execute(&mut loaded.session, kind, &img_name, &mask_name) {
-            Ok(img) => img,
-            Err(first_err) if loaded.provider.starts_with("DirectML") => {
-                // Some ONNX exports (e.g. LaMa 5D FFT MatMul) fail on DirectML;
-                // transparently rebuild session on multi-threaded ORT CPU so inpainting ALWAYS succeeds!
-                let cpu_sess = Session::builder(&env)
-                    .map_err(|e| format!("CPU 回退初始化失败 ({first_err}): {e}"))?
-                    .with_intra_threads(6)
-                    .map_err(|e| format!("CPU 线程配置失败: {e}"))?
-                    .commit_from_file(model_path)
-                    .map_err(|e| format!("CPU 加载 AI 修复模型失败: {e}"))?;
-                loaded.session = cpu_sess;
-                loaded.provider = "ORT-CPU-AVX2 (DML-Fallback)".to_string();
-                execute(&mut loaded.session, kind, &img_name, &mask_name)?
+        let restored = match kind {
+            InpaintKind::SlbrBlindDecomp => {
+                let hole_orig =
+                    build_stroke_hole_mask(&rgb_orig, mask_boxes, mask_b64, dilate_px, opaque_box);
+                run_slbr_blind_decomp(&mut loaded.session, &img_name, &rgb_orig, &hole_orig, feather_px)?
             }
-            Err(e) => return Err(e),
+            InpaintKind::MiganFloat32Single => run_migan_f32_single(
+                &mut loaded.session,
+                &img_name,
+                &rgb_orig,
+                mask_boxes,
+                mask_b64,
+                dilate_px,
+                feather_px,
+                opaque_box,
+            )?,
+            InpaintKind::MiganUint8 => run_migan_uint8(
+                &mut loaded.session,
+                &img_name,
+                &mask_name,
+                &rgb_orig,
+                mask_boxes,
+                mask_b64,
+                dilate_px,
+                feather_px,
+                opaque_box,
+            )?,
+            InpaintKind::LamaFloat32 => return Err(REALTIME_LAMA_RETIRED_ERR.to_string()),
         };
 
         let mut png_buf = Vec::new();
@@ -1121,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn status_json_reports_migan_preferred_and_lama_fallback() {
+    fn status_json_retires_realtime_lama_and_prefers_migan_when_present() {
         let engine = AiGpuEngine::new();
         let dll = Some(PathBuf::from("runtime/onnxruntime.dll"));
         let migan = Some(PathBuf::from("models/migan_pipeline_v2.onnx"));
@@ -1134,25 +1045,64 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(s_both["migan_model_ready"], true);
-        assert_eq!(s_both["lama_model_ready"], true);
+        assert_eq!(s_both["lama_model_ready"], false);
+        assert_eq!(s_both["lama_retired"], true);
         assert_eq!(s_both["inpaint_ready"], true);
-        assert_eq!(s_both["inpaint_engine"], "lama");
+        assert_eq!(s_both["inpaint_engine"], "migan");
         assert_eq!(s_both["alpha_deblend_ready"], true);
 
-        let s_lama = engine.status_json(AiStatusInputs {
+        let s_lama_only = engine.status_json(AiStatusInputs {
             dll_path: dll,
             migan_path: None,
             lama_path: lama,
             ..Default::default()
         });
-        assert_eq!(s_lama["migan_model_ready"], false);
-        assert_eq!(s_lama["lama_model_ready"], true);
-        assert_eq!(s_lama["inpaint_ready"], true);
-        assert_eq!(s_lama["inpaint_engine"], "lama");
+        assert_eq!(s_lama_only["migan_model_ready"], false);
+        assert_eq!(s_lama_only["lama_model_ready"], false);
+        assert_eq!(s_lama_only["inpaint_ready"], false);
+        assert_eq!(s_lama_only["inpaint_engine"], "none");
 
         let s_none = engine.status_json(AiStatusInputs::default());
         assert_eq!(s_none["inpaint_ready"], false);
         assert_eq!(s_none["inpaint_engine"], "none");
+    }
+
+    #[test]
+    fn realtime_lama_paths_are_rejected_without_loading_ort() {
+        let engine = AiGpuEngine::new();
+        let dll = PathBuf::from("nonexistent/onnxruntime.dll");
+        let lama = PathBuf::from("models/lama_fp32.onnx");
+        let boxes = vec![NormalizedMaskBox {
+            x0: 0.1,
+            y0: 0.1,
+            x1: 0.4,
+            y1: 0.3,
+        }];
+
+        let err_auto = engine
+            .inpaint_auto_blocking(
+                &dll,
+                None,
+                None,
+                Some(&lama),
+                Some("lama"),
+                "",
+                &boxes,
+                None,
+                3,
+                4,
+                false,
+            )
+            .unwrap_err();
+        assert!(err_auto.contains("实时 AI 去水印已下线"), "got: {err_auto}");
+
+        let err_direct = engine
+            .inpaint_roi_blocking(&dll, &lama, "", &boxes, None, 3, 4, false)
+            .unwrap_err();
+        assert!(
+            err_direct.contains("实时 AI 去水印已下线"),
+            "got: {err_direct}"
+        );
     }
 
     #[test]

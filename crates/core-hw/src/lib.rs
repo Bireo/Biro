@@ -4,6 +4,9 @@
 #[cfg(target_os = "windows")]
 mod probe_windows;
 
+#[cfg(target_os = "windows")]
+pub use probe_windows::{pack_luid, probe_preferred_dxgi_adapter, unpack_luid, DxgiAdapterAffinity};
+
 use core_domain::{
     AudioDspProfile, EnhancementConfig, EnhancementHint, GpuVendor, HardwareProfile, HardwareTier,
     HdrColorMode, InterpMode, LutPreset, MediaKind, MediaSpecs, NetworkKind, PlatformOs,

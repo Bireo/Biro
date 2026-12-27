@@ -140,9 +140,13 @@ mod tests {
         let vpy_count = ai_plan.video_filters.iter().filter(|f| f.starts_with("vapoursynth=")).count();
         assert_eq!(vpy_count, 1);
         let script = ai_plan.vapoursynth_script.as_deref().unwrap();
-        let inpaint_pos = script.find("_apply_roi_inpaint").unwrap();
-        let rife_pos = script.find("RIFE(").unwrap();
-        assert!(inpaint_pos < rife_pos);
+        assert!(!script.contains("_apply_roi_inpaint"));
+        assert!(!script.contains("core.std.Overlay"));
+        assert!(!script.contains("scene_change=True"));
+        assert!(!script.contains("AssumeFPS"));
+        assert!(script.contains("SCDetect"));
+        assert!(script.contains("RIFE("));
+        assert!(script.contains("video_player=True"));
     }
 
     #[test]

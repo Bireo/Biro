@@ -271,7 +271,7 @@ function getUpdaterCardSig(u) {
 }
 
 function renderAboutVersionHtml(u) {
-  const cur = u.current_version || '1.0.13';
+  const cur = u.current_version || '1.0.14';
   const badge =
     u.has_update && u.latest_version
       ? `<span class="meta-pill gold">发现新版本 v${esc(u.latest_version)}</span>`
@@ -303,7 +303,7 @@ function renderUpdaterMirrorLabel(u) {
 }
 
 function renderUpdaterCardInnerHtml(u) {
-  const cur = u.current_version || '1.0.13';
+  const cur = u.current_version || '1.0.14';
   const stage = u.stage || 'idle';
   const checking = stage === 'checking';
   const isDownloading = stage === 'downloading' || stage === 'verifying';
@@ -1873,18 +1873,21 @@ export function renderRevampedSettingsPage(ctx) {
               : 'fsr_easu';
       const pcSrOptions = [
         ['off', '关闭'],
-        ['fsr_easu', 'FSR'],
-        ['art_cnn_c4_f32', '影院超分'],
-        ['real_esrgan_onnx', 'AI 旗舰'],
+        ['fsr_easu', '轻量通用'],
+        ['art_cnn_c4_f32', '实拍影院'],
+        ['anime4k_large', '动漫专线'],
+        ['span_onnx', '旗舰 AI'],
       ];
       const curPcSr =
         !s.defaultSuperRes || s.defaultSuperRes === 'off'
           ? 'off'
           : s.defaultSuperRes === 'fsr_easu' || s.defaultSuperRes === 'cas_light'
             ? 'fsr_easu'
-            : ['real_esrgan_onnx', 'span_onnx', 'animejanai_onnx', 'rtx_vsr'].includes(s.defaultSuperRes)
-              ? 'real_esrgan_onnx'
-              : 'art_cnn_c4_f32';
+            : ['anime4k_small', 'anime4k_medium', 'anime4k_large'].includes(s.defaultSuperRes)
+              ? 'anime4k_large'
+              : ['real_esrgan_onnx', 'span_onnx', 'animejanai_onnx'].includes(s.defaultSuperRes)
+                ? 'span_onnx'
+                : 'art_cnn_c4_f32';
       return `
         <div class="settings-group">
           ${

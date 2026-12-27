@@ -18,7 +18,7 @@
 
 use base64::Engine as _;
 use image::imageops::FilterType;
-use image::{GrayImage, ImageFormat, Luma, RgbImage, Rgba, RgbaImage};
+use image::{GrayImage, ImageBuffer, ImageFormat, Luma, Rgb, RgbImage, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Cursor};
@@ -92,13 +92,84 @@ pub fn load_cached_matte(data_dir: &Path, cache_key: &str) -> Option<AlphaSolveR
     Some(resp)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AlphaMatteShaderSummary {
+    #[serde(default)]
+    pub roi: [f32; 4],
+    #[serde(default)]
+    pub mean_alpha: f32,
+    #[serde(default)]
+    pub mean_w_rgb: [f32; 3],
+    #[serde(default)]
+    pub strategy: String,
+}
+
+/// Computes alpha-weighted mean `(mean_alpha, [wr, wg, wb])` in `[0, 1]` from a 4-channel RGBA
+/// matte PNG (`RGB = W(x, y)`, `A = alpha(x, y) * 255`) for zero-copy `alpha_deblend_purify.glsl`.
+pub fn compute_matte_w_rgb(matte_png: &[u8]) -> Option<(f32, [f32; 3])> {
+    let rgba = image::load_from_memory(matte_png).ok()?.to_rgba8();
+    let mut a_sum = 0.0f64;
+    let mut r_sum = 0.0f64;
+    let mut g_sum = 0.0f64;
+    let mut b_sum = 0.0f64;
+    let mut cnt = 0usize;
+    for px in rgba.pixels() {
+        let a = px[3] as f64 / 255.0;
+        if a <= 0.02 {
+            continue;
+        }
+        a_sum += a;
+        r_sum += (px[0] as f64 / 255.0) * a;
+        g_sum += (px[1] as f64 / 255.0) * a;
+        b_sum += (px[2] as f64 / 255.0) * a;
+        cnt += 1;
+    }
+    if cnt == 0 || a_sum <= 1e-6 {
+        return None;
+    }
+    let mean_a = (a_sum / cnt as f64).clamp(0.0, 0.78) as f32;
+    let mean_w = [
+        (r_sum / a_sum).clamp(0.0, 1.0) as f32,
+        (g_sum / a_sum).clamp(0.0, 1.0) as f32,
+        (b_sum / a_sum).clamp(0.0, 1.0) as f32,
+    ];
+    Some((mean_a, mean_w))
+}
+
+/// Loads (or lazily derives from `<stem>_matte.png`) the real-time shader calibration summary
+/// (`roi`, `mean_alpha`, `mean_w_rgb`) for `alpha_deblend_purify.glsl`.
+#[allow(dead_code)]
+pub fn load_cached_matte_shader_summary(
+    data_dir: &Path,
+    cache_key: &str,
+) -> Option<AlphaMatteShaderSummary> {
+    let stem = cache_file_stem(cache_key);
+    let dir = mattes_cache_dir(data_dir);
+    let summary_path = dir.join(format!("{stem}_shader.json"));
+    if let Ok(text) = std::fs::read_to_string(&summary_path) {
+        if let Ok(parsed) = serde_json::from_str::<AlphaMatteShaderSummary>(&text) {
+            return Some(parsed);
+        }
+    }
+    let resp = load_cached_matte(data_dir, cache_key)?;
+    let matte_bytes = std::fs::read(dir.join(format!("{stem}_matte.png"))).ok()?;
+    let (mean_a, mean_w) = compute_matte_w_rgb(&matte_bytes).unwrap_or((resp.mean_alpha, [1.0; 3]));
+    Some(AlphaMatteShaderSummary {
+        roi: resp.roi,
+        mean_alpha: mean_a,
+        mean_w_rgb: mean_w,
+        strategy: resp.strategy,
+    })
+}
+
 pub fn delete_cached_matte(data_dir: &Path, cache_key: &str) -> bool {
     let stem = cache_file_stem(cache_key);
     let dir = mattes_cache_dir(data_dir);
     let r1 = std::fs::remove_file(dir.join(format!("{stem}.json"))).is_ok();
     let r2 = std::fs::remove_file(dir.join(format!("{stem}_mask.png"))).is_ok();
     let r3 = std::fs::remove_file(dir.join(format!("{stem}_matte.png"))).is_ok();
-    r1 || r2 || r3
+    let r4 = std::fs::remove_file(dir.join(format!("{stem}_shader.json"))).is_ok();
+    r1 || r2 || r3 || r4
 }
 
 fn save_cached_matte(
@@ -116,6 +187,16 @@ fn save_cached_matte(
     let _ = std::fs::write(dir.join(format!("{stem}_mask.png")), mask_png);
     if let Ok(json_bytes) = serde_json::to_vec(resp) {
         let _ = std::fs::write(dir.join(format!("{stem}.json")), json_bytes);
+    }
+    let (mean_a, mean_w) = compute_matte_w_rgb(matte_png).unwrap_or((resp.mean_alpha, [1.0; 3]));
+    let summary = AlphaMatteShaderSummary {
+        roi: resp.roi,
+        mean_alpha: mean_a,
+        mean_w_rgb: mean_w,
+        strategy: resp.strategy.clone(),
+    };
+    if let Ok(summary_bytes) = serde_json::to_vec(&summary) {
+        let _ = std::fs::write(dir.join(format!("{stem}_shader.json")), summary_bytes);
     }
 }
 
@@ -767,7 +848,8 @@ pub struct PurifyExportRequest {
     /// Optional normalized ROI [x0, y0, x1, y1]
     #[serde(default)]
     pub roi: Option<[f32; 4]>,
-    /// Pipeline preference: "auto" | "alpha_ffmpeg" | "propainter"
+    /// Pipeline preference (kept for JSON backward compatibility): "auto" | "alpha_ffmpeg" | "propainter"
+    #[allow(dead_code)]
     #[serde(default = "default_export_mode")]
     pub mode: String,
     /// Optional start/duration trim (seconds) for fast clip export
@@ -820,6 +902,143 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ExportFilterSpec {
+    filter_complex: Option<String>,
+    vf: Option<String>,
+    #[allow(dead_code)]
+    uses_alpha_deblend: bool,
+}
+
+/// Generates a pair of 16-bit RGB PNG planes from `<stem>_matte.png` (`RGB = W`, `A = alpha`):
+/// - `aw16_path`: `alpha * W` scaled to `[0, 65535]`
+/// - `inv_a16_path`: `max(1 - alpha, 0.22)` scaled to `[14418, 65535]`
+///
+/// Returns `Ok(None)` when the matte has zero non-empty alpha pixels (e.g. opaque strategy).
+fn generate_deblend_16bit_planes(
+    matte_path: &Path,
+    aw16_path: &Path,
+    inv_a16_path: &Path,
+) -> Result<Option<(u32, u32)>, String> {
+    let rgba = image::open(matte_path)
+        .map_err(|e| format!("读取 Alpha Matte PNG 失败: {e}"))?
+        .to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return Ok(None);
+    }
+
+    let mut aw16: ImageBuffer<Rgb<u16>, Vec<u16>> = ImageBuffer::new(w, h);
+    let mut inv_a16: ImageBuffer<Rgb<u16>, Vec<u16>> = ImageBuffer::new(w, h);
+    let mut active_pixels = 0usize;
+
+    for (x, y, px) in rgba.enumerate_pixels() {
+        let alpha = (px[3] as f64 / 255.0).clamp(0.0, 0.78);
+        if alpha > 0.005 {
+            active_pixels += 1;
+            let aw_r = (alpha * (px[0] as f64 / 255.0) * 65535.0)
+                .round()
+                .clamp(0.0, 65535.0) as u16;
+            let aw_g = (alpha * (px[1] as f64 / 255.0) * 65535.0)
+                .round()
+                .clamp(0.0, 65535.0) as u16;
+            let aw_b = (alpha * (px[2] as f64 / 255.0) * 65535.0)
+                .round()
+                .clamp(0.0, 65535.0) as u16;
+            let inv = ((1.0 - alpha).max(0.22) * 65535.0)
+                .round()
+                .clamp(14418.0, 65535.0) as u16;
+            aw16.put_pixel(x, y, Rgb([aw_r, aw_g, aw_b]));
+            inv_a16.put_pixel(x, y, Rgb([inv, inv, inv]));
+        } else {
+            // Clean non-stroke pixels inside ROI stay mathematically bit-exact:
+            // (A - 0) * 65535 / 65535 == A.
+            aw16.put_pixel(x, y, Rgb([0, 0, 0]));
+            inv_a16.put_pixel(x, y, Rgb([65535, 65535, 65535]));
+        }
+    }
+
+    if active_pixels == 0 {
+        return Ok(None);
+    }
+
+    aw16.save_with_format(aw16_path, ImageFormat::Png)
+        .map_err(|e| format!("写入 16-bit aw 平面失败: {e}"))?;
+    inv_a16
+        .save_with_format(inv_a16_path, ImageFormat::Png)
+        .map_err(|e| format!("写入 16-bit inv_a 平面失败: {e}"))?;
+
+    Ok(Some((w, h)))
+}
+
+/// Builds the FFmpeg ROI-isolated restoration filtergraph:
+/// 1. When 16-bit `(aw16, inv_a16)` matte planes are available: crops ROI, performs lossless
+///    two-stage 16-bit `gbrp16le` physical inverse alpha deblend (`:shortest=1`), and overlays
+///    back onto the untouched base frame (100% bit-exact outside ROI).
+/// 2. Otherwise falls back safely to stroke-mask `removelogo` or box `delogo`.
+fn build_purify_export_filter(
+    roi: [f32; 4],
+    deblend_planes_dims: Option<(u32, u32)>,
+    cached_mask_path: Option<&Path>,
+) -> ExportFilterSpec {
+    let rx0 = roi[0].clamp(0.0, 0.96);
+    let ry0 = roi[1].clamp(0.0, 0.96);
+    let rw = (roi[2] - rx0).clamp(0.02, 1.0 - rx0);
+    let rh = (roi[3] - ry0).clamp(0.02, 1.0 - ry0);
+
+    if let Some((mw, mh)) = deblend_planes_dims {
+        let fc = format!(
+            "[0:v]split=2[base][src];\
+             [src]crop=w=trunc(iw*{rw:.4}/2)*2:h=trunc(ih*{rh:.4}/2)*2:x=trunc(iw*{rx0:.4}/2)*2:y=trunc(ih*{ry0:.4}/2)*2,split=2[roisz][roiin];\
+             [roiin]scale={mw}:{mh}:flags=lanczos,format=gbrp16le[roi16];\
+             [1:v]format=gbrp16le[aw16];\
+             [2:v]format=gbrp16le[inva16];\
+             [roi16][aw16]blend=all_expr='max(0,A-B)':shortest=1[num16];\
+             [num16][inva16]blend=all_expr='clip(A*65535/max(B,14418),0,65535)':shortest=1[deblended16];\
+             [deblended16]format=yuv420p,deband=1thr=0.015:2thr=0.015:3thr=0.015:blur=1[roiclean];\
+             [roiclean][roisz]scale2ref=flags=lanczos[roifit][roisrc_drop];\
+             [roisrc_drop]nullsink;\
+             [base][roifit]overlay=x=trunc(W*{rx0:.4}/2)*2:y=trunc(H*{ry0:.4}/2)*2:shortest=1[outv]"
+        );
+        return ExportFilterSpec {
+            filter_complex: Some(fc),
+            vf: None,
+            uses_alpha_deblend: true,
+        };
+    }
+
+    if let Some(mask_p) = cached_mask_path {
+        let mask_esc = mask_p
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(':', "\\:")
+            .replace('\'', "\\'");
+        if let Ok((mw, mh)) = image::image_dimensions(mask_p) {
+            let fc = format!(
+                "[0:v]split=2[base][src];\
+                 [src]crop=w=trunc(iw*{rw:.4}/2)*2:h=trunc(ih*{rh:.4}/2)*2:x=trunc(iw*{rx0:.4}/2)*2:y=trunc(ih*{ry0:.4}/2)*2,split=2[roisz][roiin];\
+                 [roiin]scale={mw}:{mh}:flags=lanczos,removelogo='{mask_esc}',deband=1thr=0.02:2thr=0.02:3thr=0.02:blur=1,unsharp=5:5:0.45:3:3:0.15[roiclean];\
+                 [roiclean][roisz]scale2ref=flags=lanczos[roifit][roisrc_drop];\
+                 [roisrc_drop]nullsink;\
+                 [base][roifit]overlay=x=trunc(W*{rx0:.4}/2)*2:y=trunc(H*{ry0:.4}/2)*2[outv]"
+            );
+            return ExportFilterSpec {
+                filter_complex: Some(fc),
+                vf: None,
+                uses_alpha_deblend: false,
+            };
+        }
+    }
+
+    ExportFilterSpec {
+        filter_complex: None,
+        vf: Some(format!(
+            "delogo=x=iw*{rx0:.4}:y=ih*{ry0:.4}:w=iw*{rw:.4}:h=ih*{rh:.4}:show=0,deband=1thr=0.02:2thr=0.02:3thr=0.02:blur=1,unsharp=5:5:0.45:3:3:0.15"
+        )),
+        uses_alpha_deblend: false,
+    }
+}
+
 impl PurifyExportManager {
     pub fn new() -> Self {
         Self {
@@ -849,15 +1068,16 @@ impl PurifyExportManager {
         PurifyExportStatus::default()
     }
 
-    /// Starts an asynchronous PC-only offline clean export job using FFmpeg (removelogo/delogo +
-    /// adaptive deband/unsharp restoration) or external ProPainter when installed.
+    /// Starts an asynchronous PC-only offline clean export job using FFmpeg 16-bit physical
+    /// inverse alpha deblend (`gbrp16le` two-stage `blend` + ROI-isolated `overlay` + `-c:a copy`)
+    /// when a cached Alpha Matte exists, falling back cleanly to `removelogo` / `delogo`.
     #[allow(clippy::too_many_arguments)]
     pub fn start_export(
         &self,
         data_dir: PathBuf,
         ffmpeg_path: PathBuf,
         hw_encoders: Vec<String>,
-        propainter_dir: Option<PathBuf>,
+        _propainter_dir: Option<PathBuf>,
         req: PurifyExportRequest,
     ) -> Result<PurifyExportStatus, String> {
         {
@@ -878,19 +1098,27 @@ impl PurifyExportManager {
         let out_file = exports_dir.join(format!("{base_name}_clean_{ts}.mp4"));
 
         // Locate cached P1 RGBA matte PNG (RGB=W, A=alpha) and stroke mask PNG if available
-        let (cached_matte_path, cached_mask_path) = if !req.cache_key.trim().is_empty() {
+        let (cached_matte_path, cached_mask_path, matte_stem) = if !req.cache_key.trim().is_empty()
+        {
             let stem = cache_file_stem(&req.cache_key);
             let dir = mattes_cache_dir(&data_dir);
             let mp = dir.join(format!("{stem}_matte.png"));
             let kp = dir.join(format!("{stem}_mask.png"));
-            (mp.is_file().then_some(mp), kp.is_file().then_some(kp))
+            (mp.is_file().then_some(mp), kp.is_file().then_some(kp), stem)
         } else {
-            (None, None)
+            (None, None, String::new())
         };
 
-        let use_propainter = (req.mode == "propainter" || req.mode == "auto")
-            && propainter_dir.is_some()
-            && cached_mask_path.is_some();
+        // Pre-generate 16-bit (alpha*W, max(1-alpha, 0.22)) planes when a non-empty RGBA matte exists
+        let mut temp_planes: Option<(PathBuf, PathBuf, (u32, u32))> = None;
+        if let Some(matte_p) = cached_matte_path.as_ref() {
+            let dir = mattes_cache_dir(&data_dir);
+            let aw16_p = dir.join(format!("tmp_{ts}_{matte_stem}_aw16.png"));
+            let inv_a16_p = dir.join(format!("tmp_{ts}_{matte_stem}_inv_a16.png"));
+            if let Ok(Some(dims)) = generate_deblend_16bit_planes(matte_p, &aw16_p, &inv_a16_p) {
+                temp_planes = Some((aw16_p, inv_a16_p, dims));
+            }
+        }
 
         let encoder = if hw_encoders.iter().any(|e| e == "h264_nvenc") {
             "h264_nvenc"
@@ -902,12 +1130,12 @@ impl PurifyExportManager {
             "libx264"
         };
 
-        let pipeline_label = if use_propainter {
-            format!("ProPainter + {encoder}")
-        } else if cached_matte_path.is_some() {
-            format!("P1 物理逆向 Alpha 去混合 + 去色带超清修复 ({encoder})")
+        let pipeline_label = if temp_planes.is_some() {
+            format!("P1 16-bit 物理逆向 Alpha 去混合 + ROI 局部无损导出 ({encoder})")
+        } else if cached_mask_path.is_some() {
+            format!("FFmpeg 笔画掩码局部净化导出 ({encoder})")
         } else {
-            format!("FFmpeg 区域无痕净化 + 画质修复 ({encoder})")
+            format!("FFmpeg 区域无痕净化导出 ({encoder})")
         };
 
         self.cancel_flag.store(false, Ordering::SeqCst);
@@ -934,6 +1162,13 @@ impl PurifyExportManager {
 
         tokio::task::spawn_blocking(move || {
             let started = Instant::now();
+            let cleanup_temp_planes = |planes: &Option<(PathBuf, PathBuf, (u32, u32))>| {
+                if let Some((aw_p, inv_p, _)) = planes {
+                    let _ = std::fs::remove_file(aw_p);
+                    let _ = std::fs::remove_file(inv_p);
+                }
+            };
+
             let mut cmd = Command::new(&ffmpeg_path);
             cmd.arg("-y")
                 .arg("-hide_banner")
@@ -946,49 +1181,29 @@ impl PurifyExportManager {
                 cmd.arg("-ss").arg(format!("{ss:.3}"));
             }
             cmd.arg("-i").arg(&req.stream_url);
+            if let Some((aw_p, inv_p, _)) = &temp_planes {
+                cmd.args(["-loop", "1", "-i"]).arg(aw_p);
+                cmd.args(["-loop", "1", "-i"]).arg(inv_p);
+            }
             if let Some(dur) = req.duration_sec.filter(|v| *v > 0.5) {
                 cmd.arg("-t").arg(format!("{dur:.3}"));
             }
 
-            // Build ROI-isolated restoration filtergraph:
-            // When cached P1 pixel-exact stroke mask exists, crop ROI -> removelogo(stroke_mask)
-            // -> deband + light unsharp -> overlay back onto untouched base frame!
-            let rx0 = roi[0].clamp(0.0, 0.96);
-            let ry0 = roi[1].clamp(0.0, 0.96);
-            let rw = (roi[2] - rx0).clamp(0.02, 1.0 - rx0);
-            let rh = (roi[3] - ry0).clamp(0.02, 1.0 - ry0);
-            let _ = &cached_matte_path;
+            let filter_spec = build_purify_export_filter(
+                roi,
+                temp_planes.as_ref().map(|(_, _, dims)| *dims),
+                cached_mask_path.as_deref(),
+            );
 
-            let vf = if let Some(mask_p) = cached_mask_path.as_ref() {
-                let mask_esc = mask_p
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .replace(':', "\\:")
-                    .replace('\'', "\\'");
-                if let Ok((mw, mh)) = image::image_dimensions(mask_p) {
-                    format!(
-                        "[0:v]split=2[base][src];\
-                         [src]crop=w=trunc(iw*{rw:.4}/2)*2:h=trunc(ih*{rh:.4}/2)*2:x=trunc(iw*{rx0:.4}/2)*2:y=trunc(ih*{ry0:.4}/2)*2,split=2[roisz][roiin];\
-                         [roiin]scale={mw}:{mh}:flags=lanczos,removelogo='{mask_esc}',deband=1thr=0.02:2thr=0.02:3thr=0.02:blur=1,unsharp=5:5:0.45:3:3:0.15[roiclean];\
-                         [roiclean][roisz]scale2ref=flags=lanczos[roifit][roisrc_drop];\
-                         [roisrc_drop]nullsink;\
-                         [base][roifit]overlay=x=trunc(W*{rx0:.4}/2)*2:y=trunc(H*{ry0:.4}/2)*2[outv]"
-                    )
-                } else {
-                    format!(
-                        "delogo=x=iw*{rx0:.4}:y=ih*{ry0:.4}:w=iw*{rw:.4}:h=ih*{rh:.4}:show=0,deband=1thr=0.02:2thr=0.02:3thr=0.02:blur=1,unsharp=5:5:0.45:3:3:0.15"
-                    )
-                }
-            } else {
-                format!(
-                    "delogo=x=iw*{rx0:.4}:y=ih*{ry0:.4}:w=iw*{rw:.4}:h=ih*{rh:.4}:show=0,deband=1thr=0.02:2thr=0.02:3thr=0.02:blur=1,unsharp=5:5:0.45:3:3:0.15"
-                )
-            };
-
-            if vf.contains("[outv]") {
-                cmd.arg("-filter_complex").arg(&vf).arg("-map").arg("[outv]").arg("-map").arg("0:a?");
-            } else {
-                cmd.arg("-vf").arg(&vf);
+            if let Some(fc) = filter_spec.filter_complex.as_deref() {
+                cmd.arg("-filter_complex")
+                    .arg(fc)
+                    .arg("-map")
+                    .arg("[outv]")
+                    .arg("-map")
+                    .arg("0:a?");
+            } else if let Some(vf) = filter_spec.vf.as_deref() {
+                cmd.arg("-vf").arg(vf);
             }
             cmd.arg("-c:v").arg(&encoder_str);
             if encoder_str == "h264_nvenc" {
@@ -1010,6 +1225,7 @@ impl PurifyExportManager {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
+                    cleanup_temp_planes(&temp_planes);
                     if let Ok(mut g) = status_arc.lock() {
                         g.running = false;
                         g.state = "error".into();
@@ -1031,6 +1247,7 @@ impl PurifyExportManager {
                     if cancel_arc.load(Ordering::SeqCst) {
                         let _ = child.kill();
                         let _ = child.wait();
+                        cleanup_temp_planes(&temp_planes);
                         if let Ok(mut g) = status_arc.lock() {
                             g.running = false;
                             g.state = "cancelled".into();
@@ -1058,6 +1275,7 @@ impl PurifyExportManager {
             }
 
             let exit = child.wait();
+            cleanup_temp_planes(&temp_planes);
             let elapsed = started.elapsed().as_millis() as u64;
             if let Ok(mut g) = status_arc.lock() {
                 g.running = false;
@@ -1278,5 +1496,64 @@ mod tests {
             active_mask_pixels > 50,
             "opaque strategy must retain non-empty tight stroke mask, got {active_mask_pixels}"
         );
+    }
+
+    #[test]
+    fn builds_16bit_gbrp16le_blend_export_filter_from_cached_matte_png() {
+        let dir = std::env::temp_dir().join(format!("biro-deblend-export-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Synthesize a 64x32 RGBA matte PNG (RGB=W, A=alpha) with active strokes + clean margin.
+        let mut matte = RgbaImage::from_pixel(64, 32, Rgba([0, 0, 0, 0]));
+        for y in 8..20 {
+            for x in 10..50 {
+                // W = (204, 153, 51) ~= (0.8, 0.6, 0.2), alpha = 102/255 = 0.4
+                matte.put_pixel(x, y, Rgba([204, 153, 51, 102]));
+            }
+        }
+        let matte_path = dir.join("sample_matte.png");
+        matte.save_with_format(&matte_path, ImageFormat::Png).unwrap();
+
+        let aw16_path = dir.join("sample_aw16.png");
+        let inv_a16_path = dir.join("sample_inv_a16.png");
+        let dims = generate_deblend_16bit_planes(&matte_path, &aw16_path, &inv_a16_path)
+            .expect("16-bit plane generation should succeed")
+            .expect("matte has active alpha pixels");
+        assert_eq!(dims, (64, 32));
+
+        // Inspect 16-bit PNG pixel math directly
+        let aw_img = image::open(&aw16_path).unwrap().to_rgb16();
+        let inv_img = image::open(&inv_a16_path).unwrap().to_rgb16();
+        // Clean pixel outside stroke must be exact passthrough (aw=0, inv_a=65535)
+        assert_eq!(*aw_img.get_pixel(2, 2), Rgb([0, 0, 0]));
+        assert_eq!(*inv_img.get_pixel(2, 2), Rgb([65535, 65535, 65535]));
+        // Stroke pixel: alpha=0.4, W=(0.8,0.6,0.2) => aw ~= (0.32, 0.24, 0.08)*65535, inv_a ~= 0.6*65535
+        let aw_px = aw_img.get_pixel(20, 12);
+        let inv_px = inv_img.get_pixel(20, 12);
+        assert!((aw_px[0] as i32 - 20971).abs() <= 4, "aw R mismatch: {:?}", aw_px);
+        assert!((aw_px[1] as i32 - 15728).abs() <= 4, "aw G mismatch: {:?}", aw_px);
+        assert!((aw_px[2] as i32 - 5243).abs() <= 4, "aw B mismatch: {:?}", aw_px);
+        assert!((inv_px[0] as i32 - 39321).abs() <= 4, "inv_a mismatch: {:?}", inv_px);
+
+        // Verify FFmpeg filter_complex uses gbrp16le, two-stage blend, :shortest=1, and overlay (no removelogo)
+        let spec = build_purify_export_filter([0.5, 0.6, 0.95, 0.92], Some(dims), None);
+        assert!(spec.uses_alpha_deblend);
+        let fc = spec.filter_complex.as_deref().expect("filter_complex expected");
+        assert!(fc.contains("format=gbrp16le"), "must use 16-bit gbrp16le: {fc}");
+        assert!(fc.contains("blend=all_expr='max(0,A-B)':shortest=1"), "missing stage 1 blend: {fc}");
+        assert!(
+            fc.contains("blend=all_expr='clip(A*65535/max(B,14418),0,65535)':shortest=1"),
+            "missing stage 2 blend: {fc}"
+        );
+        assert!(fc.contains("overlay="), "must overlay ROI back onto untouched base frame: {fc}");
+        assert!(!fc.contains("removelogo"), "must not discard matte for removelogo: {fc}");
+
+        // Verify shader calibration summary extracts accurate mean_alpha & mean_w_rgb
+        let matte_bytes = std::fs::read(&matte_path).unwrap();
+        let (mean_a, mean_w) = compute_matte_w_rgb(&matte_bytes).unwrap();
+        assert!((mean_a - 0.4).abs() < 0.01, "mean_alpha={mean_a}");
+        assert!((mean_w[0] - 0.8).abs() < 0.01 && (mean_w[1] - 0.6).abs() < 0.01 && (mean_w[2] - 0.2).abs() < 0.01);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

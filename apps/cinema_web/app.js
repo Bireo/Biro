@@ -99,18 +99,51 @@ function normalizeDeviceNameForPlatform(name) {
 
 const SR_LABELS = {
   off: '关闭',
-  fsr_easu: 'AMD FSR 1.0',
-  cas_light: 'AMD FSR 1.0',
-  anime4k_small: '影院超分 (轻量)',
-  anime4k_medium: 'Anime4K v4 M',
-  anime4k_large: 'Anime4K v4 L',
-  art_cnn_c4_f16: 'ArtCNN C4F16',
-  art_cnn_c4_f32: 'ArtCNN C4F32',
-  rtx_vsr: 'NVIDIA RTX 2×',
-  span_onnx: 'SPAN x2',
-  real_esrgan_onnx: 'Real-ESRGAN x2',
-  animejanai_onnx: '2x-AnimeJaNai',
+  fsr_easu: '轻量通用 (FSR+CAS+)',
+  cas_light: '轻量通用 (FSR+CAS+)',
+  rtx_vsr: '实拍影院 (RTX VSR)',
+  art_cnn_c4_f32: '实拍影院 (ArtCNN)',
+  art_cnn_c4_f16: '实拍影院 (ArtCNN)',
+  anime4k_large: '动漫专线 (Anime4K L)',
+  anime4k_medium: '动漫专线 (Anime4K)',
+  anime4k_small: '动漫专线 (Anime4K)',
+  span_onnx: '旗舰 AI (SPAN FP16)',
+  animejanai_onnx: '旗舰 AI (AnimeJaNai)',
+  real_esrgan_onnx: '旗舰 AI (SPAN FP16)',
 };
+
+const SR_SETTINGS_OPTIONS = [
+  ['off', '关闭'],
+  ['fsr_easu', '轻量通用'],
+  ['art_cnn_c4_f32', '实拍影院'],
+  ['anime4k_large', '动漫专线'],
+  ['span_onnx', '旗舰 AI'],
+];
+
+function normalizeSuperResMode(mode) {
+  if (!mode || mode === 'off') return 'off';
+  if (mode === 'fsr_easu' || mode === 'cas_light') return 'fsr_easu';
+  if (mode === 'rtx_vsr') return 'rtx_vsr';
+  if (mode === 'art_cnn_c4_f32' || mode === 'art_cnn_c4_f16') return 'art_cnn_c4_f32';
+  if (mode === 'anime4k_large' || mode === 'anime4k_medium' || mode === 'anime4k_small') return 'anime4k_large';
+  if (mode === 'span_onnx' || mode === 'real_esrgan_onnx') return 'span_onnx';
+  if (mode === 'animejanai_onnx') return 'animejanai_onnx';
+  return 'off';
+}
+
+function normalizeFlagshipModel(model) {
+  if (model === 'span_onnx' || model === 'real_esrgan_onnx') return 'span_onnx';
+  if (model === 'animejanai_onnx') return 'animejanai_onnx';
+  return 'auto';
+}
+
+function normalizeWatermarkMode(mode) {
+  if (!mode || mode === 'off') return 'off';
+  if (mode === 'alpha_deblend' || mode === 'auto_temporal' || mode === 'auto_ai_inpaint') {
+    return 'alpha_deblend';
+  }
+  return 'off';
+}
 
 const INTERP_LABELS = {
   off: '原帧率',
@@ -237,6 +270,13 @@ const DEFAULT_UI_PREFS = {
   catalogByKind: {},
 };
 const uiPrefs = { ...DEFAULT_UI_PREFS, ...loadLocalJson(UI_PREFS_KEY, {}) };
+{
+  const migratedWm = normalizeWatermarkMode(uiPrefs.watermarkMode);
+  if (migratedWm !== uiPrefs.watermarkMode) {
+    uiPrefs.watermarkMode = migratedWm;
+    saveLocalJson(UI_PREFS_KEY, uiPrefs);
+  }
+}
 function saveUiPrefs(patch = {}) {
   Object.assign(uiPrefs, patch);
   saveLocalJson(UI_PREFS_KEY, uiPrefs);
@@ -265,7 +305,17 @@ const state = {
   capabilities: null,
   vodSources: [],
   libraryData: { items: [], addons: [], sources: [], cache: null },
-  settings: loadLocalJson('cinema_settings_v3', { ...DEFAULT_SETTINGS }),
+  settings: (() => {
+    const loaded = loadLocalJson('cinema_settings_v3', { ...DEFAULT_SETTINGS });
+    const normSr = normalizeSuperResMode(loaded.defaultSuperRes);
+    const normFlagship = normalizeFlagshipModel(loaded.flagshipModel);
+    if (normSr !== loaded.defaultSuperRes || normFlagship !== loaded.flagshipModel) {
+      loaded.defaultSuperRes = normSr;
+      loaded.flagshipModel = normFlagship;
+      saveLocalJson('cinema_settings_v3', loaded);
+    }
+    return loaded;
+  })(),
   favorites: loadLocalJson('cinema_fav_v2', []),
   continueWatching: loadLocalJson('cinema_cw_v2', []),
   searchHistory: loadLocalJson('cinema_search_hist_v2', []),
@@ -438,6 +488,7 @@ const state = {
     purifyAlphaBusy: false,
     purifyAlphaSolvedAtCount: 0,
     purifyAlphaLastCollectAt: 0,
+    nativeOsdDimensions: null,
     purifyExportStatus: null,
     purifyExportPollTimer: null,
     manualPresenceGate: true,
@@ -5089,8 +5140,9 @@ function renderResourcePacksInnerHtml() {
     })
     .join('');
 
-  const packsHtml = (pd.packs || []).length
-    ? pd.packs
+  const visiblePacks = (pd.packs || []).filter((p) => p && p.id !== 'ai-inpaint-pro');
+  const packsHtml = visiblePacks.length
+    ? visiblePacks
         .map((p) => {
           const prog = p.progress;
           const isBusy = prog && (prog.status === 'downloading' || prog.status === 'verifying');
@@ -5691,12 +5743,16 @@ function renderSettingsTabContent(tab) {
             <div class="setting-row-desc">开启后实时对低码率/1080P 画面执行双边去噪与多尺度细节重建</div>
           </div>
           <div class="seg-row wrap">
-            ${Object.entries(SR_LABELS)
-              .map(
-                ([val, lbl]) =>
-                  `<button class="seg-btn ${s.defaultSuperRes === val ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="${val}">${lbl}</button>`
-              )
-              .join('')}
+            ${SR_SETTINGS_OPTIONS.map(([val, lbl]) => {
+              const curNorm = normalizeSuperResMode(s.defaultSuperRes);
+              const curBucket =
+                curNorm === 'rtx_vsr'
+                  ? 'art_cnn_c4_f32'
+                  : curNorm === 'animejanai_onnx'
+                    ? 'span_onnx'
+                    : curNorm;
+              return `<button class="seg-btn ${curBucket === val ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="${val}">${lbl}</button>`;
+            }).join('')}
           </div>
         </div>
         <div class="setting-row col">
@@ -5943,7 +5999,6 @@ function renderSettingsTabContent(tab) {
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
           ${hw?.supports_rtx_video ? '<span class="meta-pill ok">RTX VSR / HDR</span>' : ''}
-          ${caps?.allow_roi_ai_inpaint ? '<span class="meta-pill ok">ROI AI 去水印就绪</span>' : ''}
           ${hw?.supports_vulkan ? '<span class="meta-pill">Vulkan / WebGL2</span>' : ''}
           ${caps?.rife_vram_guard_scale_half ? '<span class="meta-pill">6GB 显存守护</span>' : ''}
         </div>
@@ -6525,7 +6580,7 @@ const danmakuCanvas = $('#danmakuCanvas');
 const webgl = new WebGLCinemaPipeline(webglCanvas, videoEl);
 window.__cinemaWebgl = webgl;
 webgl.onThermalFallback = ({ to, avgMs, cap } = {}) => {
-  state.player.enhancement.super_res = to || 'cas_light';
+  state.player.enhancement.super_res = normalizeSuperResMode(to || 'fsr_easu');
   syncEnhancementUi();
   refreshMobilePlayerUi();
   showGestureToast(`L2 超分帧耗时 ${avgMs}ms（${cap}），已自动回落 L1 清晰锐化防发烫`, 2800);
@@ -6721,7 +6776,23 @@ function isActivePlaybackPaused() {
   return Boolean(videoEl?.paused);
 }
 
+function pushConfigToWebgl(enh = state.player.enhancement) {
+  if (!enh) return;
+  const pur = enh.purify || {};
+  // Keep untouched player-webgl.js fallback compatible while canonical state uses alpha_deblend
+  const mappedPurify = {
+    ...pur,
+    watermark_mode: pur.watermark_mode === 'alpha_deblend' ? 'auto_temporal' : 'off',
+  };
+  webgl.setConfig({ ...enh, purify: mappedPurify });
+}
+
 function hasActiveWebGLWatermarkPurify(enh = state.player.enhancement) {
+  // Desktop native mpv gpu-next renders letterbox_purify.glsl & alpha_deblend_purify.glsl zero-copy natively:
+  // NEVER evict desktop native mpv back to WebView2 WebGL2!
+  if (isWindowsDesktop() && !isTouchPlayerShell() && canUseEmbeddedNativeMpv()) {
+    return false;
+  }
   if (state.player.roiDrawActive) return true;
   const pur = enh?.purify || {};
   return Boolean(
@@ -6730,14 +6801,104 @@ function hasActiveWebGLWatermarkPurify(enh = state.player.enhancement) {
   );
 }
 
-function shouldAutoUseEmbeddedNative(enh = state.player.enhancement) {
-  // On Windows Desktop with embedded Win32 HWND + mpv GPU-Next ready (and no WebGL watermark eraser active),
-  // launch directly in embedded mpv_d3d11 from frame 0 so all L1–L4 / RTX / RIFE / HDR / LUT / DSP toggles
-  // run at 100% flagship native GPU power via live IPC hot-swapping with zero black screen or reload.
+function shouldAutoUseEmbeddedNative(_enh = state.player.enhancement) {
+  // On Windows Desktop with embedded Win32 HWND + mpv GPU-Next ready, ALWAYS launch and stay in
+  // embedded mpv_d3d11 from frame 0 (including letterbox purify & static alpha deblend) via IPC hot-update.
   if (!isWindowsDesktop() || isTouchPlayerShell()) return false;
   if (!canUseEmbeddedNativeMpv()) return false;
-  if (hasActiveWebGLWatermarkPurify(enh)) return false;
   return true;
+}
+
+function buildNativeAlphaPurifyPayload(enh = state.player.enhancement) {
+  const pur = enh?.purify || {};
+  const rois = Array.isArray(pur.fallback_rois) ? pur.fallback_rois : [];
+  const wmEnabled = pur.watermark_mode === 'alpha_deblend' || rois.length > 0;
+  let x0 = 0.8;
+  let y0 = 0.03;
+  let x1 = 0.96;
+  let y1 = 0.11;
+  if (rois.length > 0) {
+    const r = rois[rois.length - 1];
+    x0 = Math.max(0, Math.min(0.98, Number(r.x) || 0));
+    y0 = Math.max(0, Math.min(0.98, Number(r.y) || 0));
+    x1 = Math.max(x0 + 0.01, Math.min(1, x0 + (Number(r.w) || 0.1)));
+    y1 = Math.max(y0 + 0.01, Math.min(1, y0 + (Number(r.h) || 0.08)));
+  } else if (Array.isArray(state.player.purifyAlphaRoi) && state.player.purifyAlphaRoi.length === 4) {
+    [x0, y0, x1, y1] = state.player.purifyAlphaRoi.map((v) => Math.max(0, Math.min(1, Number(v) || 0)));
+  }
+  const matte = state.player.purifyAlphaMatte;
+  const rawAlpha = Number(matte?.mean_alpha);
+  const alpha = Number.isFinite(rawAlpha) && rawAlpha >= 0.05 && rawAlpha <= 0.85 ? Number(rawAlpha.toFixed(3)) : 0.35;
+  const wr = Number.isFinite(Number(matte?.wr)) ? Number(matte.wr) : 1.0;
+  const wg = Number.isFinite(Number(matte?.wg)) ? Number(matte.wg) : 1.0;
+  const wb = Number.isFinite(Number(matte?.wb)) ? Number(matte.wb) : 1.0;
+  return {
+    enabled: Boolean(wmEnabled),
+    x0: Number(x0.toFixed(4)),
+    y0: Number(y0.toFixed(4)),
+    x1: Number(x1.toFixed(4)),
+    y1: Number(y1.toFixed(4)),
+    alpha,
+    wr,
+    wg,
+    wb,
+    feather: 2.0,
+    protect_bottom_subs: pur.protect_bottom_subtitles !== false,
+  };
+}
+
+function getActiveVideoViewportCssRect() {
+  if (!isEmbeddedNativeActive()) {
+    return webgl.getVideoViewportCssRect();
+  }
+  const refEl = $('#roiDrawLayer') || $('#playerStage');
+  const rect = refEl?.getBoundingClientRect?.() || { width: window.innerWidth, height: window.innerHeight };
+  const stageW = Math.max(1, rect.width || window.innerWidth || 1);
+  const stageH = Math.max(1, rect.height || window.innerHeight || 1);
+  const osd = state.player.nativeOsdDimensions || mpvRemote.session?.osd_dimensions || null;
+  if (osd && Number(osd.w) > 0 && Number(osd.h) > 0) {
+    const ow = Number(osd.w);
+    const oh = Number(osd.h);
+    const ml = Math.max(0, Number(osd.ml ?? osd.margin_left ?? 0) || 0);
+    const mr = Math.max(0, Number(osd.mr ?? osd.margin_right ?? 0) || 0);
+    const mt = Math.max(0, Number(osd.mt ?? osd.margin_top ?? 0) || 0);
+    const mb = Math.max(0, Number(osd.mb ?? osd.margin_bottom ?? 0) || 0);
+    const rx = ml / ow;
+    const ry = mt / oh;
+    const rw = Math.max(0.05, (ow - ml - mr) / ow);
+    const rh = Math.max(0.05, (oh - mt - mb) / oh);
+    return { x: rx * stageW, y: ry * stageH, w: rw * stageW, h: rh * stageH };
+  }
+  const vw = Number(mpvRemote.videoW) || 0;
+  const vh = Number(mpvRemote.videoH) || 0;
+  if (vw > 0 && vh > 0) {
+    const videoAr = vw / vh;
+    const stageAr = stageW / stageH;
+    if (videoAr > stageAr) {
+      const h = stageW / videoAr;
+      return { x: 0, y: (stageH - h) * 0.5, w: stageW, h };
+    }
+    const w = stageH * videoAr;
+    return { x: (stageW - w) * 0.5, y: 0, w, h: stageH };
+  }
+  return { x: 0, y: 0, w: stageW, h: stageH };
+}
+
+async function refreshNativeOsdDimensions() {
+  if (!isEmbeddedNativeActive() || window.__BIRO_STATIC_WEB__) return null;
+  try {
+    const res = await apiGet('/api/native-player/live');
+    const data = res?.live || res?.status || res || {};
+    const osd = data.osd_dimensions || res?.osd_dimensions || data.session?.osd_dimensions || null;
+    if (osd && Number(osd.w) > 0 && Number(osd.h) > 0) {
+      state.player.nativeOsdDimensions = osd;
+      if (state.player.roiDrawActive) renderRoiBoxes();
+      return osd;
+    }
+  } catch {
+    // fallback to aspect-fit videoW/videoH
+  }
+  return state.player.nativeOsdDimensions;
 }
 
 let embeddedHudRafId = null;
@@ -8092,17 +8253,13 @@ function isActiveMediaAnime() {
 }
 
 function mapSrModeToIntent(mode) {
-  if (!mode || mode === 'off') return 'off';
-  if (mode === 'fsr_easu' || mode === 'cas_light') return 'fsr';
-  if (
-    mode === 'real_esrgan_onnx' ||
-    mode === 'span_onnx' ||
-    mode === 'animejanai_onnx' ||
-    mode === 'rtx_vsr'
-  ) {
-    return 'flagship';
-  }
-  return 'cinema';
+  const norm = normalizeSuperResMode(mode);
+  if (!norm || norm === 'off') return 'off';
+  if (norm === 'fsr_easu') return 'fsr';
+  if (norm === 'rtx_vsr' || norm === 'art_cnn_c4_f32') return 'cinema';
+  if (norm === 'anime4k_large') return 'anime';
+  if (norm === 'span_onnx' || norm === 'animejanai_onnx') return 'flagship';
+  return 'off';
 }
 
 function resolveSrIntentToMode(intent) {
@@ -8111,29 +8268,31 @@ function resolveSrIntentToMode(intent) {
   const isTouch = isTouchPlayerShell();
   const isPhone = document.body.classList.contains('biro-mobile') && !document.body.classList.contains('biro-ipad');
   const isAnime = isActiveMediaAnime();
+  const hasNvidiaRtx = Boolean(webgl.isNvidiaWebGL || state.hardware?.supports_rtx_video);
   if (isPhone) return 'fsr_easu';
-  if (intent === 'cinema' || intent === 'anime') {
-    if (isTouch) return isAnime ? 'anime4k_medium' : 'art_cnn_c4_f16';
-    return isAnime ? 'anime4k_large' : 'art_cnn_c4_f32';
+  if (intent === 'cinema') {
+    if (isTouch) return 'art_cnn_c4_f16';
+    return hasNvidiaRtx ? 'rtx_vsr' : 'art_cnn_c4_f32';
+  }
+  if (intent === 'anime') {
+    if (isTouch) return 'anime4k_medium';
+    return 'anime4k_large';
   }
   if (intent === 'flagship' || intent === 'rtx') {
     if (isTouch) return isAnime ? 'anime4k_medium' : 'art_cnn_c4_f16';
     const ai = state.aiStatus || {};
     const { l4Eligible } = getL4HardwareState();
-    const hasNvidiaRtx = Boolean(webgl.isNvidiaWebGL || state.hardware?.supports_rtx_video);
-    const pref = state.settings.flagshipModel || 'auto';
-    if (pref === 'rtx_vsr' && hasNvidiaRtx) return 'rtx_vsr';
-    if (pref === 'real_esrgan_onnx' && l4Eligible && ai.l4_realesrgan_ready) return 'real_esrgan_onnx';
-    if (pref === 'span_onnx' && l4Eligible && ai.l4_span_ready) return 'span_onnx';
-    if (pref === 'animejanai_onnx' && l4Eligible && ai.l4_animejanai_ready) return 'animejanai_onnx';
-    // Auto-select strongest installed flagship engine matching content & GPU
+    const pref = normalizeFlagshipModel(state.settings.flagshipModel);
+    const spanReady = Boolean(ai.l4_span_ready || ai.l4_sr_ready);
+    const animeReady = Boolean(ai.l4_animejanai_ready || ai.l4_anime_ready);
+    if (pref === 'span_onnx' && l4Eligible && spanReady) return 'span_onnx';
+    if (pref === 'animejanai_onnx' && l4Eligible && animeReady) return 'animejanai_onnx';
     if (l4Eligible) {
-      if (isAnime && ai.l4_animejanai_ready) return 'animejanai_onnx';
-      if (ai.l4_realesrgan_ready) return 'real_esrgan_onnx';
-      if (ai.l4_span_ready) return 'span_onnx';
+      if (isAnime && animeReady) return 'animejanai_onnx';
+      if (spanReady) return 'span_onnx';
+      if (animeReady) return 'animejanai_onnx';
     }
-    if (hasNvidiaRtx) return 'rtx_vsr';
-    return isAnime ? 'anime4k_large' : 'art_cnn_c4_f32';
+    return isAnime ? 'anime4k_large' : hasNvidiaRtx ? 'rtx_vsr' : 'art_cnn_c4_f32';
   }
   return 'off';
 }
@@ -8150,7 +8309,13 @@ function updatePlayerEnhancementButtons() {
   if (aiBtn) {
     const intent = mapSrModeToIntent(enh.super_res);
     const intentLabel =
-      intent === 'fsr' ? 'FSR' : intent === 'flagship' ? 'AI 旗舰' : '影院超分';
+      intent === 'fsr'
+        ? '轻量通用'
+        : intent === 'cinema'
+          ? '实拍影院'
+          : intent === 'anime'
+            ? '动漫专线'
+            : '旗舰 AI';
     if (srOn && interpOn) aiBtn.textContent = '✦ 超分 · 补帧';
     else if (srOn) aiBtn.textContent = `✦ ${intentLabel}`;
     else if (interpOn) aiBtn.textContent = `✦ ${INTERP_LABELS[enh.interp] || '补帧'}`;
@@ -8159,7 +8324,7 @@ function updatePlayerEnhancementButtons() {
     aiBtn.classList.toggle('active', srOn || interpOn || colorOn || state.player.activePopover === 'ai');
   }
 
-  // Quality button superscript micro-badge (FSR / 影院 / 旗舰 / RTX)
+  // Quality button superscript micro-badge (FSR / RTX / 影院 / 动漫 / AI)
   const srBadge = $('#qualitySrBadge');
   if (srBadge) {
     srBadge.classList.toggle('hidden', !srOn);
@@ -8169,9 +8334,11 @@ function updatePlayerEnhancementButtons() {
           ? 'FSR'
           : enh.super_res === 'rtx_vsr'
             ? 'RTX'
-            : isL4SuperRes(enh.super_res)
-              ? '旗舰'
-              : '超分';
+            : enh.super_res === 'anime4k_large' || enh.super_res === 'anime4k_medium' || enh.super_res === 'anime4k_small'
+              ? '动漫'
+              : isL4SuperRes(enh.super_res)
+                ? 'AI'
+                : '影院';
     }
   }
 
@@ -8184,9 +8351,9 @@ function updatePlayerEnhancementButtons() {
   const morePurSum = $('#morePurifySummary');
   if (morePurSum) {
     morePurSum.textContent = wmActive
-      ? `${PURIFY_WM_LABELS[p.watermark_mode] || '已开启'} ›`
+      ? `${PURIFY_WM_LABELS[p.watermark_mode] || '逆混合'} ›`
       : (p.fallback_rois?.length || 0) > 0
-        ? `手动擦除 ›`
+        ? `台标框选 ›`
         : '守护中 ›';
   }
   const routeKey = normalizeDecodeRouteKey(state.player.decodeRoute || 'auto');
@@ -8203,29 +8370,22 @@ function updatePlayerEnhancementButtons() {
 
 const PURIFY_WM_LABELS = {
   off: '关闭',
-  auto_temporal: '无损去混合',
-  auto_ai_inpaint: 'AI 深度',
+  alpha_deblend: '物理逆混合',
 };
 
-// ==================== Unified Device-Tier Governance (PC dGPU / PC iGPU / iPad / Phone) ====================
+// ==================== Unified Device-Tier Governance (PC Native mpv / iPad / Phone) ====================
 function getPurifyDeviceTier() {
   const isIpad = document.body.classList.contains('biro-ipad');
   const isPhone = document.body.classList.contains('biro-mobile') && !isIpad;
   const isDesktopWin = isWindowsDesktop() && !isIpad && !isPhone;
-  const ai = state.aiStatus || {};
-  const isDgpu = Boolean(
-    isDesktopWin &&
-      (ai.is_discrete_gpu || state.capabilities?.allow_roi_ai_inpaint || isAiInpaintReady(ai))
-  );
   const hasBackend = !window.__BIRO_STATIC_WEB__;
 
   if (isPhone) {
     return {
       tier: 'phone',
-      label: '手机轻量无痕',
+      label: '手机轻量逆混合',
       badge: '逆混合 · 零发热',
       allowAlphaDeblend: true,
-      allowAiInpaint: false,
       allowManualRoi: false,
       allowOfflineExport: false,
       allowConcurrentSr: false,
@@ -8233,17 +8393,16 @@ function getPurifyDeviceTier() {
       minAlphaSamples: 6,
       modes: [
         { id: 'off', label: '关闭' },
-        { id: 'auto_temporal', label: '极速无痕' },
+        { id: 'alpha_deblend', label: '物理逆混合' },
       ],
     };
   }
   if (isIpad) {
     return {
       tier: 'ipad',
-      label: 'iPad 物理去混合',
+      label: 'iPad 物理逆混合',
       badge: '60FPS · 触控框选',
       allowAlphaDeblend: true,
-      allowAiInpaint: false,
       allowManualRoi: true,
       allowOfflineExport: false,
       allowConcurrentSr: true,
@@ -8251,39 +8410,15 @@ function getPurifyDeviceTier() {
       minAlphaSamples: 7,
       modes: [
         { id: 'off', label: '关闭' },
-        { id: 'auto_temporal', label: '无损去混合' },
-      ],
-    };
-  }
-  if (isDgpu) {
-    return {
-      tier: 'pc_dgpu',
-      label: 'PC 独显旗舰净化',
-      badge: ai.slbr_model_ready
-        ? '逆混合 + SLBR'
-        : ai.lama_model_ready
-          ? '逆混合 + LaMa'
-          : '逆混合 + GPU AI',
-      allowAlphaDeblend: true,
-      allowAiInpaint: true,
-      allowManualRoi: true,
-      allowOfflineExport: hasBackend,
-      allowConcurrentSr: true,
-      maxAlphaSamples: 24,
-      minAlphaSamples: 8,
-      modes: [
-        { id: 'off', label: '关闭' },
-        { id: 'auto_temporal', label: '无损去混合' },
-        { id: 'auto_ai_inpaint', label: 'AI 深度' },
+        { id: 'alpha_deblend', label: '物理逆混合' },
       ],
     };
   }
   return {
-    tier: 'pc_igpu',
-    label: 'PC 无损去混合',
-    badge: '120FPS · 零损原画',
+    tier: 'pc_native',
+    label: isDesktopWin && canUseEmbeddedNativeMpv() ? '原生 mpv 零拷贝净化' : 'PC 物理逆混合',
+    badge: isDesktopWin && canUseEmbeddedNativeMpv() ? '120FPS · 零闪烁' : '零损原画',
     allowAlphaDeblend: true,
-    allowAiInpaint: false,
     allowManualRoi: true,
     allowOfflineExport: hasBackend && isDesktopWin,
     allowConcurrentSr: true,
@@ -8291,8 +8426,7 @@ function getPurifyDeviceTier() {
     minAlphaSamples: 8,
     modes: [
       { id: 'off', label: '关闭' },
-      { id: 'auto_temporal', label: '无损去混合' },
-      { id: 'auto_ai_inpaint', label: 'AI 深度' },
+      { id: 'alpha_deblend', label: '物理逆混合' },
     ],
   };
 }
@@ -8773,19 +8907,6 @@ function syncPurifyOcrAtCurrentTime(curSec, { allowLiveProbe = true } = {}) {
     if (unionRoi) {
       collectAlphaMatteFrameFromSource(videoEl, unionRoi);
     }
-    const tierInfo = getPurifyDeviceTier();
-    const alphaStrategy = state.player.purifyAlphaMatte?.strategy || '';
-    const alphaConf = Number(state.player.purifyAlphaMatte?.confidence || 0);
-    const autoRoutedAi = Boolean(state.player.purifyAlphaMatte?.autoRoutedAi);
-    // P1/P2 Smart Routing: invoke neural AI inpaint on desktop when in AI Depth mode OR
-    // automatically routed from an opaque stroked watermark!
-    const needAiFallback =
-      tierInfo.allowAiInpaint &&
-      ((wmMode === 'auto_ai_inpaint' && !(alphaStrategy === 'deblend' && alphaConf >= 0.48)) ||
-        (wmMode === 'auto_temporal' && autoRoutedAi));
-    if (needAiFallback) {
-      triggerLiveLamaGpuInpaint(activeBoxes);
-    }
     if (allowLiveProbe && !videoEl.paused && !state.player.isDraggingSeek) {
       reverifyActiveOcrBoxes(t);
     }
@@ -8794,7 +8915,7 @@ function syncPurifyOcrAtCurrentTime(curSec, { allowLiveProbe = true } = {}) {
 
   pushOcrBoxesToWebgl([], '', null);
   state.player.purifyReverifyMissCount = 0;
-  // Also collect P1 alpha matte samples & optional P2 AI fallback for manual ROIs
+  // Also collect P1 alpha matte samples for manual ROIs
   const manualRois = state.player.enhancement.purify?.fallback_rois || [];
   if (manualRois.length > 0) {
     const manualBoxes = manualRois
@@ -8804,16 +8925,6 @@ function syncPurifyOcrAtCurrentTime(curSec, { allowLiveProbe = true } = {}) {
       const mUnion = computeUnionNormalizedBox(manualBoxes);
       if (mUnion && wmMode !== 'off') {
         collectAlphaMatteFrameFromSource(videoEl, mUnion);
-      }
-      const tierInfo = getPurifyDeviceTier();
-      const alphaStrategy = state.player.purifyAlphaMatte?.strategy || '';
-      const autoRoutedAi = Boolean(state.player.purifyAlphaMatte?.autoRoutedAi);
-      if (
-        tierInfo.allowAiInpaint &&
-        ((wmMode === 'auto_ai_inpaint' && alphaStrategy !== 'deblend') ||
-          (wmMode === 'auto_temporal' && autoRoutedAi))
-      ) {
-        triggerLiveLamaGpuInpaint(manualBoxes);
       }
     }
   }
@@ -8825,9 +8936,6 @@ function syncPurifyOcrAtCurrentTime(curSec, { allowLiveProbe = true } = {}) {
   }
   return false;
 }
-
-let lamaCropCanvas = null;
-let lamaCropCtx = null;
 
 let _aiStatusInFlight = null;
 async function fetchAiStatus() {
@@ -8943,7 +9051,7 @@ function formatNativeActiveEngineLabel() {
   } else if (sr === 'anime4k_small') {
     parts.push('libplacebo · Anime4K S');
   } else if (sr === 'fsr_easu' || sr === 'cas_light') {
-    parts.push('AMD FSR 1.0 (EASU+RCAS)');
+    parts.push('AMD FSR 1.0 + CAS+');
   } else if (rtxHdr) {
     parts.push('NVIDIA Tensor · RTX HDR');
   }
@@ -9015,9 +9123,7 @@ function updateNativeGpuBadge() {
             : '';
       aiSub.textContent = `${formatNativeActiveEngineLabel()}${resPart}${fpsPart}${vfTag}`;
     } else if (embeddedReady) {
-      aiSub.textContent = hasActiveWebGLWatermarkPurify(state.player.enhancement)
-        ? 'WebGL2 去水印画布模式（关闭去水印后自动切回原生 mpv GPU）'
-        : 'WebGL2 预览模式 · 选择超分/补帧将自动切入原生 mpv GPU';
+      aiSub.textContent = '原生 mpv GPU 引擎就绪 · 全程零拷贝渲染';
     }
   }
   syncL4ChipStates();
@@ -9113,14 +9219,6 @@ async function probeCodecCapabilities() {
     return caps;
   })();
   return _codecCapsPromise;
-}
-
-function isAiInpaintReady(ai = state.aiStatus) {
-  return Boolean(
-    ai?.inpaint_ready ||
-      (ai?.directml_dll_ready &&
-        (ai?.slbr_model_ready || ai?.migan_model_ready || ai?.lama_model_ready))
-  );
 }
 
 function inspectStreamCodecProfile(stream, proxyUrl) {
@@ -9507,6 +9605,7 @@ async function launchNativeGpuPlayback({
       deband: Boolean(enh.deband),
       lut: enh.lut || 'none',
       clean_letterbox: enh.purify?.clean_letterbox_ads !== false,
+      alpha_purify: buildNativeAlphaPurifyPayload(enh),
       split_compare: enh.split_compare_ratio != null ? enh.split_compare_ratio : null,
       audio_dsp: enh.audio_dsp || 'native',
       vs_backend: state.settings.vsBackend || 'auto',
@@ -9668,31 +9767,31 @@ function applySolvedAlphaMatteToWebgl(res, runId) {
 
   if (isOpaqueWatermark) {
     if (typeof webgl.clearAlphaMatte === 'function') webgl.clearAlphaMatte();
-    const tierInfo = getPurifyDeviceTier();
-    const aiReady = Boolean(tierInfo.allowAiInpaint && isAiInpaintReady(state.aiStatus));
-    const prevKey = state.player.purifyAlphaMatte?.autoRoutedKey || '';
-    const nextKey = res.cache_key || state.player.purifyAlphaKey || 'opaque';
     state.player.purifyAlphaMatte = {
       ...res,
       strategy: 'opaque',
-      autoRoutedAi: aiReady,
-      autoRoutedKey: nextKey,
     };
-    if (aiReady) {
-      if (Array.isArray(res.roi) && res.roi.length === 4) {
-        triggerLiveLamaGpuInpaint([res.roi]);
-      }
-      if (prevKey !== nextKey) {
-        showGestureToast('检测到实色描边水印 · 已自动切换 GPU AI 无痕修补防鬼影', 2400);
-      }
-    }
     updatePurifyLookaheadUi();
     if (isTouchPlayerShell()) refreshMobilePlayerUi();
     return;
   }
 
-  if (!res.matte_b64) return;
   state.player.purifyAlphaMatte = res;
+  if (Array.isArray(res.roi) && res.roi.length === 4) {
+    state.player.purifyAlphaRoi = res.roi.slice();
+  }
+  // If native mpv is active, hot-push calibrated alpha_purify parameters with zero restart!
+  if (isEmbeddedNativeActive()) {
+    mpvRemote
+      .hotUpdate({ alpha_purify: buildNativeAlphaPurifyPayload(state.player.enhancement) })
+      .catch(() => {});
+    updatePurifyLookaheadUi();
+    return;
+  }
+  if (!res.matte_b64) {
+    updatePurifyLookaheadUi();
+    return;
+  }
   const img = new Image();
   img.onload = () => {
     if (runId != null && runId !== state.player.purifyScanRunId) return;
@@ -10024,6 +10123,47 @@ function collectAlphaMatteFrameFromSource(sourceEl, roi, { fromScanner = false }
   }
 }
 
+async function runBackgroundAlphaMatteCalibration() {
+  if (!state.player.open || !state.player.purifyScanUrl) return;
+  const runId = state.player.purifyScanRunId;
+  const rois = state.player.enhancement.purify?.fallback_rois || [];
+  const roi =
+    rois.length > 0
+      ? [
+          rois[rois.length - 1].x,
+          rois[rois.length - 1].y,
+          Math.min(1, rois[rois.length - 1].x + rois[rois.length - 1].w),
+          Math.min(1, rois[rois.length - 1].y + rois[rois.length - 1].h),
+        ]
+      : state.player.purifyAlphaRoi || [0.8, 0.03, 0.96, 0.11];
+  const ready = await ensurePurifyScanVideoReady(runId);
+  if (!ready || runId !== state.player.purifyScanRunId || !state.player.open) return;
+  const sv = $('#purifyScanVideo');
+  if (!sv) return;
+  const dur = Number.isFinite(sv.duration) && sv.duration > 20 ? sv.duration : Math.max(60, getActivePlaybackDuration() || 120);
+  const startT = Math.min(dur * 0.08, 30);
+  const endT = Math.max(startT + 20, dur * 0.85);
+  const steps = 10;
+  for (let i = 0; i < steps; i++) {
+    if (runId !== state.player.purifyScanRunId || !state.player.open) return;
+    const t = startT + ((endT - startT) * i) / Math.max(1, steps - 1);
+    const ok = await seekPurifyScanVideo(t, runId);
+    if (!ok || runId !== state.player.purifyScanRunId || !state.player.open) return;
+    collectAlphaMatteFrameFromSource(sv, roi, { fromScanner: true });
+    if (state.player.purifyAlphaMatte?.ok && state.player.purifyAlphaMatte.strategy !== 'empty') {
+      break;
+    }
+  }
+  if (
+    runId === state.player.purifyScanRunId &&
+    state.player.open &&
+    (state.player.purifyAlphaSamples?.length || 0) >= 6 &&
+    !state.player.purifyAlphaBusy
+  ) {
+    await triggerAlphaMatteSolve({ force: true });
+  }
+}
+
 async function recalibrateAlphaMatte() {
   const key = state.player.purifyAlphaKey;
   if (key && !window.__BIRO_STATIC_WEB__) {
@@ -10041,10 +10181,13 @@ async function recalibrateAlphaMatte() {
   webgl.resetStaticGradTracker();
   updatePurifyLookaheadUi();
   if (isTouchPlayerShell()) refreshMobilePlayerUi();
-  showGestureToast('已清空水印模板缓存，正在重新采集多帧高精度校准…', 1800);
+  showGestureToast('正在后台多帧校准静态台标 Alpha Matte（原生 mpv 零中断）…', 1800);
+  if (isEmbeddedNativeActive() && state.player.purifyScanUrl) {
+    runBackgroundAlphaMatteCalibration().catch(() => {});
+  }
 }
 
-// ==================== P2: PC-Only Offline Cinema-Grade Clean Export ====================
+// ==================== P2: PC-Only Offline 16-bit Lossless Clean Export ====================
 function stopPurifyExportPoller() {
   if (state.player.purifyExportPollTimer) {
     clearInterval(state.player.purifyExportPollTimer);
@@ -10062,7 +10205,7 @@ async function pollPurifyExportStatus() {
       if (!res.status.running) {
         stopPurifyExportPoller();
         if (res.status.state === 'done') {
-          showToast('✦ 离线无痕成片已导出，可点击打开导出目录查看', 3800);
+          showToast('✦ 16-bit 无损成片已导出，可点击打开导出目录查看', 3800);
         } else if (res.status.state === 'error' && res.status.error) {
           showToast(`导出失败：${res.status.error}`, 3600);
         }
@@ -10076,10 +10219,17 @@ async function pollPurifyExportStatus() {
 async function startPurifyOfflineExport() {
   const tierInfo = getPurifyDeviceTier();
   if (!tierInfo.allowOfflineExport) {
-    showGestureToast('离线无痕导出仅支持 PC 桌面端', 1800);
+    showGestureToast('16-bit 无损导出仅支持 PC 桌面端', 1800);
     return;
   }
-  const streamUrl = state.player.purifyScanUrl || videoEl?.currentSrc || '';
+  const activeStream = getActiveEpisodeStreams()[state.player.streamIdx] || getActiveEpisodeStreams()[0];
+  const streamUrl =
+    state.player.purifyScanUrl ||
+    activeStream?._resolvedRawProxyUrl ||
+    activeStream?._resolvedProxyUrl ||
+    activeStream?.url ||
+    videoEl?.currentSrc ||
+    '';
   if (!streamUrl) {
     showGestureToast('当前暂无可导出的视频流', 1600);
     return;
@@ -10087,16 +10237,18 @@ async function startPurifyOfflineExport() {
   const title = state.player.detail?.item?.title || 'Biro_Clean';
   const ep = state.player.detail?.episodes?.[state.player.episodeIdx];
   const epLabel = ep?.name ? `${title}_${ep.name}` : title;
+  const rois = state.player.enhancement.purify?.fallback_rois || [];
+  const primaryRoi = rois.length > 0 ? rois[rois.length - 1] : null;
   const roi =
     state.player.purifyAlphaRoi ||
-    (state.player.enhancement.purify?.fallback_rois?.[0]
+    (primaryRoi
       ? [
-          state.player.enhancement.purify.fallback_rois[0].x,
-          state.player.enhancement.purify.fallback_rois[0].y,
-          Math.min(1, state.player.enhancement.purify.fallback_rois[0].x + state.player.enhancement.purify.fallback_rois[0].w),
-          Math.min(1, state.player.enhancement.purify.fallback_rois[0].y + state.player.enhancement.purify.fallback_rois[0].h),
+          primaryRoi.x,
+          primaryRoi.y,
+          Math.min(1, primaryRoi.x + primaryRoi.w),
+          Math.min(1, primaryRoi.y + primaryRoi.h),
         ]
-      : [0.52, 0.62, 0.99, 0.96]);
+      : [0.8, 0.03, 0.96, 0.11]);
 
   try {
     const res = await apiPost('/api/purify/export-clean', {
@@ -10110,7 +10262,7 @@ async function startPurifyOfflineExport() {
       if (res?.need_pack === 'ffmpeg-core') {
         showToast(res.error || '需先安装 FFmpeg 核心包', 4000);
       } else {
-        showToast(res?.error || '启动离线无痕导出失败', 3200);
+        showToast(res?.error || '启动 16-bit 无损导出失败', 3200);
       }
       return;
     }
@@ -10118,9 +10270,9 @@ async function startPurifyOfflineExport() {
     syncPurifyUi();
     stopPurifyExportPoller();
     state.player.purifyExportPollTimer = setInterval(pollPurifyExportStatus, 900);
-    showGestureToast('✦ 已启动 PC 离线无痕净化导出（含硬件编码与画质修复）', 2200);
+    showGestureToast('✦ 已启动 16-bit 无损去台标导出（音频原轨无损直通）', 2200);
   } catch (err) {
-    showToast(`离线导出启动异常：${err?.message || err}`, 3000);
+    showToast(`无损导出启动异常：${err?.message || err}`, 3000);
   }
 }
 
@@ -10131,7 +10283,7 @@ async function cancelPurifyOfflineExport() {
     if (res?.status) state.player.purifyExportStatus = res.status;
     stopPurifyExportPoller();
     syncPurifyUi();
-    showGestureToast('已取消离线无痕导出', 1400);
+    showGestureToast('已取消 16-bit 无损导出', 1400);
   } catch {
     // non-fatal
   }
@@ -10144,165 +10296,6 @@ async function openPurifyExportFolder() {
     await apiPost('/api/storage/open-folder', { path: dir });
   } catch {
     showToast(`导出路径：${dir}`, 3200);
-  }
-}
-
-// P0 Anti-Hallucination & Frame-Locked Live GPU AI Inpainting / Blind Decomposition (PC dGPU Only):
-// 1. Captures LOSSLESS PNG ROI + pixel-exact stroke mask (never a giant blind rectangular black hole!)
-// 2. Locks source frame timestamp & 16-point luma signature; drops stale responses if scene moved!
-// 3. Uploads with kind=2 & tight TTL so WebGL NEVER pastes stale patches onto moving foregrounds!
-async function triggerLiveLamaGpuInpaint(activeBoxes) {
-  const tierInfo = getPurifyDeviceTier();
-  if (!tierInfo.allowAiInpaint) return;
-  const ai = state.aiStatus;
-  if (!state.player.open || state.player.lamaBusy || state.player.isDraggingSeek) return;
-  if (!isAiInpaintReady(ai)) return;
-  const curWmMode = state.player.enhancement.purify?.watermark_mode || 'off';
-  const allowAiForMode =
-    curWmMode === 'auto_ai_inpaint' ||
-    (curWmMode === 'auto_temporal' && Boolean(state.player.purifyAlphaMatte?.autoRoutedAi));
-  if (!allowAiForMode) return;
-  if (!Array.isArray(activeBoxes) || !activeBoxes.length) return;
-  if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) return;
-
-  const now = performance.now();
-  const minIntervalMs = ai?.slbr_model_ready ? 220 : ai?.migan_model_ready ? 260 : 1600;
-  if (now - (state.player.lamaLastAt || 0) < minIntervalMs) return;
-
-  let x0 = 1, y0 = 1, x1 = 0, y1 = 0;
-  for (const b of activeBoxes) {
-    const bx0 = Array.isArray(b) ? b[0] : b.x0;
-    const by0 = Array.isArray(b) ? b[1] : b.y0;
-    const bx1 = Array.isArray(b) ? b[2] : b.x1;
-    const by1 = Array.isArray(b) ? b[3] : b.y1;
-    if (bx1 > bx0 + 0.005 && by1 > by0 + 0.005) {
-      x0 = Math.min(x0, bx0);
-      y0 = Math.min(y0, by0);
-      x1 = Math.max(x1, bx1);
-      y1 = Math.max(y1, by1);
-    }
-  }
-  if (x1 <= x0 || y1 <= y0) return;
-
-  const bw = x1 - x0;
-  const bh = y1 - y0;
-  const padX = Math.max(0.06, bw * 0.35);
-  const padY = Math.max(0.06, bh * 0.65);
-  const px0 = Math.max(0, x0 - padX);
-  const py0 = Math.max(0, y0 - padY);
-  const px1 = Math.min(1, x1 + padX);
-  const py1 = Math.min(1, y1 + padY);
-  const pw = px1 - px0;
-  const ph = py1 - py0;
-  if (pw <= 0.02 || ph <= 0.02) return;
-
-  const vw = videoEl.videoWidth;
-  const vh = videoEl.videoHeight;
-  const sx = Math.floor(px0 * vw);
-  const sy = Math.floor(py0 * vh);
-  const sw = Math.max(32, Math.min(vw - sx, Math.ceil(pw * vw)));
-  const sh = Math.max(32, Math.min(vh - sy, Math.ceil(ph * vh)));
-
-  const outW = Math.min(512, sw);
-  const outH = Math.min(512, sh);
-  if (!lamaCropCanvas) {
-    lamaCropCanvas = document.createElement('canvas');
-    lamaCropCtx = lamaCropCanvas.getContext('2d');
-  }
-  if (!lamaCropCtx) return;
-  lamaCropCanvas.width = outW;
-  lamaCropCanvas.height = outH;
-
-  const srcTimeSec = videoEl.currentTime || 0;
-  const srcSig = sampleFrameLumaSig16(videoEl);
-  let imageB64 = '';
-  try {
-    lamaCropCtx.drawImage(videoEl, sx, sy, sw, sh, 0, 0, outW, outH);
-    // P0: Use LOSSLESS PNG instead of lossy JPEG 0.9 to eliminate double compression blur!
-    imageB64 = lamaCropCanvas.toDataURL('image/png');
-  } catch {
-    return;
-  }
-
-  const relBoxes = activeBoxes
-    .map((b) => {
-      const bx0 = Array.isArray(b) ? b[0] : b.x0;
-      const by0 = Array.isArray(b) ? b[1] : b.y0;
-      const bx1 = Array.isArray(b) ? b[2] : b.x1;
-      const by1 = Array.isArray(b) ? b[3] : b.y1;
-      return {
-        x0: Math.max(0, Math.min(1, (bx0 - px0) / pw)),
-        y0: Math.max(0, Math.min(1, (by0 - py0) / ph)),
-        x1: Math.max(0, Math.min(1, (bx1 - px0) / pw)),
-        y1: Math.max(0, Math.min(1, (by1 - py0) / ph)),
-      };
-    })
-    .filter((b) => b.x1 > b.x0 + 0.01 && b.y1 > b.y0 + 0.01);
-  if (!relBoxes.length) return;
-
-  // P0: Export tight pixel-exact stroke mask from Temporal Gradient Median so AI never gets a giant blind hole!
-  const maskB64 =
-    typeof webgl.exportStaticStrokeMaskDataUrl === 'function'
-      ? webgl.exportStaticStrokeMaskDataUrl([px0, py0, px1, py1])
-      : null;
-
-  state.player.lamaBusy = true;
-  state.player.lamaLastAt = now;
-  const runId = state.player.purifyScanRunId;
-  try {
-    const res = await apiPost('/api/ai/lama-inpaint', {
-      image_b64: imageB64,
-      boxes: relBoxes,
-      mask_b64: maskB64 || undefined,
-      dilate_px: 3,
-      feather_px: 4,
-      opaque_box: false,
-    });
-    // P0 Frame-Lock & Motion Guard: discard stale AI patch if video moved or scene cut!
-    const curTimeSec = videoEl.currentTime || 0;
-    const timeDrift = Math.abs(curTimeSec - srcTimeSec);
-    const curSig = sampleFrameLumaSig16(videoEl);
-    const sigMad = lumaSigMad(srcSig, curSig);
-    if (timeDrift > 0.55 || sigMad > 16) {
-      return;
-    }
-
-    const latestWmMode = state.player.enhancement.purify?.watermark_mode || 'off';
-    const allowApplyAi =
-      latestWmMode === 'auto_ai_inpaint' ||
-      (latestWmMode === 'auto_temporal' && Boolean(state.player.purifyAlphaMatte?.autoRoutedAi));
-    if (
-      res?.ok &&
-      res.image_b64 &&
-      runId === state.player.purifyScanRunId &&
-      state.player.open &&
-      allowApplyAi
-    ) {
-      const img = new Image();
-      img.onload = () => {
-        if (runId === state.player.purifyScanRunId && state.player.open) {
-          const finalDrift = Math.abs((videoEl.currentTime || 0) - srcTimeSec);
-          if (finalDrift > 0.60) return;
-          webgl.setOcrCleanRef(img, [px0, py0, px1, py1], {
-            kind: 2,
-            srcTimeSec,
-            ttlMs: 420,
-          });
-          const lbl = $('#purifyLookaheadStatus');
-          if (lbl) {
-            const engTag =
-              res.engine === 'slbr' ? 'SLBR 盲分解' : res.engine === 'lama' ? 'LaMa' : 'MI-GAN';
-            lbl.textContent = `✦ ${engTag} (${res.provider}) 像素笔画精修 · ${res.elapsed_ms}ms`;
-            lbl.className = 'purify-stat-badge skipped';
-          }
-        }
-      };
-      img.src = res.image_b64;
-    }
-  } catch {
-    // non-fatal
-  } finally {
-    state.player.lamaBusy = false;
   }
 }
 
@@ -10633,92 +10626,73 @@ async function runLiveSafetyNetProbe(curSec, { force = false } = {}) {
 }
 
 function getPurifyEngineSummary() {
-  const wmMode = state.player.enhancement.purify?.watermark_mode || 'off';
+  const pur = state.player.enhancement.purify || {};
+  const wmMode = pur.watermark_mode || 'off';
+  const hasRois = (pur.fallback_rois?.length || 0) > 0;
+  const activeWm = wmMode === 'alpha_deblend' || hasRois;
   const tierInfo = getPurifyDeviceTier();
   const matte = state.player.purifyAlphaMatte;
   const sampleCnt = state.player.purifyAlphaSamples?.length || 0;
-  const tel = typeof webgl.getPurifyTelemetry === 'function' ? webgl.getPurifyTelemetry() : {};
   const scannedSec = Math.round((state.player.purifyTimeline?.scanned?.size || 0) * PURIFY_BUCKET_SEC);
-  const ivCount = state.player.purifyTimeline?.intervals?.length || 0;
 
-  if (wmMode === 'off') {
+  if (!activeWm) {
     return {
       active: false,
       pill: `${tierInfo.label} · 待命`,
-      detail: '开启无损去混合后，自动多帧解算半透明水印 Alpha 遮罩，零伤原画并保护画质',
+      detail: '开启静态半透明台标后，原生 mpv 零拷贝运行 alpha_deblend_purify.glsl，零闪烁、零伤原画',
       hasMatte: false,
     };
   }
   if (matte?.ok && matte.strategy && matte.strategy !== 'empty') {
     if (matte.strategy === 'opaque') {
-      if (matte.autoRoutedAi) {
-        const eng = state.aiStatus?.slbr_model_ready
-          ? 'SLBR'
-          : state.aiStatus?.migan_model_ready
-            ? 'MI-GAN'
-            : 'LaMa FFC';
-        return {
-          active: true,
-          pill: '✦ 检测到实色描边水印 · 已自动切换 GPU AI 无痕修补防鬼影',
-          detail: `已跳过逆混合防鬼影 · 当前由 ${eng} GPU AI 无痕修补守护`,
-          hasMatte: false,
-        };
-      }
       return {
         active: true,
-        pill: '✦ 检测到实色描边水印 · 边缘保真残差防鬼影',
-        detail: '已跳过逆混合防鬼影 · 启用边缘保真残差净化模式',
+        pill: '✦ 检测到高不透明度台标 · 已保护原画防鬼影',
+        detail: '当前台标透光率偏低，建议通过「16-bit 无损导出」或调整台标框选范围',
         hasMatte: false,
       };
     }
     const aPct = Math.round((matte.mean_alpha || 0) * 100);
     const cPct = Math.round((matte.confidence || 0) * 100);
-    const stratLbl =
-      matte.strategy === 'deblend'
-        ? '物理逆向去混合 · 零损还原'
-        : '逆混合 + 残差精修';
+    const prefix = isEmbeddedNativeActive() ? '原生 mpv 零拷贝逆混合' : '物理逆向去混合';
     return {
       active: true,
-      pill: `✦ ${stratLbl} (α=${aPct}% · 置信 ${cPct}%)`,
-      detail: `${matte.cached ? '缓存秒加载' : `已解算 ${matte.frames_used} 帧`} · 局部去色带护画质已联动`,
+      pill: `✦ ${prefix} (α=${aPct}% · 置信 ${cPct}%)`,
+      detail: `${matte.cached ? '缓存秒加载' : `已校准 ${matte.frames_used || sampleCnt} 帧`} · 零闪烁实时消除已生效`,
       hasMatte: true,
     };
   }
   if (state.player.purifyAlphaBusy) {
     return {
       active: true,
-      pill: `✦ 正在解算物理 Alpha 遮罩 (${sampleCnt}/${tierInfo.maxAlphaSamples} 帧)…`,
-      detail: '多帧梯度中值分离水印笔画中，解算完成后自动切入零损逆混合',
+      pill: `✦ 正在校准 Alpha Matte (${sampleCnt}/${tierInfo.maxAlphaSamples} 帧)…`,
+      detail: '后台多帧求解台标透光率 α，完成后自动热更新原生 mpv 着色器',
       hasMatte: false,
     };
   }
   if (sampleCnt > 0) {
     return {
       active: true,
-      pill: `梯度中值采样校准中 (${sampleCnt}/${tierInfo.minAlphaSamples} 帧)`,
-      detail: `已预扫 ${scannedSec}s · 锁定 ${ivCount} 段水印 · 实时笔画掩码守护中`,
+      pill: `多帧校准采样中 (${sampleCnt}/${tierInfo.minAlphaSamples} 帧)`,
+      detail: isEmbeddedNativeActive()
+        ? '原生 mpv 正在零拷贝实时消除，校准完成后自动提升还原精度'
+        : `已预扫 ${scannedSec}s · 物理逆混合实时守护中`,
       hasMatte: false,
     };
   }
-  if (tel.hasStaticGrad) {
+  if (isEmbeddedNativeActive()) {
     return {
       active: true,
-      pill: `✦ 实时梯度笔画追踪已锁定 (${tel.gradAccFrames || 0} 帧)`,
-      detail: `已预扫 ${scannedSec}s · 暗色/半透明水印精确锁死`,
-      hasMatte: false,
-    };
-  }
-  if (ivCount > 0) {
-    return {
-      active: true,
-      pill: `✦ 已预扫 ${scannedSec}s · 已锁定 ${ivCount} 段赞助水印`,
-      detail: '正在采集多帧背景自动求解无损逆混合遮罩',
+      pill: '✦ 原生 mpv alpha_deblend 零拷贝运行中',
+      detail: hasRois
+        ? '已热传框选 ROI 至原生 mpv · 点「一键校准」可多帧精算 α 遮罩'
+        : '点「拖拽框选」定位台标或「一键校准」自动求解 Alpha Matte',
       hasMatte: false,
     };
   }
   return {
     active: true,
-    pill: scannedSec > 0 ? `已预扫 ${scannedSec}s · 当前区无水印` : '正在后台预扫前方 45s 画面…',
+    pill: scannedSec > 0 ? `已预扫 ${scannedSec}s · 逆混合守护中` : '物理逆向去混合 · 运行中',
     detail: `${tierInfo.label} · ${tierInfo.badge}`,
     hasMatte: false,
   };
@@ -10735,8 +10709,10 @@ function updatePurifyLookaheadUi() {
   if (subEl) subEl.textContent = sum.detail;
   const recalBtn = $('#btnRecalibrateAlpha');
   if (recalBtn) {
-    const wmOn = (state.player.enhancement.purify?.watermark_mode || 'off') !== 'off';
+    const pur = state.player.enhancement.purify || {};
+    const wmOn = pur.watermark_mode === 'alpha_deblend' || (pur.fallback_rois?.length || 0) > 0;
     recalBtn.classList.toggle('hidden', !wmOn);
+    recalBtn.textContent = sum.hasMatte ? '重校准' : '一键校准';
   }
 }
 
@@ -11178,7 +11154,7 @@ function syncPurifyUi() {
   if (spChk) spChk.checked = state.player.enhancement.split_compare_ratio != null;
 
   const tierInfo = getPurifyDeviceTier();
-  const wmMode = p.watermark_mode || 'off';
+  const wmMode = normalizeWatermarkMode(p.watermark_mode);
   const wmLbl = $('#purifyWmStatus');
   if (wmLbl) wmLbl.textContent = PURIFY_WM_LABELS[wmMode] || '关闭';
   $$('#purifyWmSegRow [data-purify-wm]').forEach((b) => {
@@ -11188,18 +11164,10 @@ function syncPurifyUi() {
   const tierPill = $('#purifyTierBadge');
   if (tierPill) tierPill.textContent = `${tierInfo.label} · ${tierInfo.badge}`;
 
-  const chipAi = $('#chipPurifyAi');
-  if (chipAi) {
-    chipAi.classList.toggle('hidden', !tierInfo.allowAiInpaint && (tierInfo.tier === 'phone' || tierInfo.tier === 'ipad'));
-    chipAi.title = tierInfo.allowAiInpaint
-      ? 'P1 逆向去混合 + P2 独显精修（SLBR 盲分解 / LaMa / MI-GAN 自动优选，像素级笔画掩码防幻觉）'
-      : '仅 PC 独显支持 AI 深度模式，当前设备自动走 120FPS 物理逆向去混合';
-  }
-
   const roiSection = $('#purifyManualRoiSection');
   if (roiSection) roiSection.classList.toggle('hidden', !tierInfo.allowManualRoi);
 
-  // PC-Only Offline Cinema-Grade Clean Export UI
+  // PC-Only 16-bit Lossless Clean Export UI
   const expSec = $('#purifyOfflineExportSection');
   if (expSec) {
     expSec.classList.toggle('hidden', !tierInfo.allowOfflineExport);
@@ -11214,7 +11182,7 @@ function syncPurifyUi() {
     const done = est?.state === 'done';
     if (expBtn) {
       expBtn.disabled = running;
-      expBtn.textContent = running ? '无痕重建导出中…' : '无痕导出成片 (MP4)';
+      expBtn.textContent = running ? '16-bit 无损导出中…' : '一键 16-bit 无损导出 (MP4)';
     }
     if (cancelBtn) cancelBtn.classList.toggle('hidden', !running);
     if (openBtn) openBtn.classList.toggle('hidden', !done);
@@ -11227,21 +11195,21 @@ function syncPurifyUi() {
   const rawBtn = $('#btnReloadRawStream');
   if (badge) {
     if (stats.rawMode) {
-      badge.textContent = '当前为原始未净化片源';
+      badge.textContent = '原始流直通 (raw=1) · 已跳过广告裁切';
       badge.className = 'purify-stat-badge';
     } else if (stats.removed > 0) {
-      badge.textContent = `✦ 本片已无感跳过 ${Math.round(stats.skippedSec)}s 插播 (${stats.removed} 片)`;
+      badge.textContent = `✦ 已自动无痕裁切 ${stats.removed} 段广告 · 节省 ${Math.round(stats.skippedSec)} 秒`;
       badge.className = 'purify-stat-badge skipped';
     } else if (stats.circuitBroken) {
-      badge.textContent = '触发 12% 完整性保护 · 已保留原流';
+      badge.textContent = '触发 12% 完整性保护 · 已自动保留原流';
       badge.className = 'purify-stat-badge';
     } else {
-      badge.textContent = p.clean_hls_ads !== false ? '切片层智能守护中 · 零插播' : '切片净化已暂停';
+      badge.textContent = p.clean_hls_ads !== false ? '切片层智能守护中 · 零插播' : 'HLS 广告裁切已暂停 (raw=1)';
       badge.className = 'purify-stat-badge';
     }
   }
   if (rawBtn) {
-    rawBtn.textContent = stats.rawMode ? '恢复净化' : '重载原流';
+    rawBtn.textContent = stats.rawMode ? '恢复 HLS 广告裁切' : '原始流直通 (raw=1)';
     rawBtn.classList.toggle('is-raw', Boolean(stats.rawMode));
   }
 
@@ -11251,7 +11219,7 @@ function syncPurifyUi() {
   const banCnt = $('#roiBannerCount');
   if (banCnt) banCnt.textContent = `${rois.length} / 2`;
   const pgChk = $('#toggleManualPresenceGate');
-  if (pgChk) pgChk.checked = state.player.manualPresenceGate !== false;
+  if (pgChk) pgChk.checked = p.protect_bottom_subtitles !== false;
   updatePurifyLookaheadUi();
 }
 
@@ -11276,7 +11244,7 @@ async function loadPerSeriesPurifyProfile(mediaId) {
       }
       state.player.enhancement.purify = {
         ...state.player.enhancement.purify,
-        watermark_mode: res.profile.watermark_mode || 'off',
+        watermark_mode: normalizeWatermarkMode(res.profile.watermark_mode),
         protect_bottom_subtitles: res.profile.protect_bottom_subtitles !== false,
         fallback_rois: loadedRois,
       };
@@ -11292,7 +11260,7 @@ function renderRoiBoxes() {
   const host = $('#roiBoxesHost');
   if (!host) return;
   const rois = state.player.enhancement.purify?.fallback_rois || [];
-  const vp = webgl.getVideoViewportCssRect();
+  const vp = getActiveVideoViewportCssRect();
   host.innerHTML = rois
     .map((r, idx) => {
       const left = vp.x + r.x * vp.w;
@@ -11307,6 +11275,9 @@ function renderRoiBoxes() {
       e.stopPropagation();
       const idx = Number(btn.dataset.delRoi);
       state.player.enhancement.purify.fallback_rois.splice(idx, 1);
+      if ((state.player.enhancement.purify.fallback_rois?.length || 0) === 0) {
+        state.player.purifyAlphaRoi = null;
+      }
       applyEnhancementPipeline();
       renderRoiBoxes();
       savePerSeriesPurifyProfile();
@@ -11316,27 +11287,18 @@ function renderRoiBoxes() {
 
 function enterRoiDrawMode() {
   if (!state.player.open) return;
-  if (isEmbeddedNativeActive()) {
-    const resumeAt = mpvRemote.getDisplayTime() || 0;
-    exitEmbeddedNativeHost({ stopMpv: true, suppressResume: true });
-    if (!videoEl.src) {
-      loadActiveStream(resumeAt, { manualLine: true }).catch(() => {});
-    } else {
-      try {
-        videoEl.currentTime = resumeAt;
-        videoEl.play().catch(() => {});
-      } catch {}
-    }
-    showGestureToast('已无缝切回画布模式以支持手动框选水印', 1800);
-  }
+  // Keep embedded native mpv running seamlessly underneath the transparent WebView overlay!
   closeAllPopovers();
   state.player.roiDrawActive = true;
   $('#playerStage')?.classList.remove('hud-hidden');
   clearTimeout(state.player.hudTimer);
   $('#roiDrawLayer')?.classList.remove('hidden');
   renderRoiBoxes();
+  if (isEmbeddedNativeActive()) {
+    refreshNativeOsdDimensions().catch(() => {});
+  }
   syncPurifyUi();
-  showGestureToast('请在水印处拖拽框选（最多 2 处），按 ESC 或点「完成」结束', 2200);
+  showGestureToast('请在静态台标处拖拽框选，松手后立即热传原生 mpv 零拷贝消除（按 ESC 或点「完成」结束）', 2400);
 }
 
 function exitRoiDrawMode() {
@@ -11389,14 +11351,12 @@ function syncEnhancementUi() {
   const isTouch = isTouchPlayerShell();
   const isPhone = document.body.classList.contains('biro-mobile') && !document.body.classList.contains('biro-ipad');
   $('#chipSrCinema')?.classList.toggle('hidden', isPhone);
+  $('#chipSrAnime')?.classList.toggle('hidden', isPhone);
   $('#chipSrFlagship')?.classList.toggle('hidden', isTouch);
   $('#aiEngineTuneFold')?.classList.toggle('hidden', isTouch);
   $('#whisperSubSection')?.classList.toggle('hidden', isTouch);
 
-  const hasNvidiaRtx = Boolean(webgl.isNvidiaWebGL || state.hardware?.supports_rtx_video);
-  $('#chipTuneRtx')?.classList.toggle('hidden', !hasNvidiaRtx);
-
-  const curFlagship = state.settings.flagshipModel || 'auto';
+  const curFlagship = normalizeFlagshipModel(state.settings.flagshipModel);
   const curBackend = state.settings.vsBackend || 'auto';
   $$('#flagshipModelRow [data-flagship-model]').forEach((b) => {
     b.classList.toggle('active', b.dataset.flagshipModel === curFlagship);
@@ -11406,7 +11366,7 @@ function syncEnhancementUi() {
   });
   const tuneSum = $('#aiEngineTuneSummary');
   if (tuneSum) {
-    const mLbl = { auto: '自动', real_esrgan_onnx: 'Real-ESRGAN', span_onnx: 'SPAN', animejanai_onnx: 'AnimeJaNai', rtx_vsr: 'RTX' }[curFlagship] || '自动';
+    const mLbl = { auto: '自动', span_onnx: 'SPAN', animejanai_onnx: 'AnimeJaNai' }[curFlagship] || '自动';
     const bLbl = curBackend === 'tensorrt' ? 'TRT' : curBackend === 'directml' ? 'DML' : (state.aiStatus?.tensorrt_ready ? 'TRT' : '自动');
     tuneSum.textContent = mLbl === '自动' && bLbl === '自动' ? '自动' : `${mLbl} · ${bLbl}`;
   }
@@ -11428,7 +11388,7 @@ function updateSplitVisuals(ratio) {
   if (tagR) tagR.style.left = pct;
   if (state.player.enhancement.split_compare_ratio != null) {
     state.player.enhancement.split_compare_ratio = clamped;
-    webgl.setConfig(state.player.enhancement);
+    pushConfigToWebgl(state.player.enhancement);
     if (isEmbeddedNativeActive()) {
       mpvRemote.hotUpdate({ split_compare: clamped }).catch(() => {});
     }
@@ -11453,20 +11413,14 @@ function applyEnhancementPipeline() {
         enh.hdr_mode !== 'auto_passthrough');
   }
 
-  // If embedded native mpv is running: hot-update over IPC (or seamlessly return to WebGL2 for OCR/LaMa watermark erasure)
+  // If embedded native mpv is running: ALWAYS stay in zero-copy native mpv & hot-update over IPC
+  // (including letterbox_purify.glsl, alpha_deblend_purify.glsl, 4-tier SR, RIFE, LUT, HDR, DSP)!
   if (isEmbeddedNativeActive()) {
     const splitActive = enh.split_compare_ratio != null;
     $('#splitCompareLayer')?.classList.toggle('hidden', !splitActive);
     if (splitActive) updateSplitVisuals(enh.split_compare_ratio);
     syncEnhancementUi();
     requestRustPlayerPlan();
-
-    if (hasActiveWebGLWatermarkPurify(enh)) {
-      const resumeAt = mpvRemote.getDisplayTime() || 0;
-      exitEmbeddedNativeHost({ stopMpv: true, suppressResume: true });
-      loadActiveStream(resumeAt, { manualLine: true }).catch(() => {});
-      return;
-    }
 
     const mySeq = ++nativeHotUpdateSeq;
     const ai = state.aiStatus || {};
@@ -11484,6 +11438,7 @@ function applyEnhancementPipeline() {
         deband: Boolean(enh.deband),
         lut: enh.lut || 'none',
         clean_letterbox: enh.purify?.clean_letterbox_ads !== false,
+        alpha_purify: buildNativeAlphaPurifyPayload(enh),
         split_compare: enh.split_compare_ratio != null ? enh.split_compare_ratio : null,
         audio_dsp: enh.audio_dsp || 'native',
         vs_backend: state.settings.vsBackend || 'auto',
@@ -11502,17 +11457,17 @@ function applyEnhancementPipeline() {
     return;
   }
 
-  // Auto-upgrade seamlessly into embedded native mpv GPU when user turns on any real expansion-pack
-  // feature (L1–L4 SR, RTX VSR, RIFE 60fps, RTX HDR) mid-playback while currently in browser <video>!
+  // Auto-upgrade seamlessly into embedded native mpv GPU whenever user turns on SR, RIFE, HDR, or watermark purify!
   const wantsNativePackFeature =
     enh.super_res !== 'off' ||
     enh.interp !== 'off' ||
-    enh.hdr_mode === 'rtx_video_hdr';
+    enh.hdr_mode === 'rtx_video_hdr' ||
+    enh.purify?.watermark_mode === 'alpha_deblend' ||
+    (enh.purify?.fallback_rois?.length || 0) > 0;
   if (
     state.player.open &&
     wantsNativePackFeature &&
     canUseEmbeddedNativeMpv() &&
-    !hasActiveWebGLWatermarkPurify(enh) &&
     !state.player._autoLaunchingNative
   ) {
     state.player._autoLaunchingNative = true;
@@ -11526,7 +11481,7 @@ function applyEnhancementPipeline() {
     return;
   }
 
-  webgl.setConfig(enh);
+  pushConfigToWebgl(enh);
   const useGl = webgl.active && webgl.needsWebGL();
   webglCanvas.style.opacity = useGl ? '1' : '0';
   // Keep lightweight RAF/detector alive whenever letterbox/OCR/manual purification is enabled (canvas stays opacity:0 when idle!)
@@ -11677,12 +11632,11 @@ function updateLiveTelemetryUi() {
     }
     if (totalManual > 0) parts.push(`手动无痕 ${activeManual}/${totalManual} 处`);
     if (ocrActiveCount === 0 && tel.bannerLocked) parts.push('已锁定片中赞助条');
-    if (tel.marqueeLocked) parts.push('已锁定跑马灯');
     if (tel.cornerLocked) parts.push('已锁定角标');
 
     if (ocrActiveCount > 0) {
       purSub.textContent = `✦ ${parts.join(' · ')} (${tel.purifyPassMs ?? 0}ms)`;
-    } else if (tel.purifyActive || activeManual > 0 || tel.marqueeLocked || tel.cornerLocked || tel.bannerLocked) {
+    } else if (tel.purifyActive || activeManual > 0 || tel.cornerLocked || tel.bannerLocked) {
       purSub.textContent = `Pass 0 前置净化 (${tel.purifyPassMs ?? 0}ms) · ${parts.length ? parts.join(' · ') : '自动监测中'}`;
     } else if (wmOn) {
       const manualHint = totalManual > 0 ? ` · 手动无痕 ${activeManual}/${totalManual} 处` : '';
@@ -11769,19 +11723,18 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
   const srVal = $('#srStrengthVal');
   if (srVal) srVal.textContent = `${Math.round(savedSrStrength * 100)}%`;
 
+  const normDefaultSr = normalizeSuperResMode(s.defaultSuperRes);
   const resolvedTouchSr = isPhoneOnly
-    ? (!s.defaultSuperRes || s.defaultSuperRes === 'off'
-        ? 'off'
-        : s.defaultSuperRes === 'anime4k_small'
-          ? 'anime4k_small'
-          : 'cas_light')
+    ? (normDefaultSr === 'off' ? 'off' : 'fsr_easu')
     : isIpadShell
-      ? (!s.defaultSuperRes || s.defaultSuperRes === 'off'
+      ? (normDefaultSr === 'off'
           ? 'off'
-          : ['cas_light', 'anime4k_small', 'anime4k_medium', 'art_cnn_c4_f16'].includes(s.defaultSuperRes)
-            ? s.defaultSuperRes
-            : 'anime4k_medium')
-      : (s.defaultSuperRes || 'off');
+          : normDefaultSr === 'fsr_easu'
+            ? 'fsr_easu'
+            : normDefaultSr === 'anime4k_large'
+              ? 'anime4k_medium'
+              : 'art_cnn_c4_f16')
+      : normDefaultSr;
 
   state.player.enhancement = {
     super_res: resolvedTouchSr,
@@ -11795,7 +11748,7 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
     purify: {
       clean_hls_ads: s.scrubM3u8Ads !== false,
       clean_letterbox_ads: s.cleanLetterboxAds !== false,
-      watermark_mode: isTouch ? 'off' : (uiPrefs.watermarkMode || 'off'),
+      watermark_mode: isTouch ? 'off' : normalizeWatermarkMode(uiPrefs.watermarkMode),
       protect_bottom_subtitles: true,
       fallback_rois: [],
     },
@@ -12560,22 +12513,33 @@ async function loadActiveStream(
     !stream.url.startsWith('/api/media/') &&
     !stream.url.startsWith('/api/hls-proxy')
   ) {
-    const preloaded = autoPilot.consumePreloaded(stream.url);
+    const preloaded = !wantRaw ? autoPilot.consumePreloaded(stream.url) : null;
     if (preloaded?.proxy_url) {
       proxyUrl = preloaded.proxy_url;
       isHls = Boolean(preloaded.is_hls);
     } else {
-      $('#loaderText').textContent = wantRaw ? `正在重载原流 ${stream.label}…` : `正在连接 ${stream.label}…`;
+      $('#loaderText').textContent = wantRaw ? `正在切换原始流直通 (raw=1) ${stream.label}…` : `正在连接 ${stream.label}…`;
       try {
         const reg = await apiPost('/api/play/register', { url: stream.url, headers: {}, raw: wantRaw });
         if (reg.ok && reg.proxy_url) {
           proxyUrl = reg.proxy_url;
           isHls = Boolean(reg.is_hls);
+          if (reg.clean_stats) {
+            recordAdCleanStats(
+              reg.clean_stats.removed_segments,
+              reg.clean_stats.skipped_duration_sec,
+              reg.clean_stats.circuit_broken,
+              stream.url
+            );
+          }
         }
       } catch {
         // fallback to direct url
       }
     }
+  }
+  if (wantRaw && isHls && String(proxyUrl).startsWith('/api/hls-proxy') && !/[?&]raw=1\b/.test(proxyUrl)) {
+    proxyUrl += (proxyUrl.includes('?') ? '&' : '?') + 'raw=1';
   }
 
   // Preserve lossless raw proxy URL for native mpv switching across direct/cloud/magnet streams
@@ -12721,6 +12685,7 @@ async function loadActiveStream(
 
   if (effectiveRoute === 'mpv_d3d11' || effectiveRoute === 'mpv_vulkan' || effectiveRoute === 'mpv_sw') {
     if (canUseEmbeddedNativeMpv()) {
+      setPurifyScanSource(proxyUrl, isHls, stream.url, wantRaw);
       setSeekPreviewSource(proxyUrl, isHls, stream.url, wantRaw);
       const hwdecOverride = effectiveRoute === 'mpv_sw' ? 'sw' : 'd3d11';
       if (userRoute === 'auto' && !wantsAutoEmbeddedSr) {
@@ -12736,6 +12701,28 @@ async function loadActiveStream(
         state.player.activeDecodeBackend = effectiveRoute;
         state.player.activeDecodeReason = ladderRes.reason || DECODE_ROUTE_LABELS[effectiveRoute];
         syncDecodeRouteUi();
+        // Read cached HLS ad-clean stats headers after mpv warms /api/hls-proxy RAM cache
+        if (
+          isHls &&
+          !wantRaw &&
+          String(proxyUrl).startsWith('/api/hls-proxy') &&
+          state.player.adCleanStats.removed === 0
+        ) {
+          const probeUrl = proxyUrl;
+          const probeKey = stream.url;
+          setTimeout(() => {
+            if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
+            fetch(probeUrl)
+              .then((r) => {
+                if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
+                const rem = Number(r.headers.get('X-Cinema-Ads-Removed') || 0);
+                const sec = Number(r.headers.get('X-Cinema-Ads-Skipped-Sec') || 0);
+                const cb = r.headers.get('X-Cinema-Ads-Circuit-Broken') === '1';
+                if (rem > 0 || cb) recordAdCleanStats(rem, sec, cb, probeKey);
+              })
+              .catch(() => {});
+          }, 650);
+        }
         // Keep opaque #playerLoader veil active until mpv renders its first frame (startEmbeddedHudTicker hides it!)
         return;
       }
@@ -15377,7 +15364,7 @@ function bindPlayerControls() {
     });
   });
 
-  // 4-Mode Feature-Named Super-Resolution (关闭 | FSR | 影院超分 | AI 旗舰)
+  // Curated 4-Tier Super-Resolution (关闭 | 轻量通用 | 实拍影院 | 动漫专线 | 旗舰 AI)
   $$('#srIntentRow [data-sr-intent]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const intent = btn.dataset.srIntent;
@@ -15387,9 +15374,10 @@ function bindPlayerControls() {
       updateSettings({ defaultSuperRes: targetMode }, true);
       const labelMap = {
         off: 'AI 超分已关闭',
-        fsr: '已开启 AMD FSR 1.0 超分',
-        cinema: `已开启影院超分（${SR_LABELS[targetMode] || targetMode}）`,
-        flagship: `已开启 AI 旗舰（${SR_LABELS[targetMode] || targetMode}）`,
+        fsr: '已开启轻量通用（AMD FSR 1.0 + 防噪 CAS+）',
+        cinema: `已开启实拍影院（${SR_LABELS[targetMode] || targetMode}）`,
+        anime: `已开启动漫专线（${SR_LABELS[targetMode] || targetMode}）`,
+        flagship: `已开启旗舰 AI（${SR_LABELS[targetMode] || targetMode}）`,
       };
       showGestureToast(labelMap[intent] || `已开启 ${SR_LABELS[targetMode] || targetMode}`, 1600);
     });
@@ -15398,7 +15386,7 @@ function bindPlayerControls() {
   // Compact Collapsed Engine Tuning (旗舰模型 + 推理后端)
   $$('#flagshipModelRow [data-flagship-model]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const nextModel = btn.dataset.flagshipModel || 'auto';
+      const nextModel = normalizeFlagshipModel(btn.dataset.flagshipModel);
       state.settings.flagshipModel = nextModel;
       updateSettings({ flagshipModel: nextModel }, true);
       if (mapSrModeToIntent(state.player.enhancement.super_res) === 'flagship' || nextModel !== 'auto') {
@@ -15568,7 +15556,7 @@ function bindPlayerControls() {
     saveUiPrefs({ srStrength: state.player.enhancement.sr_strength });
     const valEl = $('#srStrengthVal');
     if (valEl) valEl.textContent = `${pct}%`;
-    webgl.setConfig(state.player.enhancement);
+    pushConfigToWebgl(state.player.enhancement);
     resetPopoverIdleTimer();
   });
 
@@ -15615,22 +15603,22 @@ function bindPlayerControls() {
     const on = e.target.checked;
     state.player.enhancement.purify.clean_hls_ads = on;
     await updateSettings({ scrubM3u8Ads: on }, true);
-    const curT = videoEl.currentTime || 0;
+    const curT = getActivePlaybackTime();
     await loadActiveStream(curT, { manualLine: true, forceRaw: !on });
-    showGestureToast(on ? '已开启智能去插播广告并重载' : '已切换为原始未净化流', 1400);
+    showGestureToast(on ? '已开启 HLS 插播广告无痕裁切并重载' : '已切换为原始流直通 (raw=1)', 1400);
   });
 
   $('#btnReloadRawStream')?.addEventListener('click', async (e) => {
     e.stopPropagation();
-    const curT = videoEl.currentTime || 0;
+    const curT = getActivePlaybackTime();
     const currentlyRaw = Boolean(state.player.adCleanStats?.rawMode);
     if (currentlyRaw) {
       state.player.enhancement.purify.clean_hls_ads = true;
       await loadActiveStream(curT, { manualLine: true, forceRaw: false });
-      showGestureToast('已恢复智能去插播净化流', 1400);
+      showGestureToast('已恢复 HLS 插播广告无痕裁切', 1400);
     } else {
       await loadActiveStream(curT, { manualLine: true, forceRaw: true });
-      showGestureToast('已重载原始片源（跳过切片净化）', 1500);
+      showGestureToast('已切换为原始流直通 (raw=1 · 跳过广告裁切)', 1500);
     }
   });
 
@@ -15639,58 +15627,37 @@ function bindPlayerControls() {
     state.player.enhancement.purify.clean_letterbox_ads = on;
     await updateSettings({ cleanLetterboxAds: on }, true);
     applyEnhancementPipeline();
-    showGestureToast(on ? '已开启宽银幕黑边无损净化' : '已关闭黑边净化', 1200);
+    showGestureToast(on ? '已开启黑边净化（原生 mpv 零拷贝）' : '已关闭黑边净化', 1200);
   });
 
   $$('#purifyWmSegRow [data-purify-wm]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const mode = btn.dataset.purifyWm;
-      const tierInfo = getPurifyDeviceTier();
-      if (mode === 'auto_ai_inpaint') {
-        if (!tierInfo.allowAiInpaint) {
-          showGestureToast('当前设备自动启用「物理无损去混合」（AI 深度精修为 PC 独显专属）', 2200);
-          return;
-        }
-        await fetchAiStatus();
-        if (!isAiInpaintReady(state.aiStatus)) {
-          showToast('AI 深度精修需先下载「极速 GPU AI 消除引擎包 (DirectML)」，正在打开扩展包下载页…', 4200);
-          closePlayer();
-          openProfilePage();
-          setTimeout(() => {
-            document.querySelector('[data-open-sheet="packs"], [data-open-hub="packs"], #btnOpenPacksModal')?.click();
-          }, 120);
-          return;
-        }
-      }
+    btn.addEventListener('click', () => {
+      const mode = normalizeWatermarkMode(btn.dataset.purifyWm);
       state.player.enhancement.purify.watermark_mode = mode;
       saveUiPrefs({ watermarkMode: mode });
       state.player.purifyLastOcrSig = '';
       state.player.purifyLastCleanRefCanvas = null;
       state.player.purifyReverifyMissCount = 0;
       applyEnhancementPipeline();
-      if (mode !== 'off') {
+      if (mode !== 'off' && !isEmbeddedNativeActive()) {
         const hit = syncPurifyOcrAtCurrentTime(videoEl.currentTime || 0, { allowLiveProbe: true });
         if (!hit) runLiveSafetyNetProbe(videoEl.currentTime || 0, { force: true });
       }
       savePerSeriesPurifyProfile();
-      const engLabel = state.aiStatus?.slbr_model_ready
-        ? 'SLBR 盲分解'
-        : state.aiStatus?.lama_model_ready
-          ? 'LaMa 精修'
-          : 'MI-GAN 笔画精修';
       const msg =
         mode === 'off'
-          ? '画面水印清除已关闭'
-          : mode === 'auto_ai_inpaint'
-            ? `已开启 P1 逆向去混合 + ${engLabel}（像素级防幻觉护画质）`
-            : '已开启无损去混合去水印（多帧物理 Alpha 解算 · 零伤原画）';
-      showGestureToast(msg, 1900);
+          ? '静态半透明台标消除已关闭'
+          : isEmbeddedNativeActive()
+            ? '已开启静态台标物理逆混合（原生 mpv 零拷贝热生效）'
+            : '已开启静态半透明台标物理逆混合';
+      showGestureToast(msg, 1800);
     });
   });
 
   $('#toggleManualPresenceGate')?.addEventListener('change', (e) => {
     const on = Boolean(e.target.checked);
     state.player.manualPresenceGate = on;
+    state.player.enhancement.purify.protect_bottom_subtitles = on;
     saveUiPrefs({ manualPresenceGate: on });
     const rois = state.player.enhancement.purify.fallback_rois || [];
     rois.forEach((r) => {
@@ -15698,12 +15665,7 @@ function bindPlayerControls() {
     });
     applyEnhancementPipeline();
     savePerSeriesPurifyProfile();
-    showGestureToast(
-      on
-        ? '已开启仅出现水印时擦除（广告条消失后自动停用 · 防误伤正片）'
-        : '已切换为常驻擦除（适用于全程固定台标）',
-      1500
-    );
+    showGestureToast(on ? '已开启底部字幕防误伤保护' : '已关闭底部字幕保护', 1400);
   });
 
   $('#btnRecalibrateAlpha')?.addEventListener('click', () => {
@@ -15731,21 +15693,23 @@ function bindPlayerControls() {
 
   $('#btnClearRoiDraw')?.addEventListener('click', () => {
     state.player.enhancement.purify.fallback_rois = [];
+    state.player.purifyAlphaRoi = null;
     applyEnhancementPipeline();
     renderRoiBoxes();
     savePerSeriesPurifyProfile();
-    showGestureToast('已清空全部手动框选区域', 1100);
+    showGestureToast('已清空台标框选区域', 1100);
   });
 
   $('#roiDoneBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     exitRoiDrawMode();
     savePerSeriesPurifyProfile();
-    showGestureToast('手动兜底区域已保存并按本剧记忆', 1300);
+    showGestureToast('台标框选已保存并热传原生 mpv', 1300);
   });
   $('#roiClearLiveBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     state.player.enhancement.purify.fallback_rois = [];
+    state.player.purifyAlphaRoi = null;
     applyEnhancementPipeline();
     renderRoiBoxes();
     savePerSeriesPurifyProfile();
@@ -15800,7 +15764,7 @@ function bindPlayerControls() {
     roiPreview.classList.add('hidden');
     if (width < 18 || height < 12) return;
 
-    const vp = webgl.getVideoViewportCssRect();
+    const vp = getActiveVideoViewportCssRect();
     if (vp.w < 10 || vp.h < 10) return;
     const nx = Math.max(0, Math.min(0.96, (left - vp.x) / vp.w));
     const ny = Math.max(0, Math.min(0.96, (top - vp.y) / vp.h));
@@ -15815,6 +15779,11 @@ function bindPlayerControls() {
       h: nh,
       presence_gated: presenceGated,
     });
+    state.player.purifyAlphaRoi = [nx, ny, Math.min(1, nx + nw), Math.min(1, ny + nh)];
+    if (state.player.enhancement.purify.watermark_mode === 'off') {
+      state.player.enhancement.purify.watermark_mode = 'alpha_deblend';
+      saveUiPrefs({ watermarkMode: 'alpha_deblend' });
+    }
     applyEnhancementPipeline();
     renderRoiBoxes();
     savePerSeriesPurifyProfile();
@@ -17293,6 +17262,8 @@ async function loadPersistedSettings() {
     const res = await apiGet('/api/settings');
     if (res.ok && res.settings && typeof res.settings === 'object') {
       state.settings = { ...DEFAULT_SETTINGS, ...state.settings, ...res.settings };
+      state.settings.defaultSuperRes = normalizeSuperResMode(state.settings.defaultSuperRes);
+      state.settings.flagshipModel = normalizeFlagshipModel(state.settings.flagshipModel);
       state.settings.deviceName = normalizeDeviceNameForPlatform(state.settings.deviceName);
       saveLocalJson('cinema_settings_v3', state.settings);
       applySettingsToDom();
@@ -17556,7 +17527,8 @@ function initPlatformBridge() {
       refreshMobilePlayerUi();
     },
     setWatermarkMode: (mode) => {
-      const btn = $(`#purifyWmSegRow [data-purify-wm="${mode}"]`);
+      const norm = normalizeWatermarkMode(mode);
+      const btn = $(`#purifyWmSegRow [data-purify-wm="${norm}"]`);
       if (btn) btn.click();
       refreshMobilePlayerUi();
     },

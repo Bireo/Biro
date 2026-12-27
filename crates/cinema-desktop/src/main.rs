@@ -142,7 +142,7 @@ fn resolve_web_root() -> PathBuf {
         .join("cinema_web")
 }
 
-/// Ensures bundled GLSL shaders (`letterbox_purify.glsl`, `marquee_temporal_purify.glsl`, `split_compare.glsl`)
+/// Ensures bundled GLSL shaders (`letterbox_purify.glsl`, `alpha_deblend_purify.glsl`, `split_compare.glsl`, `FSR.glsl`, `cas.glsl`)
 /// are mirrored into `<data_dir>/assets/shaders` so `CinemaCore` plans always resolve valid paths on disk.
 fn sync_bundled_shaders(data_dir: &Path) {
     let dst_dir = data_dir.join("assets").join("shaders");

@@ -593,6 +593,10 @@ pub async fn start_embedded_server(
         )
         .route("/api/native-player/status", get(api_native_player_status))
         .route("/api/native-player/live", get(api_native_player_live))
+        .route(
+            "/api/native-player/osd-dimensions",
+            get(api_native_player_osd_dimensions),
+        )
         .route("/api/native-player/launch", post(api_native_player_launch))
         .route("/api/native-player/hot-update", post(api_native_player_hot_update))
         .route("/api/native-player/command", post(api_native_player_command))
@@ -2720,8 +2724,101 @@ fn is_allowed_hls_url(u: &str) -> bool {
     is_safe_public_http_url(u, false)
 }
 
+const HLS_TS_PROBE_MAX_BYTES: usize = 8192;
+const HLS_TS_PROBE_REQ_TIMEOUT_MS: u64 = 300;
+const HLS_TS_PROBE_TOTAL_BUDGET_MS: u64 = 450;
+const HLS_TS_PROBE_CACHE_CAPACITY: usize = 256;
+
+struct HlsTsProbeCache {
+    entries: HashMap<String, (Option<Vec<u8>>, u64)>,
+    tick: u64,
+}
+
+fn hls_ts_probe_cache() -> &'static Mutex<HlsTsProbeCache> {
+    static CACHE: std::sync::OnceLock<Mutex<HlsTsProbeCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(HlsTsProbeCache {
+            entries: HashMap::with_capacity(HLS_TS_PROBE_CACHE_CAPACITY),
+            tick: 0,
+        })
+    })
+}
+
+fn hls_ts_probe_cache_get(url: &str) -> Option<Option<Vec<u8>>> {
+    let mut guard = hls_ts_probe_cache().lock().ok()?;
+    guard.tick = guard.tick.wrapping_add(1);
+    let tick = guard.tick;
+    let entry = guard.entries.get_mut(url)?;
+    entry.1 = tick;
+    Some(entry.0.clone())
+}
+
+fn hls_ts_probe_cache_put(url: String, data: Option<Vec<u8>>) {
+    if let Ok(mut guard) = hls_ts_probe_cache().lock() {
+        guard.tick = guard.tick.wrapping_add(1);
+        let tick = guard.tick;
+        if guard.entries.len() >= HLS_TS_PROBE_CACHE_CAPACITY && !guard.entries.contains_key(&url) {
+            if let Some(oldest_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                guard.entries.remove(&oldest_key);
+            }
+        }
+        guard.entries.insert(url, (data, tick));
+    }
+}
+
+async fn fetch_hls_ts_probe_8kb(http: Client, seg_url: String, deadline: Instant) -> Option<Vec<u8>> {
+    if !is_allowed_hls_url(&seg_url) {
+        return None;
+    }
+    if let Some(cached) = hls_ts_probe_cache_get(&seg_url) {
+        return cached;
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let req_timeout = remaining.min(Duration::from_millis(HLS_TS_PROBE_REQ_TIMEOUT_MS));
+
+    let fetched = tokio::time::timeout(req_timeout, async {
+        let mut resp = http
+            .get(&seg_url)
+            .header(header::RANGE, "bytes=0-8191")
+            .timeout(req_timeout)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() && resp.status() != StatusCode::PARTIAL_CONTENT {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(HLS_TS_PROBE_MAX_BYTES);
+        while buf.len() < HLS_TS_PROBE_MAX_BYTES {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    let take = chunk.len().min(HLS_TS_PROBE_MAX_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        if buf.is_empty() { None } else { Some(buf) }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    hls_ts_probe_cache_put(seg_url, fetched.clone());
+    fetched
+}
+
 /// Unified lossless M3U8 cleaner & URL rewriter used across all 3 HLS entry points
-/// (`api_fastest_stream`, `spawn_hls_prefetch`, `api_hls_proxy`), enforcing SSRF checks on 4KB TS probes.
+/// (`api_fastest_stream`, `spawn_hls_prefetch`, `api_hls_proxy`), enforcing SSRF checks,
+/// 8KB concurrent TS probing (300ms/req, 450ms total budget), and 256-entry LRU probe caching.
 async fn clean_and_rewrite_m3u8(
     state: &AppState,
     final_url: &Url,
@@ -2731,27 +2828,19 @@ async fn clean_and_rewrite_m3u8(
 ) -> (String, String, HlsCleanStats) {
     let (cleaned, stats) = if clean_enabled && !raw_bypass && !playlist.contains("#EXT-X-STREAM-INF") {
         let client = state.stream_http.clone();
-        let rep = clean_m3u8_playlist_with_probe(final_url, playlist, move |seg_url| {
-            let http = client.clone();
-            async move {
-                if !is_allowed_hls_url(&seg_url) {
-                    return None;
-                }
-                let resp = http
-                    .get(&seg_url)
-                    .header(header::RANGE, "bytes=0-4095")
-                    .timeout(Duration::from_millis(150))
-                    .send()
-                    .await
-                    .ok()?;
-                if !resp.status().is_success() && resp.status() != StatusCode::PARTIAL_CONTENT {
-                    return None;
-                }
-                let bytes = resp.bytes().await.ok()?;
-                Some(bytes[..bytes.len().min(4096)].to_vec())
-            }
-        })
-        .await;
+        let budget = Duration::from_millis(HLS_TS_PROBE_TOTAL_BUDGET_MS);
+        let deadline = Instant::now() + budget;
+        let rep = match tokio::time::timeout(
+            budget,
+            clean_m3u8_playlist_with_probe(final_url, playlist, move |seg_url| {
+                fetch_hls_ts_probe_8kb(client.clone(), seg_url, deadline)
+            }),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => core_player::hls_cleaner::clean_m3u8_playlist(final_url, playlist),
+        };
         (rep.cleaned_playlist, rep.stats)
     } else {
         (playlist.to_string(), HlsCleanStats::default())
@@ -4436,50 +4525,14 @@ fn default_lama_feather() -> u32 {
 }
 
 async fn api_ai_lama_inpaint(
-    State(state): State<AppState>,
-    Json(req): Json<LamaInpaintReq>,
+    State(_state): State<AppState>,
+    Json(_req): Json<LamaInpaintReq>,
 ) -> Json<Value> {
-    let Some(dll) = state.packs.find_onnxruntime_dll() else {
-        return Json(json!({
-            "ok": false,
-            "need_pack": "ai-inpaint-pro",
-            "error": "尚未安装「AI 无痕去水印与画质修复双核包（MI-GAN + LaMa FFC）」，请先在扩展包中一键下载",
-        }));
-    };
-    let slbr = state.packs.find_slbr_model();
-    let migan = state.packs.find_migan_model();
-    let lama = state.packs.find_lama_model();
-    if slbr.is_none() && migan.is_none() && lama.is_none() {
-        return Json(json!({
-            "ok": false,
-            "need_pack": "migan-roi-onnx",
-            "error": "缺少 AI 去水印模型文件，请在扩展包中下载「LaMa 深度包」或「MI-GAN 极速包」",
-        }));
-    }
-    let engine = state.ai_gpu.clone();
-    let pref = req.engine.clone();
-    let mask_b64 = req.mask_b64.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        engine.inpaint_auto_blocking(
-            &dll,
-            slbr.as_deref(),
-            migan.as_deref(),
-            lama.as_deref(),
-            pref.as_deref(),
-            &req.image_b64,
-            &req.boxes,
-            mask_b64.as_deref(),
-            req.dilate_px,
-            req.feather_px,
-            req.opaque_box,
-        )
-    })
-    .await;
-    match res {
-        Ok(Ok(out)) => Json(json!(out)),
-        Ok(Err(e)) => Json(json!({ "ok": false, "error": e })),
-        Err(e) => Json(json!({ "ok": false, "error": format!("GPU 推理任务中断: {e}") })),
-    }
+    Json(json!({
+        "ok": false,
+        "retired": true,
+        "error": "实时 AI 去水印已下线，请使用零拷贝原生逆混合（alpha_deblend_purify.glsl）或 16-bit 无损导出",
+    }))
 }
 
 async fn api_native_player_status(State(state): State<AppState>) -> Json<Value> {
@@ -4495,6 +4548,13 @@ async fn api_native_player_live(State(state): State<AppState>) -> Json<Value> {
         "ok": true,
         "live": state.native_mpv.live_state(),
     }))
+}
+
+async fn api_native_player_osd_dimensions(State(state): State<AppState>) -> Json<Value> {
+    match state.native_mpv.query_osd_dimensions() {
+        Some(dims) => Json(json!({ "ok": true, "osd_dimensions": dims })),
+        None => Json(json!({ "ok": false, "osd_dimensions": Value::Null })),
+    }
 }
 
 async fn api_native_player_launch(
@@ -5166,7 +5226,18 @@ async fn api_purify_alpha_cache_get(
     Path(key): Path<String>,
 ) -> Json<Value> {
     match alpha_deblend::load_cached_matte(&state.active_data_root, &key) {
-        Some(hit) => Json(json!(hit)),
+        Some(hit) => {
+            let mut val = json!(hit);
+            if let Some(summary) =
+                alpha_deblend::load_cached_matte_shader_summary(&state.active_data_root, &key)
+            {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("mean_w_rgb".into(), json!(summary.mean_w_rgb));
+                    obj.insert("shader_summary".into(), json!(summary));
+                }
+            }
+            Json(val)
+        }
         None => Json(json!({ "ok": false, "cached": false })),
     }
 }

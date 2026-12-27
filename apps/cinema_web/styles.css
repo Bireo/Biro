@@ -5503,6 +5503,13 @@ body.theme-light .toast-action-btn:hover {
   grid-auto-columns: minmax(0, 1fr);
   gap: 6px;
 }
+#popoverAi .seg-row.sr-tier-row {
+  gap: 4px;
+}
+#popoverAi .seg-row.sr-tier-row .seg-btn {
+  font-size: 11.5px;
+  padding: 0 2px;
+}
 #popoverAi .seg-btn {
   height: 36px;
   padding: 0 4px;

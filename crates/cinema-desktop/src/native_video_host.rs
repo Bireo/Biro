@@ -37,10 +37,11 @@ mod imp {
         IsWindowVisible, IsZoomed, RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW,
         CS_VREDRAW, GWL_EXSTYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
         HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_ACTIVATE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE,
-        WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCPAINT, WM_SHOWWINDOW, WM_SIZE,
-        WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_NCACTIVATE, WM_NCDESTROY, WM_NCHITTEST,
+        WM_NCPAINT, WM_SHOWWINDOW, WM_SIZE, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN,
+        WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP,
     };
 
     const SUBCLASS_ID: usize = 0xB180_0001;
@@ -360,7 +361,9 @@ mod imp {
                         state.sync_geometry(false);
                     }
                 }
-                WM_EXITSIZEMOVE => {
+                WM_EXITSIZEMOVE | WM_DPICHANGED | WM_DISPLAYCHANGE => {
+                    // Re-lock HWND_VIDEO to the new DPI-scaled physical client rect after monitor
+                    // DPI/resolution transitions so WebView2 ROI coordinates match mpv osd-dimensions 1:1.
                     let state = unsafe { &*state_ptr };
                     if state.active.load(Ordering::Acquire) {
                         state.sync_geometry(true);
@@ -527,6 +530,31 @@ mod imp {
             }
         }
 
+        /// Returns the current physical client dimensions `(width, height)` of `HWND_UI`,
+        /// matching the exact coordinate basis of `HWND_VIDEO` and mpv `osd-dimensions`.
+        #[allow(dead_code)]
+        pub fn client_size(&self) -> Option<(i32, i32)> {
+            let inner = self.inner.as_ref()?;
+            if inner.destroyed.load(Ordering::Acquire) {
+                return None;
+            }
+            let ui = HWND(inner.ui_hwnd as *mut _);
+            unsafe {
+                if !IsWindow(Some(ui)).as_bool() {
+                    return None;
+                }
+                let mut rc = RECT::default();
+                GetClientRect(ui, &mut rc).ok()?;
+                let w = (rc.right - rc.left).max(0);
+                let h = (rc.bottom - rc.top).max(0);
+                if w > 0 && h > 0 {
+                    Some((w, h))
+                } else {
+                    None
+                }
+            }
+        }
+
         pub fn set_rounded(&self, rounded: bool) {
             if let Some(inner) = &self.inner {
                 inner.set_rounded(rounded);
@@ -606,6 +634,10 @@ mod stub {
             self.info()
         }
         pub fn sync_geometry(&self) {}
+        #[allow(dead_code)]
+        pub fn client_size(&self) -> Option<(i32, i32)> {
+            None
+        }
         pub fn set_rounded(&self, _rounded: bool) {}
         pub fn destroy(&self) {}
     }

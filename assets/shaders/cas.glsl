@@ -1,6 +1,6 @@
 //!HOOK MAIN
 //!BIND HOOKED
-//!DESC AMD FidelityFX Contrast Adaptive Sharpening (CAS)
+//!DESC Linear-Light Noise-Gated Contrast Adaptive Sharpening (CAS+)
 
 //!PARAM sharpness
 //!TYPE float
@@ -8,18 +8,48 @@
 //!MAXIMUM 1.0
 0.65
 
+//!PARAM noise_suppression
+//!TYPE float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.55
+
+vec3 toLinear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 toGamma(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
 vec4 hook() {
-    // 3x3 neighborhood around current texel (e)
-    vec3 a = HOOKED_texOff(vec2(-1.0, -1.0)).rgb;
-    vec3 b = HOOKED_texOff(vec2( 0.0, -1.0)).rgb;
-    vec3 c = HOOKED_texOff(vec2( 1.0, -1.0)).rgb;
-    vec3 d = HOOKED_texOff(vec2(-1.0,  0.0)).rgb;
+    // 3x3 neighborhood around current texel (e) converted to linear light
+    vec3 a = toLinear(HOOKED_texOff(vec2(-1.0, -1.0)).rgb);
+    vec3 b = toLinear(HOOKED_texOff(vec2( 0.0, -1.0)).rgb);
+    vec3 c = toLinear(HOOKED_texOff(vec2( 1.0, -1.0)).rgb);
+    vec3 d = toLinear(HOOKED_texOff(vec2(-1.0,  0.0)).rgb);
     vec4 center = HOOKED_texOff(vec2( 0.0,  0.0));
-    vec3 e = center.rgb;
-    vec3 f = HOOKED_texOff(vec2( 1.0,  0.0)).rgb;
-    vec3 g = HOOKED_texOff(vec2(-1.0,  1.0)).rgb;
-    vec3 h = HOOKED_texOff(vec2( 0.0,  1.0)).rgb;
-    vec3 i = HOOKED_texOff(vec2( 1.0,  1.0)).rgb;
+    vec3 e = toLinear(center.rgb);
+    vec3 f = toLinear(HOOKED_texOff(vec2( 1.0,  0.0)).rgb);
+    vec3 g = toLinear(HOOKED_texOff(vec2(-1.0,  1.0)).rgb);
+    vec3 h = toLinear(HOOKED_texOff(vec2( 0.0,  1.0)).rgb);
+    vec3 i = toLinear(HOOKED_texOff(vec2( 1.0,  1.0)).rgb);
+
+    // Local high-frequency noise suppression (mirrors FSR RCAS nz gating to avoid amplifying compression artifacts)
+    float bL = luma709(b);
+    float dL = luma709(d);
+    float eL = luma709(e);
+    float fL = luma709(f);
+    float hL = luma709(h);
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    float maxL = max(max(bL, dL), max(eL, max(fL, hL)));
+    float minL = min(min(bL, dL), min(eL, min(fL, hL)));
+    float nzNorm = clamp(abs(nz) / max(maxL - minL, 1e-4), 0.0, 1.0);
+    float nzFactor = 1.0 - clamp(noise_suppression, 0.0, 1.0) * nzNorm;
 
     // Soft min and max (cross + full 3x3 average to suppress ringing on high-contrast edges)
     vec3 mnRGB = min(min(min(d, e), min(f, b)), h);
@@ -35,12 +65,12 @@ vec4 hook() {
     vec3 ampRGB = clamp(min(mnRGB, 2.0 - mxRGB) * rcpMRGB, 0.0, 1.0);
     ampRGB = sqrt(ampRGB);
 
-    // Adaptive sharpening weight controlled by sharpness in [0.0, 1.0]
+    // Adaptive sharpening weight controlled by sharpness in [0.0, 1.0] and gated by nzFactor
     float peak = -1.0 / mix(8.0, 5.0, clamp(sharpness, 0.0, 1.0));
-    vec3 wRGB = ampRGB * peak;
+    vec3 wRGB = ampRGB * peak * nzFactor;
     vec3 rcpWeightRGB = 1.0 / (1.0 + 4.0 * wRGB);
 
-    // 5-tap edge-adaptive sharpening kernel
-    vec3 outColor = clamp(((b + d + f + h) * wRGB + e) * rcpWeightRGB, 0.0, 1.0);
-    return vec4(outColor, center.a);
+    // 5-tap edge-adaptive sharpening kernel in linear light, then encode back to gamma space
+    vec3 outLinear = clamp(((b + d + f + h) * wRGB + e) * rcpWeightRGB, 0.0, 1.0);
+    return vec4(toGamma(outLinear), center.a);
 }

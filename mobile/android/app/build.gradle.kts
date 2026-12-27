@@ -11,8 +11,8 @@ android {
         applicationId = "io.biro.cinema"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11300
-        versionName = "1.0.13"
+        versionCode = 11400
+        versionName = "1.0.14"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

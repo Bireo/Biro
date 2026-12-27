@@ -647,6 +647,36 @@ function showToast(msg, ms = 2300, opts = null) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), ms);
 }
 
+const PACK_DISPLAY_NAMES = {
+  'native-mpv-gpu': '原生 GPU-Next 影院内核包 (~33 MB)',
+  'ai-sr-rife-dml': 'AI 旗舰超分与 60 帧补帧包 (~135 MB)',
+  'ffmpeg-core': '全能解码与无损转封装包 FFmpeg (~145 MB)',
+  'whisper-ai-sub': 'Whisper 本地 AI 字幕包 (~563 MB)',
+};
+
+function openPacksSettingsPage() {
+  const go = () => {
+    openSettingsPage('playback', { pushNav: true });
+    setTimeout(() => {
+      document.getElementById('resourcePacksHost')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 120);
+  };
+  if (state.player.open) {
+    Promise.resolve(closePlayer()).finally(go);
+  } else {
+    go();
+  }
+}
+
+function promptRequiredPack(packId, featureLabel, customMsg = '') {
+  const packName = PACK_DISPLAY_NAMES[packId] || packId;
+  const msg = customMsg || `「${featureLabel}」需先下载「${packName}」才能启用`;
+  showToast(msg, 5600, {
+    actionLabel: '去下载',
+    onAction: () => openPacksSettingsPage(),
+  });
+}
+
 let gestureTimer = null;
 function showGestureToast(msg, ms = 1200) {
   const el = $('#gestureToast');
@@ -9497,26 +9527,20 @@ async function launchNativeGpuPlayback({
   let interp = interpOverride ?? state.player.enhancement.interp ?? 'off';
   if (!ai.mpv_gpu_ready) {
     if (!silent) {
-      if (interp === 'rife_lite_half_scale' && ai.rife_pack_installed) {
-        showToast(
-          'RIFE 补帧包已就绪，请在「我的 → AI 画质扩展包」一键安装「原生独显影院引擎 (mpv)」以承载 60 帧光流渲染',
-          4200
-        );
-      } else {
-        showToast('请先在「我的 → AI 画质扩展包」下载「原生 GPU-Next 影院内核 (mpv)」', 3600);
-      }
+      promptRequiredPack(
+        'native-mpv-gpu',
+        '原生 GPU-Next 影院内核',
+        interp === 'rife_lite_half_scale' && ai.rife_pack_installed
+          ? 'RIFE 补帧包已就绪，请先下载「原生 GPU-Next 影院内核包 (~33 MB)」以承载 60 帧光流渲染'
+          : '请先下载「原生 GPU-Next 影院内核包 (~33 MB)」才能开启原生零拷贝播放与高阶画质引擎'
+      );
     }
     return false;
   }
   if (interp === 'rife_lite_half_scale' && !ai.rife_gpu_ready) {
-    interp = 'temporal_smooth';
+    interp = 'off';
     if (!silent) {
-      showToast(
-        ai.rife_pack_installed && !ai.mpv_gpu_ready
-          ? 'RIFE 补帧包已就绪，请在「我的 → AI 画质扩展包」一键安装「原生独显影院引擎 (mpv)」以承载 60 帧光流渲染'
-          : '已启用影院平滑补帧；在「我的 → AI 画质扩展包」一键安装/更新 RIFE 补帧包即可解锁 100% 真 60 帧 AI 光流插帧',
-        4200
-      );
+      promptRequiredPack('ai-sr-rife-dml', 'RIFE 60 帧 AI 光流补帧');
     }
   }
   const streams = getActiveEpisodeStreams();
@@ -10259,8 +10283,8 @@ async function startPurifyOfflineExport() {
       mode: 'auto',
     });
     if (!res?.ok) {
-      if (res?.need_pack === 'ffmpeg-core') {
-        showToast(res.error || '需先安装 FFmpeg 核心包', 4000);
+      if (res?.need_pack) {
+        promptRequiredPack(res.need_pack, '16-bit 无损去水印导出', res.error || '');
       } else {
         showToast(res?.error || '启动 16-bit 无损导出失败', 3200);
       }
@@ -11313,13 +11337,41 @@ function exitRoiDrawMode() {
 function syncEnhancementUi() {
   const enh = state.player.enhancement;
   const activeIntent = mapSrModeToIntent(enh.super_res);
+  const aiSt = state.aiStatus || {};
+  const isWinDesk = isWindowsDesktop() && !isTouchPlayerShell();
+  const srLockedMap = {
+    cinema: isWinDesk && !aiSt.mpv_gpu_ready ? 'native-mpv-gpu' : '',
+    anime: isWinDesk && !aiSt.mpv_gpu_ready ? 'native-mpv-gpu' : '',
+    flagship: isWinDesk
+      ? !aiSt.mpv_gpu_ready
+        ? 'native-mpv-gpu'
+        : !aiSt.l4_sr_ready
+          ? 'ai-sr-rife-dml'
+          : ''
+      : '',
+  };
   $$('#srIntentRow [data-sr-intent]').forEach((b) => {
-    b.classList.toggle('active', b.dataset.srIntent === activeIntent);
+    const it = b.dataset.srIntent;
+    const reqPack = srLockedMap[it] || '';
+    b.classList.toggle('active', it === activeIntent);
+    b.classList.toggle('pack-locked', Boolean(reqPack));
+    b.title = reqPack ? `需先下载「${PACK_DISPLAY_NAMES[reqPack] || reqPack}」` : '';
   });
   $$('#popoverAi .seg-row[data-field]').forEach((row) => {
     const field = row.dataset.field;
     $$('.seg-btn', row).forEach((b) => {
       b.classList.toggle('active', b.dataset.val === enh[field]);
+      if (field === 'interp' && b.dataset.val === 'rife_lite_half_scale') {
+        const reqPack = isWinDesk
+          ? !aiSt.mpv_gpu_ready
+            ? 'native-mpv-gpu'
+            : !aiSt.rife_gpu_ready
+              ? 'ai-sr-rife-dml'
+              : ''
+          : '';
+        b.classList.toggle('pack-locked', Boolean(reqPack));
+        b.title = reqPack ? `需先下载「${PACK_DISPLAY_NAMES[reqPack] || reqPack}」` : '';
+      }
     });
   });
 
@@ -15365,9 +15417,26 @@ function bindPlayerControls() {
   });
 
   // Curated 4-Tier Super-Resolution (关闭 | 轻量通用 | 实拍影院 | 动漫专线 | 旗舰 AI)
+  // Strict pack gating on Windows Desktop: NEVER silently fake higher-tier engines without their pack!
   $$('#srIntentRow [data-sr-intent]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const intent = btn.dataset.srIntent;
+      const isWinDesk = isWindowsDesktop() && !isTouchPlayerShell();
+      const ai = state.aiStatus || {};
+      if (isWinDesk && (intent === 'cinema' || intent === 'anime') && !ai.mpv_gpu_ready) {
+        promptRequiredPack('native-mpv-gpu', intent === 'anime' ? '动漫专线超分 (Anime4K L)' : '实拍影院超分 (ArtCNN / RTX VSR)');
+        return;
+      }
+      if (isWinDesk && intent === 'flagship') {
+        if (!ai.mpv_gpu_ready) {
+          promptRequiredPack('native-mpv-gpu', '旗舰 AI 超分');
+          return;
+        }
+        if (!ai.l4_sr_ready) {
+          promptRequiredPack('ai-sr-rife-dml', '旗舰 AI 超分 (SPAN / AnimeJaNai)');
+          return;
+        }
+      }
       const targetMode = resolveSrIntentToMode(intent);
       state.player.enhancement.super_res = targetMode;
       applyEnhancementPipeline();
@@ -15438,7 +15507,11 @@ function bindPlayerControls() {
         });
         if (!res?.ok || !res.job?.job_id) {
           if (stEl) stEl.textContent = '未就绪';
-          showToast(res?.error || '启动 Whisper AI 字幕失败', 3600);
+          if (res?.need_pack) {
+            promptRequiredPack(res.need_pack, 'Whisper 本地 AI 字幕', res.error || '');
+          } else {
+            showToast(res?.error || '启动 Whisper AI 字幕失败', 3600);
+          }
           return;
         }
         const jobId = res.job.job_id;
@@ -15489,6 +15562,13 @@ function bindPlayerControls() {
     applyEnhancementPipeline();
     updateSettings({ defaultHdr: mode }, true);
     showGestureToast(on ? `HDR 增强已开启（${HDR_LABELS[mode] || '臻彩 HDR'}）` : 'HDR 增强已关闭', 1400);
+    if (on && isWindowsDesktop() && !isTouchPlayerShell() && !state.aiStatus?.mpv_gpu_ready) {
+      promptRequiredPack(
+        'native-mpv-gpu',
+        'RTX HDR 零拷贝增强',
+        '当前使用 WebGL2 基础 HDR 兜底；下载「原生 GPU-Next 影院内核包 (~33 MB)」可解锁真 RTX HDR 零拷贝'
+      );
+    }
   });
 
   // Independent Motion Interp + Color LUT + Audio DSP inside unified #popoverAi (all 100% instant seamless!)
@@ -15500,7 +15580,6 @@ function bindPlayerControls() {
         if (field === 'audio_dsp') {
           audioDsp.resume();
         }
-        let rifeFallbackToasted = false;
         if (
           field === 'interp' &&
           val === 'rife_lite_half_scale' &&
@@ -15508,8 +15587,20 @@ function bindPlayerControls() {
           !isTouchPlayerShell() &&
           !state.aiStatus?.rife_gpu_ready
         ) {
-          val = 'temporal_smooth';
-          rifeFallbackToasted = true;
+          const ai = state.aiStatus || {};
+          if (!ai.mpv_gpu_ready) {
+            promptRequiredPack(
+              'native-mpv-gpu',
+              'RIFE 60 帧 AI 光流补帧',
+              ai.rife_pack_installed
+                ? 'RIFE 补帧包已就绪，请先下载「原生 GPU-Next 影院内核包 (~33 MB)」才能开启 60 帧光流补帧'
+                : '「RIFE 60 帧 AI 光流补帧」需先下载「原生 GPU-Next 影院内核包」与「AI 旗舰超分与 60 帧补帧包」'
+            );
+          } else {
+            promptRequiredPack('ai-sr-rife-dml', 'RIFE 60 帧 AI 光流补帧');
+          }
+          syncEnhancementUi();
+          return;
         }
         state.player.enhancement[field] = val;
         applyEnhancementPipeline();
@@ -15520,16 +15611,6 @@ function bindPlayerControls() {
         };
         if (settingFieldMap[field]) {
           updateSettings({ [settingFieldMap[field]]: val }, true);
-        }
-        if (rifeFallbackToasted) {
-          const ai = state.aiStatus || {};
-          showToast(
-            ai.rife_pack_installed && !ai.mpv_gpu_ready
-              ? 'RIFE 补帧包已就绪，请在「我的 → AI 画质扩展包」一键安装「原生独显影院引擎 (mpv)」以承载 60 帧光流渲染'
-              : '已启用影院平滑补帧；在「我的 → AI 画质扩展包」一键安装/更新 RIFE 补帧包即可解锁 100% 真 60 帧 AI 光流插帧',
-            4200
-          );
-          return;
         }
         const toastMap = {
           interp:

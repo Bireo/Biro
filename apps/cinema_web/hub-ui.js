@@ -2181,18 +2181,33 @@ export function renderRevampedSettingsPage(ctx) {
           }
         </div>
         ${storagePathsHtml}
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-label">本地永久存档（更新 / 清缓存永不丢失）</div>
+            <div class="setting-row-desc">已保护 ${(state.continueWatching || []).length} 条观影历史 · ${(state.favorites || []).length} 部收藏（写入 cinema.db）</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="action-btn outline" id="btnExportBackup" type="button">导出备份</button>
+            <button class="action-btn outline" id="btnImportBackup" type="button">导入恢复</button>
+            <input type="file" id="inputImportBackup" accept="application/json,.json" style="display:none" />
+          </div>
+        </div>
         <details class="settings-fold">
-          <summary>WebDAV 进度同步与局域网发现</summary>
+          <summary>免费 WebDAV 多端同步与局域网发现</summary>
           <div class="settings-fold-body">
-            <input class="cinema-input" id="syncWebdavUrl" placeholder="WebDAV 目录地址" />
+            <input class="cinema-input" id="syncWebdavUrl" value="${esc(state.syncConfig?.webdav_url || '')}" placeholder="WebDAV 目录地址（如坚果云 / Alist / NAS）" />
             <div class="form-row">
-              <input class="cinema-input" id="syncUser" placeholder="账号" />
-              <input class="cinema-input" id="syncPass" type="password" placeholder="密码" />
+              <input class="cinema-input" id="syncUser" value="${esc(state.syncConfig?.username || '')}" placeholder="账号" />
+              <input class="cinema-input" id="syncPass" type="password" value="${esc(state.syncConfig?.password || '')}" placeholder="应用密码" />
             </div>
             <div class="form-row">
-              <input class="cinema-input" id="syncCompanionUrl" placeholder="伴侣服务地址（可选）" />
+              <input class="cinema-input" id="syncCompanionUrl" value="${esc(state.syncConfig?.companion_url || '')}" placeholder="伴侣服务地址（可选）" />
               <button class="action-btn" id="btnRunSync" type="button">同步</button>
               <button class="action-btn outline" id="btnScanCastSettings" type="button">扫描电视</button>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-top:4px">
+              <div class="setting-row-desc" style="margin:0">启动时自动静默同步并合并最新进度</div>
+              <label class="ios-switch sm"><input type="checkbox" id="syncAutoChk" ${state.syncConfig?.auto_sync ? 'checked' : ''} /><i></i></label>
             </div>
             ${state.settingsStatusMsg ? `<div style="font-size:12px;color:var(--text-secondary)">${esc(state.settingsStatusMsg)}</div>` : ''}
           </div>
@@ -2286,6 +2301,76 @@ export function renderRevampedSettingsPage(ctx) {
     $('#btnPickAiPackFolder', root)?.addEventListener('click', () => {
       window.__setDesktopFolderTarget?.('ai_pack');
       desktopIpc('pick_folder');
+    });
+
+    $('#btnExportBackup', root)?.addEventListener('click', async () => {
+      try {
+        const res = await apiGet('/api/user-state/export');
+        if (!res?.ok || !res.backup) return showToast(res?.error || '导出备份失败');
+        const blob = new Blob([JSON.stringify(res.backup, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `biro-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        showToast('已导出本地备份文件');
+      } catch (e) {
+        showToast(`导出失败：${e.message}`);
+      }
+    });
+
+    $('#btnImportBackup', root)?.addEventListener('click', () => {
+      $('#inputImportBackup', root)?.click();
+    });
+
+    $('#inputImportBackup', root)?.addEventListener('change', async (ev) => {
+      const file = ev.target?.files?.[0];
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        const res = await apiPost('/api/user-state/import', { backup: parsed });
+        if (!res?.ok) return showToast(res?.error || '导入恢复失败');
+        if (res.state) {
+          state.favorites = res.state.favorites || [];
+          state.continueWatching = res.state.continueWatching || [];
+          try {
+            localStorage.setItem('cinema_fav_v2', JSON.stringify(state.favorites));
+            localStorage.setItem('cinema_cw_v2', JSON.stringify(state.continueWatching));
+          } catch {}
+        }
+        if (res.settings && typeof res.settings === 'object') {
+          state.settings = { ...state.settings, ...res.settings };
+          try {
+            localStorage.setItem('cinema_settings_v3', JSON.stringify(state.settings));
+          } catch {}
+        }
+        renderRevampedSettingsPage(ctx);
+        showToast(`恢复成功：${state.continueWatching.length} 条历史 · ${state.favorites.length} 部收藏`);
+      } catch (e) {
+        showToast(`导入失败：${e.message}`);
+      } finally {
+        ev.target.value = '';
+      }
+    });
+
+    $('#syncAutoChk', root)?.addEventListener('change', async (ev) => {
+      const nextCfg = {
+        webdav_url: $('#syncWebdavUrl', root)?.value.trim() || state.syncConfig?.webdav_url || '',
+        username: $('#syncUser', root)?.value.trim() || '',
+        password: $('#syncPass', root)?.value.trim() || '',
+        companion_url: $('#syncCompanionUrl', root)?.value.trim() || '',
+        auto_sync: Boolean(ev.target.checked),
+      };
+      state.syncConfig = nextCfg;
+      try {
+        await apiPost('/api/sync/config', nextCfg);
+        showToast(nextCfg.auto_sync ? '已开启启动时自动同步' : '已关闭自动同步');
+      } catch {
+        showToast('保存同步设置失败');
+      }
     });
 
     $('#saveStage2Btn', root)?.addEventListener('click', async () => {

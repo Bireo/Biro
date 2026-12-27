@@ -447,7 +447,9 @@ impl PackManager {
             return false;
         }
         let has_py = vs_dir.join("python312.dll").is_file();
-        let has_vs = vs_dir.join("vapoursynth.dll").is_file();
+        let has_vs = vs_dir.join("vapoursynth.dll").is_file()
+            || vs_dir.join("libvapoursynth.dll").is_file()
+            || vs_dir.join("vapoursynth.cp312-win_amd64.pyd").is_file();
         let has_vsscript =
             vs_dir.join("VSScript.dll").is_file() || vs_dir.join("vsscript.dll").is_file();
         let plugins_dir = vs_dir.join("vs-plugins");
@@ -2404,7 +2406,9 @@ pub fn normalize_vapoursynth_layout(pack_root: &Path) {
             .join("vapoursynth.cp312-win_amd64.pyd")
             .is_file();
     if let Some(whl) = whl_path {
-        if !vs_dir.join("vapoursynth.dll").is_file() || !has_pyd {
+        let has_root_vs = vs_dir.join("vapoursynth.dll").is_file()
+            || vs_dir.join("libvapoursynth.dll").is_file();
+        if !has_root_vs || !has_pyd {
             let _ = extract_archive_to(&whl, &vs_dir);
         }
     }

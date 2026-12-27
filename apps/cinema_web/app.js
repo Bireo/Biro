@@ -657,10 +657,7 @@ const PACK_DISPLAY_NAMES = {
 
 function openPacksSettingsPage() {
   const go = () => {
-    openSettingsPage('playback', { pushNav: true });
-    setTimeout(() => {
-      document.getElementById('resourcePacksHost')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }, 120);
+    openProfilePage('packs', { pushNav: true });
   };
   if (state.player.open) {
     Promise.resolve(closePlayer()).finally(go);
@@ -17268,7 +17265,7 @@ function bindGlobalEvents() {
     }
     if ((e.ctrlKey || e.metaKey) && e.key === ',') {
       e.preventDefault();
-      if (!state.player.open) openSettingsPage('general');
+      if (!state.player.open) openSettingsPage('appearance');
       return;
     }
     if (isTyping || e.key === 'Escape') return;
@@ -17339,7 +17336,7 @@ function bindGlobalEvents() {
       openSearchOverlay();
     } else if (e.key === ',') {
       e.preventDefault();
-      openSettingsPage('general');
+      openSettingsPage('appearance');
     }
   });
 }

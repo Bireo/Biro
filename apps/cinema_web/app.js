@@ -18043,6 +18043,10 @@ async function init() {
   applySettingsToDom();
   if (isPlayerWindow()) {
     document.body.classList.add('is-player-window');
+    // Reuse the exact same global keyboard shortcuts (Space/←/→/↑/↓/M/F/F11/D/A/P/L/C/G/Esc/Alt+←/mouse back)
+    // and the custom context menu so the independent player window behaves identically.
+    bindGlobalEvents();
+    bindCustomContextMenu();
     bindPlayerControls();
     await Promise.allSettled([
       loadPersistedSettings(),

@@ -43,7 +43,7 @@ use wry::WebViewBuilderExtWindows;
 
 #[derive(Debug)]
 enum UserEvent {
-    Ipc(String),
+    Ipc { is_player: bool, raw: String },
     FolderPicked(String),
 }
 
@@ -54,6 +54,8 @@ struct IpcMessage {
     theme: Option<String>,
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default)]
+    payload: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -395,6 +397,101 @@ fn push_native_host_state(webview: &wry::WebView, info: &NativeHostInfo) {
     }
 }
 
+fn push_play_payload(webview: &wry::WebView, payload_json: &str) {
+    let js = format!(
+        "window.__cinemaDesktopEvent && window.__cinemaDesktopEvent({{type:'play_in_window',payload:{payload_json}}});"
+    );
+    let _ = webview.evaluate_script(&js);
+}
+
+fn push_main_event(webview: &wry::WebView, evt_type: &str) {
+    let js = format!(
+        "window.__cinemaDesktopEvent && window.__cinemaDesktopEvent({{type:'{evt_type}'}});"
+    );
+    let _ = webview.evaluate_script(&js);
+}
+
+fn build_player_window(
+    event_loop: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    web_context: &mut WebContext,
+    app_url: &str,
+    proxy: EventLoopProxy<UserEvent>,
+    main_pos: Option<PhysicalPosition<i32>>,
+) -> Result<(Window, NativeVideoHost, wry::WebView), String> {
+    let mut wb = WindowBuilder::new()
+        .with_title("Biro 播放器")
+        .with_inner_size(LogicalSize::new(1280.0, 720.0))
+        .with_min_inner_size(LogicalSize::new(420.0, 260.0))
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_resizable(true)
+        .with_visible(false);
+    if let Some(icon) = load_window_icon() {
+        wb = wb.with_window_icon(Some(icon));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        wb = wb
+            .with_undecorated_shadow(false)
+            .with_no_redirection_bitmap(true);
+    }
+    let pwin = wb
+        .build(event_loop)
+        .map_err(|e| format!("failed to build player window: {e}"))?;
+    if let Some(mp) = main_pos {
+        pwin.set_outer_position(PhysicalPosition::new(mp.x + 48, mp.y + 42));
+    } else if let Some(mon) = pwin.current_monitor().or_else(|| pwin.primary_monitor()) {
+        let mp = mon.position();
+        let ms = mon.size();
+        let ws = pwin.outer_size();
+        let x = mp.x + ((ms.width as i32 - ws.width as i32) / 2).max(0);
+        let y = mp.y + ((ms.height as i32 - ws.height as i32) / 2).max(0);
+        pwin.set_outer_position(PhysicalPosition::new(x, y));
+    }
+    #[cfg(target_os = "windows")]
+    apply_dwm_chrome(&pwin, true, true);
+
+    #[cfg(target_os = "windows")]
+    let phost = NativeVideoHost::attach(pwin.hwnd());
+    #[cfg(not(target_os = "windows"))]
+    let phost = NativeVideoHost::attach(0);
+    let host_json = serde_json::to_string(&phost.info()).unwrap_or_else(|_| {
+        "{\"supported\":false,\"mode\":\"standalone\",\"wid\":0,\"dcomp_active\":false,\"active\":false}".to_string()
+    });
+    let init_script = format!(
+        "window.__CINEMA_DESKTOP__ = true; window.__BIRO_PLAYER_WINDOW__ = true; window.__BIRO_NATIVE_HOST__ = {host_json};"
+    );
+    let player_url = format!("{app_url}?mode=player");
+    let mut builder = WebViewBuilder::new_with_web_context(web_context)
+        .with_url(&player_url)
+        .with_transparent(true)
+        .with_autoplay(true)
+        .with_clipboard(true)
+        .with_devtools(cfg!(debug_assertions))
+        .with_initialization_script(&init_script)
+        .with_ipc_handler(move |req| {
+            let _ = proxy.send_event(UserEvent::Ipc {
+                is_player: true,
+                raw: req.body().to_string(),
+            });
+        });
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder
+            .with_theme(WryTheme::Dark)
+            .with_browser_accelerator_keys(false)
+            .with_additional_browser_args(
+                "--autoplay-policy=no-user-gesture-required \
+                 --disable-features=msWebOOUI,msPdfOOUI",
+            );
+    }
+    let pwv = builder
+        .build(&pwin)
+        .map_err(|e| format!("failed to build player WebView2: {e}"))?;
+    Ok((pwin, phost, pwv))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter("cinema_server=info,cinema_desktop=info,warn")
@@ -510,7 +607,10 @@ fn main() {
         .with_devtools(cfg!(debug_assertions))
         .with_initialization_script(&init_script)
         .with_ipc_handler(move |req| {
-            let _ = ipc_proxy.send_event(UserEvent::Ipc(req.body().to_string()));
+            let _ = ipc_proxy.send_event(UserEvent::Ipc {
+                is_player: false,
+                raw: req.body().to_string(),
+            });
         });
 
     #[cfg(target_os = "windows")]
@@ -546,35 +646,93 @@ fn main() {
     let mut is_mini_pip = false;
     let mut saved_geom: Option<SavedWindowGeom> = None;
 
-    event_loop.run(move |event, _, control_flow| {
+    // Independent reusable Player Window (keeps main window strictly on the movie detail page!)
+    let mut player_win_state: Option<(Window, NativeVideoHost, wry::WebView)> = None;
+    let mut p_ready = false;
+    let mut p_pending_payload: Option<String> = None;
+    let mut p_pinned = false;
+    let mut p_fullscreen = false;
+    let mut p_mini_pip = false;
+    let mut p_saved_geom: Option<SavedWindowGeom> = None;
+    let app_url_player = app_url.clone();
+    let player_proxy = proxy.clone();
+
+    event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
+
+        let is_player_win_id = |id: tao::window::WindowId| -> bool {
+            player_win_state
+                .as_ref()
+                .map(|(pw, _, _)| pw.id() == id)
+                .unwrap_or(false)
+        };
 
         match event {
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                cinema_server::stop_native_mpv();
-                native_host.destroy();
-                rqbit_guard.shutdown();
-                *control_flow = ControlFlow::Exit;
+                if is_player_win_id(window_id) {
+                    cinema_server::stop_native_mpv();
+                    if let Some((pw, ph, pwv)) = player_win_state.as_ref() {
+                        let _ = ph.exit_video();
+                        let _ = pwv.evaluate_script(
+                            "window.__cinemaDesktopEvent && window.__cinemaDesktopEvent({type:'host_closing_player'});",
+                        );
+                        if p_fullscreen {
+                            p_fullscreen = false;
+                            pw.set_fullscreen(None);
+                        }
+                        if p_mini_pip {
+                            p_mini_pip = false;
+                            pw.set_always_on_top(false);
+                        }
+                        pw.set_visible(false);
+                    }
+                    push_main_event(&webview, "player_window_closed");
+                } else {
+                    cinema_server::stop_native_mpv();
+                    if let Some((_, ph, _)) = player_win_state.take() {
+                        ph.destroy();
+                    }
+                    native_host.destroy();
+                    rqbit_guard.shutdown();
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             Event::LoopDestroyed => {
                 cinema_server::stop_native_mpv();
+                if let Some((_, ph, _)) = player_win_state.take() {
+                    ph.destroy();
+                }
                 native_host.destroy();
                 rqbit_guard.shutdown();
             }
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::Resized(_),
                 ..
             } => {
-                let max = window.is_maximized();
-                let rounded = !max && !is_fullscreen;
-                #[cfg(target_os = "windows")]
-                apply_dwm_chrome(&window, is_dark, rounded);
-                native_host.set_rounded(rounded);
-                native_host.sync_geometry();
-                push_window_state(&webview, max, is_pinned, is_fullscreen, is_mini_pip);
+                if is_player_win_id(window_id) {
+                    if let Some((pw, ph, pwv)) = player_win_state.as_ref() {
+                        let max = pw.is_maximized();
+                        let rounded = !max && !p_fullscreen;
+                        #[cfg(target_os = "windows")]
+                        apply_dwm_chrome(pw, is_dark, rounded);
+                        ph.set_rounded(rounded);
+                        ph.sync_geometry();
+                        push_window_state(pwv, max, p_pinned, p_fullscreen, p_mini_pip);
+                    }
+                } else {
+                    let max = window.is_maximized();
+                    let rounded = !max && !is_fullscreen;
+                    #[cfg(target_os = "windows")]
+                    apply_dwm_chrome(&window, is_dark, rounded);
+                    native_host.set_rounded(rounded);
+                    native_host.sync_geometry();
+                    push_window_state(&webview, max, is_pinned, is_fullscreen, is_mini_pip);
+                }
             }
             Event::UserEvent(UserEvent::FolderPicked(path)) => {
                 if let Ok(json_path) = serde_json::to_string(&path) {
@@ -584,107 +742,203 @@ fn main() {
                     let _ = webview.evaluate_script(&js);
                 }
             }
-            Event::UserEvent(UserEvent::Ipc(raw)) => {
+            Event::UserEvent(UserEvent::Ipc { is_player, raw }) => {
                 let Ok(msg) = serde_json::from_str::<IpcMessage>(&raw) else {
                     return;
                 };
+                if msg.cmd == "open_player_window" {
+                    let payload = msg.payload.unwrap_or_else(|| "{}".into());
+                    if player_win_state.is_none() {
+                        match build_player_window(
+                            elwt,
+                            &mut web_context,
+                            &app_url_player,
+                            player_proxy.clone(),
+                            window.outer_position().ok(),
+                        ) {
+                            Ok(triple) => {
+                                p_ready = false;
+                                player_win_state = Some(triple);
+                            }
+                            Err(err) => {
+                                eprintln!("open_player_window error: {err}");
+                                return;
+                            }
+                        }
+                    }
+                    if let Some((pw, ph, pwv)) = player_win_state.as_ref() {
+                        pw.set_minimized(false);
+                        pw.set_visible(true);
+                        let _ = pw.set_focus();
+                        ph.sync_geometry();
+                        if p_ready {
+                            push_play_payload(pwv, &payload);
+                        } else {
+                            p_pending_payload = Some(payload);
+                        }
+                    }
+                    return;
+                }
+                if msg.cmd == "player_window_ready" && is_player {
+                    p_ready = true;
+                    if let (Some(payload), Some((_, _, pwv))) =
+                        (p_pending_payload.take(), player_win_state.as_ref())
+                    {
+                        push_play_payload(pwv, &payload);
+                    }
+                    return;
+                }
+                if msg.cmd == "open_packs_in_main" {
+                    let _ = window.set_minimized(false);
+                    let _ = window.set_focus();
+                    push_main_event(&webview, "open_packs");
+                    return;
+                }
+                if msg.cmd == "close_player_window" {
+                    cinema_server::stop_native_mpv();
+                    if let Some((pw, ph, _)) = player_win_state.as_ref() {
+                        let _ = ph.exit_video();
+                        if p_fullscreen {
+                            p_fullscreen = false;
+                            pw.set_fullscreen(None);
+                        }
+                        if p_mini_pip {
+                            p_mini_pip = false;
+                            pw.set_always_on_top(false);
+                        }
+                        pw.set_visible(false);
+                    }
+                    let _ = window.set_focus();
+                    push_main_event(&webview, "player_window_closed");
+                    return;
+                }
+
+                // Route all window-control & native-video IPC commands to the exact window that sent them.
+                let (tw, th, twv, t_pinned, t_fs, t_pip, t_saved) = if is_player {
+                    let Some((pw, ph, pwv)) = player_win_state.as_ref() else {
+                        return;
+                    };
+                    (
+                        pw,
+                        ph,
+                        pwv,
+                        &mut p_pinned,
+                        &mut p_fullscreen,
+                        &mut p_mini_pip,
+                        &mut p_saved_geom,
+                    )
+                } else {
+                    (
+                        &window,
+                        &native_host,
+                        &webview,
+                        &mut is_pinned,
+                        &mut is_fullscreen,
+                        &mut is_mini_pip,
+                        &mut saved_geom,
+                    )
+                };
+
                 match msg.cmd.as_str() {
                     "drag" => {
-                        let _ = window.drag_window();
+                        let _ = tw.drag_window();
                     }
                     "minimize" => {
-                        window.set_minimized(true);
+                        tw.set_minimized(true);
                     }
                     "maximize" => {
-                        if is_fullscreen {
-                            is_fullscreen = false;
-                            window.set_fullscreen(None);
-                        } else if is_mini_pip {
-                            is_mini_pip = false;
-                            if let Some(g) = saved_geom.take() {
-                                is_pinned = g.was_pinned;
-                                window.set_always_on_top(is_pinned);
-                                window.set_inner_size(g.inner_size);
-                                window.set_outer_position(g.outer_pos);
+                        if *t_fs {
+                            *t_fs = false;
+                            tw.set_fullscreen(None);
+                        } else if *t_pip {
+                            *t_pip = false;
+                            if let Some(g) = t_saved.take() {
+                                *t_pinned = g.was_pinned;
+                                tw.set_always_on_top(*t_pinned);
+                                tw.set_inner_size(g.inner_size);
+                                tw.set_outer_position(g.outer_pos);
                                 if g.was_maximized {
-                                    window.set_maximized(true);
+                                    tw.set_maximized(true);
                                 }
                             }
                         } else {
-                            window.set_maximized(!window.is_maximized());
+                            tw.set_maximized(!tw.is_maximized());
                         }
-                        let max = window.is_maximized();
-                        let rounded = !max && !is_fullscreen;
+                        let max = tw.is_maximized();
+                        let rounded = !max && !*t_fs;
                         #[cfg(target_os = "windows")]
-                        apply_dwm_chrome(&window, is_dark, rounded);
-                        native_host.set_rounded(rounded);
-                        native_host.sync_geometry();
-                        push_window_state(&webview, max, is_pinned, is_fullscreen, is_mini_pip);
+                        apply_dwm_chrome(tw, is_dark, rounded);
+                        th.set_rounded(rounded);
+                        th.sync_geometry();
+                        push_window_state(twv, max, *t_pinned, *t_fs, *t_pip);
                     }
                     "close" => {
-                        cinema_server::stop_native_mpv();
-                        native_host.destroy();
-                        rqbit_guard.shutdown();
-                        *control_flow = ControlFlow::Exit;
+                        if is_player {
+                            cinema_server::stop_native_mpv();
+                            let _ = th.exit_video();
+                            if *t_fs {
+                                *t_fs = false;
+                                tw.set_fullscreen(None);
+                            }
+                            tw.set_visible(false);
+                            let _ = window.set_focus();
+                            push_main_event(&webview, "player_window_closed");
+                        } else {
+                            cinema_server::stop_native_mpv();
+                            if let Some((_, ph, _)) = player_win_state.take() {
+                                ph.destroy();
+                            }
+                            native_host.destroy();
+                            rqbit_guard.shutdown();
+                            *control_flow = ControlFlow::Exit;
+                        }
                     }
                     "toggle_pin" => {
-                        is_pinned = !is_pinned;
-                        window.set_always_on_top(is_pinned);
-                        native_host.sync_geometry();
-                        push_window_state(
-                            &webview,
-                            window.is_maximized(),
-                            is_pinned,
-                            is_fullscreen,
-                            is_mini_pip,
-                        );
+                        *t_pinned = !*t_pinned;
+                        tw.set_always_on_top(*t_pinned);
+                        th.sync_geometry();
+                        push_window_state(twv, tw.is_maximized(), *t_pinned, *t_fs, *t_pip);
                     }
                     "set_fullscreen" => {
-                        let want = msg.enabled.unwrap_or(!is_fullscreen);
-                        is_fullscreen = want;
+                        let want = msg.enabled.unwrap_or(!*t_fs);
+                        *t_fs = want;
                         if want {
-                            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                            tw.set_fullscreen(Some(Fullscreen::Borderless(None)));
                         } else {
-                            window.set_fullscreen(None);
+                            tw.set_fullscreen(None);
                         }
-                        let rounded = !window.is_maximized() && !is_fullscreen;
+                        let rounded = !tw.is_maximized() && !*t_fs;
                         #[cfg(target_os = "windows")]
-                        apply_dwm_chrome(&window, is_dark, rounded);
-                        native_host.set_rounded(rounded);
-                        native_host.sync_geometry();
-                        push_window_state(
-                            &webview,
-                            window.is_maximized(),
-                            is_pinned,
-                            is_fullscreen,
-                            is_mini_pip,
-                        );
+                        apply_dwm_chrome(tw, is_dark, rounded);
+                        th.set_rounded(rounded);
+                        th.sync_geometry();
+                        push_window_state(twv, tw.is_maximized(), *t_pinned, *t_fs, *t_pip);
                     }
                     "enter_mini_pip" => {
-                        if !is_mini_pip {
-                            let was_max = window.is_maximized();
-                            let outer_pos = window
+                        if !*t_pip {
+                            let was_max = tw.is_maximized();
+                            let outer_pos = tw
                                 .outer_position()
                                 .unwrap_or(PhysicalPosition::new(80, 60));
-                            let inner_size = window.inner_size();
-                            saved_geom = Some(SavedWindowGeom {
+                            let inner_size = tw.inner_size();
+                            *t_saved = Some(SavedWindowGeom {
                                 outer_pos,
                                 inner_size,
                                 was_maximized: was_max,
-                                was_pinned: is_pinned,
+                                was_pinned: *t_pinned,
                             });
-                            if is_fullscreen {
-                                is_fullscreen = false;
-                                window.set_fullscreen(None);
+                            if *t_fs {
+                                *t_fs = false;
+                                tw.set_fullscreen(None);
                             }
                             if was_max {
-                                window.set_maximized(false);
+                                tw.set_maximized(false);
                             }
-                            is_mini_pip = true;
-                            is_pinned = true;
-                            window.set_always_on_top(true);
-                            window.set_inner_size(LogicalSize::new(520.0, 294.0));
-                            if let Some(mon) = window.current_monitor().or_else(|| window.primary_monitor()) {
+                            *t_pip = true;
+                            *t_pinned = true;
+                            tw.set_always_on_top(true);
+                            tw.set_inner_size(LogicalSize::new(520.0, 294.0));
+                            if let Some(mon) = tw.current_monitor().or_else(|| tw.primary_monitor()) {
                                 let sf = mon.scale_factor();
                                 let mp = mon.position();
                                 let ms = mon.size();
@@ -694,61 +948,61 @@ fn main() {
                                 let taskbar = (52.0 * sf) as i32;
                                 let x = mp.x + ms.width as i32 - pw - margin;
                                 let y = mp.y + ms.height as i32 - ph - taskbar;
-                                window.set_outer_position(PhysicalPosition::new(x, y));
+                                tw.set_outer_position(PhysicalPosition::new(x, y));
                             }
                             #[cfg(target_os = "windows")]
-                            apply_dwm_chrome(&window, is_dark, true);
-                            native_host.set_rounded(true);
-                            native_host.sync_geometry();
-                            push_window_state(&webview, false, is_pinned, false, true);
+                            apply_dwm_chrome(tw, is_dark, true);
+                            th.set_rounded(true);
+                            th.sync_geometry();
+                            push_window_state(twv, false, *t_pinned, false, true);
                         }
                     }
                     "exit_mini_pip" => {
-                        if is_mini_pip {
-                            is_mini_pip = false;
-                            if let Some(g) = saved_geom.take() {
-                                is_pinned = g.was_pinned;
-                                window.set_always_on_top(is_pinned);
-                                window.set_inner_size(g.inner_size);
-                                window.set_outer_position(g.outer_pos);
+                        if *t_pip {
+                            *t_pip = false;
+                            if let Some(g) = t_saved.take() {
+                                *t_pinned = g.was_pinned;
+                                tw.set_always_on_top(*t_pinned);
+                                tw.set_inner_size(g.inner_size);
+                                tw.set_outer_position(g.outer_pos);
                                 if g.was_maximized {
-                                    window.set_maximized(true);
+                                    tw.set_maximized(true);
                                 }
                             } else {
-                                is_pinned = false;
-                                window.set_always_on_top(false);
-                                window.set_inner_size(LogicalSize::new(1360.0, 840.0));
+                                *t_pinned = false;
+                                tw.set_always_on_top(false);
+                                tw.set_inner_size(LogicalSize::new(1360.0, 840.0));
                             }
-                            let max = window.is_maximized();
+                            let max = tw.is_maximized();
                             #[cfg(target_os = "windows")]
-                            apply_dwm_chrome(&window, is_dark, !max);
-                            native_host.set_rounded(!max);
-                            native_host.sync_geometry();
-                            push_window_state(&webview, max, is_pinned, is_fullscreen, false);
+                            apply_dwm_chrome(tw, is_dark, !max);
+                            th.set_rounded(!max);
+                            th.sync_geometry();
+                            push_window_state(twv, max, *t_pinned, *t_fs, false);
                         }
                     }
                     "sync_theme" => {
                         is_dark = msg.theme.as_deref() != Some("light");
-                        let rounded = !window.is_maximized() && !is_fullscreen;
+                        let rounded = !tw.is_maximized() && !*t_fs;
                         #[cfg(target_os = "windows")]
-                        apply_dwm_chrome(&window, is_dark, rounded);
-                        native_host.set_rounded(rounded);
+                        apply_dwm_chrome(tw, is_dark, rounded);
+                        th.set_rounded(rounded);
                     }
                     "query_native_host" => {
-                        let info = native_host.info();
-                        push_native_host_state(&webview, &info);
+                        let info = th.info();
+                        push_native_host_state(twv, &info);
                     }
                     "enter_native_video" => {
-                        let info = native_host.enter_video();
+                        let info = th.enter_video();
                         if info.supported && info.active {
-                            let rounded = !window.is_maximized() && !is_fullscreen;
-                            native_host.set_rounded(rounded);
+                            let rounded = !tw.is_maximized() && !*t_fs;
+                            th.set_rounded(rounded);
                         }
-                        push_native_host_state(&webview, &info);
+                        push_native_host_state(twv, &info);
                     }
                     "exit_native_video" => {
-                        let info = native_host.exit_video();
-                        push_native_host_state(&webview, &info);
+                        let info = th.exit_video();
+                        push_native_host_state(twv, &info);
                     }
                     "pick_folder" => {
                         #[cfg(target_os = "windows")]

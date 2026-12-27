@@ -656,6 +656,10 @@ const PACK_DISPLAY_NAMES = {
 };
 
 function openPacksSettingsPage() {
+  if (isPlayerWindow()) {
+    desktopIpc('open_packs_in_main');
+    return;
+  }
   const go = () => {
     openProfilePage('packs', { pushNav: true });
   };
@@ -938,6 +942,13 @@ function isWindowsDesktop() {
   return Boolean(window.__CINEMA_DESKTOP__ && window.ipc && typeof window.ipc.postMessage === 'function');
 }
 
+function isPlayerWindow() {
+  return Boolean(
+    window.__BIRO_PLAYER_WINDOW__ ||
+      (typeof location !== 'undefined' && /[?&]mode=player\b/.test(location.search))
+  );
+}
+
 function desktopIpc(cmd, data = {}) {
   if (!isWindowsDesktop()) return false;
   try {
@@ -971,6 +982,22 @@ function initWindowsDesktopBridge() {
         document.body.classList.remove('native-embedded-active');
         state.player.nativeEmbedded = false;
       }
+    } else if (evt.type === 'play_in_window' && evt.payload) {
+      const p = evt.payload;
+      if (p?.detail) {
+        launchPlayer(p.detail, p.streamIdx || 0, p.episodeIdx || 0, {
+          manualLine: Boolean(p.manualLine),
+          preferredStreamKey: p.preferredStreamKey || '',
+        });
+      }
+    } else if (evt.type === 'host_closing_player') {
+      if (state.player.open) {
+        closePlayer({ fromHostWindow: true });
+      }
+    } else if (evt.type === 'open_packs') {
+      openProfilePage('packs', { pushNav: true });
+    } else if (evt.type === 'player_window_closed') {
+      loadPersistedUserState().catch(() => {});
     } else if (evt.type === 'folder_picked' && evt.path) {
       const sel = pendingFolderTarget === 'ai_pack' ? '#setAiPackDir' : '#srcLocalPath';
       const inp = $(sel);
@@ -11969,6 +11996,20 @@ function updateLiveTelemetryUi() {
 }
 
 async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine = false, preferredStreamKey = '' } = {}) {
+  // Windows Desktop: open the exact same player UI inside an independent second window
+  // so the main Biro window stays cleanly on the movie detail / intro page!
+  if (isWindowsDesktop() && !isPlayerWindow() && !isTouchPlayerShell()) {
+    const sent = desktopIpc('open_player_window', {
+      payload: JSON.stringify({
+        detail,
+        streamIdx,
+        episodeIdx,
+        manualLine: Boolean(manualLine),
+        preferredStreamKey: preferredStreamKey || '',
+      }),
+    });
+    if (sent) return;
+  }
   // Exit active PiP cleanly before launching a new title so media elements return to #playerStage
   if (state.player.pipWin || document.pictureInPictureElement) {
     await exitCinemaPip({ keepOverlayHidden: false });
@@ -14144,7 +14185,7 @@ async function toggleCinemaPip() {
   }
 }
 
-async function closePlayer() {
+async function closePlayer({ fromHostWindow = false } = {}) {
   if (!state.player.open) return;
   exitRoiDrawMode();
   if (state.player.desktopMiniPip) exitDesktopMiniPip();
@@ -14227,6 +14268,13 @@ async function closePlayer() {
   resetMobilePlayerState();
   syncNativeShellState();
   cleanupHubOnPlayerClose(apiPost).catch(() => {});
+
+  if (isPlayerWindow()) {
+    if (!fromHostWindow) {
+      desktopIpc('close_player_window');
+    }
+    return;
+  }
 
   if (state.view === 'home') renderHome();
   else if (state.view === 'library') renderLibrary();
@@ -17993,6 +18041,18 @@ async function init() {
   initPlatformBridge();
   const earlyAiStatusPromise = fetchAiStatus();
   applySettingsToDom();
+  if (isPlayerWindow()) {
+    document.body.classList.add('is-player-window');
+    bindPlayerControls();
+    await Promise.allSettled([
+      loadPersistedSettings(),
+      loadPersistedUserState(),
+      earlyAiStatusPromise,
+      fetchHardware(),
+    ]);
+    desktopIpc('player_window_ready');
+    return;
+  }
   bindGlobalEvents();
   bindCustomContextMenu();
   bindPlayerControls();

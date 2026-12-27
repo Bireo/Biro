@@ -2519,13 +2519,41 @@ export function renderRevampedSettingsPage(ctx) {
     $('#btnRunSync', root)?.addEventListener('click', async () => {
       const webdav_url = ($('#syncWebdavUrl', root)?.value || '').trim();
       if (!webdav_url) return showToast('请输入 WebDAV 地址');
+      const username = ($('#syncUser', root)?.value || '').trim();
+      const password = ($('#syncPass', root)?.value || '').trim();
+      const companion_url = ($('#syncCompanionUrl', root)?.value || '').trim();
+      const auto_sync = Boolean($('#syncAutoChk', root)?.checked);
+      state.syncConfig = { webdav_url, username, password, companion_url, auto_sync };
+      await apiPost('/api/sync/config', state.syncConfig).catch(() => {});
       const res = await apiPost('/api/sync/run', {
         webdav_url,
-        username: ($('#syncUser', root)?.value || '').trim() || null,
-        password: ($('#syncPass', root)?.value || '').trim() || null,
-        companion_url: ($('#syncCompanionUrl', root)?.value || '').trim() || null,
+        username: username || null,
+        password: password || null,
+        companion_url: companion_url || null,
       });
-      state.settingsStatusMsg = res.ok ? '同步完成' : res.error || '同步失败';
+      if (res.ok && res.state) {
+        const favMap = new Map();
+        for (const it of [...(state.favorites || []), ...(res.state.favorites || [])]) {
+          if (it?.id && !favMap.has(it.id)) favMap.set(it.id, it);
+        }
+        const cwMap = new Map();
+        for (const it of [...(res.state.continueWatching || []), ...(state.continueWatching || [])]) {
+          if (!it?.id) continue;
+          const prev = cwMap.get(it.id);
+          if (!prev || (Number(it.updatedAt) || 0) >= (Number(prev.updatedAt) || 0)) cwMap.set(it.id, it);
+        }
+        state.favorites = [...favMap.values()].slice(0, 120);
+        state.continueWatching = [...cwMap.values()]
+          .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+          .slice(0, 60);
+        try {
+          localStorage.setItem('cinema_fav_v2', JSON.stringify(state.favorites));
+          localStorage.setItem('cinema_cw_v2', JSON.stringify(state.continueWatching));
+        } catch {}
+      }
+      state.settingsStatusMsg = res.ok
+        ? `同步完成（${(state.continueWatching || []).length} 条历史 · ${(state.favorites || []).length} 部收藏）`
+        : res.error || '同步失败';
       showToast(state.settingsStatusMsg);
       renderRevampedSettingsPage(ctx);
     });

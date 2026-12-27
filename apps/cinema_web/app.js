@@ -998,6 +998,7 @@ function initWindowsDesktopBridge() {
       openProfilePage('packs', { pushNav: true });
     } else if (evt.type === 'player_window_closed') {
       loadPersistedUserState().catch(() => {});
+      setTimeout(() => loadPersistedUserState().catch(() => {}), 350);
     } else if (evt.type === 'folder_picked' && evt.path) {
       const sel = pendingFolderTarget === 'ai_pack' ? '#setAiPackDir' : '#srcLocalPath';
       const inp = $(sel);
@@ -1213,10 +1214,10 @@ function schedulePersistUserState(immediate = false, replace = false) {
   };
   clearTimeout(userStatePersistTimer);
   if (immediate) {
-    flush();
-  } else {
-    userStatePersistTimer = setTimeout(flush, 1200);
+    return flush();
   }
+  userStatePersistTimer = setTimeout(flush, 1200);
+  return undefined;
 }
 
 function mergeClientUserState(dbState, localFavs, localCw) {
@@ -1908,7 +1909,7 @@ async function hydrateContinueWatchingMetadata() {
   }
 }
 
-function recordLocalContinueWatching(item, positionSec, durationSec, episodeIdx = 0, episodeLabel = '', stream = null) {
+function recordLocalContinueWatching(item, positionSec, durationSec, episodeIdx = 0, episodeLabel = '', stream = null, { flush = false } = {}) {
   if (!state.settings.rememberProgress || !item?.id || !Number.isFinite(positionSec) || positionSec < 2) {
     return;
   }
@@ -1962,7 +1963,7 @@ function recordLocalContinueWatching(item, positionSec, durationSec, episodeIdx 
     ...state.continueWatching.filter((x) => x.id !== item.id),
   ].slice(0, 20);
   saveLocalJson('cinema_cw_v2', state.continueWatching);
-  schedulePersistUserState(false);
+  return schedulePersistUserState(flush);
 }
 
 function removeContinueWatching(id) {
@@ -13538,7 +13539,7 @@ async function tryFailoverStream(failedStreamOverride = null) {
   await loadActiveStream(getActivePlaybackTime(), { manualLine: isLazyHub(nextStream) });
 }
 
-async function persistPlaybackProgress() {
+async function persistPlaybackProgress({ flush = false } = {}) {
   if (!state.player.open || !state.player.detail) return;
   const item = state.player.detail.item;
   const pos = getActivePlaybackTime();
@@ -13554,7 +13555,7 @@ async function persistPlaybackProgress() {
   const epLabel = ep ? `第${ep.episode ?? epIdx + 1}集` : (item.episodeLabel || '');
   const activeStream = getActiveEpisodeStreams()[state.player.streamIdx] || null;
   saveEpisodeProgress(item.id, epIdx, pos, dur);
-  recordLocalContinueWatching(item, pos, dur, epIdx, epLabel, activeStream);
+  const persistPromise = recordLocalContinueWatching(item, pos, dur, epIdx, epLabel, activeStream, { flush });
   if (state.settings.rememberProgress) {
     try {
       await apiPost('/api/progress', {
@@ -13565,6 +13566,9 @@ async function persistPlaybackProgress() {
     } catch {
       // non-fatal
     }
+  }
+  if (flush && persistPromise) {
+    await persistPromise;
   }
 }
 
@@ -14202,7 +14206,11 @@ async function closePlayer({ fromHostWindow = false } = {}) {
     window.__BIRO_NATIVE__?.stopIosPip?.();
   }
   window.__BIRO_NATIVE__?.updatePipState?.(false, 16, 9);
-  persistPlaybackProgress();
+  if (isPlayerWindow()) {
+    await persistPlaybackProgress({ flush: true });
+  } else {
+    persistPlaybackProgress({ flush: true });
+  }
   state.player.open = false;
   state.player.quickPlaySeq = (state.player.quickPlaySeq || 0) + 1;
   state.player.streamLoadId += 1;

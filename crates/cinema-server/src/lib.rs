@@ -3795,7 +3795,15 @@ async fn api_save_user_state(
     Json(payload): Json<Value>,
 ) -> Json<Value> {
     let replace = payload.get("replace").and_then(|v| v.as_bool()).unwrap_or(false);
-    let next = if replace {
+    let replace_fav = payload
+        .get("replace_favorites")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let replace_cw = payload
+        .get("replace_continue_watching")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut next = if replace {
         json!({
             "favorites": payload.get("favorites").cloned().unwrap_or_else(|| json!([])),
             "continueWatching": payload.get("continueWatching").cloned().unwrap_or_else(|| json!([])),
@@ -3806,6 +3814,24 @@ async fn api_save_user_state(
         let cur = load_user_library_state(&state);
         merge_user_library_states(&cur, &payload)
     };
+    // Field-level authority: a deletion in one list must not be resurrected by the union merge,
+    // and must not clobber the other list that another window may have updated meanwhile.
+    if !replace {
+        if let Some(obj) = next.as_object_mut() {
+            if replace_fav {
+                obj.insert(
+                    "favorites".into(),
+                    payload.get("favorites").cloned().unwrap_or_else(|| json!([])),
+                );
+            }
+            if replace_cw {
+                obj.insert(
+                    "continueWatching".into(),
+                    payload.get("continueWatching").cloned().unwrap_or_else(|| json!([])),
+                );
+            }
+        }
+    }
     match state.core.set_setting(USER_LIBRARY_STATE_KEY, &next) {
         Ok(()) => Json(json!({ "ok": true, "state": next })),
         Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),

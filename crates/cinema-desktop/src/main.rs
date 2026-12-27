@@ -795,6 +795,17 @@ fn main() {
                     push_main_event(&webview, "open_packs");
                     return;
                 }
+                if msg.cmd == "open_search_in_main" {
+                    window.set_minimized(false);
+                    let _ = window.set_focus();
+                    let q = msg.payload.unwrap_or_default();
+                    let q_json = serde_json::to_string(&q).unwrap_or_else(|_| "\"\"".to_string());
+                    let js = format!(
+                        "window.__cinemaDesktopEvent && window.__cinemaDesktopEvent({{type:'open_search',query:{q_json}}});"
+                    );
+                    let _ = webview.evaluate_script(&js);
+                    return;
+                }
                 if msg.cmd == "close_player_window" {
                     cinema_server::stop_native_mpv();
                     if let Some((pw, ph, _)) = player_win_state.as_ref() {

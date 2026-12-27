@@ -278,7 +278,9 @@ const uiPrefs = { ...DEFAULT_UI_PREFS, ...loadLocalJson(UI_PREFS_KEY, {}) };
   }
 }
 function saveUiPrefs(patch = {}) {
-  Object.assign(uiPrefs, patch);
+  // Re-read shared storage first so the main window and the independent player window never overwrite
+  // each other's preferences with a stale in-memory copy.
+  Object.assign(uiPrefs, loadLocalJson(UI_PREFS_KEY, {}), patch);
   saveLocalJson(UI_PREFS_KEY, uiPrefs);
 }
 function persistCatalogPrefs() {
@@ -984,26 +986,36 @@ function initWindowsDesktopBridge() {
       }
     } else if (evt.type === 'play_in_window' && evt.payload) {
       const p = evt.payload;
-      if (p?.quickPlay) {
-        if (p.quickPlay.card) registerCards([p.quickPlay.card]);
-        quickPlay(p.quickPlay.kind, p.quickPlay.id, {
-          fromContinueWatching: Boolean(p.quickPlay.fromContinueWatching),
-        });
-      } else if (p?.detail) {
-        launchPlayer(p.detail, p.streamIdx || 0, p.episodeIdx || 0, {
-          manualLine: Boolean(p.manualLine),
-          preferredStreamKey: p.preferredStreamKey || '',
-        });
-      }
+      // Refresh settings + user state from the database first so this window never plays (or saves)
+      // with a stale copy of what the main window changed in the meantime.
+      Promise.allSettled([
+        loadPersistedSettings(),
+        loadPersistedUserState({ rerender: false, authoritative: true }),
+      ]).finally(() => {
+        if (p?.quickPlay) {
+          if (p.quickPlay.card) registerCards([p.quickPlay.card]);
+          quickPlay(p.quickPlay.kind, p.quickPlay.id, {
+            fromContinueWatching: Boolean(p.quickPlay.fromContinueWatching),
+          });
+        } else if (p?.detail) {
+          launchPlayer(p.detail, p.streamIdx || 0, p.episodeIdx || 0, {
+            manualLine: Boolean(p.manualLine),
+            preferredStreamKey: p.preferredStreamKey || '',
+          });
+        }
+      });
     } else if (evt.type === 'host_closing_player') {
       if (state.player.open) {
         closePlayer({ fromHostWindow: true });
       }
     } else if (evt.type === 'open_packs') {
       openProfilePage('packs', { pushNav: true });
+    } else if (evt.type === 'open_search') {
+      openSearchIsland(evt.query || '');
     } else if (evt.type === 'player_window_closed') {
       // Silent data sync only: never re-render or navigate the main window when the player closes.
-      loadPersistedUserState({ rerender: false }).catch(() => {});
+      loadPersistedSettings().catch(() => {});
+      loadPersistedUserState({ rerender: false, authoritative: true }).catch(() => {});
     } else if (evt.type === 'folder_picked' && evt.path) {
       const sel = pendingFolderTarget === 'ai_pack' ? '#setAiPackDir' : '#srcLocalPath';
       const inp = $(sel);
@@ -1064,6 +1076,11 @@ function initWindowsDesktopBridge() {
   });
   $('#winCloseBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
+    if (isPlayerWindow()) {
+      // Closing the independent player window only stops playback and hides the window.
+      closePlayer();
+      return;
+    }
     persistPlaybackProgress();
     desktopIpc('close');
   });
@@ -1196,19 +1213,23 @@ function toggleFavorite(card) {
     showToast(`已加入收藏「${card.title}」`);
   }
   saveLocalJson('cinema_fav_v2', state.favorites.slice(0, 120));
-  schedulePersistUserState(true);
+  // Favorites are authoritative on the client: removals must not be resurrected by the server-side union merge.
+  schedulePersistUserState(true, 'favorites');
   if (state.view === 'library') renderLibrary();
   return added;
 }
 
 let userStatePersistTimer = null;
 function schedulePersistUserState(immediate = false, replace = false) {
+  // replace: false = union merge | 'favorites' / 'cw' = that list is authoritative | true = replace everything
   if (window.__BIRO_STATIC_WEB__) return;
   const flush = async () => {
     userStatePersistTimer = null;
     try {
       await apiPost('/api/user-state', {
-        replace,
+        replace: replace === true,
+        replace_favorites: replace === 'favorites',
+        replace_continue_watching: replace === 'cw',
         favorites: (state.favorites || []).slice(0, 120),
         continueWatching: (state.continueWatching || []).slice(0, 60),
         taste: state.taste || {},
@@ -1247,7 +1268,7 @@ function mergeClientUserState(dbState, localFavs, localCw) {
   };
 }
 
-async function loadPersistedUserState({ rerender = true } = {}) {
+async function loadPersistedUserState({ rerender = true, authoritative = false } = {}) {
   if (window.__BIRO_STATIC_WEB__) return;
   try {
     const res = await apiGet('/api/user-state');
@@ -1258,10 +1279,22 @@ async function loadPersistedUserState({ rerender = true } = {}) {
     const dbState = res.state || {};
     const dbFavLen = Array.isArray(dbState.favorites) ? dbState.favorites.length : 0;
     const dbCwLen = Array.isArray(dbState.continueWatching) ? dbState.continueWatching.length : 0;
-    const merged = mergeClientUserState(dbState, state.favorites, state.continueWatching);
-    const localAdded = merged.favorites.length > dbFavLen || merged.continueWatching.length > dbCwLen;
+    // authoritative=true: mirror the database exactly (used when switching between the two windows so
+    // deletions made in one window are never resurrected by a stale in-memory copy in the other).
+    const merged = authoritative
+      ? {
+          favorites: Array.isArray(dbState.favorites) ? dbState.favorites : [],
+          continueWatching: Array.isArray(dbState.continueWatching) ? dbState.continueWatching : [],
+        }
+      : mergeClientUserState(dbState, state.favorites, state.continueWatching);
+    const localAdded =
+      !authoritative && (merged.favorites.length > dbFavLen || merged.continueWatching.length > dbCwLen);
     state.favorites = merged.favorites;
     state.continueWatching = merged.continueWatching;
+    if (authoritative && dbState.taste && typeof dbState.taste === 'object' && Object.keys(dbState.taste).length) {
+      state.taste = dbState.taste;
+      ensureTasteShape();
+    }
     saveLocalJson('cinema_fav_v2', state.favorites);
     saveLocalJson('cinema_cw_v2', state.continueWatching);
     if (localAdded) {
@@ -1976,7 +2009,7 @@ function recordLocalContinueWatching(item, positionSec, durationSec, episodeIdx 
 function removeContinueWatching(id) {
   state.continueWatching = state.continueWatching.filter((x) => x.id !== id);
   saveLocalJson('cinema_cw_v2', state.continueWatching);
-  schedulePersistUserState(true, true);
+  schedulePersistUserState(true, 'cw');
   if (state.view === 'home') renderHome();
   else if (state.view === 'library') renderLibrary();
   else if (state.view === 'detail') renderDetailPage();
@@ -3475,7 +3508,7 @@ function renderLibrary() {
   $('#clearCwBtn')?.addEventListener('click', () => {
     state.continueWatching = [];
     saveLocalJson('cinema_cw_v2', []);
-    schedulePersistUserState(true, true);
+    schedulePersistUserState(true, 'cw');
     renderLibrary();
     showToast('已清空继续观看记录');
   });
@@ -12029,6 +12062,7 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
     });
     if (sent) return;
   }
+  state.player._suppressMpvStopResume = false;
   // Exit active PiP cleanly before launching a new title so media elements return to #playerStage
   if (state.player.pipWin || document.pictureInPictureElement) {
     await exitCinemaPip({ keepOverlayHidden: false });
@@ -14209,6 +14243,8 @@ async function toggleCinemaPip() {
 
 async function closePlayer({ fromHostWindow = false } = {}) {
   if (!state.player.open) return;
+  // Prevent the native mpv poller from treating the intentional stop as a crash and relaunching playback.
+  state.player._suppressMpvStopResume = true;
   exitRoiDrawMode();
   if (state.player.desktopMiniPip) exitDesktopMiniPip();
   if (state.player.desktopFullscreen) {
@@ -15289,6 +15325,11 @@ function renderTheaterSidePanel() {
           e.stopPropagation();
           const id = btn.dataset.sideRecId;
           const kind = btn.dataset.sideRecKind || 'all';
+          if (isPlayerWindow()) {
+            // Keep the player window playing: jump straight to the recommended title inside the same window.
+            quickPlay(kind, id);
+            return;
+          }
           await closePlayer();
           openDetail(kind, id);
         });
@@ -15655,6 +15696,10 @@ function bindPlayerControls() {
     e.stopPropagation();
     const q = state.player.emptyRescueTarget?.title || state.player.detail?.item?.title || '';
     await closePlayer();
+    if (isPlayerWindow()) {
+      desktopIpc('open_search_in_main', { payload: q });
+      return;
+    }
     openSearchIsland(q);
   });
   $('#playerEmptyBackBtn')?.addEventListener('click', (e) => {

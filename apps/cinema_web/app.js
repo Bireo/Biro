@@ -984,7 +984,12 @@ function initWindowsDesktopBridge() {
       }
     } else if (evt.type === 'play_in_window' && evt.payload) {
       const p = evt.payload;
-      if (p?.detail) {
+      if (p?.quickPlay) {
+        if (p.quickPlay.card) registerCards([p.quickPlay.card]);
+        quickPlay(p.quickPlay.kind, p.quickPlay.id, {
+          fromContinueWatching: Boolean(p.quickPlay.fromContinueWatching),
+        });
+      } else if (p?.detail) {
         launchPlayer(p.detail, p.streamIdx || 0, p.episodeIdx || 0, {
           manualLine: Boolean(p.manualLine),
           preferredStreamKey: p.preferredStreamKey || '',
@@ -997,8 +1002,8 @@ function initWindowsDesktopBridge() {
     } else if (evt.type === 'open_packs') {
       openProfilePage('packs', { pushNav: true });
     } else if (evt.type === 'player_window_closed') {
-      loadPersistedUserState().catch(() => {});
-      setTimeout(() => loadPersistedUserState().catch(() => {}), 350);
+      // Silent data sync only: never re-render or navigate the main window when the player closes.
+      loadPersistedUserState({ rerender: false }).catch(() => {});
     } else if (evt.type === 'folder_picked' && evt.path) {
       const sel = pendingFolderTarget === 'ai_pack' ? '#setAiPackDir' : '#srcLocalPath';
       const inp = $(sel);
@@ -1242,7 +1247,7 @@ function mergeClientUserState(dbState, localFavs, localCw) {
   };
 }
 
-async function loadPersistedUserState() {
+async function loadPersistedUserState({ rerender = true } = {}) {
   if (window.__BIRO_STATIC_WEB__) return;
   try {
     const res = await apiGet('/api/user-state');
@@ -1266,8 +1271,10 @@ async function loadPersistedUserState() {
         taste: state.taste || {},
       });
     }
-    if (state.view === 'home') renderHome();
-    else if (state.view === 'library') renderLibrary();
+    if (rerender) {
+      if (state.view === 'home') renderHome();
+      else if (state.view === 'library') renderLibrary();
+    }
     // Optional quiet startup WebDAV sync when configured by user
     if (state.syncConfig?.auto_sync && state.syncConfig?.webdav_url) {
       setTimeout(() => runWebdavSyncSilent(), 2500);
@@ -5051,6 +5058,17 @@ async function runInPlayerDeepEnrich({ kind, id, title, seq = null, loadId = nul
 }
 
 async function quickPlay(kind, id, { fromContinueWatching = false } = {}) {
+  // Windows Desktop: run the whole quick-play flow (loader, line resolve, empty states) inside the
+  // independent player window so the main window never shows any player layer.
+  if (isWindowsDesktop() && !isPlayerWindow() && !isTouchPlayerShell()) {
+    closeSearchIsland();
+    const sent = desktopIpc('open_player_window', {
+      payload: JSON.stringify({
+        quickPlay: { kind, id, fromContinueWatching: Boolean(fromContinueWatching), card: cardCache.get(id) || null },
+      }),
+    });
+    if (sent) return;
+  }
   const seq = (state.player.quickPlaySeq = (state.player.quickPlaySeq || 0) + 1);
   const cwEntry = (state.continueWatching || []).find((c) => c.id === id) || null;
   const cached = cwEntry ? { ...(cardCache.get(id) || {}), ...cwEntry } : cardCache.get(id);

@@ -808,7 +808,6 @@ fn main() {
                         }
                         pw.set_visible(false);
                     }
-                    let _ = window.set_focus();
                     push_main_event(&webview, "player_window_closed");
                     return;
                 }
@@ -881,7 +880,6 @@ fn main() {
                                 tw.set_fullscreen(None);
                             }
                             tw.set_visible(false);
-                            let _ = window.set_focus();
                             push_main_event(&webview, "player_window_closed");
                         } else {
                             cinema_server::stop_native_mpv();

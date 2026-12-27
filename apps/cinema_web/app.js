@@ -1276,7 +1276,7 @@ async function loadPersistedUserState({ rerender = true } = {}) {
       else if (state.view === 'library') renderLibrary();
     }
     // Optional quiet startup WebDAV sync when configured by user
-    if (state.syncConfig?.auto_sync && state.syncConfig?.webdav_url) {
+    if (!isPlayerWindow() && state.syncConfig?.auto_sync && state.syncConfig?.webdav_url) {
       setTimeout(() => runWebdavSyncSilent(), 2500);
     }
   } catch {
@@ -18076,7 +18076,7 @@ async function init() {
     bindPlayerControls();
     await Promise.allSettled([
       loadPersistedSettings(),
-      loadPersistedUserState(),
+      loadPersistedUserState({ rerender: false }),
       earlyAiStatusPromise,
       fetchHardware(),
     ]);

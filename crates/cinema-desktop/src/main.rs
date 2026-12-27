@@ -770,6 +770,7 @@ fn main() {
                         pw.set_minimized(false);
                         pw.set_visible(true);
                         let _ = pw.set_focus();
+                        let _ = pwv.focus();
                         ph.sync_geometry();
                         if p_ready {
                             push_play_payload(pwv, &payload);

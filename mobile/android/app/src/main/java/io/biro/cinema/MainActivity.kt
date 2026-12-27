@@ -60,7 +60,7 @@ class MainActivity : AppCompatActivity() {
     private var multicastLock: WifiManager.MulticastLock? = null
 
     companion object {
-        private const val ASSET_VERSION = "1.0.14-r1"
+        private const val ASSET_VERSION = "1.0.15-r1"
     }
 
     @SuppressLint("SetJavaScriptEnabled")

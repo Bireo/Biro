@@ -601,8 +601,18 @@ pub async fn start_embedded_server(
         .route("/api/native-player/hot-update", post(api_native_player_hot_update))
         .route("/api/native-player/command", post(api_native_player_command))
         .route("/api/native-player/stop", post(api_native_player_stop))
-        // Persisted User Settings
+        // Persisted User Settings & Local-First Library State (survives updates & WebView2 resets)
         .route("/api/settings", get(api_get_settings).post(api_save_settings))
+        .route(
+            "/api/user-state",
+            get(api_get_user_state).post(api_save_user_state),
+        )
+        .route("/api/user-state/export", get(api_export_user_state))
+        .route("/api/user-state/import", post(api_import_user_state))
+        .route(
+            "/api/sync/config",
+            get(api_get_sync_config).post(api_save_sync_config),
+        )
         // Library, Sources, Stremio Addons, Sync, Casting & Cache
         .route("/api/library", get(api_library))
         .route("/api/sources/scan-local", post(api_scan_local))
@@ -3684,6 +3694,200 @@ async fn api_save_settings(
     }
 }
 
+const USER_LIBRARY_STATE_KEY: &str = "user_library_state_v1";
+const WEBDAV_SYNC_CONFIG_KEY: &str = "webdav_sync_config_v1";
+
+fn merge_user_library_states(base: &Value, incoming: &Value) -> Value {
+    let mut fav_map: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    let mut fav_order: Vec<String> = Vec::new();
+    for src in [incoming, base] {
+        if let Some(arr) = src.get("favorites").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(id) = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if !fav_map.contains_key(id) {
+                    fav_order.push(id.to_string());
+                    fav_map.insert(id.to_string(), item.clone());
+                }
+            }
+        }
+    }
+    let favorites: Vec<Value> = fav_order
+        .into_iter()
+        .take(200)
+        .filter_map(|id| fav_map.remove(&id))
+        .collect();
+
+    let mut cw_map: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    for src in [base, incoming] {
+        if let Some(arr) = src.get("continueWatching").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(id) = item.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let inc_ts = item.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+                let replace = match cw_map.get(id) {
+                    None => true,
+                    Some(prev) => {
+                        let prev_ts = prev.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+                        inc_ts >= prev_ts
+                    }
+                };
+                if replace {
+                    cw_map.insert(id.to_string(), item.clone());
+                }
+            }
+        }
+    }
+    let mut continue_watching: Vec<Value> = cw_map.into_values().collect();
+    continue_watching.sort_by(|a, b| {
+        let ta = a.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+        let tb = b.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+        tb.cmp(&ta)
+    });
+    continue_watching.truncate(100);
+
+    let taste = incoming
+        .get("taste")
+        .filter(|v| v.is_object())
+        .or_else(|| base.get("taste").filter(|v| v.is_object()))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let updated_at = chrono::Utc::now().timestamp_millis();
+    json!({
+        "favorites": favorites,
+        "continueWatching": continue_watching,
+        "taste": taste,
+        "updatedAt": updated_at,
+    })
+}
+
+fn load_user_library_state(state: &AppState) -> Value {
+    state
+        .core
+        .get_setting(USER_LIBRARY_STATE_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({ "favorites": [], "continueWatching": [], "taste": {}, "updatedAt": 0 }))
+}
+
+fn load_webdav_sync_config(state: &AppState) -> Value {
+    state
+        .core
+        .get_setting(WEBDAV_SYNC_CONFIG_KEY)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({ "webdav_url": "", "username": "", "password": "", "companion_url": "", "auto_sync": false }))
+}
+
+async fn api_get_user_state(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "state": load_user_library_state(&state),
+        "sync_config": load_webdav_sync_config(&state),
+    }))
+}
+
+async fn api_save_user_state(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let replace = payload.get("replace").and_then(|v| v.as_bool()).unwrap_or(false);
+    let next = if replace {
+        json!({
+            "favorites": payload.get("favorites").cloned().unwrap_or_else(|| json!([])),
+            "continueWatching": payload.get("continueWatching").cloned().unwrap_or_else(|| json!([])),
+            "taste": payload.get("taste").cloned().unwrap_or_else(|| json!({})),
+            "updatedAt": chrono::Utc::now().timestamp_millis(),
+        })
+    } else {
+        let cur = load_user_library_state(&state);
+        merge_user_library_states(&cur, &payload)
+    };
+    match state.core.set_setting(USER_LIBRARY_STATE_KEY, &next) {
+        Ok(()) => Json(json!({ "ok": true, "state": next })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
+async fn api_export_user_state(State(state): State<AppState>) -> Json<Value> {
+    let lib = load_user_library_state(&state);
+    let settings = state
+        .core
+        .get_setting("user_preferences")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({}));
+    let sync_cfg = load_webdav_sync_config(&state);
+    Json(json!({
+        "ok": true,
+        "backup": {
+            "app": "Biro",
+            "version": 1,
+            "exported_at": chrono::Utc::now().to_rfc3339(),
+            "settings": settings,
+            "favorites": lib.get("favorites").cloned().unwrap_or_else(|| json!([])),
+            "continueWatching": lib.get("continueWatching").cloned().unwrap_or_else(|| json!([])),
+            "taste": lib.get("taste").cloned().unwrap_or_else(|| json!({})),
+            "sync_config": sync_cfg,
+        }
+    }))
+}
+
+async fn api_import_user_state(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    let src = payload.get("backup").unwrap_or(&payload);
+    if !src.is_object() {
+        return Json(json!({ "ok": false, "error": "备份文件格式无效" }));
+    }
+    let cur = load_user_library_state(&state);
+    let merged = merge_user_library_states(&cur, src);
+    if let Err(e) = state.core.set_setting(USER_LIBRARY_STATE_KEY, &merged) {
+        return Json(json!({ "ok": false, "error": e.to_string() }));
+    }
+    let mut merged_settings = state
+        .core
+        .get_setting("user_preferences")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({}));
+    if let (Some(base_obj), Some(inc_obj)) = (
+        merged_settings.as_object_mut(),
+        src.get("settings").and_then(|v| v.as_object()),
+    ) {
+        for (k, v) in inc_obj {
+            base_obj.insert(k.clone(), v.clone());
+        }
+        let _ = state.core.set_setting("user_preferences", &merged_settings);
+    }
+    if let Some(sc) = src.get("sync_config").filter(|v| v.is_object()) {
+        let _ = state.core.set_setting(WEBDAV_SYNC_CONFIG_KEY, sc);
+    }
+    Json(json!({
+        "ok": true,
+        "state": merged,
+        "settings": merged_settings,
+    }))
+}
+
+async fn api_get_sync_config(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "ok": true, "config": load_webdav_sync_config(&state) }))
+}
+
+async fn api_save_sync_config(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Json<Value> {
+    match state.core.set_setting(WEBDAV_SYNC_CONFIG_KEY, &payload) {
+        Ok(()) => Json(json!({ "ok": true, "config": payload })),
+        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+    }
+}
+
 async fn resolve_universal_with_catalog(
     state: &AppState,
     input: premium_sources::ResolveMediaInput,
@@ -3999,21 +4203,94 @@ struct SyncReq {
 }
 
 async fn api_run_sync(State(state): State<AppState>, Json(req): Json<SyncReq>) -> Json<Value> {
-    match state
+    let base_url = req.webdav_url.trim().trim_end_matches('/').to_string();
+    if base_url.is_empty() {
+        return Json(json!({ "ok": false, "error": "请输入 WebDAV 同步地址" }));
+    }
+    // Persist WebDAV config in local SQLite so users never have to re-type credentials.
+    let mut cfg = load_webdav_sync_config(&state);
+    if let Some(obj) = cfg.as_object_mut() {
+        obj.insert("webdav_url".into(), json!(base_url));
+        obj.insert("username".into(), json!(req.username.as_deref().unwrap_or("")));
+        obj.insert("password".into(), json!(req.password.as_deref().unwrap_or("")));
+        obj.insert(
+            "companion_url".into(),
+            json!(req.companion_url.as_deref().unwrap_or("")),
+        );
+    }
+    let _ = state.core.set_setting(WEBDAV_SYNC_CONFIG_KEY, &cfg);
+
+    // 1. Run core HLC oplog sync (best-effort if server doesn't support PROPFIND yet).
+    let oplog_res = state
         .core
         .run_webdav_oplog_sync(
-            &req.webdav_url,
-            req.username,
-            req.password,
+            &base_url,
+            req.username.clone(),
+            req.password.clone(),
             vec!["ios-primary".into(), "android-primary".into()],
-            req.companion_url.filter(|s| !s.trim().is_empty()),
+            req.companion_url.clone().filter(|s| !s.trim().is_empty()),
             None,
         )
-        .await
-    {
-        Ok(report) => Json(json!({ "ok": true, "report": report })),
-        Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
+        .await;
+
+    // 2. Sync compact JSON snapshot (`biro-user-state.json`) so watch history, favorites,
+    //    and preferences merge cleanly across Windows / Android / iOS on any WebDAV (Jianguoyun/Alist/NAS).
+    let snap_url = format!("{base_url}/biro-user-state.json");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .unwrap_or_default();
+    let local_state = load_user_library_state(&state);
+    let mut get_req = client.get(&snap_url);
+    if let Some(user) = req.username.as_deref().filter(|s| !s.trim().is_empty()) {
+        get_req = get_req.basic_auth(user, req.password.as_deref());
     }
+    let remote_state: Option<Value> = match get_req.send().await {
+        Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+        Ok(resp) if resp.status().as_u16() == 404 => None,
+        Ok(resp) => {
+            return Json(json!({
+                "ok": false,
+                "error": format!("WebDAV 拉取失败（HTTP {}），请检查地址/应用密码", resp.status().as_u16()),
+            }));
+        }
+        Err(e) => {
+            return Json(json!({
+                "ok": false,
+                "error": format!("连接 WebDAV 失败：{e}"),
+            }));
+        }
+    };
+    let merged = match remote_state {
+        Some(ref rem) => merge_user_library_states(&local_state, rem),
+        None => local_state.clone(),
+    };
+    let _ = state.core.set_setting(USER_LIBRARY_STATE_KEY, &merged);
+
+    let mut put_req = client
+        .put(&snap_url)
+        .header("Content-Type", "application/json; charset=utf-8")
+        .body(serde_json::to_vec(&merged).unwrap_or_default());
+    if let Some(user) = req.username.as_deref().filter(|s| !s.trim().is_empty()) {
+        put_req = put_req.basic_auth(user, req.password.as_deref());
+    }
+    if let Ok(resp) = put_req.send().await {
+        if !resp.status().is_success() {
+            return Json(json!({
+                "ok": false,
+                "error": format!("WebDAV 写入失败（HTTP {}），请确认目录存在且有写入权限", resp.status().as_u16()),
+            }));
+        }
+    } else {
+        return Json(json!({ "ok": false, "error": "WebDAV 写入快照失败，请检查网络连接" }));
+    }
+
+    Json(json!({
+        "ok": true,
+        "state": merged,
+        "oplog_synced": oplog_res.is_ok(),
+        "report": oplog_res.ok(),
+    }))
 }
 
 fn is_rfc1918_lan_v4(ip: std::net::Ipv4Addr) -> bool {
@@ -5471,5 +5748,39 @@ Wireless LAN adapter WLAN:
             parse_ipconfig_preferred_lan_v4(sample).as_deref(),
             Some("172.31.2.205")
         );
+    }
+
+    #[test]
+    fn merge_user_library_states_unions_favorites_and_keeps_newest_progress() {
+        let base = json!({
+            "favorites": [{ "id": "m1", "title": "A" }, { "id": "m2", "title": "B" }],
+            "continueWatching": [
+                { "id": "m1", "positionSec": 100, "updatedAt": 1000 },
+                { "id": "m3", "positionSec": 50, "updatedAt": 500 }
+            ]
+        });
+        let incoming = json!({
+            "favorites": [{ "id": "m2", "title": "B" }, { "id": "m4", "title": "D" }],
+            "continueWatching": [
+                { "id": "m1", "positionSec": 240, "updatedAt": 2000 },
+                { "id": "m3", "positionSec": 10, "updatedAt": 100 }
+            ]
+        });
+        let merged = merge_user_library_states(&base, &incoming);
+        let fav_ids: Vec<&str> = merged["favorites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(fav_ids.len(), 3);
+        assert!(fav_ids.contains(&"m1") && fav_ids.contains(&"m2") && fav_ids.contains(&"m4"));
+
+        let cw = merged["continueWatching"].as_array().unwrap();
+        assert_eq!(cw.len(), 2);
+        assert_eq!(cw[0]["id"], "m1");
+        assert_eq!(cw[0]["positionSec"], 240);
+        assert_eq!(cw[1]["id"], "m3");
+        assert_eq!(cw[1]["positionSec"], 50);
     }
 }

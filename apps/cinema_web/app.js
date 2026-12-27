@@ -318,6 +318,7 @@ const state = {
   })(),
   favorites: loadLocalJson('cinema_fav_v2', []),
   continueWatching: loadLocalJson('cinema_cw_v2', []),
+  syncConfig: { webdav_url: '', username: '', password: '', companion_url: '', auto_sync: false },
   searchHistory: loadLocalJson('cinema_search_hist_v2', []),
   introMarks: loadLocalJson('cinema_intro_marks_v1', {}),
   outroMarks: loadLocalJson('cinema_outro_marks_v1', {}),
@@ -1165,8 +1166,113 @@ function toggleFavorite(card) {
     showToast(`已加入收藏「${card.title}」`);
   }
   saveLocalJson('cinema_fav_v2', state.favorites.slice(0, 120));
+  schedulePersistUserState(true);
   if (state.view === 'library') renderLibrary();
   return added;
+}
+
+let userStatePersistTimer = null;
+function schedulePersistUserState(immediate = false, replace = false) {
+  if (window.__BIRO_STATIC_WEB__) return;
+  const flush = async () => {
+    userStatePersistTimer = null;
+    try {
+      await apiPost('/api/user-state', {
+        replace,
+        favorites: (state.favorites || []).slice(0, 120),
+        continueWatching: (state.continueWatching || []).slice(0, 60),
+        taste: state.taste || {},
+      });
+    } catch {
+      // localStorage remains intact offline
+    }
+  };
+  clearTimeout(userStatePersistTimer);
+  if (immediate) {
+    flush();
+  } else {
+    userStatePersistTimer = setTimeout(flush, 1200);
+  }
+}
+
+function mergeClientUserState(dbState, localFavs, localCw) {
+  const favMap = new Map();
+  for (const item of [...(localFavs || []), ...(dbState?.favorites || [])]) {
+    if (item?.id && !favMap.has(item.id)) favMap.set(item.id, item);
+  }
+  const cwMap = new Map();
+  for (const item of [...(dbState?.continueWatching || []), ...(localCw || [])]) {
+    if (!item?.id) continue;
+    const prev = cwMap.get(item.id);
+    if (!prev || (Number(item.updatedAt) || 0) >= (Number(prev.updatedAt) || 0)) {
+      cwMap.set(item.id, item);
+    }
+  }
+  const continueWatching = [...cwMap.values()]
+    .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+    .slice(0, 60);
+  return {
+    favorites: [...favMap.values()].slice(0, 120),
+    continueWatching,
+  };
+}
+
+async function loadPersistedUserState() {
+  if (window.__BIRO_STATIC_WEB__) return;
+  try {
+    const res = await apiGet('/api/user-state');
+    if (!res?.ok) return;
+    if (res.sync_config && typeof res.sync_config === 'object') {
+      state.syncConfig = { ...state.syncConfig, ...res.sync_config };
+    }
+    const dbState = res.state || {};
+    const dbFavLen = Array.isArray(dbState.favorites) ? dbState.favorites.length : 0;
+    const dbCwLen = Array.isArray(dbState.continueWatching) ? dbState.continueWatching.length : 0;
+    const merged = mergeClientUserState(dbState, state.favorites, state.continueWatching);
+    const localAdded = merged.favorites.length > dbFavLen || merged.continueWatching.length > dbCwLen;
+    state.favorites = merged.favorites;
+    state.continueWatching = merged.continueWatching;
+    saveLocalJson('cinema_fav_v2', state.favorites);
+    saveLocalJson('cinema_cw_v2', state.continueWatching);
+    if (localAdded) {
+      await apiPost('/api/user-state', {
+        favorites: state.favorites,
+        continueWatching: state.continueWatching,
+        taste: state.taste || {},
+      });
+    }
+    if (state.view === 'home') renderHome();
+    else if (state.view === 'library') renderLibrary();
+    // Optional quiet startup WebDAV sync when configured by user
+    if (state.syncConfig?.auto_sync && state.syncConfig?.webdav_url) {
+      setTimeout(() => runWebdavSyncSilent(), 2500);
+    }
+  } catch {
+    // offline fallback stays on localStorage
+  }
+}
+
+async function runWebdavSyncSilent() {
+  if (!state.syncConfig?.webdav_url) return;
+  try {
+    const res = await apiPost('/api/sync/run', {
+      webdav_url: state.syncConfig.webdav_url,
+      username: state.syncConfig.username || null,
+      password: state.syncConfig.password || null,
+      companion_url: state.syncConfig.companion_url || null,
+    });
+    if (res?.ok && res.state) {
+      const merged = mergeClientUserState(res.state, state.favorites, state.continueWatching);
+      state.favorites = merged.favorites;
+      state.continueWatching = merged.continueWatching;
+      saveLocalJson('cinema_fav_v2', state.favorites);
+      saveLocalJson('cinema_cw_v2', state.continueWatching);
+      if (state.view === 'home') renderHome();
+      else if (state.view === 'library') renderLibrary();
+    }
+  } catch {
+    // silent startup sync ignores transient network errors
+  }
 }
 
 // ==================== On-Device Personalized Taste Learning Engine ====================
@@ -1832,11 +1938,13 @@ function recordLocalContinueWatching(item, positionSec, durationSec, episodeIdx 
     ...state.continueWatching.filter((x) => x.id !== item.id),
   ].slice(0, 20);
   saveLocalJson('cinema_cw_v2', state.continueWatching);
+  schedulePersistUserState(false);
 }
 
 function removeContinueWatching(id) {
   state.continueWatching = state.continueWatching.filter((x) => x.id !== id);
   saveLocalJson('cinema_cw_v2', state.continueWatching);
+  schedulePersistUserState(true, true);
   if (state.view === 'home') renderHome();
   else if (state.view === 'library') renderLibrary();
   else if (state.view === 'detail') renderDetailPage();
@@ -3335,6 +3443,7 @@ function renderLibrary() {
   $('#clearCwBtn')?.addEventListener('click', () => {
     state.continueWatching = [];
     saveLocalJson('cinema_cw_v2', []);
+    schedulePersistUserState(true, true);
     renderLibrary();
     showToast('已清空继续观看记录');
   });
@@ -5933,21 +6042,41 @@ function renderSettingsTabContent(tab) {
   }
 
   if (tab === 'sync') {
+    const sc = state.syncConfig || {};
     return `
-      <div class="settings-group-title">多端无冲突进度同步（WebDAV 增量日志）</div>
+      <div class="settings-group-title">本地永久存档与备份（更新 / 清缓存永不丢失）</div>
+      <div class="settings-group">
+        <div class="setting-row">
+          <div>
+            <div class="setting-row-label">已自动持久化至本地 cinema.db</div>
+            <div class="setting-row-desc">当前已保护 ${(state.continueWatching || []).length} 条观影历史 · ${(state.favorites || []).length} 部收藏（与浏览器缓存隔离）</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="action-btn outline" id="btnExportBackup" type="button">导出备份 JSON</button>
+            <button class="action-btn outline" id="btnImportBackup" type="button">导入恢复 JSON</button>
+            <input type="file" id="inputImportBackup" accept="application/json,.json" style="display:none" />
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group-title">免费多端同步（WebDAV · 坚果云 / Alist / NAS 零服务器成本）</div>
       <div class="settings-group">
         <div class="setting-row col">
-          <div class="setting-row-desc" style="margin-top:0">按设备独立写入增量日志，支持无后端纯 WebDAV 与 NAS 轻伴侣服务自动切换</div>
+          <div class="setting-row-desc" style="margin-top:0">填入同一 WebDAV 目录地址，即可在 Windows / Android / iOS 间双向合并历史记录、收藏与播放进度</div>
           <div class="form-row">
-            <input class="cinema-input" id="syncWebdavUrl" placeholder="WebDAV 同步目录地址，如 https://dav.example.com/cinema" />
+            <input class="cinema-input" id="syncWebdavUrl" value="${esc(sc.webdav_url || '')}" placeholder="WebDAV 同步目录地址，如 https://dav.jianguoyun.com/dav/Biro" />
           </div>
           <div class="form-row">
-            <input class="cinema-input" id="syncUser" placeholder="账号（可选）" />
-            <input class="cinema-input" id="syncPass" type="password" placeholder="应用密码（可选）" />
+            <input class="cinema-input" id="syncUser" value="${esc(sc.username || '')}" placeholder="账号（可选）" />
+            <input class="cinema-input" id="syncPass" type="password" value="${esc(sc.password || '')}" placeholder="应用密码（可选）" />
           </div>
           <div class="form-row">
-            <input class="cinema-input" id="syncCompanionUrl" placeholder="可选：NAS 伴侣服务地址，如 http://192.168.1.10:8989" />
-            <button class="action-btn" id="btnRunSync">立即同步</button>
+            <input class="cinema-input" id="syncCompanionUrl" value="${esc(sc.companion_url || '')}" placeholder="可选：NAS 伴侣服务地址，如 http://192.168.1.10:8989" />
+            <button class="action-btn" id="btnRunSync" type="button">立即同步</button>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-top:4px">
+            <div class="setting-row-desc" style="margin:0">启动时自动静默同步并合并最新进度</div>
+            <label class="ios-switch sm"><input type="checkbox" id="syncAutoChk" ${sc.auto_sync ? 'checked' : ''} /><i></i></label>
           </div>
         </div>
       </div>
@@ -6255,18 +6384,101 @@ function bindSettingsTabContentEvents(root) {
     }
   });
 
+  $('#btnExportBackup', root)?.addEventListener('click', async () => {
+    try {
+      const res = await apiGet('/api/user-state/export');
+      if (!res?.ok || !res.backup) return showToast(res?.error || '导出备份失败');
+      const blob = new Blob([JSON.stringify(res.backup, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `biro-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('已导出本地备份文件');
+    } catch (e) {
+      showToast(`导出失败：${e.message}`);
+    }
+  });
+
+  $('#btnImportBackup', root)?.addEventListener('click', () => {
+    $('#inputImportBackup', root)?.click();
+  });
+
+  $('#inputImportBackup', root)?.addEventListener('change', async (ev) => {
+    const file = ev.target?.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const res = await apiPost('/api/user-state/import', { backup: parsed });
+      if (!res?.ok) return showToast(res?.error || '导入恢复失败');
+      if (res.state) {
+        state.favorites = res.state.favorites || [];
+        state.continueWatching = res.state.continueWatching || [];
+        saveLocalJson('cinema_fav_v2', state.favorites);
+        saveLocalJson('cinema_cw_v2', state.continueWatching);
+      }
+      if (res.settings && typeof res.settings === 'object') {
+        state.settings = { ...DEFAULT_SETTINGS, ...state.settings, ...res.settings };
+        saveLocalJson('cinema_settings_v3', state.settings);
+        applySettingsToDom();
+      }
+      renderSettingsPage();
+      showToast(`恢复成功：${state.continueWatching.length} 条历史 · ${state.favorites.length} 部收藏`);
+    } catch (e) {
+      showToast(`导入失败：${e.message}`);
+    } finally {
+      ev.target.value = '';
+    }
+  });
+
+  $('#syncAutoChk', root)?.addEventListener('change', async (ev) => {
+    const nextCfg = {
+      webdav_url: $('#syncWebdavUrl', root)?.value.trim() || state.syncConfig.webdav_url || '',
+      username: $('#syncUser', root)?.value.trim() || '',
+      password: $('#syncPass', root)?.value.trim() || '',
+      companion_url: $('#syncCompanionUrl', root)?.value.trim() || '',
+      auto_sync: Boolean(ev.target.checked),
+    };
+    state.syncConfig = nextCfg;
+    try {
+      await apiPost('/api/sync/config', nextCfg);
+      showToast(nextCfg.auto_sync ? '已开启启动时自动同步' : '已关闭自动同步');
+    } catch {
+      showToast('保存同步设置失败');
+    }
+  });
+
   $('#btnRunSync', root)?.addEventListener('click', async () => {
     const webdav_url = $('#syncWebdavUrl', root)?.value.trim();
     if (!webdav_url) return showToast('请输入 WebDAV 同步地址');
-    showToast('正在执行增量同步…');
+    const username = $('#syncUser', root)?.value.trim() || '';
+    const password = $('#syncPass', root)?.value.trim() || '';
+    const companion_url = $('#syncCompanionUrl', root)?.value.trim() || '';
+    const auto_sync = Boolean($('#syncAutoChk', root)?.checked);
+    state.syncConfig = { webdav_url, username, password, companion_url, auto_sync };
+    showToast('正在执行双向同步与合并…');
     try {
+      await apiPost('/api/sync/config', state.syncConfig);
       const res = await apiPost('/api/sync/run', {
         webdav_url,
-        username: $('#syncUser', root)?.value.trim() || null,
-        password: $('#syncPass', root)?.value.trim() || null,
-        companion_url: $('#syncCompanionUrl', root)?.value.trim() || null,
+        username: username || null,
+        password: password || null,
+        companion_url: companion_url || null,
       });
-      showToast(res.ok ? '多端同步完成' : res.error || '同步失败');
+      if (res?.ok && res.state) {
+        const merged = mergeClientUserState(res.state, state.favorites, state.continueWatching);
+        state.favorites = merged.favorites;
+        state.continueWatching = merged.continueWatching;
+        saveLocalJson('cinema_fav_v2', state.favorites);
+        saveLocalJson('cinema_cw_v2', state.continueWatching);
+        renderSettingsPage();
+        showToast(`多端同步完成（${state.continueWatching.length} 条历史 · ${state.favorites.length} 部收藏）`);
+      } else {
+        showToast(res?.error || '同步失败', 3600);
+      }
     } catch (e) {
       showToast(`同步出错：${e.message}`);
     }
@@ -17783,6 +17995,7 @@ async function init() {
   await Promise.allSettled([
     refreshDiscoverCatalog(false),
     loadPersistedSettings(),
+    loadPersistedUserState(),
     fetchHubState(apiGet),
     earlyAiStatusPromise,
     fetchVodSources(),

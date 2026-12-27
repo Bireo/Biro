@@ -864,12 +864,14 @@ impl PackManager {
         // Protect shared runtime assets (e.g. VapourSynth / VS-ORT / vsmlrt.py shared between RIFE and L4 SR)
         // that are still referenced by another installed pack in the same install_target.
         let mut protected_rel_paths = std::collections::HashSet::new();
+        let mut sibling_installed = std::collections::HashSet::new();
         for other in self.all_definitions() {
             if other.id == def.id || other.install_target != def.install_target {
                 continue;
             }
             let other_manifest = dir.join(manifest_filename(&other.id));
             if other_manifest.is_file() {
+                sibling_installed.insert(other.id.clone());
                 for oa in &other.assets {
                     protected_rel_paths.insert(oa.rel_path.clone());
                 }
@@ -887,37 +889,103 @@ impl PackManager {
             }
             let part = part_path(&p);
             let _ = std::fs::remove_file(&part);
-            // Clean up extracted shared DirectML runtime only when no sibling pack needs it.
-            if (def.id == "ai-inpaint-pro"
-                || pack_id == "migan-roi-onnx"
-                || pack_id == "lama-roi-onnx")
-                && a.extract_to.as_deref() == Some("runtime")
-            {
-                let runtime_dir = dir.join("runtime");
-                let dll = runtime_dir.join("onnxruntime.dll");
-                if dll.is_file() && std::fs::remove_file(&dll).is_ok() {
-                    removed += 1;
-                }
-                let _ = std::fs::remove_dir_all(&runtime_dir);
-            } else if def.id == "ffmpeg-core" && a.extract_to.as_deref() == Some("ffmpeg") {
+            if def.id == "ffmpeg-core" && a.extract_to.as_deref() == Some("ffmpeg") {
                 let _ = std::fs::remove_dir_all(dir.join("ffmpeg"));
+                removed += 1;
             } else if def.id == "whisper-ai-sub" && a.extract_to.as_deref() == Some("whisper") {
                 let _ = std::fs::remove_dir_all(dir.join("whisper"));
+                removed += 1;
             }
         }
-        // Clean normalized model copies owned by AI SR/RIFE or TensorRT packs
-        if def.id == "ai-sr-rife-dml" {
-            for rel in ["models/rife_v4.25_lite.onnx", "models/animejanai_x2.onnx"] {
+        // Clean extracted runtime directories & normalized model copies owned by each pack.
+        let vs_dir = dir.join("vapoursynth");
+        let plugins = vs_dir.join("vs-plugins");
+        if def.id == "native-mpv-gpu" {
+            let mpv_dir = dir.join("mpv");
+            if mpv_dir.exists() && std::fs::remove_dir_all(&mpv_dir).is_ok() {
+                removed += 1;
+            }
+        } else if def.id == "ai-sr-rife-dml" {
+            for rel in [
+                "models/rife_v4.25_lite.onnx",
+                "models/animejanai_x2.onnx",
+                "models/span_x2_fp16.onnx",
+                "models/real_esrgan_x2.onnx",
+                "scripts/vsmlrt.py",
+                "scripts/rife_60fps.vpy",
+                "scripts/sr_l4_span.vpy",
+                "scripts/sr_l4_realesrgan.vpy",
+                "scripts/sr_l4_animejanai.vpy",
+            ] {
                 let p = dir.join(rel);
                 if p.is_file() && std::fs::remove_file(&p).is_ok() {
                     removed += 1;
                 }
             }
+            if !sibling_installed.contains("nvidia-tensorrt-pro") {
+                if vs_dir.exists() && std::fs::remove_dir_all(&vs_dir).is_ok() {
+                    removed += 1;
+                }
+            } else {
+                for sub in ["vsort", "vsov", "models"] {
+                    let sd = plugins.join(sub);
+                    if sd.exists() {
+                        let _ = std::fs::remove_dir_all(&sd);
+                        removed += 1;
+                    }
+                }
+                for f in ["vsort.dll", "vsov.dll", "vsncnn.dll"] {
+                    let fp = plugins.join(f);
+                    if fp.is_file() && std::fs::remove_file(&fp).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
         } else if def.id == "nvidia-tensorrt-pro" {
-            let plugins = dir.join("vapoursynth").join("vs-plugins");
-            let _ = std::fs::remove_file(plugins.join("vstrt.dll"));
-            let _ = std::fs::remove_dir_all(plugins.join("vstrt"));
-            let _ = std::fs::remove_dir_all(dir.join("trt_cache"));
+            for f in ["vstrt.dll", "vstrt_rtx.dll"] {
+                let fp = plugins.join(f);
+                if fp.is_file() && std::fs::remove_file(&fp).is_ok() {
+                    removed += 1;
+                }
+            }
+            for sd in [
+                plugins.join("vstrt"),
+                plugins.join("vsmlrt-cuda"),
+                dir.join("trt_cache"),
+            ] {
+                if sd.exists() && std::fs::remove_dir_all(&sd).is_ok() {
+                    removed += 1;
+                }
+            }
+            if !sibling_installed.contains("ai-sr-rife-dml") && vs_dir.exists() {
+                let _ = std::fs::remove_dir_all(&vs_dir);
+                removed += 1;
+            }
+        }
+        // Always sweep retired legacy inpaint/staging leftovers so upgrades never leave GBs behind.
+        let runtime_dir = dir.join("runtime");
+        if runtime_dir.exists() && std::fs::remove_dir_all(&runtime_dir).is_ok() {
+            removed += 1;
+        }
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let p = e.path();
+                if p.is_dir() && name.starts_with(".biro_stage_") {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else if p.is_file()
+                    && matches!(
+                        name.as_str(),
+                        "manifest.ai-inpaint-pro.sha256"
+                            | "manifest.migan-roi-onnx.sha256"
+                            | "manifest.lama-roi-onnx.sha256"
+                            | "manifest.rife-lite-onnx.sha256"
+                            | "manifest.sr-l4-onnx.sha256"
+                    )
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
         }
         let mpath = dir.join(manifest_filename(&def.id));
         let _ = std::fs::remove_file(&mpath);
@@ -3218,7 +3286,17 @@ mod tests {
         let trt1 = enh.join("downloads/vsmlrt-windows-x64-tensorrt.v15.16.7z.001");
         let trt2 = enh.join("downloads/vsmlrt-windows-x64-tensorrt.v15.16.7z.002");
         let vstrt = enh.join("vapoursynth/vs-plugins/vstrt.dll");
+        let cuda_dir = enh.join("vapoursynth/vs-plugins/vsmlrt-cuda");
+        let runtime_dir = enh.join("runtime");
+        let stage_dir = enh.join(".biro_stage_deadbeef");
+        let legacy_manifest = enh.join("manifest.lama-roi-onnx.sha256");
         let span = enh.join("models/span_x2_fp16.onnx");
+        std::fs::create_dir_all(&cuda_dir).unwrap();
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        std::fs::write(cuda_dir.join("nvinfer.dll"), b"trt").unwrap();
+        std::fs::write(runtime_dir.join("DirectML.dll"), b"dml").unwrap();
+        std::fs::write(&legacy_manifest, b"old").unwrap();
         for p in [&trt1, &trt2, &vstrt, &span] {
             std::fs::write(p, b"payload").unwrap();
         }
@@ -3229,6 +3307,10 @@ mod tests {
         mgr.uninstall_pack("nvidia-tensorrt-pro").unwrap();
         assert!(!trt1.exists());
         assert!(!vstrt.exists());
+        assert!(!cuda_dir.exists(), "vsmlrt-cuda must be removed when uninstalling TensorRT");
+        assert!(!runtime_dir.exists(), "retired runtime/ leftover must be swept");
+        assert!(!stage_dir.exists(), "stale .biro_stage_* dir must be swept");
+        assert!(!legacy_manifest.exists(), "retired legacy manifest must be removed");
         assert!(span.exists(), "ai-sr-rife-dml model must survive TensorRT uninstall");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

@@ -271,7 +271,7 @@ function getUpdaterCardSig(u) {
 }
 
 function renderAboutVersionHtml(u) {
-  const cur = u.current_version || '1.0.14';
+  const cur = u.current_version || '1.0.15';
   const badge =
     u.has_update && u.latest_version
       ? `<span class="meta-pill gold">发现新版本 v${esc(u.latest_version)}</span>`
@@ -303,7 +303,7 @@ function renderUpdaterMirrorLabel(u) {
 }
 
 function renderUpdaterCardInnerHtml(u) {
-  const cur = u.current_version || '1.0.14';
+  const cur = u.current_version || '1.0.15';
   const stage = u.stage || 'idle';
   const checking = stage === 'checking';
   const isDownloading = stage === 'downloading' || stage === 'verifying';

@@ -414,12 +414,28 @@ fn main() {
         .build()
         .expect("failed to start Tokio runtime");
 
-    let (bound_addr, _server_handle) = match rt.block_on(cinema_server::start_embedded_server(
-        data_dir,
-        web_root.clone(),
-        0,
-        "windows-desktop-app",
-    )) {
+    let (bound_addr, _server_handle) = match rt.block_on(async {
+        // Prefer a stable loopback port so WebView2 localStorage origin never resets across restarts/updates.
+        match cinema_server::start_embedded_server(
+            data_dir.clone(),
+            web_root.clone(),
+            18789,
+            "windows-desktop-app",
+        )
+        .await
+        {
+            Ok(res) => Ok(res),
+            Err(_) => {
+                cinema_server::start_embedded_server(
+                    data_dir,
+                    web_root.clone(),
+                    0,
+                    "windows-desktop-app",
+                )
+                .await
+            }
+        }
+    }) {
         Ok(res) => res,
         Err(err) => {
             #[cfg(target_os = "windows")]

@@ -2,7 +2,7 @@
 // Never sends queries, imports network clients, reads history, plays media, or invents titles.
 export const MAX_INDEX_ENTRIES = 20000;
 export const MAX_QUERY_CHARS = 128;
-export const MAX_RESULT_LIMIT = 20;
+export const MAX_RESULT_LIMIT = 25;
 export const MAX_OFFSET = 200;
 const MAX_FIELD_CHARS = 256;
 const MAX_ALIAS_FIELDS = 8;
@@ -72,7 +72,7 @@ function indexed(entry) {
   if (!norm) return null;
   return {
     id: entry.id, kind: entry.kind, scope: entry.scope,
-    title: { value: entry.title, norm }, year: meta(entry.year), sub_category: meta(entry.sub_category),
+    title: { value: entry.title, norm }, year: meta(entry.year), sub_category: meta(entry.sub_category), source_label:safeSuggestionSourceLabel(entry.source_label),cover_url:typeof entry.cover_url==='string'&&entry.cover_url.startsWith('/assets/')&&!entry.cover_url.includes('..')?entry.cover_url:null,
     aliases: makeFields(entry.aliases), pinyin: makeFields(entry.trusted_pinyin, true),
     canonical_identity: meta(entry.canonical_identity),
     heat: Number.isFinite(entry.heat) && entry.heat > 0 && Number.isFinite(Math.fround(entry.heat)) ? Math.fround(entry.heat) : 0,
@@ -150,13 +150,17 @@ export class CatalogSuggestionIndex {
     return {
       items: ranked.slice(offset, offset + limit).map(({ it, matched }) => ({
         id: it.id, kind: it.kind, scope: it.scope, title: it.title.value, year: it.year,
-        sub_category: it.sub_category, match_reason: reasonNames[matched.reason], matched_text: matched.field.value,
+        sub_category: it.sub_category, ...(it.source_label?{source_label:it.source_label}:{}),...(it.cover_url?{cover_url:it.cover_url}:{}),match_reason: reasonNames[matched.reason], matched_text: matched.field.value,
       })),
       total: ranked.length, has_more: offset + limit < ranked.length, truncated: this.truncated,
     };
   }
 }
 // Map only safe metadata; no URL, path, episode, stream, synopsis, history or user ID.
+function safeSuggestionSourceLabel(value) {
+  if (typeof value !== 'string'||!value.trim()||Array.from(value).length>32||/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\/@?#=.\\]/u.test(value)||/token|password|authorization|api_key|apikey|bearer|secret|密码|令牌/i.test(value)) return null;
+  return value.trim();
+}
 export function catalogSuggestionEntry(card, {
   scope = 'catalog', lowQuality = false, trustedAliases = [], trustedPinyin = [], canonicalIdentity = null,
 } = {}) {
@@ -169,7 +173,7 @@ export function catalogSuggestionEntry(card, {
   return {
     id: card.id, kind: card.kind, scope, title: card.title,
     year: typeof card.year === 'number' && Number.isInteger(card.year) ? String(card.year) : card.year,
-    sub_category: card.sub_category,
+    sub_category: card.sub_category, source_label:safeSuggestionSourceLabel(card.source_label),cover_url:typeof card.poster_url==='string'&&card.poster_url.startsWith('/assets/')&&!card.poster_url.includes('..')?card.poster_url:null,
     aliases: [card.original_title, ...trustedAliases].filter(v => typeof v === 'string'),
     // Do not accept an inferred or unchecked card.pinyin field by default.
     trusted_pinyin: trustedPinyin, canonical_identity: canonicalIdentity,

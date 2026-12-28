@@ -21,6 +21,7 @@ import { sourceHealthPresentation, formatSourceQuality, classifyResourceEvidence
 import { normalizeAiShortPage, mergeAiShortItems, normalizeAiShortItem, validOfficialWatchUrl } from './ai-short-drama-ui.js';
 import { createSearchSuggest } from './search-suggest-ui.js';
 import { getPlatformRuntime, subscribePlatformRuntime } from './platform-runtime.js';
+import { exactSuperResMode, superResIntent, advancedModeState, ADVANCED_SR_KEYS, ADVANCED_INTERP_KEYS } from './player-advanced-mode-contract.js';
 import {
   initMobileUi,
   syncMobileTabBarThumb,
@@ -107,17 +108,17 @@ function normalizeDeviceNameForPlatform(name) {
 
 const SR_LABELS = {
   off: '关闭',
-  fsr_easu: '轻量通用 (FSR+CAS+)',
-  cas_light: '轻量通用 (FSR+CAS+)',
-  rtx_vsr: '实拍影院 (RTX VSR)',
-  art_cnn_c4_f32: '实拍影院 (ArtCNN)',
-  art_cnn_c4_f16: '实拍影院 (ArtCNN)',
-  anime4k_large: '动漫专线 (Anime4K L)',
-  anime4k_medium: '动漫专线 (Anime4K)',
-  anime4k_small: '动漫专线 (Anime4K)',
-  span_onnx: '旗舰 AI (SPAN FP16)',
+  fsr_easu: '轻量通用 (FSR EASU)',
+  cas_light: 'CAS 原生锐化',
+  rtx_vsr: 'RTX VSR 驱动路径',
+  art_cnn_c4_f32: 'ArtCNN C4 F32',
+  art_cnn_c4_f16: 'ArtCNN C4 F16',
+  anime4k_large: 'Anime4K L',
+  anime4k_medium: 'Anime4K M',
+  anime4k_small: 'Anime4K S',
+  span_onnx: '旗舰 AI (SPAN ×2)',
   animejanai_onnx: '旗舰 AI (AnimeJaNai)',
-  real_esrgan_onnx: '旗舰 AI (SPAN FP16)',
+  real_esrgan_onnx: '旗舰 AI (APISR ×2)',
 };
 
 const SR_SETTINGS_OPTIONS = [
@@ -125,23 +126,18 @@ const SR_SETTINGS_OPTIONS = [
   ['fsr_easu', '轻量通用'],
   ['art_cnn_c4_f32', '实拍影院'],
   ['anime4k_large', '动漫专线'],
-  ['span_onnx', '旗舰 AI'],
+  ['span_onnx', '旗舰 AI · SPAN'],
+  ['real_esrgan_onnx', '旗舰 AI · APISR ×2'],
+  ['animejanai_onnx', '旗舰 AI · AnimeJaNai'],
 ];
 
-function normalizeSuperResMode(mode) {
-  if (!mode || mode === 'off') return 'off';
-  if (mode === 'fsr_easu' || mode === 'cas_light') return 'fsr_easu';
-  if (mode === 'rtx_vsr') return 'rtx_vsr';
-  if (mode === 'art_cnn_c4_f32' || mode === 'art_cnn_c4_f16') return 'art_cnn_c4_f32';
-  if (mode === 'anime4k_large' || mode === 'anime4k_medium' || mode === 'anime4k_small') return 'anime4k_large';
-  if (mode === 'span_onnx' || mode === 'real_esrgan_onnx') return 'span_onnx';
-  if (mode === 'animejanai_onnx') return 'animejanai_onnx';
-  return 'off';
-}
+function normalizeSuperResMode(mode) { return exactSuperResMode(mode); }
 
 function normalizeFlagshipModel(model) {
-  if (model === 'span_onnx' || model === 'real_esrgan_onnx') return 'span_onnx';
-  if (model === 'animejanai_onnx') return 'animejanai_onnx';
+  // Existing real_esrgan_onnx was the APISR asset key. Never silently map it to SPAN.
+  if (model === 'span_onnx' || model === 'real_esrgan_onnx') return model;
+  if (model === 'apisr_onnx') return 'real_esrgan_onnx';
+  if (model === 'animejanai_onnx' || model === 'anime_janai_onnx') return 'animejanai_onnx';
   return 'auto';
 }
 
@@ -156,7 +152,9 @@ function normalizeWatermarkMode(mode) {
 const INTERP_LABELS = {
   off: '原帧率',
   temporal_smooth: '影院平滑',
-  rife_lite_half_scale: '高帧补帧',
+  rife_lite_half_scale: '旧 RIFE 请求（未确认）',
+  rife_v4_25_lite: 'RIFE 4.25 Lite',
+  rife_v4_26_heavy: 'RIFE 4.26 Heavy',
 };
 
 const LUT_LABELS = {
@@ -862,11 +860,20 @@ function syncBodyModalLock() {
   syncNativeShellState();
 }
 
+function setPosterCoverState(img, state) {
+  const frame=img.closest?.('.poster-frame[data-cover-state]');
+  if(!frame||frame.dataset.coverState===state)return;
+  frame.dataset.coverState=state;
+  frame.setAttribute('aria-busy',String(state==='loading'));
+  const status=frame.querySelector('[data-cover-status]');
+  if(status)status.textContent=state==='failed'?'封面暂不可用':state==='missing'?'暂无封面':state==='loading'?'封面加载中':'';
+}
 function hydrateImages(root = document) {
   $$('img.poster-img, img.hero-backdrop', root).forEach((img) => {
     const markLoaded = (instant = false) => {
       if (img.naturalWidth > 0) {
         img.style.display = '';
+        setPosterCoverState(img,'ready');
         if (instant) {
           img.style.transition = 'none';
           img.classList.add('loaded');
@@ -876,22 +883,30 @@ function hydrateImages(root = document) {
         }
       }
     };
-    if (img.complete && img.naturalWidth > 0) {
-      markLoaded(true);
-    } else {
-      img.addEventListener('load', () => markLoaded(false));
-      img.addEventListener('error', () => {
-        if (img.dataset.fallbackSrc && img.getAttribute('src') !== img.dataset.fallbackSrc && !img.dataset.fallbackTried) {
-          img.dataset.fallbackTried = '1';
-          img.src = img.dataset.fallbackSrc;
-          return;
-        }
-        if (img.dataset.cwCoverId && typeof rehealBrokenCwCover === 'function') {
-          rehealBrokenCwCover(img.dataset.cwCoverId);
-        }
-        img.style.display = 'none';
-      });
-    }
+    const markFailed=()=>{
+      if (img.dataset.fallbackSrc && img.getAttribute('src') !== img.dataset.fallbackSrc && !img.dataset.fallbackTried) {
+        img.dataset.fallbackTried = '1';
+        setPosterCoverState(img,'loading');
+        img.src = img.dataset.fallbackSrc;
+        return;
+      }
+      if (img.dataset.cwCoverId && typeof rehealBrokenCwCover === 'function') {
+        rehealBrokenCwCover(img.dataset.cwCoverId);
+      }
+      setPosterCoverState(img,'failed');
+      img.style.display = 'none';
+    };
+    // Images may already have completed (including an early 404) before hydration.
+    // Bind once, preserve fallback on actual failure, and allow later src changes to recover.
+    if (img.dataset.biroImageBound !== '1') {
+      img.dataset.biroImageBound='1';
+      img.addEventListener('load',()=>markLoaded(false));
+      img.addEventListener('error',markFailed);
+      if (img.complete) {
+        if (img.naturalWidth > 0) markLoaded(true);
+        else if (img.getAttribute('src')) markFailed();
+      }
+    } else if (img.complete && img.naturalWidth > 0) markLoaded(true);
   });
 }
 
@@ -2222,6 +2237,10 @@ const cardCache = new Map();
 const AI_SHORT_VIEW = 'ai_short_drama';
 const AI_SHORT_HASH = '#ai_short_drama';
 let searchSuggest = null;
+let searchSuggestContainer = null;
+let searchIdleSnapshot = null;
+let searchPredictionActive = false;
+let searchIdleScrollSnapshot = null;
 function aiShortMarker(card) {
   const source = card?.ai_short;
   if (!['confirmed', 'source_declared'].includes(source?.status)) return null;
@@ -2289,10 +2308,71 @@ function onSelectSearchSuggestion(item) {
   pushSearchHistory(item.title);
   return openDetail(item.kind || 'movie', item.id, { fromSearch: true, exactRequested: true });
 }
+function resolveSearchSuggestionCover(item) {
+  const safeLocal=raw=>typeof raw==='string'&&(raw.startsWith('/api/img?')||raw.startsWith('/assets/'))&&!raw.startsWith('//')&&!/[\u0000-\u001f]/u.test(raw)&&!raw.includes('..');
+  if(safeLocal(item.cover_url)&&(!isStaticWebRuntime()||item.cover_url.startsWith('/assets/')))return item.cover_url;
+  const prior=cardCache.get(item.id);
+  if(!prior||prior.id!==item.id||prior.kind!==item.kind||!prior.poster_url)return '';
+  const raw=prior.poster_url;
+  if(isStaticWebRuntime())return raw.startsWith('/assets/')&&safeLocal(raw)?raw:'';
+  if(safeLocal(raw))return raw;
+  try{
+    const url=new URL(raw);if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.hash)return '';
+    const proxy=imgProxy(raw,{w:180});return safeLocal(proxy)?proxy:'';
+  }catch{return '';}
+}
+function measureSearchPredictionSlot() {
+  const slot=$('#searchRecommendationSlot'),idle=$('#searchIdlePicks'),body=$('#searchBody');
+  if(!slot||!idle||!body)return;
+  // The idle list always occupies its original layout, even while invisible.
+  // Predictions fill only the visible intersection of that same fixed slot with
+  // the old scrolling body; the last suggestion can be reached by inner scrolling
+  // even where the mobile island clips the lower part of the old recommendation list.
+  const r=slot.getBoundingClientRect(),viewport=body.getBoundingClientRect();
+  const top=Math.max(0,viewport.top-r.top);
+  const end=Math.min(r.bottom,viewport.bottom);
+  const visible=Math.max(0,end-Math.max(r.top,viewport.top));
+  for(const [key,value] of [['--prediction-visible-top',top],['--prediction-visible-height',visible]]){
+    const size=`${value.toFixed(2)}px`;if(slot.style.getPropertyValue(key)!==size)slot.style.setProperty(key,size);
+  }
+}
+function syncSearchPredictionRegion(phase='idle') {
+  const region=$('#searchRecommendationRegion'),body=$('#searchBody'),idle=$('#searchIdlePicks');
+  const active=phase!=='idle';
+  if(active&&!searchPredictionActive&&body&&idle)searchIdleScrollSnapshot={body:body.scrollTop,idle:idle.scrollTop};
+  if(active&&!searchIdleScrollSnapshot&&body&&idle)searchIdleScrollSnapshot={body:body.scrollTop,idle:idle.scrollTop};
+  if(region&&idle){
+    region.dataset.predictionActive=String(active);measureSearchPredictionSlot();
+    idle.inert=active;idle.setAttribute('aria-hidden',String(active));
+    const title=$('#searchRecommendationTitle');if(title)title.textContent=active?'搜索预测':'热榜与个性随机精选';
+    const hint=$('#searchRecommendationHint');if(hint)hint.style.visibility=active?'hidden':'';
+    const shuffle=$('#shuffleSearchIdleBtn');if(shuffle)shuffle.disabled=active;
+    if(!active&&searchPredictionActive&&searchIdleScrollSnapshot){
+      body.scrollTop=searchIdleScrollSnapshot.body;idle.scrollTop=searchIdleScrollSnapshot.idle;
+    }
+  }
+  if(!active)searchIdleScrollSnapshot=null;
+  searchPredictionActive=active;
+}
+function getSearchIdleSnapshot(){
+  const scope=state.view===AI_SHORT_VIEW?AI_SHORT_VIEW:'all';
+  if(!searchIdleSnapshot||searchIdleSnapshot.scope!==scope){
+    searchIdleSnapshot={scope,...buildSearchIdleSuggestions()};
+  }else if(!searchIdleSnapshot.picks.length&&!searchPredictionActive){
+    // If the first compact view opened before catalog warmup, fill once when it arrives.
+    const fresh=buildSearchIdleSuggestions();if(fresh.picks.length)searchIdleSnapshot={scope,...fresh};
+  }
+  return searchIdleSnapshot;
+}
 function initSearchSuggestions() {
   if (searchSuggest) return;
   const input = $('#searchInput'), container = $('#searchSuggest');
   if (!input || !container) return;
+  searchSuggestContainer=container;
+  const searchBody=$('#searchBody');searchBody?.addEventListener('scroll',measureSearchPredictionSlot,{passive:true});
+  if(typeof ResizeObserver==='function'&&searchBody){
+    const predictorResize=new ResizeObserver(()=>measureSearchPredictionSlot());predictorResize.observe(searchBody);
+  }
   searchSuggest = createSearchSuggest({
     input, container,
     fetchSuggestions: fetchBiroSearchSuggestions,
@@ -2300,7 +2380,9 @@ function initSearchSuggestions() {
     scope: state.view === AI_SHORT_VIEW ? AI_SHORT_VIEW : 'all',
     available: () => ['compact', 'expanded'].includes(state.searchPhase),
     filterLowQuality: () => state.settings.filterLowQuality !== false,
-    debounceMs: 180,
+    debounceMs: 180, limit:25,
+    resolveCover: resolveSearchSuggestionCover,
+    onStateChange:syncSearchPredictionRegion,
   });
 }
 function syncAiShortHash(view, previousView) {
@@ -2363,9 +2445,13 @@ function renderPosterCard(card) {
 
   return `
     <article class="poster-card" data-open-detail="${esc(card.id)}" data-kind="${esc(card.kind || 'movie')}">
-      <div class="poster-frame">
+      <div class="poster-frame" data-cover-state="${posterSrc?'loading':'missing'}" aria-busy="${!!posterSrc}">
         <div class="poster-fallback-art">
           <div class="poster-fallback-title">${esc(card.title)}</div>
+          <div class="poster-cover-status" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"></rect><path d="m5 16 4-4 3 3 3-4 4 5"></path><circle cx="9" cy="9" r="1"></circle></svg>
+            <span data-cover-status>${posterSrc?'封面加载中':'暂无封面'}</span>
+          </div>
         </div>
         ${
           posterSrc
@@ -4020,6 +4106,35 @@ function getSafeAreaInsets() {
   return { top, bot, left, right };
 }
 
+// Search geometry is determined by display bounds, never by suggestion contents.
+function fitSearchIslandRect(rect, vw, vh, safe, visual = window.visualViewport) {
+  const clamp = (n, lower, upper) => Math.min(upper, Math.max(lower, n));
+  const scalar = (n, fallback = 0) => Number.isFinite(n) ? n : fallback;
+  const visualWidth = scalar(visual?.width, vw);
+  const visualHeight = scalar(visual?.height, vh);
+  // Some WebViews report 0 briefly during rotation: keep the normal layout until stable.
+  const hasVisual = visualWidth > 0 && visualHeight > 0;
+  const vx = hasVisual ? clamp(scalar(visual?.offsetLeft), 0, vw) : 0;
+  const vy = hasVisual ? clamp(scalar(visual?.offsetTop), 0, vh) : 0;
+  const vr = hasVisual ? clamp(vx + visualWidth, vx, vw) : vw;
+  const vb = hasVisual ? clamp(vy + visualHeight, vy, vh) : vh;
+  // CSS fixed coordinates belong to the layout viewport. Intersect visual bounds
+  // with the safe display area rather than adding both offsets (notches/IME).
+  const left = clamp(Math.max(scalar(safe.left), vx + 8), vx, vr);
+  const right = clamp(Math.min(vw - scalar(safe.right), vr - 8), left, vr);
+  const top = clamp(Math.max(scalar(safe.top) + 8, vy + 8), vy, vb);
+  const bottom = clamp(Math.min(vh - scalar(safe.bot), vb) - 10, top, vb);
+  const width = Math.min(Math.max(0, scalar(rect.width)), Math.max(0, right - left));
+  const height = Math.min(Math.max(0, scalar(rect.height)), Math.max(0, bottom - top));
+  const x = clamp(vw - scalar(rect.right) - width, left, right - width);
+  const y = clamp(scalar(rect.top), top, bottom - height);
+  return { ...rect, top: y, right: vw - x - width, width, height };
+}
+
+function searchIslandReducedMotion() {
+  return Boolean(state.settings.reducedMotion || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+}
+
 function computeCompactIslandRect() {
   const vw = window.innerWidth || 1280;
   const vh = window.innerHeight || 800;
@@ -4035,7 +4150,7 @@ function computeCompactIslandRect() {
     const top = Math.max(minTop, Math.min(origin.top, minTop + 8));
     const maxAvailH = Math.max(220, vh - top - safe.bot - 16);
     const height = Math.min(440, maxAvailH, Math.max(260, Math.round(vh * 0.62)));
-    return { top, right, width, height, borderRadius: 24, opacity: 1 };
+    return fitSearchIslandRect({ top, right, width, height, borderRadius: 24, opacity: 1 }, vw, vh, safe);
   }
   const width = Math.min(isIpad ? 432 : 404, vw - 24);
   const navActionRect = !document.body.classList.contains('view-detail')
@@ -4063,7 +4178,7 @@ function computeCompactIslandRect() {
     ? Math.max(originBottom + 10, (navPillRect?.bottom || 56) + 12, 66 + safe.top)
     : Math.max(minTop, Math.min(origin.top, minTop + 12));
   const height = Math.min(520, Math.max(300, vh - top - safe.bot - 20));
-  return { top, right, width, height, borderRadius: 26, opacity: 1 };
+  return fitSearchIslandRect({ top, right, width, height, borderRadius: 26, opacity: 1 }, vw, vh, safe);
 }
 
 function computeExpandedIslandRect() {
@@ -4078,26 +4193,35 @@ function computeExpandedIslandRect() {
     const bot = safe.bot + 10;
     const width = Math.min(vw - padX * 2, 680);
     const right = Math.round((vw - width) / 2);
-    return {
-      top,
-      right,
-      width,
-      height: Math.max(240, vh - top - bot),
-      borderRadius: 22,
-      opacity: 1,
-    };
+    return fitSearchIslandRect({
+      top, right, width, height: Math.max(240, vh - top - bot), borderRadius: 22, opacity: 1,
+    }, vw, vh, safe);
   }
   const padX = Math.max(20, safe.left, safe.right);
   const top = isIpad ? safe.top + 12 : 16;
   const bot = isIpad ? safe.bot + 14 : 16;
-  return {
-    top,
-    right: padX,
-    width: vw - padX * 2,
-    height: Math.max(300, vh - top - bot),
-    borderRadius: 22,
-    opacity: 1,
-  };
+  return fitSearchIslandRect({
+    top, right: padX, width: vw - padX * 2, height: Math.max(300, vh - top - bot), borderRadius: 22, opacity: 1,
+  }, vw, vh, safe);
+}
+
+// iOS WKWebView may animate only the visual viewport as the IME appears.
+let searchViewportFrame = 0;
+let searchViewportReleaseFrame = 0;
+function scheduleSearchViewportSync() {
+  if (searchViewportFrame || !['compact','expanded'].includes(state.searchPhase)) return;
+  searchViewportFrame = requestAnimationFrame(() => {
+    searchViewportFrame = 0;
+    const island = $('#searchIsland');
+    if (!island || !['compact','expanded'].includes(state.searchPhase)) return;
+    island.classList.add('is-viewport-adjusting');
+    syncIslandGeometryOnResize();
+    if (searchViewportReleaseFrame) cancelAnimationFrame(searchViewportReleaseFrame);
+    searchViewportReleaseFrame = requestAnimationFrame(() => {
+      searchViewportReleaseFrame = 0;
+      island.classList.remove('is-viewport-adjusting');
+    });
+  });
 }
 
 function syncIslandGeometryOnResize() {
@@ -4105,6 +4229,7 @@ function syncIslandGeometryOnResize() {
   if (!island || island.classList.contains('hidden')) return;
   if (state.searchPhase === 'compact') {
     applyIslandRect(island, computeCompactIslandRect());
+    measureSearchPredictionSlot();
   } else if (state.searchPhase === 'expanded') {
     applyIslandRect(island, computeExpandedIslandRect());
   }
@@ -4165,7 +4290,7 @@ function openSearchIsland(prefill = null) {
   }
 
   state.searchPhase = 'compact';
-  state.searchIdleSeed = (state.searchIdleSeed || 0) + 1;
+  if(!searchIdleSnapshot||searchIdleSnapshot.scope!==(state.view===AI_SHORT_VIEW?AI_SHORT_VIEW:'all'))state.searchIdleSeed=(state.searchIdleSeed||0)+1;
   island.classList.remove('is-expanded', 'is-closing');
   backdrop.classList.remove('is-expanded', 'is-closing');
   $('#collapseSearchBtn')?.classList.add('hidden');
@@ -4176,9 +4301,9 @@ function openSearchIsland(prefill = null) {
   syncBodyModalLock();
   renderSearchBody();
 
-  requestAnimationFrame(() => {
-    input.focus();
-  });
+  // Keep a real tap/user activation (important for software keyboards), and
+  // do not focus after a rapid cancel or scroll the recommendations underneath.
+  input.focus({ preventScroll: true });
 }
 
 function expandSearchIsland(query) {
@@ -4237,7 +4362,7 @@ function collapseToCompactIsland() {
 
   if (input) {
     input.value = '';
-    input.focus();
+    input.focus({ preventScroll: true });
   }
   island.classList.remove('is-expanded', 'is-closing');
   backdrop.classList.remove('is-expanded', 'is-closing');
@@ -4263,6 +4388,11 @@ function closeSearchIsland() {
   clearTimeout(state.searchCloseTimer);
   state.searchReqSeq += 1;
   state.searchPhase = 'closing';
+  $('#searchInput')?.blur();
+  if (searchViewportFrame) cancelAnimationFrame(searchViewportFrame);
+  if (searchViewportReleaseFrame) cancelAnimationFrame(searchViewportReleaseFrame);
+  searchViewportFrame = searchViewportReleaseFrame = 0;
+  island.classList.remove('is-viewport-adjusting');
 
   const origin = getSearchOriginRect();
   const originRight = Math.max(12, window.innerWidth - origin.right);
@@ -4283,11 +4413,12 @@ function closeSearchIsland() {
   });
 
   syncBodyModalLock();
-  const exitDelay = state.settings.reducedMotion ? 30 : 360;
+  const reducedMotion = searchIslandReducedMotion();
+  const exitDelay = reducedMotion ? 0 : 360;
   // Pill fades back in while the island is still shrinking into it => seamless crossfade, no empty gap
   setTimeout(() => {
     if (state.searchPhase === 'closing') trigger?.classList.remove('island-origin-hidden');
-  }, state.settings.reducedMotion ? 0 : 160);
+  }, reducedMotion ? 0 : 160);
   state.searchCloseTimer = setTimeout(() => {
     island.classList.add('hidden');
     island.classList.remove('is-closing', 'is-expanded', 'is-morphing-origin');
@@ -4603,6 +4734,9 @@ function renderIslandMiniRow(card, badgeKind = '', badgeText = '') {
 function renderSearchBody() {
   const body = $('#searchBody');
   if (!body) return;
+  if(searchSuggestContainer&&body.contains(searchSuggestContainer)){
+    const parking=$('#searchSuggestParking');if(parking)parking.appendChild(searchSuggestContainer);else searchSuggestContainer.remove();
+  }
 
   // Stage 2: Sleek diagonal shimmer skeletons while searching
   if (state.searchLoading) {
@@ -4627,7 +4761,7 @@ function renderSearchBody() {
 
   // Stage 1: Compact Top-Right Dynamic Island (Recent + Live Hot / Personalized / Random Discovery)
   if (state.searchPhase !== 'expanded' || !state.searchQuery) {
-    const { tags, picks } = buildSearchIdleSuggestions();
+    const { tags, picks } = getSearchIdleSnapshot();
 
     body.innerHTML = `
       ${
@@ -4658,20 +4792,22 @@ function renderSearchBody() {
           })
           .join('')}
       </div>
-      ${
-        picks.length
-          ? `
+      <section id="searchRecommendationRegion" class="island-rec-region" data-prediction-active="false">
         <div class="search-section-head" style="margin-bottom:8px">
-          <span class="search-section-title">热榜与个性随机精选</span>
-          <span style="font-size:11px;color:var(--text-tertiary)">Enter 展开全屏</span>
+          <span class="search-section-title" id="searchRecommendationTitle">热榜与个性随机精选</span>
+          <span id="searchRecommendationHint" style="font-size:11px;color:var(--text-tertiary)">Enter 展开全屏</span>
         </div>
-        <div class="island-mini-list">
-          ${picks.map((p) => renderIslandMiniRow(p.card, p.badgeKind, p.badgeText)).join('')}
-        </div>`
-          : ''
-      }
+        <div id="searchRecommendationSlot" class="island-rec-slot">
+          <div id="searchIdlePicks" class="island-mini-list">
+            ${picks.length?picks.map((p) => renderIslandMiniRow(p.card,p.badgeKind,p.badgeText)).join(''):'<div class="island-idle-empty">暂无推荐</div>'}
+          </div>
+        </div>
+      </section>
     `;
     hydrateImages(body);
+    const slot=$('#searchRecommendationSlot');
+    if(slot&&searchSuggestContainer)slot.appendChild(searchSuggestContainer);
+    syncSearchPredictionRegion(searchSuggest?.getState?.().state||'idle');
     return;
   }
 
@@ -5901,7 +6037,7 @@ function renderResourcePacksInnerHtml() {
             merging: '合并中',
             extracting: '解压中',
           };
-          const trustLabels = {pinned_unverified:'清单已固定 · 文件待验证', legacy_unverified:'旧包 · 来源未核验', incomplete:'不完整', invalid:'验证失败', missing:'未安装', trusted_verified:'文件已核验'};
+          const trustLabels = {pinned_unverified:'发布摘要已固定 · 待核验启用', legacy_unverified:'旧包 · 禁止加载 / 需来源核验', incomplete:'不完整', invalid:'验证失败', missing:'未安装', trusted_verified:'来源摘要已核验'};
           const trustText = Object.hasOwn(trustLabels, p.trust_status) ? trustLabels[p.trust_status] : '校验状态未知';
           const canInstall = p.new_install_allowed === true;
           const installAttr = canInstall ? '' : 'disabled title="需要具有独立固定摘要的可信清单和资源"';
@@ -5936,14 +6072,15 @@ function renderResourcePacksInnerHtml() {
                 <div class="pack-card-side">
                   ${statusTag}
                   <span class="meta-pill ${p.trust_status === 'trusted_verified' ? 'ok' : 'warn'}">${esc(trustText)}</span>
+                  ${p.runtime_verified===true?'<span class="meta-pill">可信部署 · 运行前复核</span>':p.installed?'<span class="meta-pill warn">未启用可信运行时</span>':''}
                   <div class="pack-card-actions">
                     ${
                       isBusy
                         ? `<button class="action-btn outline sm" data-pack-cancel="${esc(p.id)}" type="button">取消</button>`
                         : p.installed
                           ? `<button class="action-btn outline sm" data-pack-verify="${esc(p.id)}" type="button">校验</button>
-                             <button class="action-btn outline sm" data-pack-install="${esc(p.id)}" ${installAttr} type="button">重下</button>
-                             <button class="action-btn outline sm danger" data-pack-uninstall="${esc(p.id)}" type="button">卸载</button>`
+                             <button class="action-btn outline sm" data-pack-install="${esc(p.id)}" ${installAttr} type="button">核验安装</button>
+                             ${p.runtime_verified===true?`<button class="action-btn outline sm danger" data-pack-uninstall="${esc(p.id)}" type="button">停用</button>`:''}`
                           : `<button class="action-btn sm" data-pack-install="${esc(p.id)}" ${installAttr} type="button">下载</button>`
                     }
                   </div>
@@ -6091,7 +6228,7 @@ function bindResourcePackEvents(host) {
       try {
         const res = await apiPost('/api/packs/install', { pack_id: packId });
         if (res.ok) {
-          showToast('已开始后台高速下载，支持自动切线与校验');
+          showToast('正在核对官方固定发布源；可信本地缓存优先复用');
           await fetchPacksStatus({ silent: true });
           updatePacksSectionDom();
         } else {
@@ -6119,7 +6256,7 @@ function bindResourcePackEvents(host) {
         if (res.ok && res.report) {
           const r = res.report;
           const trusted = r.trust_status === 'trusted_verified' && r.ok === true && Number.isInteger(r.verified_files) && r.verified_files > 0;
-          const summary = trusted ? `可信摘要验证通过（${r.verified_files} 个文件）`
+          const summary = trusted ? (r.runtime_verified===true?`来源和隔离运行目录核验通过（${r.verified_files} 个源文件），实际能力待验证`:`来源摘要核验通过（${r.verified_files} 个文件）；请核验安装启用运行时`)
             : r.trust_status === 'legacy_unverified' ? '旧包未核验：没有可独立验证的可信摘要'
             : r.trust_status === 'invalid' ? '验证失败：文件摘要不匹配'
             : r.trust_status === 'incomplete' ? '验证不完整：缺少文件或可信摘要'
@@ -6534,12 +6671,11 @@ function renderSettingsTabContent(tab) {
           <div class="seg-row wrap">
             ${SR_SETTINGS_OPTIONS.map(([val, lbl]) => {
               const curNorm = normalizeSuperResMode(s.defaultSuperRes);
-              const curBucket =
-                curNorm === 'rtx_vsr'
-                  ? 'art_cnn_c4_f32'
-                  : curNorm === 'animejanai_onnx'
-                    ? 'span_onnx'
-                    : curNorm;
+              // This page keeps high-level default groups; player advanced
+              // selections remain exact and are not rewritten as other models.
+              const curBucket = curNorm==='cas_light'?'fsr_easu':
+                ['rtx_vsr','art_cnn_c4_f16'].includes(curNorm)?'art_cnn_c4_f32':
+                ['anime4k_small','anime4k_medium'].includes(curNorm)?'anime4k_large':curNorm;
               return `<button class="seg-btn ${curBucket === val ? 'active' : ''}" data-set-field="defaultSuperRes" data-val="${val}">${lbl}</button>`;
             }).join('')}
           </div>
@@ -7571,6 +7707,7 @@ function markBrowserPlaybackReady(generation, frameReceived = false) {
   if (state.player._browserFirstFrameGeneration !== generation) {
     state.player._browserFirstFrameGeneration = generation;
     confirmTrackRouteOnFirstFrame(generation);
+    maybeRestoreSavedBrowserTracks(generation).catch(() => {});
     const active=currentActiveSource(generation);
     const elapsed=active?performance.now()-active.startedAt:null;
     reportSourceHealth(active?.stream,true,elapsed);
@@ -7778,7 +7915,7 @@ const decodeArbiter = new DecodeArbiter({
 function getNativeHostInfo() {
   const h = state.player.nativeHost || window.__BIRO_NATIVE_HOST__;
   if (h && typeof h === 'object') return h;
-  return { supported: false, mode: 'standalone', wid: 0, dcomp_active: false, active: false };
+  return { supported: false, mode: 'unavailable', wid: 0, dcomp_active: false, active: false };
 }
 
 function isEmbeddedNativeActive() {
@@ -7858,7 +7995,7 @@ function shouldAutoUseEmbeddedNative(_enh = state.player.enhancement) {
   // On Windows Desktop with embedded Win32 HWND + mpv GPU-Next ready, ALWAYS launch and stay in
   // embedded mpv_d3d11 from frame 0 (including letterbox purify & static alpha deblend) via IPC hot-update.
   if (!isWindowsDesktop() || isTouchPlayerShell()) return false;
-  if (!canUseEmbeddedNativeMpv()) return false;
+  if (!canUseEmbeddedNativeMpv() || nativeRecoveryBlockedForCurrentSource()) return false;
   return true;
 }
 
@@ -8149,8 +8286,9 @@ function exitEmbeddedNativeHost({ stopMpv = false, suppressResume = false } = {}
   }
   if (stopMpv) {
     if (suppressResume) state.player._suppressMpvStopResume = true;
+    const expected = mpvRemote.session?.session_id;
     mpvRemote.stop();
-    apiPost('/api/native-player/stop', {}).catch(() => {});
+    if (expected) apiPost('/api/native-player/stop', {expected_session_id:expected}, {retries:0}).catch(() => {});
     if (suppressResume) {
       setTimeout(() => {
         state.player._suppressMpvStopResume = false;
@@ -8168,14 +8306,19 @@ danmaku.setTimeProvider(() => {
 
 // ==================== Batch 1 & 2 Smart Controllers (Subtitles, Audio Tracks, Real Danmaku, mpv/DLNA/Handoff, AutoPilot) ====================
 let activeStreamProxyTokenPrefix = '';
+let nativeTrackMenuSignature = '';
+let nativeRenderMenuSignature = '';
 
 function syncTracksUi() {
+  const native = mpvRemote.isActive() ? mpvRemote.getState() : null;
   const subState = subtitleCtrl.getState();
   const audState = audioTrackCtrl.getState();
+  const nativeTracks = kind => (native?.tracks || []).filter(t => t.type === kind && Number.isSafeInteger(t.id) && t.id > 0)
+    .map(t => ({id:`mpv:${t.id}`,label:[t.title,t.lang,t.codec].filter(Boolean).join(' · ') || `${kind === 'audio' ? '音轨' : '字幕'} ${t.id}`}));
   const subList = $('#subTrackList');
   if (subList) {
-    const activeId = subState.enabled ? String(subState.activeTrackId || 'off') : 'off';
-    const items = [{ id: 'off', label: '关闭字幕' }, ...(subState.tracks || [])];
+    const activeId = native ? (native.activeSid === 'no' ? 'off' : native.activeSid != null ? `mpv:${native.activeSid}` : '') : subState.enabled ? String(subState.activeTrackId || 'off') : 'off';
+    const items = [{ id: 'off', label: '关闭字幕' }, ...(native ? nativeTracks('sub') : (subState.tracks || []))];
     subList.innerHTML = items
       .map(
         (t) =>
@@ -8198,10 +8341,10 @@ function syncTracksUi() {
   const audList = $('#audioTrackList');
   const audHint = $('#audioTrackHint');
   if (audList) {
-    const tracks = audState.audioTracks || [];
-    const activeId = audState.activeAudioId != null ? String(audState.activeAudioId) : '0';
+    const tracks = native ? nativeTracks('audio') : (audState.audioTracks || []);
+    const activeId = native ? (native.activeAid != null ? `mpv:${native.activeAid}` : '') : audState.activeAudioId != null ? String(audState.activeAudioId) : '0';
     if (!tracks.length) {
-      audList.innerHTML = `<button class="seg-btn active" data-audio-track="0">默认主音轨</button>`;
+      audList.innerHTML = native ? `<button class="seg-btn" disabled>等待实际音轨</button>` : `<button class="seg-btn active" data-audio-track="0">默认主音轨</button>`;
       if (audHint) audHint.textContent = '当前流为单音轨或直链，打开 MKV/原盘/多音轨流时自动列出全部音轨';
     } else {
       audList.innerHTML = tracks
@@ -8216,7 +8359,7 @@ function syncTracksUi() {
 
   const tracksBtn = $('#btnPopoverTracks');
   if (tracksBtn) {
-    const subOn = Boolean(subState.enabled && subState.activeTrackId && subState.activeTrackId !== 'off');
+    const subOn = native ? Number.isSafeInteger(native.activeSid) && native.activeSid > 0 : Boolean(subState.enabled && subState.activeTrackId && subState.activeTrackId !== 'off');
     tracksBtn.classList.toggle('active', subOn || state.player.activePopover === 'tracks');
     tracksBtn.textContent = subOn ? '字幕·开' : '字幕/音轨';
   }
@@ -8353,9 +8496,15 @@ const mpvRemote = new NativeMpvRemoteController({
       bar.classList.toggle('hidden', !st?.running || Boolean(st?.embedded));
     }
     if (st?.embedded && st?.running) {
+      const signature = JSON.stringify([st.session?.session_id,st.activeAid,st.activeSid,(st.tracks||[]).map(t=>[t.id,t.type,t.title,t.lang,t.codec])]);
+      if (signature !== nativeTrackMenuSignature) { nativeTrackMenuSignature = signature; syncTracksUi(); }
+      const renderSig = JSON.stringify([st.session?.session_id,st.renderReconfigPending,st.observedSuperRes,st.effectiveSrStrength]);
+      if (renderSig !== nativeRenderMenuSignature) { nativeRenderMenuSignature=renderSig; syncEnhancementUi(); }
       syncPlayPauseIcons();
       return;
     }
+    if (nativeTrackMenuSignature) { nativeTrackMenuSignature = ''; syncTracksUi(); }
+    if (nativeRenderMenuSignature) { nativeRenderMenuSignature=''; syncEnhancementUi(); }
     const titleEl = $('#mpvBarTitle');
     if (titleEl && st?.title) titleEl.textContent = `原生 mpv · ${st.title}`;
     const timeEl = $('#mpvBarTime');
@@ -8467,16 +8616,22 @@ const autoPilot = new PlayerAutoPilot({
 
 function bindPlayerExtrasControls() {
   // Subtitle track selection & controls inside #popoverTracks
-  $('#subTrackList')?.addEventListener('click', (e) => {
+  $('#subTrackList')?.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-sub-track]');
     if (!btn) return;
     e.stopPropagation();
     const id = btn.dataset.subTrack;
     const normId = id === '-1' ? 'off' : id;
+    noteManualTrackSelection();
     clearTrackSubtitleRestore();
-    subtitleCtrl.selectTrack(normId, activeStreamProxyTokenPrefix);
     if (mpvRemote.isActive()) {
-      mpvRemote.setSubtitleTrack(normId === 'off' ? 'no' : Number(normId) || 'auto');
+      const nativeId = normId === 'off' ? 'no' : /^mpv:[1-9][0-9]*$/.test(normId) ? Number(normId.slice(4)) : null;
+      if (nativeId == null) return;
+      const res = await mpvRemote.setSubtitleTrack(nativeId);
+      if (!res?.ok && !res?.stale) showGestureToast('字幕切换未确认',1800);
+      syncTracksUi();
+    } else {
+      subtitleCtrl.selectTrack(normId, activeStreamProxyTokenPrefix);
     }
     resetPopoverIdleTimer();
   });
@@ -8490,6 +8645,7 @@ function bindPlayerExtrasControls() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    noteManualTrackSelection();
     try {
       const track = await subtitleCtrl.loadLocalFile(file);
       showGestureToast(`✦ 已加载外挂字幕：${track?.label || file.name}`, 2000);
@@ -8535,6 +8691,13 @@ function bindPlayerExtrasControls() {
     if (!btn) return;
     e.stopPropagation();
     const id = btn.dataset.audioTrack;
+    noteManualTrackSelection();
+    if (mpvRemote.isActive()) {
+      if (!/^mpv:[1-9][0-9]*$/.test(id)) return;
+      const res = await mpvRemote.setAudioTrack(Number(id.slice(4)));
+      if (!res?.ok && !res?.stale) showGestureToast('音轨切换未确认',1800);
+      syncTracksUi(); resetPopoverIdleTimer(); return;
+    }
     await audioTrackCtrl.selectAudioTrack(id, {
       hls: state.player.hls,
       videoEl,
@@ -9393,14 +9556,75 @@ function isActiveMediaAnime() {
   return Array.isArray(item.genres) && item.genres.some((g) => /动漫|动画|番剧/.test(String(g)));
 }
 
-function mapSrModeToIntent(mode) {
-  const norm = normalizeSuperResMode(mode);
-  if (!norm || norm === 'off') return 'off';
-  if (norm === 'fsr_easu') return 'fsr';
-  if (norm === 'rtx_vsr' || norm === 'art_cnn_c4_f32') return 'cinema';
-  if (norm === 'anime4k_large') return 'anime';
-  if (norm === 'span_onnx' || norm === 'animejanai_onnx') return 'flagship';
-  return 'off';
+function mapSrModeToIntent(mode) { return superResIntent(mode); }
+
+// Release gate: only the measured original native FSR release mode passed
+// quality so far. A verified package alone is not a model-execution/quality pass.
+const VALIDATED_NATIVE_SR_MODES=Object.freeze(['fsr_easu']);
+const VALIDATED_NATIVE_INTERP_MODES=Object.freeze([]);
+function getAdvancedModeState(field,key){
+  const ai=state.aiStatus||{},enh=state.player.enhancement||{},platform=getPlatformRuntime();
+  const native=mpvRemote?.isEmbedded()?mpvRemote.getState():null;
+  const nativeReady=canUseEmbeddedNativeMpv()&&!nativeRecoveryBlockedForCurrentSource();
+  const specs=getConfirmedMediaSpecs();const rect=$('#playerStage')?.getBoundingClientRect();
+  const ratio=Number(window.devicePixelRatio)||1,wt=webgl?.getTelemetry?.()||{};
+  const softwareReady=!isWebCodecsActive()&&!native&&Boolean(webgl?.active||webgl?.gl&&!webgl.gl.isContextLost?.());
+  const h=getL4HardwareState();const quarantine={};
+  for(const k of ADVANCED_SR_KEYS){const why=nativeQuarantineReason('super_res',k);if(why)quarantine[`super_res:${k}`]=why;}
+  for(const k of ADVANCED_INTERP_KEYS){const why=nativeQuarantineReason('interp',k);if(why)quarantine[`interp:${k}`]=why;}
+  const result=advancedModeState(field,key,{open:state.player.open,sr:enh.super_res,interp:enh.interp,
+    loading:Boolean(state.player.isLoadingSource),pending:Boolean(state.player.isLoadingSource||native?.renderReconfigPending),width:specs.width,height:specs.height,
+    outputWidth:rect?.width>0?Math.round(rect.width*ratio):null,outputHeight:rect?.height>0?Math.round(rect.height*ratio):null,
+    touch:isTouchPlayerShell(),reduceWork:platform.reduceBackgroundWork,nativeReady,
+    nativeFsrVerified:nativeReady&&ai.mpv_gpu_ready===true,softwareReady,
+    observed:native?.observedSuperRes??wt.effectiveSrMode,observedInterp:native?null:wt.effectiveInterp,
+    l4Eligible:h.l4Eligible,rtxSupported:state.hardware?.supports_rtx_video===true,
+    verifiedNativeSr:VALIDATED_NATIVE_SR_MODES,verifiedNativeInterp:VALIDATED_NATIVE_INTERP_MODES,quarantine,
+    assetReady:{fsr_easu:ai.mpv_gpu_ready===true,cas_light:ai.mpv_gpu_ready===true,rtx_vsr:ai.mpv_gpu_ready===true,
+      art_cnn_c4_f16:ai.shaders_pro_ready===true,art_cnn_c4_f32:ai.shaders_pro_ready===true,
+      anime4k_small:ai.shaders_pro_ready===true,anime4k_medium:ai.shaders_pro_ready===true,anime4k_large:ai.shaders_pro_ready===true,
+      span_onnx:ai.l4_span_ready===true,real_esrgan_onnx:ai.l4_realesrgan_ready===true,animejanai_onnx:ai.l4_animejanai_ready===true,
+      rife_v4_25_lite:ai.rife_lite_ready===true,rife_v4_26_heavy:ai.rife_heavy_ready===true}});
+  if(key==='off'&&nativeRecoveryBlockedForCurrentSource())return {...result,retryable:true,reason:'当前原生线路已隔离，可手动重新验证'};
+  return result;
+}
+function syncAdvancedModeUi(){
+  let retryable=false,selectedReason='';
+  for(const [field,selector,attr] of [['super_res','#advancedSrModeRow [data-sr-mode]','srMode'],['interp','#advancedInterpModeRow [data-interp-mode]','interpMode']]){
+    $$(selector).forEach(b=>{const v=getAdvancedModeState(field,b.dataset[attr]);retryable ||= Boolean(v.retryable);
+      b.disabled=!v.enabled||v.pending;b.classList.toggle('active',Boolean(v.selected));b.classList.toggle('pack-locked',!v.enabled);
+      b.setAttribute('aria-pressed',String(Boolean(v.selected)));b.setAttribute('aria-disabled',String(b.disabled));b.title=v.reason||'';
+      if(v.selected&&v.reason)selectedReason=v.reason;
+    });
+  }
+  const retry=$('#advancedModeRetryRow');if(retry)retry.hidden=!retryable;
+  const info=$('#advancedModeState');if(info)info.textContent=selectedReason||'按实际设备与模式核验显示';
+}
+function requestAdvancedMode(field,key){
+  const v=getAdvancedModeState(field,key);
+  if(!v.enabled||v.pending){if(v.reason)showGestureToast(v.reason,2100);return false;}
+  if(!['super_res','interp'].includes(field))return false;
+  state.player._advancedDefaultDeferred=false;
+  state.player.enhancement[field]=key;
+  applyEnhancementPipeline();refreshMobilePlayerUi();
+  showGestureToast(key==='off'?'已请求关闭':`已请求 ${field==='super_res'?(SR_LABELS[key]||key):(INTERP_LABELS[key]||key)}；等待实际确认`,1700);
+  return true;
+}
+
+function flagshipAssetReady(mode, ai = state.aiStatus || {}) {
+  switch (normalizeFlagshipModel(mode)) {
+    case 'span_onnx': return ai.l4_span_ready === true;
+    case 'real_esrgan_onnx': return ai.l4_realesrgan_ready === true;
+    case 'animejanai_onnx': return ai.l4_animejanai_ready === true;
+    default: return ai.l4_span_ready === true || ai.l4_realesrgan_ready === true || ai.l4_animejanai_ready === true;
+  }
+}
+
+function flagshipUnavailableReason(mode, ai = state.aiStatus || {}) {
+  if (!ai.mpv_gpu_ready) return 'native-mpv-gpu';
+  if (!getL4HardwareState().l4Eligible) return 'hardware';
+  if (!flagshipAssetReady(mode, ai)) return 'ai-sr-rife-dml';
+  return '';
 }
 
 function resolveSrIntentToMode(intent) {
@@ -9424,16 +9648,13 @@ function resolveSrIntentToMode(intent) {
     const ai = state.aiStatus || {};
     const { l4Eligible } = getL4HardwareState();
     const pref = normalizeFlagshipModel(state.settings.flagshipModel);
-    const spanReady = Boolean(ai.l4_span_ready || ai.l4_sr_ready);
-    const animeReady = Boolean(ai.l4_animejanai_ready || ai.l4_anime_ready);
-    if (pref === 'span_onnx' && l4Eligible && spanReady) return 'span_onnx';
-    if (pref === 'animejanai_onnx' && l4Eligible && animeReady) return 'animejanai_onnx';
-    if (l4Eligible) {
-      if (isAnime && animeReady) return 'animejanai_onnx';
-      if (spanReady) return 'span_onnx';
-      if (animeReady) return 'animejanai_onnx';
-    }
-    return isAnime ? 'anime4k_large' : hasNvidiaRtx ? 'rtx_vsr' : 'art_cnn_c4_f32';
+    if (!ai.mpv_gpu_ready || !l4Eligible) return null;
+    if (pref !== 'auto') return flagshipAssetReady(pref, ai) ? pref : null;
+    if (isAnime && flagshipAssetReady('animejanai_onnx', ai)) return 'animejanai_onnx';
+    if (flagshipAssetReady('span_onnx', ai)) return 'span_onnx';
+    if (flagshipAssetReady('real_esrgan_onnx', ai)) return 'real_esrgan_onnx';
+    if (flagshipAssetReady('animejanai_onnx', ai)) return 'animejanai_onnx';
+    return null;
   }
   return 'off';
 }
@@ -10112,7 +10333,7 @@ function getL4HardwareState() {
   const isDiscrete = Boolean(ai.is_discrete_gpu ?? hw.is_discrete_gpu);
   const l4Eligible = Boolean(ai.l4_hw_eligible ?? (isDiscrete && vramMb >= 5600));
   const l4RifeConcurrentOk = Boolean(ai.l4_rife_concurrent_ok);
-  const l4SrReady = Boolean(ai.l4_sr_ready || ai.l4_span_ready || ai.l4_animejanai_ready || ai.l4_anime_ready);
+  const l4SrReady = flagshipAssetReady('auto', ai);
   return {
     isDesktopNative,
     isWindowsHost,
@@ -10131,13 +10352,13 @@ function syncL4ChipStates() {
   const chips = [
     {
       el: $('#chipL4Span'),
-      ready: Boolean(ai.l4_span_ready ?? ai.l4_sr_ready),
+      ready: flagshipAssetReady('span_onnx', ai),
       baseTitle: 'PC 6GB+ 独显发烧档：SPAN x2 ONNX DirectML（未装扩展包自动平滑回落 L2）',
       readyTitle: '✦ 已解锁：SPAN x2 ONNX DirectML 发烧超分（点击下方切换原生 GPU 引擎运行）',
     },
     {
       el: $('#chipL4Anime'),
-      ready: Boolean(ai.l4_anime_ready ?? ai.l4_animejanai_ready ?? ai.l4_sr_ready),
+      ready: flagshipAssetReady('animejanai_onnx', ai),
       baseTitle: 'PC 6GB+ 独显发烧档：2x-AnimeJaNai ONNX DirectML（未装扩展包自动平滑回落 L2）',
       readyTitle: '✦ 已解锁：2x-AnimeJaNai ONNX DirectML 动漫发烧超分（点击下方切换原生 GPU 引擎运行）',
     },
@@ -10176,7 +10397,7 @@ function formatNativeActiveEngineLabel() {
   if (sr === 'animejanai_onnx') {
     parts.push(`${vsTag} · 2x-AnimeJaNai V3 HD`);
   } else if (sr === 'real_esrgan_onnx') {
-    parts.push(`${vsTag} · Real-ESRGAN x2`);
+    parts.push(`${vsTag} · APISR ×2`);
   } else if (sr === 'span_onnx') {
     parts.push(`${vsTag} · SPAN x2`);
   } else if (sr === 'rtx_vsr') {
@@ -10220,7 +10441,7 @@ function updateNativeGpuBadge() {
   const section = $('#nativeGpuSection');
   const ai = state.aiStatus || {};
   const embeddedReady = canUseEmbeddedNativeMpv();
-  const hasL4Ready = Boolean(ai.l4_sr_ready || ai.l4_span_ready || ai.l4_animejanai_ready || ai.l4_anime_ready);
+  const hasL4Ready = flagshipAssetReady('auto', ai);
 
   if (section) {
     // Only show native mpv switcher when true single-window HWND embedding is active (Biro Desktop).
@@ -10635,10 +10856,13 @@ async function launchNativeGpuPlayback({
   hwdecOverride = null,
   startSecOverride = null,
   streamUrlOverride = null,
-  forceStandalone = false,
   silent = false,
 } = {}) {
   const launchLoadId = state.player.streamLoadId;
+  if(nativeRecoveryBlockedForCurrentSource()){
+    if(!silent)showGestureToast('当前线路原生模式已隔离，请先在高级画质中手动重新验证',2200);
+    return false;
+  }
   if (!silent || !state.aiStatus?.mpv_gpu_ready) {
     await fetchAiStatus();
   }
@@ -10697,7 +10921,8 @@ async function launchNativeGpuPlayback({
   const durHint = getActivePlaybackDuration();
   const title = state.player.detail?.item?.title || 'Biro 影院';
   const host = getNativeHostInfo();
-  const canEmbed = !forceStandalone && isWindowsDesktop() && Boolean(host.supported && Number(host.wid) > 0);
+  const hostWid = Number(host.wid);
+  const canEmbed = isWindowsDesktop() && Boolean(host.supported && Number.isSafeInteger(hostWid) && hostWid > 0);
   if (!canEmbed) {
     // Hard single-window invariant: NEVER pop out a separate external mpv window!
     if (!silent) {
@@ -10708,6 +10933,7 @@ async function launchNativeGpuPlayback({
   const speed = Number(videoEl?.playbackRate) || 1.0;
   const volume = Math.round((videoEl?.volume ?? 1.0) * 100);
   const muted = Boolean(videoEl?.muted);
+  const resumeHtmlAfterFailedNative = !videoEl?.paused && Boolean(videoEl?.currentSrc);
 
   if (!silent) {
     const modeHint = canEmbed
@@ -10735,16 +10961,30 @@ async function launchNativeGpuPlayback({
     enterEmbeddedNativeHost();
   }
   try {
+    // Wait for the real desktop bridge to acknowledge activation of this exact
+    // hosted HWND; a request cannot itself prove a native surface exists.
+    const hostAckDeadline = performance.now() + 1800;
+    while (currentPlayback(launchLoadId) && performance.now() < hostAckDeadline) {
+      const observed = getNativeHostInfo();
+      if (observed.supported && observed.active && Number(observed.wid) === hostWid) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const observedHost = getNativeHostInfo();
+    if (!currentPlayback(launchLoadId)) return false;
+    if (!observedHost.supported || !observedHost.active || Number(observedHost.wid) !== hostWid) {
+      throw new Error('当前内嵌播放器宿主未确认');
+    }
     const res = await apiPost('/api/native-player/launch', {
       stream_url: resolvedStreamUrl,
       title,
       start_sec: posSec,
       super_res: sr,
+      sr_strength: Math.min(1.5,Math.max(0.5,Number(enh.sr_strength)||1)),
       interp: interp === 'rife_lite_half_scale' ? 'rife_60fps' : interp === 'temporal_smooth' ? 'display_resample' : 'off',
       rtx_hdr: rtxHdr,
       hwdec_mode: hwdecMode,
       aspect_mode: getVideoFitMode(),
-      wid: canEmbed ? Number(host.wid) : null,
+      wid: hostWid,
       speed,
       volume,
       muted,
@@ -10757,19 +10997,22 @@ async function launchNativeGpuPlayback({
       vs_backend: state.settings.vsBackend || 'auto',
     }, { timeoutMs: 14000, retries: 0, signal: playbackSession.controller.signal });
     if (!currentPlayback(launchLoadId)) {
+      if (res?.session?.session_id) apiPost('/api/native-player/stop', {expected_session_id:res.session.session_id}, {retries:0}).catch(() => {});
       if (!state.player.open && canEmbed) exitEmbeddedNativeHost({ stopMpv: true, suppressResume: true });
       state.player._suppressMpvStopResume = false;
       return false;
     }
     if (res.ok && res.session) {
-      const embedded = Boolean(canEmbed && res.session.embedded);
-      videoEl?.pause();
-      if (embedded) {
-        webgl?.stop();
-        if (interpOverride != null) state.player.enhancement.interp = interpOverride;
-      } else {
-        exitEmbeddedNativeHost({ stopMpv: false });
+      if (res.session.embedded !== true || !res.session.session_id || Number(res.session.wid) !== hostWid
+          || !getNativeHostInfo().active || Number(getNativeHostInfo().wid) !== hostWid) {
+        if (res.session.session_id) apiPost('/api/native-player/stop', {expected_session_id:res.session.session_id}, {retries:0}).catch(() => {});
+        exitEmbeddedNativeHost({ stopMpv: true, suppressResume: true });
+        throw new Error('原生引擎未绑定当前统一播放器，已取消');
       }
+      const embedded = true;
+      videoEl?.pause();
+      webgl?.stop();
+      if (interpOverride != null) state.player.enhancement.interp = interpOverride;
       state.player._nativeSessionGeneration = launchLoadId;
       mpvRemote.start({
         title,
@@ -10828,12 +11071,14 @@ async function launchNativeGpuPlayback({
       return true;
     }
     if (canEmbed) exitEmbeddedNativeHost({ stopMpv: false });
+    if (resumeHtmlAfterFailedNative) videoEl?.play().catch(() => {});
     state.player._suppressMpvStopResume = false;
     if (!silent) showToast(res.error || '启动原生引擎失败', 3600);
     return false;
   } catch (e) {
     if (!currentPlayback(launchLoadId)) return false;
     if (canEmbed) exitEmbeddedNativeHost({ stopMpv: false });
+    if (resumeHtmlAfterFailedNative) videoEl?.play().catch(() => {});
     state.player._suppressMpvStopResume = false;
     if (!silent) showToast(`启动原生引擎失败：${e.message}`, 3600);
     return false;
@@ -12474,20 +12719,15 @@ function syncEnhancementUi() {
   const srLockedMap = {
     cinema: isWinDesk && !aiSt.mpv_gpu_ready ? 'native-mpv-gpu' : '',
     anime: isWinDesk && !aiSt.mpv_gpu_ready ? 'native-mpv-gpu' : '',
-    flagship: isWinDesk
-      ? !aiSt.mpv_gpu_ready
-        ? 'native-mpv-gpu'
-        : !aiSt.l4_sr_ready
-          ? 'ai-sr-rife-dml'
-          : ''
-      : '',
+    flagship: isWinDesk ? flagshipUnavailableReason(state.settings.flagshipModel, aiSt) : '',
   };
   $$('#srIntentRow [data-sr-intent]').forEach((b) => {
     const it = b.dataset.srIntent;
     const reqPack = srLockedMap[it] || '';
+    const candidate=resolveSrIntentToMode(it);const gate=candidate?getAdvancedModeState('super_res',candidate):null;
     b.classList.toggle('active', it === activeIntent);
-    b.classList.toggle('pack-locked', Boolean(reqPack));
-    b.title = reqPack ? `需先下载「${PACK_DISPLAY_NAMES[reqPack] || reqPack}」` : '';
+    b.classList.toggle('pack-locked', Boolean(reqPack||gate&&!gate.enabled));
+    b.title = reqPack === 'hardware' ? '需满足 6GB 级独立显卡与当前运行条件' : reqPack ? `需先下载「${PACK_DISPLAY_NAMES[reqPack] || reqPack}」` : gate&&!gate.enabled?gate.reason:'';
   });
   $$('#popoverAi .seg-row[data-field]').forEach((row) => {
     const field = row.dataset.field;
@@ -12502,24 +12742,35 @@ function syncEnhancementUi() {
               : ''
           : '';
         b.classList.toggle('pack-locked', Boolean(reqPack));
-        b.title = reqPack ? `需先下载「${PACK_DISPLAY_NAMES[reqPack] || reqPack}」` : '';
+        b.title = reqPack === 'hardware' ? '需满足 6GB 级独立显卡与当前运行条件' : reqPack ? `需先下载「${PACK_DISPLAY_NAMES[reqPack] || reqPack}」` : '';
       }
     });
   });
 
+  const nativeRender = isEmbeddedNativeActive() ? mpvRemote.getState() : null;
   const srLbl = $('#aiSrStatus');
-  if (srLbl) srLbl.textContent = '请求：' + (SR_LABELS[enh.super_res] || '关闭');
+  if (srLbl) {
+    srLbl.textContent = nativeRender?.renderReconfigPending ? '正在核验 GPU 画质…' :
+      state.player._advancedDefaultDeferred&&enh.super_res==='off'?'默认高级模式暂不可用 · 原画':
+      nativeRender?.observedSuperRes && nativeRender.observedSuperRes === enh.super_res
+        ? '着色器回读：' + (SR_LABELS[nativeRender.observedSuperRes] || nativeRender.observedSuperRes)
+        : '请求：' + (SR_LABELS[enh.super_res] || '关闭');
+  }
+  const nativeStrengthConfirmed = nativeRender && ['fsr_easu','cas_light'].includes(enh.super_res)
+    && nativeRender.observedSuperRes === enh.super_res && Number.isFinite(nativeRender.effectiveSrStrength)
+    && !nativeRender.renderReconfigPending;
+  const strengthDisabled = nativeRender ? !nativeStrengthConfirmed : enh.super_res === 'off' || enh.super_res === 'rtx_vsr' || webgl.isHardwareRtxDirectActive();
   const srStrengthRow = $('#srStrengthRow');
   if (srStrengthRow) {
     // Keep row in layout (dimmed/disabled instead of display:none) so #popoverAi height never jumps!
     srStrengthRow.classList.remove('hidden');
-    srStrengthRow.classList.toggle('is-disabled', enh.super_res === 'off' || enh.super_res === 'rtx_vsr' || webgl.isHardwareRtxDirectActive());
+    srStrengthRow.classList.toggle('is-disabled', Boolean(strengthDisabled));
   }
   const srRange = $('#srStrengthRange');
   const srVal = $('#srStrengthVal');
   const pctVal = Math.round((enh.sr_strength ?? 1.0) * 100);
-  if (srRange) srRange.value = String(pctVal);
-  if (srVal) srVal.textContent = `${pctVal}%`;
+  if (srRange) { srRange.value=String(pctVal); srRange.disabled=Boolean(strengthDisabled); }
+  if (srVal) srVal.textContent = nativeRender && !nativeStrengthConfirmed ? '未确认' : `${pctVal}%`;
   const interpLbl = $('#aiInterpStatus');
   if (interpLbl) interpLbl.textContent = '请求：' + (INTERP_LABELS[enh.interp] || '原帧率');
 
@@ -12543,14 +12794,18 @@ function syncEnhancementUi() {
   const curFlagship = normalizeFlagshipModel(state.settings.flagshipModel);
   const curBackend = state.settings.vsBackend || 'auto';
   $$('#flagshipModelRow [data-flagship-model]').forEach((b) => {
-    b.classList.toggle('active', b.dataset.flagshipModel === curFlagship);
+    const mode = normalizeFlagshipModel(b.dataset.flagshipModel);
+    const reason = isWinDesk ? flagshipUnavailableReason(mode, aiSt) : '';
+    b.classList.toggle('active', mode === curFlagship);
+    b.classList.toggle('pack-locked', Boolean(reason));
+    b.title = reason === 'hardware' ? '当前硬件不满足旗舰模型要求' : reason ? '所选模型尚未就绪；不会替换为其他旗舰模型' : '';
   });
   $$('#vsBackendRow [data-vs-backend]').forEach((b) => {
     b.classList.toggle('active', b.dataset.vsBackend === curBackend);
   });
   const tuneSum = $('#aiEngineTuneSummary');
   if (tuneSum) {
-    const mLbl = { auto: '自动', span_onnx: 'SPAN', animejanai_onnx: 'AnimeJaNai' }[curFlagship] || '自动';
+    const mLbl = { auto: '自动', span_onnx: 'SPAN', real_esrgan_onnx: 'APISR ×2', animejanai_onnx: 'AnimeJaNai' }[curFlagship] || '自动';
     const bLbl = curBackend === 'tensorrt' ? 'TRT' : curBackend === 'directml' ? 'DML' : (state.aiStatus?.tensorrt_ready ? 'TRT' : '自动');
     tuneSum.textContent = mLbl === '自动' && bLbl === '自动' ? '自动' : `${mLbl} · ${bLbl}`;
   }
@@ -12558,6 +12813,7 @@ function syncEnhancementUi() {
   updateNativeGpuBadge();
   syncPurifyUi();
   updatePlayerEnhancementButtons();
+  syncAdvancedModeUi();
 }
 
 function updateSplitVisuals(ratio) {
@@ -12594,6 +12850,43 @@ function cancelActiveWhisper(notify = false) {
 }
 
 let nativeHotUpdateSeq = 0;
+// Only the current verified runtime generation and exact failed source are
+// quarantined. This memory is not a credential store or persisted preference.
+const nativeModeQuarantine=new Map();
+let nativeAutoRecoveryBlock=null;
+function nativeRuntimeGenerationKey(){return String(state.aiStatus?.mpv_exe_path||'runtime-unconfirmed');}
+function nativeRecoveryBlockedForCurrentSource(){return Boolean(nativeAutoRecoveryBlock && nativeAutoRecoveryBlock.runtime===nativeRuntimeGenerationKey() && nativeAutoRecoveryBlock.sourceKey===getSelectedStreamKey());}
+function nativeQuarantineReason(field,key){return nativeModeQuarantine.get(`${nativeRuntimeGenerationKey()}|${field}:${key}`)||'';}
+function retryAdvancedModes(){
+  const prefix=`${nativeRuntimeGenerationKey()}|`;for(const key of nativeModeQuarantine.keys())if(key.startsWith(prefix))nativeModeQuarantine.delete(key);
+  if(nativeAutoRecoveryBlock?.runtime===nativeRuntimeGenerationKey())nativeAutoRecoveryBlock=null;
+  syncEnhancementUi();refreshMobilePlayerUi();showGestureToast('已允许重新请求，请手动选择模式',1600);
+}
+function recoverQuarantinedNative(res,expected,loadId,sourceKey,knownPosition,requestedInterp){
+  if(!res?.recover_to_web||res.failed_session_id!==expected||!expected||!state.player.open||state.player.streamLoadId!==loadId||sourceKey!==getSelectedStreamKey())return false;
+  if(state.player._nativeRecoveryForSession===expected)return true;
+  state.player._nativeRecoveryForSession=expected;
+  const runtime=nativeRuntimeGenerationKey(),explain='当前原生模式未获实际画面确认，已隔离；可手动重新验证';
+  if(res.failed_super_res&&res.failed_super_res!=='off')nativeModeQuarantine.set(`${runtime}|super_res:${res.failed_super_res}`,explain);
+  if(res.failed_interp&&res.failed_interp!=='off'){
+    const mode=res.failed_interp==='display_resample'?'temporal_smooth':requestedInterp||res.failed_interp;
+    nativeModeQuarantine.set(`${runtime}|interp:${mode}`,explain);
+  }
+  nativeAutoRecoveryBlock={runtime,sourceKey};
+  const snapshot=res.recovery_snapshot||{};
+  const time=Number.isFinite(snapshot.confirmedTimePos)&&snapshot.confirmedTimePos>=0?snapshot.confirmedTimePos:knownPosition;
+  state.player.enhancement.super_res='off';state.player.enhancement.interp='off';state.player.enhancement.hdr_mode='auto_passthrough';
+  exitEmbeddedNativeHost({stopMpv:false,suppressResume:true});
+  // Keep exact episode/line selection and existing software brightness. Native
+  // track numbers are process-specific; never reinterpret them as browser IDs.
+  syncEnhancementUi();refreshMobilePlayerUi();
+  showGestureToast('原生画质未确认，已回退内置播放；线路与时间保留',3000);
+  if(!sourceKey){finishFailedPlayback(loadId,'decode');return true;}
+  const fallback=loadActiveStream(Math.max(0,Number(time)||0),{manualLine:true,forcedEngine:'browser_native',savedDur:Number(snapshot.duration)||0,autoplay:snapshot.paused!==true});
+  const fallbackLoadId=state.player.streamLoadId;
+  fallback.catch(()=>{if(currentPlayback(fallbackLoadId)&&getSelectedStreamKey()===sourceKey)finishFailedPlayback(fallbackLoadId,'decode');});
+  return true;
+}
 function applyEnhancementPipeline() {
   applyVideoFitToRenderers();
   const enh = state.player.enhancement;
@@ -12622,6 +12915,9 @@ function applyEnhancementPipeline() {
     requestRustPlayerPlan();
 
     const mySeq = ++nativeHotUpdateSeq;
+    const nativeExpected=mpvRemote.session?.session_id, nativeLoadId=state.player.streamLoadId;
+    const nativeSourceKey=getSelectedStreamKey(), nativeKnownPosition=getActivePlaybackTime();
+    const nativeRequestedInterp=String(enh.interp||'off');
     const ai = state.aiStatus || {};
     const effectiveInterp =
       enh.interp === 'rife_lite_half_scale'
@@ -12632,6 +12928,7 @@ function applyEnhancementPipeline() {
     mpvRemote
       .hotUpdate({
         super_res: enh.super_res || 'off',
+        sr_strength: Math.min(1.5,Math.max(0.5,Number(enh.sr_strength)||1)),
         interp: effectiveInterp,
         rtx_hdr: enh.hdr_mode === 'rtx_video_hdr',
         deband: Boolean(enh.deband),
@@ -12643,6 +12940,7 @@ function applyEnhancementPipeline() {
         vs_backend: state.settings.vsBackend || 'auto',
       })
       .then((res) => {
+        if(recoverQuarantinedNative(res,nativeExpected,nativeLoadId,nativeSourceKey,nativeKnownPosition,nativeRequestedInterp))return;
         if (mySeq !== nativeHotUpdateSeq || !state.player.open || !isEmbeddedNativeActive()) return;
         updateNativeGpuBadge();
         if (!res?.ok || (!res.applied && !res.needs_relaunch)) {
@@ -12652,7 +12950,7 @@ function applyEnhancementPipeline() {
         if (res.warnings?.length) showGestureToast(res.warnings.join('；'), 3200);
         if (res?.needs_relaunch) {
           launchNativeGpuPlayback({
-            startSecOverride: mpvRemote.getDisplayTime() || 0,
+            startSecOverride: getActivePlaybackTime(),
             silent: true,
           }).catch(() => {});
         }
@@ -12671,7 +12969,7 @@ function applyEnhancementPipeline() {
   if (
     state.player.open &&
     wantsNativePackFeature &&
-    canUseEmbeddedNativeMpv() &&
+    canUseEmbeddedNativeMpv() && !nativeRecoveryBlockedForCurrentSource() &&
     !state.player._autoLaunchingNative
   ) {
     state.player._autoLaunchingNative = true;
@@ -12887,6 +13185,7 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
     await exitCinemaPip({ keepOverlayHidden: false });
   }
   const continuingQuickPlay = state.player.open && state.player.detail == null && playerLoadingUi.getState().phase === 'resolving';
+  noteManualTrackSelection(); // invalidate any old launch/resume intent
   resetPlayerVisualStage();
   state.player.detail = detail;
   state.player.pendingPlaybackTarget = {kind:detail.item?.kind||'movie',id:detail.item?.id||'',title:detail.item?.title||''};
@@ -12954,8 +13253,10 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
               : 'art_cnn_c4_f16')
       : normDefaultSr;
 
+  const safeDefaultSr=['off','fsr_easu'].includes(resolvedTouchSr)?resolvedTouchSr:'off';
+  state.player._advancedDefaultDeferred=safeDefaultSr!==resolvedTouchSr;
   state.player.enhancement = {
-    super_res: resolvedTouchSr,
+    super_res: safeDefaultSr,
     sr_strength: savedSrStrength,
     hdr_mode: isTouch ? 'auto_passthrough' : (s.defaultHdr || 'auto_passthrough'),
     lut: s.defaultLut || 'none',
@@ -13005,8 +13306,12 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
   autoPilot.start();
 
   const session = beginEpisodeProgress(true);
+  const launchGeneration = state.player.streamLoadId;
+  const launchTrackEpoch = state.player.manualTrackSelectionEpoch;
   const savedEntry = await readEpisodeResume(detail, state.player.episodeIdx, getSavedEpisodeProgressEntry(detail.item.id, state.player.episodeIdx));
-  if (progressSession !== session || !currentPlayback(state.player.streamLoadId)) return;
+  if (progressSession !== session || !currentPlayback(launchGeneration)) return;
+  await stageSavedTrackResume(savedEntry?.trackResume, session, launchGeneration, launchTrackEpoch);
+  if (progressSession !== session || !currentPlayback(launchGeneration)) return;
   const resumeSec = resumeAt != null && Number.isFinite(Number(resumeAt)) ? Math.max(0, Number(resumeAt)) : (savedEntry?.pos || 0);
   await loadActiveStream(resumeSec, {
     manualLine,
@@ -13490,6 +13795,9 @@ function preparePlaybackTrackReload() {
   }
   state.player.trackSelectionScope = scope;
   state.player.confirmedRemuxTrack = null;
+  state.player.savedTrackProbe = null;
+  if (state.player.savedTrackResume?.scope !== scope) state.player.savedTrackResume = null;
+  if (state.player.trackResumeApplying?.scope !== scope) state.player.trackResumeApplying = null;
   audioTrackCtrl.clear(); // never leave an earlier source marked active while a new load is unresolved
 }
 function checkPlaybackTrackScope(stream) {
@@ -13499,8 +13807,95 @@ function checkPlaybackTrackScope(stream) {
     state.player.trackSubtitleRestore = null;
   }
   state.player.trackSelectionScope = scope;
+  if (state.player.savedTrackResume?.scope !== scope) state.player.savedTrackResume = null;
+  if (state.player.trackResumeApplying?.scope !== scope) state.player.trackResumeApplying = null;
 }
 function clearTrackSubtitleRestore() { state.player.trackSubtitleRestore = null; }
+function noteManualTrackSelection() {
+  state.player.manualTrackSelectionEpoch = (state.player.manualTrackSelectionEpoch || 0) + 1;
+  state.player.savedTrackResume = null;
+  state.player.savedTrackProbe = null;
+  if (state.player.trackResumeApplying) {
+    subtitleCtrl.cancelPendingSelection();
+    state.player.trackResumeApplying = null;
+  }
+}
+function readSavedTrackChoice(progress, identity) {
+  if (!progress || progress.deleted || progress.completed || !identity ||
+      String(progress.media_id) !== identity.media_id || String(progress.episode_id) !== identity.episode_id ||
+      !/^source-v2:[0-9a-f]{64}$/.test(progress.timeline_revision || '')) return null;
+  const audio = typeof progress.selected_audio_track === 'string' &&
+    /^(remux|native|hls):[0-9]{1,6}$/.test(progress.selected_audio_track) ? progress.selected_audio_track : null;
+  const subtitle = typeof progress.selected_subtitle_track === 'string' &&
+    /^(off|embedded:[0-9]{1,6})$/.test(progress.selected_subtitle_track) ? progress.selected_subtitle_track : null;
+  // Local external/Whisper files and native-mpv numeric IDs are not safely
+  // reconstructible from this record; retain the real defaults, never guess.
+  if (!audio && !subtitle) return null;
+  return { revision: progress.timeline_revision, audio, subtitle };
+}
+async function sourceTrackBinding(key) {
+  if (!key || !globalThis.crypto?.subtle) return 'source-v1';
+  try {
+    const bytes = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
+    return 'source-v2:' + Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2, '0')).join('');
+  } catch { return 'source-v1'; }
+}
+async function stageSavedTrackResume(choice, session, generation, epoch) {
+  if (!choice || epoch !== state.player.manualTrackSelectionEpoch ||
+      progressSession !== session || !currentPlayback(generation)) return false;
+  const scope = playbackTrackScope();
+  const streams = getActiveEpisodeStreams();
+  const key = getCanonicalStreamKey(streams[state.player.streamIdx] || streams[0]);
+  const actualBinding = await sourceTrackBinding(key);
+  if (!scope || choice.revision !== actualBinding || actualBinding === 'source-v1' ||
+      scope !== playbackTrackScope() || epoch !== state.player.manualTrackSelectionEpoch ||
+      progressSession !== session || !currentPlayback(generation)) return false;
+  state.player.savedTrackResume = { ...choice, scope, epoch };
+  return true;
+}
+async function maybeRestoreSavedBrowserTracks(generation) {
+  const request = state.player.savedTrackResume;
+  const probe = state.player.savedTrackProbe;
+  if (!request || !probe || probe.generation !== generation ||
+      state.player._browserFirstFrameGeneration !== generation || !currentPlayback(generation) ||
+      request.scope !== state.player.trackSelectionScope || request.scope !== playbackTrackScope() ||
+      request.epoch !== state.player.manualTrackSelectionEpoch) return false;
+  // One-shot consumption, before awaiting any decoder/tracks operation. A late
+  // frame or duplicate probe cannot repeat the old preference.
+  state.player.savedTrackResume = null;
+  state.player.savedTrackProbe = null;
+  state.player.trackResumeApplying = request;
+  const stillCurrent = () => currentPlayback(generation) && request.scope === state.player.trackSelectionScope &&
+    request.scope === playbackTrackScope() && request.epoch === state.player.manualTrackSelectionEpoch &&
+    state.player.trackResumeApplying === request;
+  try {
+    const subtitle = subtitleCtrl.getState();
+    if (request.subtitle === 'off') {
+      if (subtitle.enabled && stillCurrent()) await subtitleCtrl.selectTrack('off', probe.probed.tokenPrefix);
+    } else if (request.subtitle && stillCurrent()) {
+      const tracks = subtitle.tracks.filter(t => t.kind === 'embedded' && t.id === request.subtitle);
+      if (tracks.length === 1) {
+        try { await subtitleCtrl.selectTrack(tracks[0].id, probe.probed.tokenPrefix); } catch {}
+      }
+    }
+    if (!stillCurrent()) return false;
+    const audio = audioTrackCtrl.getState();
+    if (request.audio && request.audio !== audio.activeAudioId) {
+      const tracks = audio.audioTracks.filter(t => t.id === request.audio);
+      if (tracks.length === 1) {
+        // Normal existing controller requires actual route/HLS/native audio ACK.
+        // For remux the next generation's frame+probe confirms active UI anew.
+        await audioTrackCtrl.selectAudioTrack(tracks[0].id, {
+          hls: state.player.hls, videoEl,
+          onNeedRemuxAudioIdx: index => stillCurrent() ? requestRemuxAudioTrack(index) : { ok: false, stale: true },
+        });
+      }
+    }
+    return true;
+  } finally {
+    if (state.player.trackResumeApplying === request) state.player.trackResumeApplying = null;
+  }
+}
 // The resolved request and actual media URI must match, and the current generation must
 // have presented a frame. Keep this proof even if the asynchronous track probe arrives later.
 function confirmedRemuxTrackIndex(generation) {
@@ -13973,6 +14368,7 @@ async function loadActiveStream(
       effectiveRoute = 'ffmpeg_transcode';
     }
   }
+  if(nativeRecoveryBlockedForCurrentSource()&&['mpv_vulkan','mpv_d3d11','mpv_sw'].includes(effectiveRoute))effectiveRoute='browser_native';
   let forceNativeVideoEl = false;
   const loadStartAt = performance.now();
   const arbiterStreamKey = `${state.player.detail?.item?.id || ''}|ep${state.player.episodeIdx || 0}|${stream.id || stream.url || ''}`;
@@ -14424,6 +14820,10 @@ async function loadActiveStream(
           if (!currentPlayback(myLoadId) || !probed) return;
           applyProbeRemuxConfirmation(myLoadId);
           await restoreSameScopeSubtitle(probed, myLoadId);
+          if (currentPlayback(myLoadId) && state.player.savedTrackResume) {
+            state.player.savedTrackProbe = { generation: myLoadId, probed };
+            await maybeRestoreSavedBrowserTracks(myLoadId);
+          }
         }).catch(() => {});
         setTimeout(async () => {
           if (myLoadId !== state.player.streamLoadId || !state.player.open || videoEl.paused) return;
@@ -14638,7 +15038,8 @@ async function readEpisodeResume(detail, idx, fallback) {
     const res = await apiGet('/api/episode-progress?' + p.toString());
     if (!res?.ok || !res.progress) return fallback;
     if (res.progress.deleted || res.progress.completed) return { pos: 0, dur: Number(res.progress.duration_ms || 0) / 1000 };
-    return { pos: Number(res.progress.position_ms || 0) / 1000, dur: Number(res.progress.duration_ms || 0) / 1000 };
+    return { pos: Number(res.progress.position_ms || 0) / 1000, dur: Number(res.progress.duration_ms || 0) / 1000,
+      trackResume: readSavedTrackChoice(res.progress, identity) };
   } catch { return fallback; }
 }
 function queueEpisodeProgress(pos, dur, completed = false) {
@@ -14653,10 +15054,7 @@ function queueEpisodeProgress(pos, dur, completed = false) {
   const hasActiveFrame = state.player._browserFirstFrameGeneration === state.player.streamLoadId ||
     ((isEmbeddedNativeActive() || isWebCodecsActive()) && playbackSession.phase === 'playing');
   const sourceKey = hasActiveFrame ? currentActiveSource()?.key : null;
-  const sourceRevision = sourceKey && globalThis.crypto?.subtle ?
-    globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(sourceKey))
-      .then(hash => 'source-v2:' + Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join(''))
-      .catch(() => 'source-v1') : Promise.resolve('source-v1');
+  const sourceRevision = sourceTrackBinding(sourceKey);
   const snapshot = { ...session.identity, session_id: session.session_id, position_ms: positionMs, duration_ms: durationMs,
     completed, selected_audio_track: safeTrack(mpvRemote.isActive() ? mpvRemote.activeAid : audioTrackCtrl.getState()?.activeAudioId),
     selected_subtitle_track: safeTrack(mpvRemote.isActive() ? mpvRemote.activeSid : subtitleCtrl.getState()?.activeTrackId),
@@ -15256,9 +15654,12 @@ async function toggleCinemaPip() {
         } catch {
           absUrl = rawSrc;
         }
-        if (/^https?:\/\//i.test(absUrl)) {
+        let nativePipUrl = false;
+        try { const u = new URL(absUrl); nativePipUrl = u.origin===window.location.origin && !u.username && !u.password && !u.hash && /^\/api\/media\/[a-f0-9]{64}(?:\/(?:remux|transcode))?$/i.test(u.pathname); } catch {}
+        if (nativePipUrl) {
+          if (state.player.iosNativePipPending) return;
           closeMobileSheet();
-          const curSec = Number(videoEl?.currentTime) || 0;
+          const curSec = Math.max(0,getActivePlaybackTime());
           const rate = Number(videoEl?.playbackRate) || 1;
           if (webgl?.active) {
             state.player.suspendedWebglForIosPip = true;
@@ -15267,13 +15668,12 @@ async function toggleCinemaPip() {
             videoEl.style.opacity = '1';
             videoEl.style.visibility = 'visible';
           }
-          if (state.player.iosNativePipPending) return;
           state.player.iosNativePipPending = true;
           state.player.iosNativePipGeneration = state.player.streamLoadId;
           const wasPlaying = !videoEl.paused && !videoEl.ended;
           videoEl?.pause?.();
           const requested = window.__BIRO_NATIVE__.enterIosPip(absUrl, curSec, rate, wasPlaying);
-          if (requested) return;
+          if (requested) { showGestureToast('系统画中画使用标准视频画面；退出恢复播放器画质',2300); return; }
           state.player.iosNativePipPending = false;
           if (wasPlaying) videoEl.play?.().catch(() => {});
           if (state.player.suspendedWebglForIosPip) {
@@ -15407,6 +15807,7 @@ async function closePlayer({ fromHostWindow = false } = {}) {
   state.player.selectedAudioIdx = null;
   state.player.trackSelectionScope = null;
   state.player.confirmedRemuxTrack = null;
+  noteManualTrackSelection();
   clearTrackSubtitleRestore();
   activeStreamProxyTokenPrefix = '';
 
@@ -16175,6 +16576,20 @@ function setPlayerSleepTimer(mode) {
   syncMoreToolsUi();
 }
 
+let brightnessOsdTimer = null;
+
+function showBrightnessOsd(val) {
+  const pct = clampPlayerBrightness(val);
+  const osd = $('#brightnessOsd');
+  const fill = $('#brightnessOsdFill');
+  const lbl = $('#brightnessOsdPct');
+  if (fill) fill.style.width = `${((pct-50)/80)*100}%`;
+  if (lbl) lbl.textContent = `${pct}%`;
+  if (osd) osd.classList.add('is-visible');
+  clearTimeout(brightnessOsdTimer);
+  brightnessOsdTimer = setTimeout(() => osd?.classList.remove('is-visible'), 900);
+}
+
 function clampPlayerBrightness(pct) {
   const n=Number(pct ?? 100);
   return Math.max(50, Math.min(130, Number.isFinite(n) ? Math.round(n) : 100));
@@ -16189,13 +16604,18 @@ function softwarePlayerBrightnessAvailable() {
 function syncPlayerBrightnessUi() {
   const pct=clampPlayerBrightness(state.player.brightnessPct);
   const supported=softwarePlayerBrightnessAvailable();
-  const range=$('#moreBrightnessRange'), label=$('#moreBrightnessVal');
-  if(range){
-    range.value=String(pct);range.disabled=!supported;
+  const display=supported?`${pct}%`:'原生不可调';
+  for (const range of [$('#moreBrightnessRange'),$('#mMoreBrightnessRange')]) {
+    if(!range)continue;
+    if(range.value!==String(pct))range.value=String(pct);
+    if(range.disabled!==!supported)range.disabled=!supported;
     range.setAttribute('aria-disabled',String(!supported));
+    range.setAttribute('aria-valuetext',display);
     range.title=supported?'软件画面亮度（不改变系统亮度）':'当前原生播放器不支持此软件亮度调节';
   }
-  if(label)label.textContent=supported?`${pct}%`:'原生不可调';
+  for (const label of [$('#moreBrightnessVal'),$('#mMoreBrightnessVal')]) if(label&&label.textContent!==display)label.textContent=display;
+  const hint=$('[data-m-brightness-hint]');
+  if(hint)hint.textContent=supported?'仅调整播放画面，不改变系统亮度':'当前原生输出不支持软件亮度调节';
 }
 
 function applyPlayerBrightness(pct) {
@@ -16692,7 +17112,7 @@ function bindPlayerControls() {
     }
   });
 
-  window.__biroNativePipChanged = (active, handoffSec, wasPlaying) => {
+  window.__biroNativePipChanged = async (active, handoffSec, wasPlaying) => {
     const isPip = Boolean(active);
     const hasHandoff = typeof handoffSec === 'number' && Number.isFinite(handoffSec);
     const isIosHandoff = hasHandoff || state.player.iosNativePipPending || state.player.iosNativePipActive;
@@ -16718,14 +17138,26 @@ function bindPlayerControls() {
       $('#pipStageCover')?.classList.add('hidden');
       $('#pipFloatingReturnPill')?.classList.add('hidden');
       if (returningFromIosPip && state.player.open && videoEl) {
-        if (hasHandoff && handoffSec > 0.5 && Number.isFinite(videoEl.duration || Infinity)) {
+        const resumeLoadId=state.player.streamLoadId;
+        const resumeVideo=videoEl;
+        let handoffOk=true;
+        if (hasHandoff && handoffSec>=0) {
+          const target=Math.min(handoffSec,Math.max(0,(getActivePlaybackDuration()||handoffSec+1)-0.5));
+          let timer;
           try {
-            seekActivePlayback(Math.min(handoffSec, Math.max(0, (getActivePlaybackDuration() || handoffSec + 1) - 0.5))).catch(() => {});
-          } catch {}
+            handoffOk=await Promise.race([Promise.resolve(seekActivePlayback(target)).then(async ok=>{
+              if(ok===false || resumeLoadId!==state.player.streamLoadId) return false;
+              if (resumeVideo.seeking) await new Promise(resolve=>{
+                const done=()=>{resumeVideo.removeEventListener('seeked',done);resolve();};
+                resumeVideo.addEventListener('seeked',done,{once:true});setTimeout(done,1300);
+              });
+              return resumeLoadId===state.player.streamLoadId && !resumeVideo.seeking && Math.abs(getActivePlaybackTime()-target)<1.0;
+            }),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),2200);})]);
+          }catch{handoffOk=false;}finally{clearTimeout(timer);}
         }
-        if (wasPlaying !== false) {
-          videoEl.play?.().catch(() => {});
-        }
+        if (!state.player.open || resumeLoadId!==state.player.streamLoadId || resumeVideo!==videoEl) return;
+        if (handoffOk && wasPlaying!==false) resumeVideo.play?.().catch(()=>{});
+        else if (!handoffOk) showGestureToast('画中画返回位置未确认，请点击继续',2000);
       }
       if (state.player.suspendedWebglForIosPip) {
         state.player.suspendedWebglForIosPip = false;
@@ -16957,29 +17389,39 @@ function bindPlayerControls() {
         return;
       }
       if (isWinDesk && intent === 'flagship') {
-        if (!ai.mpv_gpu_ready) {
-          promptRequiredPack('native-mpv-gpu', '旗舰 AI 超分');
-          return;
-        }
-        if (!ai.l4_sr_ready) {
-          promptRequiredPack('ai-sr-rife-dml', '旗舰 AI 超分 (SPAN / AnimeJaNai)');
+        const reason = flagshipUnavailableReason(state.settings.flagshipModel, ai);
+        if (reason) {
+          if (reason === 'hardware') showGestureToast('当前硬件不满足旗舰模型要求', 1600);
+          else promptRequiredPack(reason, '所选旗舰 AI 超分 (SPAN / APISR / AnimeJaNai)');
           return;
         }
       }
       const targetMode = resolveSrIntentToMode(intent);
+      if (!targetMode) {
+        showGestureToast('所选旗舰模型未就绪；保留当前实际画质模式', 1800);
+        return;
+      }
+      const gate=getAdvancedModeState('super_res',targetMode);
+      if(!gate.enabled){showGestureToast(gate.reason||'当前实测能力未确认；保留画质',2100);syncEnhancementUi();return;}
+      state.player._advancedDefaultDeferred=false;
       state.player.enhancement.super_res = targetMode;
       applyEnhancementPipeline();
       updateSettings({ defaultSuperRes: targetMode }, true);
       const labelMap = {
         off: 'AI 超分已关闭',
-        fsr: '已开启轻量通用（AMD FSR 1.0 + 防噪 CAS+）',
-        cinema: `已开启实拍影院（${SR_LABELS[targetMode] || targetMode}）`,
-        anime: `已开启动漫专线（${SR_LABELS[targetMode] || targetMode}）`,
-        flagship: `已开启旗舰 AI（${SR_LABELS[targetMode] || targetMode}）`,
+        fsr: '已请求轻量通用（FSR EASU）',
+        cinema: `已请求实拍影院（${SR_LABELS[targetMode] || targetMode}）`,
+        anime: `已请求动漫专线（${SR_LABELS[targetMode] || targetMode}）`,
+        flagship: `已请求旗舰 AI（${SR_LABELS[targetMode] || targetMode}）`,
       };
-      showGestureToast(labelMap[intent] || `已开启 ${SR_LABELS[targetMode] || targetMode}`, 1600);
+      showGestureToast(labelMap[intent] || `已请求 ${SR_LABELS[targetMode] || targetMode}`, 1600);
     });
   });
+
+  // Exact advanced requests, independent of high-level automatic intent.
+  $$('#advancedSrModeRow [data-sr-mode]').forEach(b=>b.addEventListener('click',()=>requestAdvancedMode('super_res',b.dataset.srMode)));
+  $$('#advancedInterpModeRow [data-interp-mode]').forEach(b=>b.addEventListener('click',()=>requestAdvancedMode('interp',b.dataset.interpMode)));
+  $('#advancedModeRetryBtn')?.addEventListener('click',()=>retryAdvancedModes());
 
   // Compact Collapsed Engine Tuning (旗舰模型 + 推理后端)
   $$('#flagshipModelRow [data-flagship-model]').forEach((btn) => {
@@ -16987,8 +17429,19 @@ function bindPlayerControls() {
       const nextModel = normalizeFlagshipModel(btn.dataset.flagshipModel);
       state.settings.flagshipModel = nextModel;
       updateSettings({ flagshipModel: nextModel }, true);
-      if (mapSrModeToIntent(state.player.enhancement.super_res) === 'flagship' || nextModel !== 'auto') {
-        state.player.enhancement.super_res = resolveSrIntentToMode('flagship');
+      const wantsFlagship = mapSrModeToIntent(state.player.enhancement.super_res) === 'flagship' || nextModel !== 'auto';
+      if (wantsFlagship) {
+        const reason = isWindowsDesktop() && !isTouchPlayerShell() ? flagshipUnavailableReason(nextModel) : '';
+        const target = reason ? null : resolveSrIntentToMode('flagship');
+        if (!target) {
+          syncEnhancementUi();
+          showGestureToast('所选模型尚未就绪，已保留选择；当前实际画质未改变', 1800);
+          return;
+        }
+        const gate=getAdvancedModeState('super_res',target);
+        if(!gate.enabled){syncEnhancementUi();showGestureToast(gate.reason||'该模型未确认可用',2100);return;}
+        state.player._advancedDefaultDeferred=false;
+        state.player.enhancement.super_res = target;
         applyEnhancementPipeline();
       } else {
         syncEnhancementUi();
@@ -17024,18 +17477,29 @@ function bindPlayerControls() {
       const allowOnline = mode !== 'original' && Boolean(consent?.checked);
       if (consent) consent.checked = false;
       const active = getActiveEpisodeStreams()[state.player.streamIdx] || getActiveEpisodeStreams()[0];
-      const streamUrl = active?._resolvedRawProxyUrl || active?._resolvedProxyUrl || state.player.activeStreamUrl || active?.url || '';
-      if (!streamUrl) { showToast('请先开始播放视频再生成 AI 字幕'); return; }
+      let streamUrl = '';
+      for (const v of [active?._resolvedRawProxyUrl,active?.raw_proxy_url,active?._resolvedProxyUrl,state.player.activeStreamUrl]) {
+        try {
+          const u=new URL(v,window.location.href);
+          if(u.origin===window.location.origin && !u.username&&!u.password&&!u.search&&!u.hash&&/^\/api\/media\/[a-f0-9]{64}$/.test(u.pathname)) {streamUrl=u.pathname;break;}
+        }catch{}
+      }
+      if (!streamUrl) { showToast('请先播放已授权的原始媒体再生成 AI 字幕'); return; }
       const status = $('#whisperSubStatus');
-      if (status) status.textContent = '启动中…';
+      if (status) status.textContent = '正在安全核验本地字幕组件…';
+      $('#btnCancelWhisperJob')?.classList.remove('hidden');
       try {
+        // Full trusted executable/model verification can exceed the default API
+        // timeout. Never automatically retry a job-creation request. If the user
+        // cancelled meanwhile, the late receipt below cancels its exact job id.
         const res = await apiPost('/api/subtitles/whisper/start', {
           stream_url: streamUrl, start_sec: Math.max(0, Math.floor(getActivePlaybackTime())),
           duration_sec: 600, mode, language: 'auto', allow_online_translation: allowOnline
-        });
+        }, {timeoutMs:120000,retries:0});
         const id = res?.job?.job_id;
         if (!current()) { if (id) apiPost('/api/subtitles/whisper/cancel', { job_id: id }).catch(() => {}); return; }
         if (!res?.ok || !id) {
+          $('#btnCancelWhisperJob')?.classList.add('hidden');
           if (status) status.textContent = '未就绪';
           if (res?.need_pack) promptRequiredPack(res.need_pack, 'Whisper 本地字幕', res.error || '');
           else showToast(res?.error || '启动 Whisper 字幕失败', 3600);
@@ -17084,7 +17548,8 @@ function bindPlayerControls() {
         whisperPollTimer = setTimeout(poll, 1000);
       } catch(err) {
         if (!current()) return;
-        if (status) status.textContent = '失败';
+        $('#btnCancelWhisperJob')?.classList.add('hidden');
+        if (status) status.textContent = '未能确认字幕任务';
         showToast('AI 字幕请求异常：' + (err?.message || err), 3000);
       }
     });
@@ -17139,6 +17604,10 @@ function bindPlayerControls() {
           syncEnhancementUi();
           return;
         }
+        if(field==='interp'){
+          if(val==='rife_lite_half_scale'){showGestureToast('旧 RIFE 模式未通过精确核验；请查看高级模式',2200);return;}
+          const gate=getAdvancedModeState('interp',val);if(!gate.enabled){showGestureToast(gate.reason||'当前插帧路径未确认',1800);return;}
+        }
         state.player.enhancement[field] = val;
         applyEnhancementPipeline();
         const settingFieldMap = {
@@ -17154,8 +17623,8 @@ function bindPlayerControls() {
             val === 'off'
               ? '运动补帧已关闭'
               : val === 'rife_lite_half_scale'
-                ? '已开启 RIFE 60 帧 AI 光流插帧（无感生效）'
-                : '已开启影院平滑补帧（无感生效）',
+                ? '已请求 RIFE 插帧，等待运行确认'
+                : '已请求平滑模式，效果见播放诊断',
           lut: val === 'none' ? '已恢复原色' : `色彩风格：${LUT_LABELS[val] || val}`,
           audio_dsp: `影院音效：${AUDIO_LABELS[val] || val}`,
         };
@@ -17169,13 +17638,17 @@ function bindPlayerControls() {
   });
 
   $('#srStrengthRange')?.addEventListener('input', (e) => {
-    const pct = Number(e.target.value) || 100;
+    if (e.target.disabled) return;
+    const pct = Math.min(150,Math.max(50,Number(e.target.value)||100));
     state.player.enhancement.sr_strength = pct / 100;
     saveUiPrefs({ srStrength: state.player.enhancement.sr_strength });
     const valEl = $('#srStrengthVal');
     if (valEl) valEl.textContent = `${pct}%`;
-    pushConfigToWebgl(state.player.enhancement);
+    if (!isEmbeddedNativeActive()) pushConfigToWebgl(state.player.enhancement);
     resetPopoverIdleTimer();
+  });
+  $('#srStrengthRange')?.addEventListener('change',(e)=>{
+    if (!e.target.disabled && isEmbeddedNativeActive()) applyEnhancementPipeline();
   });
 
   $('#toggleDeband')?.addEventListener('change', (e) => {
@@ -17697,20 +18170,6 @@ function bindPlayerControls() {
   let lastTouchTapTs = 0;
   let lastTouchTapX = 0;
   let singleTapTimer = null;
-  let brightnessOsdTimer = null;
-
-  const showBrightnessOsd = (val) => {
-    const pct = clampPlayerBrightness(val);
-    const osd = $('#brightnessOsd');
-    const fill = $('#brightnessOsdFill');
-    const lbl = $('#brightnessOsdPct');
-    if (fill) fill.style.width = `${((pct-50)/80)*100}%`;
-    if (lbl) lbl.textContent = `${pct}%`;
-    if (osd) osd.classList.add('is-visible');
-    clearTimeout(brightnessOsdTimer);
-    brightnessOsdTimer = setTimeout(() => osd?.classList.remove('is-visible'), 900);
-  };
-
   stage.addEventListener('pointerdown', (e) => {
     if (state.player.roiDrawActive) return;
     if (isMobilePlayerLocked()) {
@@ -18037,6 +18496,16 @@ function bindGlobalEvents() {
     if (state.searchPhase === 'expanded' && state.searchQuery) executeSearch(state.searchQuery);
     else if (state.searchPhase === 'compact') searchSuggest?.refresh();
   });
+  const returnToPredictionForEdit=()=>{
+    const input=$('#searchInput');const text=input?.value||'';
+    if(state.searchPhase!=='expanded'||!text.trim()||text.trim()===state.searchQuery)return;
+    state.searchReqSeq+=1;state.searchLoading=false;state.searchQuery='';state.searchResults=[];state.searchStats=null;state.searchPhase='compact';
+    const island=$('#searchIsland'),backdrop=$('#searchBackdrop');
+    island?.classList.remove('is-expanded');backdrop?.classList.remove('is-expanded');$('#collapseSearchBtn')?.classList.add('hidden');$('#searchTabsBar')?.classList.add('hidden');
+    if(island)applyIslandRect(island,computeCompactIslandRect());
+    renderSearchBody();searchSuggest?.refresh();
+  };
+  $('#searchInput')?.addEventListener('compositionend', returnToPredictionForEdit);
   $('#searchInput')?.addEventListener('input', (e) => {
     const q = e.target.value;
     $('#clearSearchInputBtn')?.classList.toggle('hidden', q.length === 0);
@@ -18045,7 +18514,7 @@ function bindGlobalEvents() {
     if (state.searchPhase === 'expanded' && !q.trim()) {
       clearTimeout(state.searchDebounce);
       collapseToCompactIsland();
-    }
+    }else if(!e.isComposing)returnToPredictionForEdit();
   });
   $('#searchInput')?.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;
@@ -18076,6 +18545,7 @@ function bindGlobalEvents() {
     }
     if (e.target.id === 'shuffleSearchIdleBtn') {
       state.searchIdleSeed = (state.searchIdleSeed || 1) + 1;
+      searchIdleSnapshot=null;
       renderSearchBody();
       return;
     }
@@ -19154,6 +19624,11 @@ function initPlatformBridge() {
     buildEpisodeChunks,
     getVideoFitMode,
     setVideoFitMode,
+    getPlayerBrightnessInfo:()=>({pct:clampPlayerBrightness(state.player.brightnessPct),supported:softwarePlayerBrightnessAvailable()}),
+    setPlayerBrightness:(pct)=>{
+      if(!softwarePlayerBrightnessAvailable()){syncPlayerBrightnessUi();return null;}
+      const value=applyPlayerBrightness(pct);showBrightnessOsd(value);return value;
+    },
     hasActiveCloudShare: () => Boolean(getActivePanSouStreamMeta()),
     getCloudShareState: () => {
       const meta = getActivePanSouStreamMeta();
@@ -19199,9 +19674,14 @@ function initPlatformBridge() {
       updatePlayerHeader();
       loadActiveStream(resume,{manualLine:true});
     },
+    getAdvancedModeState,
+    requestAdvancedMode,
+    retryAdvancedModes,
     setEnhancementField: (field, val) => {
-      if (field === 'super_res') state.player.enhancement.super_res = val;
-      else if (field === 'interp') state.player.enhancement.interp = val;
+      if (field === 'super_res'||field === 'interp'){
+        const gate=getAdvancedModeState(field,val);if(!gate.enabled){showGestureToast(gate.reason||'当前模式未确认',1900);return;}
+        state.player._advancedDefaultDeferred=false;state.player.enhancement[field]=val;
+      }
       else if (field === 'lut') state.player.enhancement.lut = val;
       else if (field === 'hdr_mode') state.player.enhancement.hdr_mode = val;
       else if (field === 'audio_dsp') state.player.enhancement.audio_dsp = val;
@@ -19267,19 +19747,21 @@ function initPlatformBridge() {
           audioHint: aud.audioTracks?.length ? `${aud.audioTracks.length} 条音轨` : '默认音轨',
         };
       },
-      selectSubtitle: (id) => { clearTrackSubtitleRestore(); return subtitleCtrl.selectTrack(id === '-1' ? 'off' : String(id), activeStreamProxyTokenPrefix); },
+      selectSubtitle: (id) => { noteManualTrackSelection(); clearTrackSubtitleRestore(); return subtitleCtrl.selectTrack(id === '-1' ? 'off' : String(id), activeStreamProxyTokenPrefix); },
       setSubSize: (size) => subtitleCtrl.setPrefs({ size }),
       adjustSubDelay: (delta) => {
         const cur = Number(subtitleCtrl.getState().delaySec || 0);
         subtitleCtrl.setPrefs({ delaySec: delta === 0 ? 0 : Math.round((cur + delta) * 10) / 10 });
       },
       resetSubDelay: () => subtitleCtrl.setPrefs({ delaySec: 0 }),
-      selectAudio: (id) =>
-        audioTrackCtrl.selectAudioTrack(id, {
+      selectAudio: (id) => {
+        noteManualTrackSelection();
+        return audioTrackCtrl.selectAudioTrack(id, {
           hls: state.player.hls,
           videoEl,
           onNeedRemuxAudioIdx: requestRemuxAudioTrack,
-        }),
+        });
+      },
     },
     seekBy: (sec) => seekBy(sec),
     togglePlayPause: (ripple) => togglePlayPause(ripple),
@@ -19393,6 +19875,10 @@ async function init() {
     },
     { passive: true }
   );
+
+  // Coalesce IME position/size changes without re-rendering either recommendation or prediction.
+  window.visualViewport?.addEventListener('resize', scheduleSearchViewportSync, { passive: true });
+  window.visualViewport?.addEventListener('scroll', scheduleSearchViewportSync, { passive: true });
 
   await Promise.allSettled([
     refreshDiscoverCatalog(false),

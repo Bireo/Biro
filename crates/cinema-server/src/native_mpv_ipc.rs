@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 const MAX_COMMANDS: usize = 64;
 const MAX_LINE: usize = 1_048_576;
 const IPC_TIMEOUT: Duration = Duration::from_millis(1500);
+const RECONFIG_TIMEOUT: Duration = Duration::from_secs(8);
 const OBSERVED: &[&str] = &[
     "time-pos", "pause", "speed", "volume", "mute", "eof-reached",
     "core-idle", "paused-for-cache", "vo-configured", "fullscreen", "video-params/w", "video-params/h", "video-out-params/w",
@@ -231,7 +232,7 @@ async fn run_worker(mut queue: mpsc::Receiver<Job>) {
 }
 
 #[cfg(windows)]
-fn submit(kind: Request) -> Result<Vec<Value>, String> {
+fn submit(kind: Request, timeout: Duration) -> Result<Vec<Value>, String> {
     static WORKER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
     let queue = WORKER.get_or_init(|| {
         let (tx, rx) = mpsc::channel(24);
@@ -243,39 +244,70 @@ fn submit(kind: Request) -> Result<Vec<Value>, String> {
         tx
     });
     let (reply, rx) = std_mpsc::sync_channel(1);
-    let deadline = Instant::now() + IPC_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     queue.try_send(Job { epoch: EPOCH.load(Ordering::SeqCst), deadline, kind, reply })
         .map_err(|_| "mpv IPC 繁忙或不可用".to_string())?;
-    rx.recv_timeout(IPC_TIMEOUT + Duration::from_millis(100))
+    rx.recv_timeout(timeout + Duration::from_millis(100))
         .map_err(|_| "mpv IPC 请求超时".to_string())?
 }
 
 #[cfg(not(windows))]
-fn submit(_kind: Request) -> Result<Vec<Value>, String> {
+fn submit(_kind: Request, _timeout: Duration) -> Result<Vec<Value>, String> {
     Err("原生 mpv IPC 仅在 Windows 桌面端启用".into())
 }
 
 pub(super) fn commands(commands: Vec<Value>) -> Result<Vec<Value>, String> {
     if commands.is_empty() { return Ok(Vec::new()); }
     if commands.iter().any(|c| !c.is_array()) { return Err("mpv IPC 命令应为数组".into()); }
-    submit(Request::Commands(commands))
+    submit(Request::Commands(commands), IPC_TIMEOUT)
 }
 
 pub(super) fn command(command: Value) -> Result<Value, String> {
     if !command.is_array() { return Err("mpv IPC 命令应为数组".into()); }
-    submit(Request::Commands(vec![command]))?.into_iter().next().ok_or_else(|| "mpv IPC 未返回响应".into())
+    submit(Request::Commands(vec![command]), IPC_TIMEOUT)?.into_iter().next().ok_or_else(|| "mpv IPC 未返回响应".into())
 }
 
 pub(super) fn properties(props: &[&str]) -> HashMap<String, Value> {
     let names = props.iter().map(|p| p.to_string()).collect::<Vec<_>>();
-    submit(Request::Properties(names.clone())).map(|replies| {
+    submit(Request::Properties(names.clone()), IPC_TIMEOUT).map(|replies| {
         names.into_iter().zip(replies).filter(|(_,v)| !v.is_null()).collect()
     }).unwrap_or_default()
+}
+
+// The controller uses this only when a known verified GPU shader/filter chain
+// actually changes. Routine transport commands retain the original 1.5s limit.
+// All command, render-confirmation and property reads share ONE deadline.
+pub(super) fn reconfigure_deadline() -> Instant { Instant::now() + RECONFIG_TIMEOUT }
+fn reconfigure_remaining(deadline: Instant) -> Result<Duration, String> {
+    let left = deadline.saturating_duration_since(Instant::now()).min(RECONFIG_TIMEOUT);
+    if left.is_zero() { return Err("native render confirmation deadline elapsed".into()); }
+    Ok(left)
+}
+pub(super) fn reconfigure(commands: Vec<Value>, deadline: Instant) -> Result<Vec<Value>, String> {
+    if commands.is_empty() { return Ok(Vec::new()); }
+    if commands.iter().any(|c| !c.is_array()) { return Err("mpv IPC 命令应为数组".into()); }
+    submit(Request::Commands(commands), reconfigure_remaining(deadline)?)
+}
+pub(super) fn reconfigure_properties(props: &[&str], deadline: Instant) -> HashMap<String, Value> {
+    let Ok(left)=reconfigure_remaining(deadline) else{return HashMap::new()};
+    let names = props.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    submit(Request::Properties(names.clone()), left).map(|replies|
+        names.into_iter().zip(replies).filter(|(_,v)| !v.is_null()).collect()
+    ).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reconfigure_deadline_cannot_restart_on_second_probe() {
+        assert!(reconfigure_remaining(Instant::now()-Duration::from_millis(1)).is_err());
+        let short=Instant::now()+Duration::from_millis(20);
+        let r=reconfigure_remaining(short).unwrap();
+        assert!(r<=Duration::from_millis(20));
+        assert!(reconfigure_remaining(Instant::now()+Duration::from_secs(20)).unwrap()<=RECONFIG_TIMEOUT);
+    }
+
     #[tokio::test]
     async fn correlates_replies_and_ignores_events() {
         let (a,b) = tokio::io::duplex(4096);

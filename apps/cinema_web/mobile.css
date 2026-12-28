@@ -1294,7 +1294,8 @@ body.biro-mobile .search-bar-icon {
   opacity: 0.65;
 }
 body.biro-mobile .island-bar input {
-  font-size: 13.5px !important;
+  /* Prevent iOS focus-zoom from displacing the compact search card. */
+  font-size: 16px !important;
   height: 30px;
 }
 body.biro-mobile .island-submit-btn {
@@ -1346,6 +1347,7 @@ body.biro-mobile .search-hist-pill {
 body.biro-ipad .island-bar {
   padding: 12px 16px;
 }
+body.biro-ipad .island-bar input { font-size: 16px; }
 body.biro-ipad .search-island.is-expanded .island-bar {
   padding: 14px 20px;
 }
@@ -2477,6 +2479,14 @@ body.theme-light .m-chip.active {
   color: #ffffff;
   font-size: 12.5px;
 }
+.m-more-quick-strip[hidden], .m-purify-dot[hidden] { display: none !important; }
+.m-more-brightness-group { padding: 9px 10px 10px; min-width: 0; }
+.m-brightness-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: #fff; font-size: 12.5px; font-weight: 600; }
+body.theme-light .m-brightness-top { color: #111318; }
+.m-brightness-top [data-m-brightness-val] { flex: none; font-variant-numeric: tabular-nums; opacity: .85; }
+.m-brightness-range { display: block; width: 100%; min-width: 0; height: 34px; margin: 0; accent-color: var(--accent, #20b9a0); cursor: pointer; touch-action: none; }
+.m-brightness-range:disabled { opacity: .45; cursor: not-allowed; }
+.m-brightness-range:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: 6px; }
 .m-settings-group .m-pop-row:first-child {
   border-top: none;
 }
@@ -2787,6 +2797,13 @@ body.biro-ipad .hub-modal-backdrop {
 .m-runtime-evidence dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:5px 8px;font-size:12px;line-height:1.45;margin:8px 0 0;}
 .m-runtime-evidence dd{margin:0;overflow-wrap:anywhere;}
 .m-runtime-evidence dt{color:var(--text-secondary);}
+/* Advanced engine options keep the existing player chip/fold appearance. */
+#mobileAdvancedEngine .m-pop-label { margin-top:10px; }
+#mobileAdvancedEngine .m-chip[aria-disabled="true"] { opacity:.62; }
+#mobileAdvancedEngine .m-chip[aria-disabled="true"]::after { content:' 🔒'; font-size:9px; }
+#mobileAdvancedEngine [data-mobile-advanced-status] { margin-top:8px; overflow-wrap:anywhere; }
+#mobileAdvancedEngine [data-mobile-advanced-retry-row] { margin-top:8px; }
+
 
 /* Loading placeholders follow actual mobile/iPad poster, hero and search layout.
    Scope only to skeleton DOM; hydrated screens keep existing design. */

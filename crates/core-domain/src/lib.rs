@@ -356,6 +356,9 @@ pub enum SuperResMode {
     RtxVsr,
     /// L4 Real-World SPAN x2 ONNX (DirectML / VapourSynth)
     SpanOnnx,
+    /// L4 APISR ×2 ONNX (historical identifier; not the original Real-ESRGAN network).
+    #[serde(rename = "real_esrgan_onnx", alias = "apisr_onnx")]
+    RealEsrganOnnx,
     /// L4 Anime 2x-AnimeJaNai / Real-CUGAN ONNX (DirectML / VapourSynth)
     #[serde(rename = "animejanai_onnx", alias = "anime_janai_onnx")]
     AnimeJanaiOnnx,

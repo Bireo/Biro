@@ -7,7 +7,12 @@ const AUTO_CHECK_KEY = 'biro_auto_check_update';
 const POLL_INTERVAL_MS = 450;
 const STARTUP_DELAY_MS = 3500;
 const OFFICIAL_RELEASES='https://github.com/Bireo/Biro/releases';
-function officialUpdaterPage(value){const raw=String(value||'');return /^https:\/\/github\.com\/Bireo\/Biro\/releases(?:\/tag\/v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))?$/.test(raw)?raw:OFFICIAL_RELEASES;}
+function officialUpdaterPage(value,platform=detectUpdaterPlatform()){
+  const raw=String(value||'');if(raw===OFFICIAL_RELEASES)return raw;
+  const android=platform==='android'&&isAndroidMobileUpdateChannel();
+  const valid=android?/^https:\/\/github\.com\/Bireo\/Biro\/releases\/tag\/android-mobile-v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/:/^https:\/\/github\.com\/Bireo\/Biro\/releases\/tag\/v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+  return valid.test(raw)?raw:OFFICIAL_RELEASES;
+}
 
 function esc(s) {
   return String(s ?? '')
@@ -36,8 +41,10 @@ export function isAndroidMobileUpdateChannel(){
 }
 function androidMobileAssetMatches(data){
   const version=String(data.latest_version||'');
-  return isAndroidMobileUpdateChannel()&&/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(version)&&
-    data.asset?.filename===`Biro-Android-Mobile-${version}-arm64.apk`;
+  const name=`Biro-Android-Mobile-${version}-arm64.apk`;
+  const tag=`android-mobile-v${version}`;
+  return isAndroidMobileUpdateChannel()&&data.release_channel==='android-mobile-v2'&&/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(version)&&
+    data.release_url===`${OFFICIAL_RELEASES}/tag/${tag}`&&data.asset?.filename===name&&data.asset?.url===`${OFFICIAL_RELEASES}/download/${tag}/${name}`;
 }
 
 function normalizeNotes(raw) {
@@ -72,6 +79,7 @@ let state = {
   latest_version: '',
   has_update:false,
   trusted_release:false,
+  release_channel:null,
   download_allowed:false,
   stage: 'idle', // 'idle' | 'checking' | 'downloading' | 'verifying' | 'ready' | 'installing' | 'error'
   percent: 0,
@@ -186,10 +194,11 @@ function mergePayload(rawData, { preserveActiveDownload = false } = {}) {
   if(data.latest_version!==undefined)next.latest_version=String(data.latest_version||'');
   if(typeof data.has_update==='boolean')next.has_update=data.has_update;
   if(typeof data.trusted_release==='boolean')next.trusted_release=data.trusted_release;
+  if(data.release_channel!==undefined)next.release_channel=data.release_channel;
   if(typeof data.download_allowed==='boolean')next.download_allowed=data.download_allowed;
   if (data.platform) next.platform = String(data.platform);
   if (data.notes !== undefined) next.notes = normalizeNotes(data.notes);
-  if(data.release_url!==undefined)next.release_url=officialUpdaterPage(data.release_url);
+  if(data.release_url!==undefined)next.release_url=officialUpdaterPage(data.release_url,next.platform);
   if(data.web_url!==undefined)next.web_url=OFFICIAL_RELEASES;
   if (data.asset !== undefined) next.asset = data.asset;
   if (data.platforms !== undefined) next.platforms = data.platforms;
@@ -332,7 +341,7 @@ export function openExternalLink(url) {
 export async function checkForUpdates({ force = false, silent = true } = {}) {
   const platform = detectUpdaterPlatform();
   if(platform==='android'&&!isAndroidMobileUpdateChannel()){
-    stopPolling();state={...state,platform,stage:'idle',has_update:false,trusted_release:false,download_allowed:false,asset:null,
+    stopPolling();state={...state,platform,stage:'idle',has_update:false,trusted_release:false,release_channel:null,download_allowed:false,asset:null,
       local_path:'',latest_version:'',release_url:OFFICIAL_RELEASES,error:''};notify();
     if(!silent)toast('旧版 Android 与新版分开安装，不通过原应用覆盖升级。请查看官方发布页及备份迁移说明。');
     return getUpdaterState();
@@ -356,7 +365,7 @@ export async function checkForUpdates({ force = false, silent = true } = {}) {
       const errMsg=res.error||res.state?.error||'无法确认官方发布';
       if(!wasBusy){
         mergePayload(res);
-        state={...state,has_update:false,trusted_release:false,download_allowed:false,latest_version:'',asset:null,local_path:'',
+        state={...state,has_update:false,trusted_release:false,release_channel:null,download_allowed:false,latest_version:'',asset:null,local_path:'',
           mirrors_resolved:[],release_url:OFFICIAL_RELEASES,checked_at:Date.now(),stage:'error',error:errMsg};
       }
       notify();
@@ -387,7 +396,7 @@ export async function checkForUpdates({ force = false, silent = true } = {}) {
     return getUpdaterState();
   } catch (err) {
     const msg = err?.message || '网络异常，请稍后重试';
-    if(!wasBusy)state={...state,has_update:false,trusted_release:false,download_allowed:false,latest_version:'',asset:null,local_path:'',
+    if(!wasBusy)state={...state,has_update:false,trusted_release:false,release_channel:null,download_allowed:false,latest_version:'',asset:null,local_path:'',
       mirrors_resolved:[],release_url:OFFICIAL_RELEASES,stage:'error',error:msg};
     notify();
     if (!silent) toast(`检查更新失败：${msg}`);

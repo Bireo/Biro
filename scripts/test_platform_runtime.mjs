@@ -55,11 +55,23 @@ test('power and thermal thresholds never imply a playback resume', () => {
 
 test('actual Android bootstrap sends primary-player intent; preview elements never arm PiP', async () => {
  const kt=await readFile(new URL('../mobile/android/app/src/main/java/io/biro/cinema/MainActivity.kt',import.meta.url),'utf8');
- const match=kt.match(/private fun injectNativeBootstrap\(\)[\s\S]*?val js = """([\s\S]+?)"""\.trimIndent/);assert.ok(match);
- const js=match[1].replace(/\$\{if \(isTablet\) "true" else "false"\}/g,'false');
+ // Extract the actual document-start bootstrap, not the unrelated safe-area
+ // JS that follows injectNativeBootstrap() in current native Activity.
+ const match=kt.match(/private fun nativeBootstrapScript\(\): String \{[\s\S]*?return """([\s\S]+?)"""\.trimIndent\(\)/);assert.ok(match);
+ const js=match[1].replace('$startupJsHooks','')
+  .replace(/\$\{JSONObject\.quote\(packageName\)\}/g,JSON.stringify('io.biro.cinema.mobile'))
+  .replace(/\$\{JSONObject\.quote\(migrationNonce\)\}/g,JSON.stringify('A'.repeat(43)))
+  .replace(/\$\{if \(isTablet\) "true" else "false"\}/g,'false');
+ assert.match(js,/__biroPipPlaybackObserver/);
  let primary={paused:true,ended:false,readyState:2,videoWidth:1920};const listeners=new Map(),states=[];
  const doc={getElementById:id=>id==='cinemaVideo'?primary:null,addEventListener:(k,fn)=>listeners.set(k,fn)};
- const w={addEventListener:(k,fn)=>listeners.set(k,fn)};runInNewContext(js,{window:w,document:doc,BiroAndroidBridge:{setPlaybackRunning:v=>states.push(v),enterPip:()=>true}});
+ const w={addEventListener:(k,fn)=>listeners.set(k,fn)};w.top=w;
+ const native={setPlaybackRunning:v=>states.push(v),enterPip:()=>true,setOcrSession:()=>{}};
+ const crypto={getRandomValues:a=>{a.fill(1);return a;}};
+ const subframe={top:{}};
+ runInNewContext(js,{window:subframe,document:doc,BiroAndroidBridge:native,crypto});
+ assert.equal(subframe.__BIRO_NATIVE__,undefined);assert.equal(states.length,0);
+ runInNewContext(js,{window:w,document:doc,BiroAndroidBridge:native,crypto});
  assert.deepEqual(states,[false]);primary.paused=false;listeners.get('playing')({target:{}});
  assert.deepEqual(states,[false]);listeners.get('playing')({target:primary});primary.paused=true;listeners.get('pause')({target:primary});
  assert.deepEqual(states,[false,true,false]);assert.equal(w.__BIRO_NATIVE__.enterPip(16,9),true);
@@ -71,11 +83,13 @@ test('actual iOS bootstrap preserves paused/rate/timestamp and never reports PiP
  const swift=await readFile(new URL('../mobile/ios/BiroApp/BiroWebView.swift',import.meta.url),'utf8');
  const match=swift.match(/let initScript = """([\s\S]+?)"""/);assert.ok(match);
  const js=match[1].replace(/\\\(platformName\)/g,'ios').replace(/\\\(osMajor\)/g,'17').replace(/\\\(\w+ \? "true" : "false"\)/g,'true');
- const messages=[];const window={webkit:{messageHandlers:{biroBridge:{postMessage:m=>messages.push(JSON.stringify(m))}}}};
- runInNewContext(js,{window});const bridge=window.__BIRO_NATIVE__;
+ const messages=[];const window={addEventListener:()=>{},webkit:{messageHandlers:{biroBridge:{postMessage:m=>messages.push(JSON.stringify(m))}}}};
+ const crypto={getRandomValues:a=>{a.fill(1);return a;}};
+ runInNewContext(js,{window,crypto});const bridge=window.__BIRO_NATIVE__;
  assert.equal(bridge.enterIosPip('',0,1,false),false);assert.equal(messages.length,0);
- assert.equal(bridge.enterIosPip('http://127.0.0.1/fixture.mp4',31.25,1.5,false),true);
- assert.deepEqual(JSON.parse(messages[0]),{type:'enterPip',url:'http://127.0.0.1/fixture.mp4',startSec:31.25,rate:1.5,wasPlaying:false});
+ const url='http://127.0.0.1:18789/api/media/'+'b'.repeat(64);
+ assert.equal(bridge.enterIosPip(url,31.25,1.5,false),true);
+ assert.deepEqual(JSON.parse(messages[0]),{type:'enterPip',url,startSec:31.25,rate:1.5,wasPlaying:false,pageToken:'00000001'.repeat(4)});
  assert.equal(window.__BIRO_PLATFORM_SNAPSHOT__,undefined);
 });
 
@@ -113,4 +127,72 @@ test('pagehide/pageshow suspend and restore desktop sampling and disposal ignore
  callback();assert.equal(calls,0);
  send(w,'pageshow');assert.equal(r.getSnapshot().lifecycle,'active');assert.equal(ts.size,1);assert.equal(is.size,1);
  r.dispose();r.dispose();staleSchedule();send(w,'pageshow');assert.equal(ts.size,0);assert.equal(is.size,0);
+});
+
+// Execute the actual candidate bridge scripts (not a reimplementation) with
+// synthetic document identities and fake native responses. Native bitmap/ML
+// execution and iOS WK recovery still need native SDK/device verification.
+async function actualMobileBootstrap(kind) {
+ if(kind==='android') {
+  const kt=await readFile(new URL('../mobile/android/app/src/main/java/io/biro/cinema/MainActivity.kt',import.meta.url),'utf8');
+  const m=kt.match(/private fun nativeBootstrapScript\(\): String \{[\s\S]*?return """([\s\S]+?)"""\.trimIndent\(\)/);assert.ok(m);
+  return m[1].replace('$startupJsHooks','')
+   .replace(/\$\{JSONObject\.quote\(packageName\)\}/g,JSON.stringify('io.biro.cinema.mobile'))
+   .replace(/\$\{JSONObject\.quote\(migrationNonce\)\}/g,JSON.stringify('A'.repeat(43)))
+   .replace(/\$\{if \(isTablet\) "true" else "false"\}/g,'false');
+ }
+ const swift=await readFile(new URL('../mobile/ios/BiroApp/BiroWebView.swift',import.meta.url),'utf8');
+ const m=swift.match(/let initScript = """([\s\S]+?)"""/);assert.ok(m);
+ return m[1].replace(/\\\(platformName\)/g,'ios').replace(/\\\(osMajor\)/g,'26').replace(/\\\(\w+ \? "true" : "false"\)/g,'true');
+}
+function actualMobileDoc(kind, js, seed) {
+ const messages=[], events=new Map(), timers=[];
+ const on=(name,fn)=>events.set(name,[...(events.get(name)||[]),fn]);
+ const w={addEventListener:on};w.top=w;
+ const doc={getElementById:()=>null,addEventListener:()=>{}};
+ const native={setPlaybackRunning:()=>{},setOcrSession:token=>messages.push({type:'session',pageToken:token}),
+  ocrProbe:(pageToken,id,b64,crop)=>messages.push({type:'ocr',pageToken,id,b64,crop})};
+ w.webkit={messageHandlers:{biroBridge:{postMessage:m=>messages.push(JSON.parse(JSON.stringify(m)))}}};
+ const crypto={getRandomValues:a=>{a.fill(seed);return a;}};
+ runInNewContext(js,{window:w,document:doc,BiroAndroidBridge:native,crypto,setTimeout:fn=>{timers.push(fn);return timers.length;}});
+ return {w,bridge:w.__BIRO_NATIVE__,messages,events,timers,ocr:()=>messages.filter(m=>m.type==='ocr')};
+}
+for (const kind of ['android','ios']) {
+ test('actual '+kind+' OCR bridge bounds pending request and distinguishes unavailable from genuine empty',async()=>{
+  const js=await actualMobileBootstrap(kind),d=actualMobileDoc(kind,js,7);
+  const request=d.bridge.ocrProbe('synthetic-base64',null);let settled=false;request.then(()=>{settled=true;});
+  assert.equal(d.ocr().length,1);const m=d.ocr()[0];
+  assert.equal(await d.bridge.ocrProbe('second-synthetic',null),null);assert.equal(d.ocr().length,1);
+  d.w.__biroNativeOcrResolve('f'.repeat(32),m.id,[]);await Promise.resolve();assert.equal(settled,false);
+  d.w.__biroNativeOcrResolve(m.pageToken,m.id,[]);assert.deepEqual(await request,[]);
+  const busy=d.bridge.ocrProbe('third-synthetic',null),m2=d.ocr().at(-1);
+  d.w.__biroNativeOcrResolve(m2.pageToken,m2.id,null);assert.equal(await busy,null);
+  const timeout=d.bridge.ocrProbe('timeout-synthetic',null);d.timers.forEach(fn=>fn());assert.equal(await timeout,null);
+ });
+ test('actual '+kind+' OCR ignores previous document response and safely retires pagehide work',async()=>{
+  const js=await actualMobileBootstrap(kind),old=actualMobileDoc(kind,js,1),fresh=actualMobileDoc(kind,js,2);
+  const oldReq=old.bridge.ocrProbe('old-synthetic',null),oldMsg=old.ocr()[0];
+  const freshReq=fresh.bridge.ocrProbe('new-synthetic',null),freshMsg=fresh.ocr()[0];
+  assert.equal(oldMsg.id,freshMsg.id);assert.notEqual(oldMsg.pageToken,freshMsg.pageToken);
+  let settled=false;freshReq.then(()=>{settled=true;});
+  fresh.w.__biroNativeOcrResolve(oldMsg.pageToken,oldMsg.id,[{text:'wrong document'}]);
+  await Promise.resolve();assert.equal(settled,false);
+  fresh.w.__biroNativeOcrResolve(freshMsg.pageToken,freshMsg.id,[{text:'synthetic'}]);
+  assert.equal((await freshReq)[0].text,'synthetic');
+  old.events.get('pagehide').forEach(fn=>fn());assert.equal(await oldReq,null);
+ });
+}
+test('native OCR admission and iOS recovery policy source guardrails (SDK runtime not executed)',async()=>{
+ const kt=await readFile(new URL('../mobile/android/app/src/main/java/io/biro/cinema/MainActivity.kt',import.meta.url),'utf8');
+ const vision=await readFile(new URL('../mobile/ios/BiroApp/BiroVisionOcr.swift',import.meta.url),'utf8');
+ const swift=await readFile(new URL('../mobile/ios/BiroApp/BiroWebView.swift',import.meta.url),'utf8');
+ assert.match(kt,/MAX_OCR_BYTES = 2 \* 1024 \* 1024/);assert.match(kt,/MAX_OCR_PIXELS = 2_097_152L/);
+ assert.match(kt,/inJustDecodeBounds = true/);assert.match(kt,/ocrInFlight\.compareAndSet\(false, true\)/);
+ assert.match(kt,/ocrPageGeneration == generation && ocrDocumentToken == token/);
+ assert.match(kt,/webView\.destroy\(\)/);assert.match(kt,/rendererTerminated \|\| isFinishing \|\| isDestroyed/);
+ assert.match(vision,/CGImageSourceCopyPropertiesAtIndex/);assert.match(vision,/maxPixels = 2_097_152/);
+ assert.match(vision,/tryBegin\(\)/);assert.match(vision,/completion\(nil\)/);
+ assert.match(swift,/webViewWebContentProcessDidTerminate/);assert.match(swift,/didFailProvisionalNavigation/);
+ assert.match(swift,/NSURLErrorCancelled/);assert.match(swift,/now - \$0 >= 60/);
+ assert.match(swift,/token == activePageToken/);assert.match(swift,/isOwnedPlaybackProxy\(streamUrl\)/);
 });

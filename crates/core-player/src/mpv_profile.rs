@@ -65,7 +65,7 @@ pub fn build_mpv_plan(
         if cfg.super_res == SuperResMode::RtxVsr {
             warnings.push("Stage 1 基础内核暂未启用 D3D11VPP，已自动切换为 ArtCNN 神经网络着色器超分".into());
             cfg.super_res = SuperResMode::ArtCnnC4F16;
-        } else if cfg.super_res == SuperResMode::SpanOnnx {
+        } else if matches!(cfg.super_res, SuperResMode::SpanOnnx | SuperResMode::RealEsrganOnnx) {
             warnings.push("Stage 1 基础内核暂未启用 L4 ONNX 超分，已平滑回退至 L3 ArtCNN C4F32 着色器超分".into());
             cfg.super_res = SuperResMode::ArtCnnC4F32;
         } else if cfg.super_res == SuperResMode::AnimeJanaiOnnx {
@@ -166,9 +166,10 @@ pub fn build_mpv_plan(
                 push_shader(&mut glsl_shaders, &assets.shaders_dir, "ArtCNN_C4F32.glsl");
             }
             SuperResMode::RtxVsr => {}
-            SuperResMode::SpanOnnx => {
+            SuperResMode::SpanOnnx | SuperResMode::RealEsrganOnnx => {
                 if let Some(pack_dir) = &assets.windows_enhancer_pack_dir {
-                    let script_path = pack_dir.join("scripts").join("sr_l4_span.vpy");
+                    let script_file = if cfg.super_res == SuperResMode::RealEsrganOnnx { "sr_l4_realesrgan.vpy" } else { "sr_l4_span.vpy" };
+                    let script_path = pack_dir.join("scripts").join(script_file);
                     video_filters.push(format!(
                         "vapoursynth=file={}:buffered-frames=4:concurrent-frames=2",
                         escape_lavfi_path(&script_path)
@@ -410,6 +411,8 @@ mod tests {
     #[test]
     fn l4_onnx_modes_serde_and_mpv_plan_work_with_fallback() {
         assert_eq!(serde_json::to_string(&SuperResMode::SpanOnnx).unwrap(), "\"span_onnx\"");
+        assert_eq!(serde_json::to_string(&SuperResMode::RealEsrganOnnx).unwrap(), "\"real_esrgan_onnx\"");
+        assert_eq!(serde_json::from_str::<SuperResMode>("\"apisr_onnx\"").unwrap(), SuperResMode::RealEsrganOnnx);
         assert_eq!(
             serde_json::from_str::<SuperResMode>("\"span_onnx\"").unwrap(),
             SuperResMode::SpanOnnx

@@ -369,6 +369,8 @@ struct BiroGlassSearchCircleButton: View {
                 .biroLiquidGlass(in: Circle(), isDark: isDark, interactive: true)
         }
         .biroGlassCircleButtonStyle()
+        .accessibilityLabel(Text("搜索"))
+        .accessibilityIdentifier("biro.native.search")
     }
 }
 

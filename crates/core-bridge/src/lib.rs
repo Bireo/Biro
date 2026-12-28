@@ -35,7 +35,7 @@ use core_sources::stremio::{
     parse_manifest_json, parse_streams_json, StremioAddonClient, StremioManifest,
 };
 use core_sources::webdav_alist::{AlistSource, WebDavSource};
-use core_sources::MediaSource;
+use core_sources::{MediaSource, ScanPolicy, ScanReport};
 use core_storage::cache::{CacheUsageReport, LruCacheManager, DEFAULT_CACHE_QUOTA_BYTES};
 use core_storage::db::LocalDatabase;
 use core_storage::sync::{
@@ -163,14 +163,25 @@ impl CinemaCore {
         dir_path: impl Into<PathBuf>,
         is_smb: bool,
     ) -> Result<Vec<MediaItem>, BridgeError> {
+        Ok(self.scan_local_or_smb_report(source_id, dir_path, is_smb, ScanPolicy::local_default()).await?.into_legacy()?)
+    }
+
+    pub async fn scan_local_or_smb_report(
+        &self,
+        source_id: &str,
+        dir_path: impl Into<PathBuf>,
+        is_smb: bool,
+        policy: ScanPolicy,
+    ) -> Result<ScanReport, BridgeError> {
         let source = if is_smb {
             LocalOrSmbSource::smb_share(source_id, dir_path)
         } else {
             LocalOrSmbSource::local(source_id, dir_path)
         };
-        let items = source.scan_library().await?;
-        self.persist_items(&items)?;
-        Ok(items)
+        let report = source.scan_library_report(policy).await?;
+        // Upsert only: an incomplete or empty scan never deletes earlier valid records.
+        self.persist_items(&report.items)?;
+        Ok(report)
     }
 
     pub async fn scan_webdav(
@@ -180,10 +191,22 @@ impl CinemaCore {
         username: Option<String>,
         password: Option<String>,
     ) -> Result<Vec<MediaItem>, BridgeError> {
+        Ok(self.scan_webdav_report(source_id, base_url, username, password, ScanPolicy::default()).await?.into_legacy()?)
+    }
+
+    pub async fn scan_webdav_report(
+        &self,
+        source_id: &str,
+        base_url: &str,
+        username: Option<String>,
+        password: Option<String>,
+        policy: ScanPolicy,
+    ) -> Result<ScanReport, BridgeError> {
         let src = WebDavSource::new(source_id, base_url, username, password)?;
-        let items = src.scan_library().await?;
-        self.persist_items(&items)?;
-        Ok(items)
+        let report = src.scan_library_report(policy).await?;
+        // Upsert only: an incomplete or empty scan never deletes earlier valid records.
+        self.persist_items(&report.items)?;
+        Ok(report)
     }
 
     pub async fn scan_alist(
@@ -193,10 +216,22 @@ impl CinemaCore {
         root_path: &str,
         token: Option<String>,
     ) -> Result<Vec<MediaItem>, BridgeError> {
+        Ok(self.scan_alist_report(source_id, base_url, root_path, token, ScanPolicy::default()).await?.into_legacy()?)
+    }
+
+    pub async fn scan_alist_report(
+        &self,
+        source_id: &str,
+        base_url: &str,
+        root_path: &str,
+        token: Option<String>,
+        policy: ScanPolicy,
+    ) -> Result<ScanReport, BridgeError> {
         let src = AlistSource::new(source_id, base_url, root_path, token)?;
-        let items = src.scan_library().await?;
-        self.persist_items(&items)?;
-        Ok(items)
+        let report = src.scan_library_report(policy).await?;
+        // Upsert only: an incomplete or empty scan never deletes earlier valid records.
+        self.persist_items(&report.items)?;
+        Ok(report)
     }
 
     pub async fn scan_jellyfin_or_emby(
@@ -207,15 +242,28 @@ impl CinemaCore {
         user_id: &str,
         api_token: &str,
     ) -> Result<Vec<MediaItem>, BridgeError> {
+        Ok(self.scan_jellyfin_or_emby_report(source_id, is_emby, base_url, user_id, api_token, ScanPolicy::default()).await?.into_legacy()?)
+    }
+
+    pub async fn scan_jellyfin_or_emby_report(
+        &self,
+        source_id: &str,
+        is_emby: bool,
+        base_url: &str,
+        user_id: &str,
+        api_token: &str,
+        policy: ScanPolicy,
+    ) -> Result<ScanReport, BridgeError> {
         let flavor = if is_emby {
             MediaServerFlavor::Emby
         } else {
             MediaServerFlavor::Jellyfin
         };
         let src = JellyfinEmbySource::new(source_id, flavor, base_url, user_id, api_token)?;
-        let items = src.scan_library().await?;
-        self.persist_items(&items)?;
-        Ok(items)
+        let report = src.scan_library_report(policy).await?;
+        // Upsert only: an incomplete or empty scan never deletes earlier valid records.
+        self.persist_items(&report.items)?;
+        Ok(report)
     }
 
     pub async fn report_jellyfin_progress(
@@ -291,6 +339,15 @@ impl CinemaCore {
             self.db.upsert_media_item(item)?;
         }
         Ok(())
+    }
+
+    pub fn get_media_item(&self,id:&str)->Result<Option<MediaItem>,BridgeError>{Ok(self.db.get_media_item(id)?)}
+    /// Caller holds the mount registry generation gate, after the scan completes.
+    pub fn persist_scoped_mount_items(&self,source_id:&str,items:&[MediaItem])->Result<(),BridgeError>{
+        if items.iter().any(|m|m.source_id!=source_id||!m.id.starts_with(&format!("{}:",source_id))){
+            return Err(core_sources::SourceError::Config("mount item identity mismatch".into()).into());
+        }
+        self.persist_items(items)
     }
 
     pub fn list_library(

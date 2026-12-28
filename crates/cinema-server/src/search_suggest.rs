@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 pub const MAX_INDEX_ENTRIES: usize = 20_000;
 pub const MAX_QUERY_CHARS: usize = 128;
-pub const MAX_RESULT_LIMIT: usize = 20;
+pub const MAX_RESULT_LIMIT: usize = 25;
 pub const MAX_OFFSET: usize = 200;
 const MAX_FIELD_CHARS: usize = 256;
 const MAX_ALIAS_FIELDS: usize = 8;
@@ -52,6 +52,8 @@ pub struct SuggestEntry {
     pub title: String,
     pub year: Option<String>,
     pub sub_category: Option<String>,
+    pub source_label: Option<String>,
+    pub poster_url: Option<String>,
     /// Only explicit provider/user-authorized metadata. Never generate an alias from a query.
     pub aliases: Vec<String>,
     /// Only explicit trusted pinyin or output of a reviewed local conversion library.
@@ -87,6 +89,8 @@ pub struct SuggestItem {
     pub title: String,
     pub year: Option<String>,
     pub sub_category: Option<String>,
+    pub source_label: Option<String>,
+    pub poster_url: Option<String>,
     pub match_reason: MatchReason,
     pub matched_text: String,
 }
@@ -129,6 +133,14 @@ fn valid_metadata(s: &str) -> bool {
         && !s.contains('\\')
 }
 fn meta_option(s: Option<String>) -> Option<String> { s.filter(|s| valid_metadata(s)) }
+fn safe_suggest_poster(s:Option<String>)->Option<String>{s.filter(|v|v.len()<=2048&&(v.starts_with("https://")||v.starts_with("http://"))&&!v.chars().any(|c|c.is_control()||unsafe_directional_format(c)||matches!(c,'?'|'#'|'@'|'\\')))}
+fn safe_source_label(s: Option<String>) -> Option<String> {
+    s.filter(|value| {
+        let lower=value.to_ascii_lowercase();
+        valid_metadata(value)&&value.chars().count()<=32&&!value.chars().any(|c|matches!(c,'@'|'?'|'#'|'='|'.'|'/'|'\\'))
+            && !["token","password","authorization","api_key","apikey","bearer","secret","密码","令牌"].iter().any(|word|lower.contains(word))
+    })
+}
 #[derive(Debug, Clone)]
 struct Field { value: String, norm: String }
 fn fields(values: Vec<String>, pinyin: bool) -> Vec<Field> {
@@ -160,6 +172,8 @@ impl Indexed {
         let pinyin = fields(std::mem::take(&mut entry.trusted_pinyin), true);
         entry.year = meta_option(entry.year);
         entry.sub_category = meta_option(entry.sub_category);
+        entry.source_label = safe_source_label(entry.source_label);
+        entry.poster_url=safe_suggest_poster(entry.poster_url);
         entry.canonical_identity = meta_option(entry.canonical_identity);
         let title = Field { value: entry.title.clone(), norm };
         Some(Self { entry, title, aliases, pinyin })
@@ -236,7 +250,7 @@ impl SuggestIndex {
         let total = ranked.len();
         let items = ranked.into_iter().skip(offset).take(limit).map(|m| SuggestItem {
             id: m.it.entry.id.clone(), kind: m.it.entry.kind.clone(), scope: m.it.entry.scope,
-            title: m.it.entry.title.clone(), year: m.it.entry.year.clone(), sub_category: m.it.entry.sub_category.clone(),
+            title: m.it.entry.title.clone(), year: m.it.entry.year.clone(), sub_category: m.it.entry.sub_category.clone(), source_label:m.it.entry.source_label.clone(),poster_url:m.it.entry.poster_url.clone(),
             match_reason: m.matched.reason, matched_text: m.matched.field.value.clone(),
         }).collect();
         Ok(SuggestResult { items, total, has_more: offset + limit < total, truncated: self.truncated })
@@ -274,7 +288,7 @@ mod tests {
     use super::*;
     fn entry(id: &str, title: &str, heat: f32) -> SuggestEntry {
         SuggestEntry { id: id.into(), kind: "anime".into(), scope: ItemScope::Catalog, title: title.into(),
-            year: None, sub_category: None, aliases: vec![], trusted_pinyin: vec![], canonical_identity: None,
+            year: None, sub_category: None, source_label:None,poster_url:None, aliases: vec![], trusted_pinyin: vec![], canonical_identity: None,
             heat, low_quality: false }
     }
     fn fixture() -> SuggestIndex {
@@ -348,7 +362,7 @@ mod tests {
         assert_eq!(i.search("／。", SearchScope::All, 1, 0, true).unwrap().total, 0);
         assert_eq!(i.search(&"字".repeat(129), SearchScope::All, 1, 0, true).unwrap_err(), SuggestError::QueryTooLong);
         assert_eq!(i.search("凡\n", SearchScope::All, 1, 0, true).unwrap_err(), SuggestError::InvalidQuery);
-        assert_eq!(i.search("凡", SearchScope::All, 21, 0, true).unwrap_err(), SuggestError::InvalidLimit);
+        assert_eq!(i.search("凡", SearchScope::All, 26, 0, true).unwrap_err(), SuggestError::InvalidLimit);
         assert_eq!(i.search("凡", SearchScope::All, 1, 201, true).unwrap_err(), SuggestError::InvalidOffset);
         assert_eq!(SearchScope::parse(Some("other")).unwrap_err(), SuggestError::InvalidScope);
         let mut capped = SuggestIndex::with_capacity(2);
@@ -385,4 +399,13 @@ mod tests {
         assert!(i.upsert(row));
         assert_eq!(i.search("private", SearchScope::All, 8, 0, true).unwrap().total, 0);
     }
+}
+
+#[cfg(test)]mod card_preview_tests {
+ use super::*;
+ #[test]fn source_and_cover_metadata_are_bounded_and_do_not_merge_titles(){
+   let mut ix=SuggestIndex::default();
+   let make=|id:&str,year:&str,source:&str,poster:&str|SuggestEntry{id:id.into(),kind:"series".into(),scope:ItemScope::AiShortDrama,title:"凡人合成".into(),year:Some(year.into()),sub_category:Some("AI短剧".into()),source_label:Some(source.into()),poster_url:Some(poster.into()),aliases:vec![],trusted_pinyin:vec![],canonical_identity:None,heat:1.0,low_quality:false};
+   assert!(ix.upsert(make("a","2025","来源甲","https://covers.invalid/owned.png")));assert!(ix.upsert(make("b","2026","https://user:token@example.invalid","https://covers.invalid/a.png?token=private")));let r=ix.search("凡人合成",SearchScope::AiShortDrama,25,0,true).unwrap();assert_eq!(r.items.len(),2);let a=r.items.iter().find(|i|i.id=="a").unwrap();let b=r.items.iter().find(|i|i.id=="b").unwrap();assert_eq!(a.source_label.as_deref(),Some("来源甲"));assert!(a.poster_url.is_some());assert!(b.source_label.is_none()&&b.poster_url.is_none());assert_eq!(b.year.as_deref(),Some("2026"));
+ }
 }

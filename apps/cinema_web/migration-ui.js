@@ -12,6 +12,7 @@ export function parallelMigrationMarkup(){
  if(!config())return '';
  return `<section class="settings-group" id="parallelMigrationPanel">
   <div class="settings-group-title">从旧版 Biro 并行迁移</div>
+  <p class="setting-row-desc">新版独立包关闭系统自动云备份，并配置排除系统设备迁移的数据规则；您主动选择的脱敏备份与已授权同步仍可使用。请保留旧应用和原始备份。</p>
   <p class="setting-row-desc">保留旧版应用，不卸载、不读取旧版私有文件。选择旧版已导出 JSON，先预览再确认；账号密码、分享令牌及未导出的私有数据不迁移。</p>
   <div class="setting-row col"><button type="button" class="action-btn outline" data-migration="pick">选择旧版备份（Android 文件选择器）</button>
    <label><input type="checkbox" data-selection="favorites" checked> 收藏</label>

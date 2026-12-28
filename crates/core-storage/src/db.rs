@@ -184,6 +184,13 @@ impl LocalDatabase {
         })
     }
 
+    pub fn get_media_item(&self, id: &str) -> Result<Option<MediaItem>, StorageError> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn.query_row("SELECT payload_json FROM media_items WHERE id=?1",params![id],|row|row.get(0)).optional()?;
+            raw.map(|v|serde_json::from_str(&v).map_err(StorageError::from)).transpose()
+        })
+    }
+
     pub fn list_media_items(
         &self,
         kind: Option<MediaKind>,

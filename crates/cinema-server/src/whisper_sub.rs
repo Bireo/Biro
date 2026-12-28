@@ -120,23 +120,27 @@ impl WhisperSubManager {
     }
 
     pub fn cancel_job(&self, job_id: &str) -> bool {
-        if let Ok(map) = self.cancellations.lock() {
-            if let Some(flag) = map.get(job_id) {
-                flag.store(true, Ordering::Release);
-                return true;
-            }
-        }
-        false
+        let flag=self.cancellations.lock().ok().and_then(|map|map.get(job_id).cloned());
+        let Some(flag)=flag else{return false;};
+        flag.store(true,Ordering::Release);
+        if let Ok(mut jobs)=self.jobs.write(){if let Some(job)=jobs.get_mut(job_id){
+            if job.status=="verifying"{job.status="cancelled".into();job.progress=0;job.message="字幕安全核验已请求取消".into();job.translation_state="cancelled".into();}
+        }}
+        true
     }
 
-    pub fn start_job(
+    /// Reserve the one local worker and expose a job receipt before expensive
+    /// tool/model hashes. The admission callback has no subprocess authority
+    /// until it returns current verified paths and a current media grant.
+    pub fn start_verified_job<F,Fut>(
         &self,
-        ffmpeg_exe: PathBuf,
-        whisper_cli: PathBuf,
-        whisper_model: PathBuf,
         http: Client,
         req: WhisperSubStartReq,
-    ) -> WhisperSubJobState {
+        verify: F,
+    ) -> WhisperSubJobState where
+        F:FnOnce(Arc<AtomicBool>)->Fut+Send+'static,
+        Fut:std::future::Future<Output=Result<(PathBuf,PathBuf,PathBuf),String>>+Send+'static
+    {
         let job_id = format!("wh_{}", uuid::Uuid::new_v4().simple());
         let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
             "zh" => "zh".to_string(),
@@ -162,9 +166,9 @@ impl WhisperSubManager {
 
         let mut init = WhisperSubJobState {
             job_id: job_id.clone(),
-            status: "extracting".into(),
-            progress: 8,
-            message: "正在用 FFmpeg 提取 16kHz 音轨…".into(),
+            status: "verifying".into(),
+            progress: 0,
+            message: "正在安全核验本地字幕组件…".into(),
             mode: mode.clone(),
             actual_mode: "original".into(),
             translation_state: "not_started".into(),
@@ -191,8 +195,43 @@ impl WhisperSubManager {
 
         let mgr = self.clone();
         let stream_url = req.stream_url.clone();
+        let mut verifying_state=init.clone();
         tokio::spawn(async move {
             let _guard = guard;
+            let mut verification=Box::pin(verify(cancelled.clone()));
+            let checked=tokio::select!{
+                result=&mut verification=>Some(result),
+                _=tokio::time::sleep(Duration::from_secs(120))=>None,
+            };
+            if checked.is_none(){
+                cancelled.store(true,Ordering::Release);
+                let already_cancelled=mgr.get_job(&job_id).is_some_and(|j|j.status=="cancelled");
+                verifying_state.status=if already_cancelled{"cancelled".into()}else{"failed".into()};
+                verifying_state.message=if already_cancelled{"字幕作业已取消".into()}else{"字幕安全核验超时；未启动工具".into()};
+                verifying_state.error=if already_cancelled{None}else{Some("字幕安全核验超过120秒".into())};
+                mgr.update_job(verifying_state);
+                // A blocking file hash cannot necessarily be interrupted mid-read.
+                // Retain the single-worker guard until it exits, never launch a child.
+                let _=verification.await;
+                return;
+            }
+            let (ffmpeg_exe,whisper_cli,whisper_model)=match checked.unwrap(){
+                Ok(paths) if !cancelled.load(Ordering::Acquire)=>paths,
+                result=>{
+                    let was_cancelled=cancelled.load(Ordering::Acquire);
+                    verifying_state.status=if was_cancelled{"cancelled".into()}else{"failed".into()};
+                    verifying_state.message=if was_cancelled{"字幕作业已取消".into()}else{"字幕安全核验失败".into()};
+                    verifying_state.translation_state=if was_cancelled{"cancelled".into()}else{"not_started".into()};
+                    verifying_state.error=if was_cancelled{None}else{Some(result.err().unwrap_or_else(||"字幕安全核验未确认".into()))};
+                    mgr.update_job(verifying_state);
+                    return;
+                }
+            };
+            if cancelled.load(Ordering::Acquire){
+                verifying_state.status="cancelled".into();verifying_state.message="字幕作业已取消".into();verifying_state.translation_state="cancelled".into();mgr.update_job(verifying_state);return;
+            }
+            verifying_state.status="extracting".into();verifying_state.progress=8;
+            verifying_state.message="正在用 FFmpeg 提取 16kHz 音轨…".into();mgr.update_job(verifying_state);
             let work_dir = std::env::temp_dir().join(format!("biro-whisper-{}", job_id));
             let _ = std::fs::create_dir_all(&work_dir);
             let wav_path = work_dir.join("audio_16k.wav");
@@ -404,7 +443,7 @@ fn extract_audio_wav(
     wav_path: &Path,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
-    let mut cmd = std::process::Command::new(ffmpeg_exe);
+    let mut cmd = crate::pack_runtime_trust::verified_tool_command(ffmpeg_exe).map_err(|e|format!("FFmpeg音轨提取：{e}"))?;
     cmd.arg("-y").arg("-nostdin");
     if start_sec > 0.5 {
         cmd.arg("-ss").arg(format!("{start_sec:.2}"));
@@ -428,7 +467,7 @@ fn extract_audio_wav(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    run_bounded(&mut cmd, cancelled, Duration::from_secs(180))?;
+    run_bounded(&mut cmd, cancelled, Duration::from_secs(180), "FFmpeg音轨提取")?;
     if !wav_path.is_file() {
         return Err("FFmpeg 未生成有效音轨".into());
     }
@@ -447,11 +486,9 @@ fn run_whisper_cli(
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8))
         .unwrap_or(4);
-    let mut cmd = std::process::Command::new(whisper_cli);
-    if let Some(dir) = whisper_cli.parent() {
-        let old_path = std::env::var("PATH").unwrap_or_default();
-        cmd.env("PATH", format!("{};{old_path}", dir.to_string_lossy()));
-    }
+    let mut cmd = crate::pack_runtime_trust::verified_tool_command(whisper_cli).map_err(|e|format!("Whisper语音识别：{e}"))?;
+    // verified_tool_command confines the executable CWD/PATH to the sealed
+    // sibling DLL closure and OS system directories. Never reintroduce PATH.
     cmd.arg("-m")
         .arg(whisper_model)
         .arg("-f")
@@ -471,17 +508,21 @@ fn run_whisper_cli(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    run_bounded(&mut cmd, cancelled, Duration::from_secs(1800))?;
+    run_bounded(&mut cmd, cancelled, Duration::from_secs(1800), "Whisper语音识别")?;
     if !raw_vtt_path.is_file() {
         return Err("Whisper 未生成有效字幕文件".into());
     }
     std::fs::read_to_string(raw_vtt_path).map_err(|e| format!("读取 Whisper VTT 输出失败: {e}"))
 }
 
-fn run_bounded(cmd: &mut std::process::Command, cancelled: &AtomicBool, timeout: Duration) -> Result<(), String> {
+fn run_bounded(cmd: &mut std::process::Command, cancelled: &AtomicBool, timeout: Duration, stage: &'static str) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) { return Err("字幕作业已取消".into()); }
     // Do not propagate potentially sensitive URL/credential/text from subprocess logs.
-    let mut child = cmd.stderr(Stdio::null()).spawn().map_err(|_| "无法启动本地字幕子进程")?;
+    let mut child = cmd.stderr(Stdio::null()).spawn().map_err(|error| {
+        if let Some(code)=error.raw_os_error(){
+            format!("{stage}子进程无法启动（系统错误 {code}）")
+        }else{format!("{stage}子进程无法启动（{:?}）",error.kind())}
+    })?;
     let started = Instant::now();
     loop {
         if cancelled.load(Ordering::Acquire) || started.elapsed() >= timeout {
@@ -491,7 +532,7 @@ fn run_bounded(cmd: &mut std::process::Command, cancelled: &AtomicBool, timeout:
         }
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(_)) => return Err("本地字幕子进程返回失败".into()),
+            Ok(Some(status)) => return Err(format!("{stage}子进程退出失败（退出码 {}）",status.code().map(|v|v.to_string()).unwrap_or_else(||"未知".into()))),
             Ok(None) => std::thread::sleep(Duration::from_millis(80)),
             Err(_) => {
                 let _ = child.kill();
@@ -671,6 +712,35 @@ pub fn render_vtt(cues: &[VttCue], mode: &str, translated: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn admission_receipt_is_immediate_and_cancel_keeps_single_flight_until_verifier_stops(){
+        let manager=WhisperSubManager::new();
+        let req:WhisperSubStartReq=serde_json::from_str(r#"{"stream_url":"http://127.0.0.1:1/api/media/fixture"}"#).unwrap();
+        let (began_tx,began_rx)=tokio::sync::oneshot::channel::<()>();
+        let (release_tx,release_rx)=tokio::sync::oneshot::channel::<()>();
+        let first=manager.start_verified_job(Client::new(),req.clone(),move |flag|async move{
+            let _=began_tx.send(());let _=release_rx.await;
+            assert!(flag.load(Ordering::Acquire));
+            Err("fixture verifier cancelled".to_string())
+        });
+        assert_eq!(first.status,"verifying");assert!(!first.job_id.is_empty());
+        began_rx.await.unwrap();
+        let second=manager.start_verified_job(Client::new(),req.clone(),|_|async move{
+            panic!("duplicate verification must not start");
+            #[allow(unreachable_code)] Err("unexpected".into())
+        });
+        assert_eq!(second.status,"failed");assert!(manager.cancel_job(&first.job_id));
+        assert_eq!(manager.get_job(&first.job_id).unwrap().status,"cancelled");
+        assert!(manager.busy.load(Ordering::Acquire));
+        let _=release_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2),async{while manager.busy.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+        assert_eq!(manager.get_job(&first.job_id).unwrap().status,"cancelled");
+        let third=manager.start_verified_job(Client::new(),req,|_|async move{Err("fixture failure".into())});
+        assert_eq!(third.status,"verifying");
+        tokio::time::timeout(Duration::from_secs(2),async{while manager.busy.load(Ordering::Acquire){tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+        assert_eq!(manager.get_job(&third.job_id).unwrap().status,"failed");
+    }
 
     #[test]
     fn whisper_defaults_local_and_online_requires_explicit_authorization() {

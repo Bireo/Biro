@@ -41,7 +41,7 @@ assert.equal(i.search('凡',{offset:5}).items.length,0);
 assert.throws(()=>i.search('字'.repeat(129)),{code:'query_too_long'});
 assert.throws(()=>i.search('凡\n'),{code:'invalid_query'});
 assert.throws(()=>i.search('凡',{scope:'bad'}),{code:'invalid_scope'});
-assert.throws(()=>i.search('凡',{limit:21}),{code:'invalid_limit'});
+assert.throws(()=>i.search('凡',{limit:26}),{code:'invalid_limit'});
 assert.throws(()=>i.search('凡',{offset:201}),{code:'invalid_offset'});
 const cap=new CatalogSuggestionIndex(2);
 for(const e of [entry('a','凡甲'),entry('b','凡乙'),entry('c','凡丙')]) assert(cap.upsert(e));

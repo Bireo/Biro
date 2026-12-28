@@ -129,7 +129,7 @@ export function whisperPresentation(job) {
   const count=Number.isInteger(j.cue_count) && j.cue_count>=0 ? String(j.cue_count)+' 条' : '条数未知';
   let status = j.status==='completed' ? label+'（'+count+'；'+descriptor+'）'
     : j.status==='failed' ? '失败' : j.status==='cancelled' ? '已取消'
-    : j.status==='extracting' ? '提取音轨中' : j.status==='transcribing' ? '本地转录中' : j.status==='translating' ? '翻译中' : '字幕任务状态未知';
+    : j.status==='verifying' ? '正在安全核验本地字幕组件' : j.status==='extracting' ? '提取音轨中' : j.status==='transcribing' ? '本地转录中' : j.status==='translating' ? '翻译中' : '字幕任务状态未知';
   if (['extracting','transcribing','translating'].includes(j.status) && valid(j.progress) && j.progress<=100) status+=' '+nfmt(j.progress,'%');
   const lang=typeof j.language==='string' && /^[a-z]{2,8}(?:-[a-zA-Z0-9]{1,8}){0,4}$/i.test(j.language) ? j.language : 'und';
   return {label,status,language:consistent ? lang:'und'};

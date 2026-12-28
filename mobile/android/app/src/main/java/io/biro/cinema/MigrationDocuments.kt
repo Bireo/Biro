@@ -35,7 +35,11 @@ class MigrationDocuments(private val activity: ComponentActivity) {
             try {
                 fields.put("id", p.id).put("status", status)
                 p.reply.postMessage(fields.toString())
-            } catch (_: Exception) { /* page navigated or closed; no retry */ }
+                if (p.bytes == null) BiroStartupGestureProbe.migrationReply(status, true)
+            } catch (_: Exception) {
+                if (p.bytes == null) BiroStartupGestureProbe.migrationReply(status, false)
+                /* page navigated or closed; no retry */
+            }
         }
     }
 
@@ -60,13 +64,16 @@ class MigrationDocuments(private val activity: ComponentActivity) {
     private val openDocument = activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val p = opening ?: return@registerForActivityResult
         opening = null
+        BiroStartupGestureProbe.migrationPickerResult(uri != null)
         if (uri == null) { emit(p, "cancelled"); return@registerForActivityResult }
         executor.execute {
             try {
                 val bytes = readBounded(uri)
+                BiroStartupGestureProbe.migrationRead(true)
                 emit(p, "ok", JSONObject().put("bytes", Base64.encodeToString(bytes, Base64.NO_WRAP)))
             } catch (_: Exception) {
                 // No file name, URI or raw legacy content in logs/errors.
+                BiroStartupGestureProbe.migrationRead(false)
                 emit(p, "error", JSONObject().put("code", "document_read_failed_or_too_large"))
             }
         }
@@ -133,8 +140,14 @@ class MigrationDocuments(private val activity: ComponentActivity) {
             when (obj.optString("action")) {
                 "pick_legacy" -> {
                     opening = p
-                    try { openDocument.launch(arrayOf("application/json", "text/plain")) }
-                    catch (_: Exception) { opening = null; emit(p, "error", JSONObject().put("code","picker_unavailable")) }
+                    try {
+                        openDocument.launch(arrayOf("application/json", "text/plain"))
+                        BiroStartupGestureProbe.migrationPickerLaunch(true)
+                    } catch (_: Exception) {
+                        BiroStartupGestureProbe.migrationPickerLaunch(false)
+                        opening = null
+                        emit(p, "error", JSONObject().put("code","picker_unavailable"))
+                    }
                 }
                 "save_sanitized" -> {
                     val bytes = try { Base64.decode(obj.getString("bytes"), Base64.DEFAULT) } catch (_: Exception) { ByteArray(0) }

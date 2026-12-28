@@ -1172,6 +1172,7 @@ void main() {
   vec3 curr = texture(u_video, srcUv).rgb;
 
   bool doMemc = false;
+  bool usePrev = false;
   vec2 vUv = vec2(0.0);
   float t = 1.0;
   float baseTrust = 0.0;
@@ -1179,17 +1180,24 @@ void main() {
 
   if (u_interpMode > 0) {
     float alpha = clamp(u_interpAlpha, 0.0, 1.0);
-    if (alpha > 0.015 && alpha < 0.985) {
+    // The start slot MUST depict the previous media frame, never the new frame.
+    // Rendering curr at alpha=0 then gradually cross-warping backward caused
+    // repeated backwards motion on every pair boundary at 24 -> 60 cadence.
+    if (alpha <= 0.00001) {
+      usePrev = true;
+      center = texture(u_prev, srcUv).rgb;
+    } else if (alpha < 0.99999) {
       vec4 fl = sampleEdgeAwareFlow(v_uv, curr);
+      t = alpha; // preserve linear media-time velocity; no easing/endpoint plateau
       if (fl.a < 0.5) {
-        vec3 prev = texture(u_prev, srcUv).rgb;
-        if (rgbDist(curr, prev) >= 0.010) {
-          doMemc = true;
-          t = (u_interpMode == 1) ? smoothstep(0.15, 0.85, alpha) : alpha;
-          vUv = (fl.rg * 2.0 - 1.0) * u_maxPx * u_texel;
-          baseTrust = fl.b;
-          center = warpAt(srcUv, vUv, t, baseTrust);
-        }
+        doMemc = true;
+        vUv = (fl.rg * 2.0 - 1.0) * u_maxPx * u_texel;
+        baseTrust = fl.b;
+        center = warpAt(srcUv, vUv, t, baseTrust);
+      } else if (alpha < 0.5) {
+        // Discontinuous pair / unreliable flow: cut once, not motion smear.
+        usePrev = true;
+        center = texture(u_prev, srcUv).rgb;
       }
     }
   }
@@ -1203,10 +1211,10 @@ void main() {
   // while cleanly upgrading 4:2:0 video chroma -> 4:4:4 guided by sharp Luma!
   vec3 cYcc = rgb2ycbcr(center);
   vec2 tx = u_texel;
-  vec3 nN = doMemc ? warpAt(clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999))).rgb;
-  vec3 nS = doMemc ? warpAt(clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999))).rgb;
-  vec3 nW = doMemc ? warpAt(clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
-  vec3 nE = doMemc ? warpAt(clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+  vec3 nN = doMemc ? warpAt(clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : (usePrev ? texture(u_prev, clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999))).rgb : texture(u_video, clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999))).rgb);
+  vec3 nS = doMemc ? warpAt(clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : (usePrev ? texture(u_prev, clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999))).rgb : texture(u_video, clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999))).rgb);
+  vec3 nW = doMemc ? warpAt(clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : (usePrev ? texture(u_prev, clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb : texture(u_video, clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb);
+  vec3 nE = doMemc ? warpAt(clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : (usePrev ? texture(u_prev, clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb : texture(u_video, clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb);
 
   vec3 yN = rgb2ycbcr(nN), yS = rgb2ycbcr(nS), yW = rgb2ycbcr(nW), yE = rgb2ycbcr(nE);
   float inv2SigC2 = 1.0 / (2.0 * 0.036 * 0.036);
@@ -1414,36 +1422,27 @@ vec3 sampleFsrEasu(sampler2D tex, vec2 uv) {
   return clamp(aC / max(aW, 1e-5), min4, max4);
 }
 
-// AMD FidelityFX FSR 1.0: EASU Edge-Adaptive Spatial Upsampling + RCAS Anti-Ringing Sharpening
+// FSR EASU spatial upsampling plus Biro contrast-bounded detail. Not stock RCAS.
 vec3 applyFallbackSR(vec2 uv, float s) {
   vec2 t = u_srcTexel;
-  vec3 e = sampleFsrEasu(u_clean, uv);
-  vec3 b = texture(u_clean, uv + vec2( 0.0, -t.y)).rgb;
-  vec3 d = texture(u_clean, uv + vec2(-t.x,  0.0)).rgb;
-  vec3 f = texture(u_clean, uv + vec2( t.x,  0.0)).rgb;
-  vec3 h = texture(u_clean, uv + vec2( 0.0,  t.y)).rgb;
-
-  // RCAS noise-aware anti-ringing sharpening (zero halos, razor-crisp edges!)
-  float bL = b.g + 0.5 * (b.r + b.b);
-  float dL = d.g + 0.5 * (d.r + d.b);
-  float eL = e.g + 0.5 * (e.r + e.b);
-  float fL = f.g + 0.5 * (f.r + f.b);
-  float hL = h.g + 0.5 * (h.r + h.b);
-  float nz = 0.25 * (bL + dL + fL + hL) - eL;
-  float mxL = max(max(bL, dL), max(eL, max(fL, hL)));
-  float mnL = min(min(bL, dL), min(eL, min(fL, hL)));
-  nz = clamp(abs(nz) / max(mxL - mnL, 1e-5), 0.0, 1.0);
-  nz = -0.45 * nz + 1.0;
-
-  vec3 mn4 = min(min(b, d), min(f, h));
-  vec3 mx4 = max(max(b, d), max(f, h));
-  vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-5));
-  vec3 hitMax = (1.0 - max(mx4, e)) / max(4.0 * mn4 - 4.0, vec3(-1e-5));
-  vec3 lobeRGB = max(-hitMin, hitMax);
-  // Map user strength s in [0.5, 1.5] -> RCAS sharpness in [0.45, 1.0]
-  float sharp = clamp(0.45 + (s - 0.5) * 0.55, 0.35, 1.0);
-  float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharp * nz;
-  return clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
+  vec3 center = texture(u_clean, uv).rgb;
+  vec3 up = sampleFsrEasu(u_clean, uv);
+  vec3 n = texture(u_clean,uv+vec2(0.0,-t.y)).rgb;
+  vec3 e = texture(u_clean,uv+vec2(t.x,0.0)).rgb;
+  vec3 w = texture(u_clean,uv-vec2(t.x,0.0)).rgb;
+  vec3 b = texture(u_clean,uv+vec2(0.0,t.y)).rgb;
+  vec3 lo = min(center,min(min(n,e),min(w,b)));
+  vec3 hi = max(center,max(max(n,e),max(w,b)));
+  float contrast = luma(hi)-luma(lo);
+  float amount = clamp(s,0.5,1.5);
+  // Preserve original reconstruction near strong edges; EASU contributes most at moderate detail.
+  float weight = mix(0.72,0.35,smoothstep(0.10,0.42,contrast))*clamp(amount,0.5,1.0);
+  vec3 reconstructed = mix(center,up,weight);
+  float residual = luma(reconstructed)-0.25*luma(n+e+w+b);
+  float safeDetail = smoothstep(0.015,0.065,contrast)*(1.0-smoothstep(0.12,0.34,contrast));
+  float gain = clamp(0.09*amount,0.0,0.14)*safeDetail;
+  float delta = clamp(residual*gain,-2.0/255.0,2.0/255.0);
+  return clamp(reconstructed+vec3(delta),lo,hi);
 }
 
 // Skin-Tone-Protected Perceptual Vibrance (enriches skies/armor/foliage without turning faces orange!)
@@ -1735,6 +1734,12 @@ const GRAD_MAP_H = 96;
 export class WebGLCinemaPipeline {
   constructor(canvas, video) {
     this.canvas = canvas;
+    // Enhancement overlay is a frame buffer, not a visual transition layer:
+    // fading a cleared black buffer over a playing video causes luminance flashes.
+    if (this.canvas) {
+      this.canvas.style.transition = 'none';
+      this.canvas.style.opacity = '0';
+    }
     this.video = video;
     // Lazy WebGL2 init: NEVER block initial app boot / UI paint on shader compilation!
     this.gl = null;
@@ -1757,6 +1762,12 @@ export class WebGLCinemaPipeline {
     this._presentFps = null;
     this._sourceCadenceSamples = 0;
     this._prevMediaTime = -1;
+    this._uploadedMediaTime = null;
+    this._uploadedPrevMediaTime = null;
+    this._uploadedPresentedFrames = null;
+    this._lastRenderedMediaTime = null;
+    this._interpolationDiscontinuities = 0;
+    this._duplicateTimedDraws = 0;
     this._lastInterpolationKey = '';
     this._nextPresentationAt = 0;
     this._lastActualSr = null;
@@ -1933,6 +1944,7 @@ export class WebGLCinemaPipeline {
 
     this._pendingCleanRef = null;
     this.video?.addEventListener('seeking', () => {
+      this.clearFrame(); // discard stale textures and clock across both directions of seek
       this.hasPrev = false;
       this._hasPurifyPrev = false;
       this.flowValidForPair = false;
@@ -3560,6 +3572,10 @@ export class WebGLCinemaPipeline {
     this.flowValidForPair = false;
     this._cachedNeuralKey = '';
     this._cachedNeuralOut = null;
+    this._uploadedMediaTime = null;
+    this._uploadedPrevMediaTime = null;
+    this._uploadedPresentedFrames = null;
+    this._lastRenderedMediaTime = null;
     this._lastInterpolationKey = '';
     this._nextPresentationAt = 0;
     this._lastActualSr = null;
@@ -3597,6 +3613,7 @@ export class WebGLCinemaPipeline {
     }
     this.clearFrame();
     this.autoDowngraded4kSr = false;
+    this._platformColorPolicy = "normal"; this._thermalColorHold = false; this._thermalColorRecoveryAt = null; this._thermalColorNoticeSent = false;
     this.resetPurifyDetectors();
     this.lastPresentedFrames = -1;
     this.lastMediaTime = -1;
@@ -3605,6 +3622,8 @@ export class WebGLCinemaPipeline {
     this._lastAlphaForPair = 0;
     this.interpFramesRendered = 0;
     this.uniqueVideoFrames = 0;
+    this._interpolationDiscontinuities = 0;
+    this._duplicateTimedDraws = 0;
     this.maxRafGapMs = 0;
     this._gpuTimer?.reset();
     this.neuralSr?.releaseTargets();
@@ -3687,7 +3706,35 @@ export class WebGLCinemaPipeline {
     const v = this.video;
     if (!v || v.readyState < 2 || v.videoWidth === 0 || v.videoHeight === 0) return;
     const platform = globalThis.window?.BiroPlatformRuntime?.getSnapshot?.();
-    if (platform?.reduceBackgroundWork) {
+    const requestedColor = this.config.hdr_mode !== 'auto_passthrough' || this.config.lut !== 'none';
+    const foreground = platform?.lifecycle === 'active';
+    const critical = platform?.thermal === 'critical';
+    // Foreground low power/serious thermal state can retain lightweight fixed color
+    // instead of toggling between rendered color and unprocessed video.
+    if (critical) {
+      this._thermalColorHold = true; this._thermalColorRecoveryAt = null;
+      if (foreground && requestedColor && !this._thermalColorNoticeSent) {
+        this._thermalColorNoticeSent = true;
+        this.onPlatformColorPolicyChange?.({ mode: 'bypass', reason: 'thermal_critical' });
+      }
+    } else if (this._thermalColorHold && foreground) {
+      if (this._thermalColorRecoveryAt == null) this._thermalColorRecoveryAt = now;
+      if (now - this._thermalColorRecoveryAt >= 2000) {
+        this._thermalColorHold = false; this._thermalColorNoticeSent = false; this._thermalColorRecoveryAt = null;
+      }
+    } else if (this._thermalColorHold) this._thermalColorRecoveryAt = null;
+    const colorOnly = Boolean(platform?.reduceBackgroundWork && foreground && requestedColor
+      && !critical && !this._thermalColorHold && !this.zeroCopyForced);
+    const bypass = Boolean(this._thermalColorHold || (platform?.reduceBackgroundWork && !colorOnly));
+    const policy = bypass ? 'bypass' : colorOnly ? 'color_only' : 'normal';
+    if (this._platformColorPolicy !== policy) {
+      this._platformColorPolicy = policy;
+      this.dirty = true; this.pendingVideoFrame = true; this.hasPrev = false; this.hasCurr = false;
+      this._uploadedMediaTime = this._uploadedPrevMediaTime = this._uploadedPresentedFrames = this._lastRenderedMediaTime = null;
+      this._hasPurifyPrev = false; this.flowValidForPair = false; this._lastInterpolationKey = '';
+      this._cachedNeuralKey = ''; this._cachedNeuralOut = null; this._nextPresentationAt = 0;
+    }
+    if (bypass) {
       this.canvas.style.opacity = '0';
       this.pendingVideoFrame = true;
       this.hasPrev = false;
@@ -3703,7 +3750,7 @@ export class WebGLCinemaPipeline {
       this._platformBypassed = false;
       this.dirty = true;
     }
-    this._probePurifySignals(now, v);
+    if (!colorOnly) this._probePurifySignals(now, v);
 
     const showCanvas = this.needsWebGL();
     if (!showCanvas) {
@@ -3723,7 +3770,7 @@ export class WebGLCinemaPipeline {
       return;
     }
 
-    this.canvas.style.opacity = '1';
+    // Do not reveal the canvas until a successful final output draw.
 
     const srMap = {
       off: 0,
@@ -3761,13 +3808,13 @@ export class WebGLCinemaPipeline {
       night_warm: 4,
     };
 
-    let srMode = srMap[this.config.super_res] ?? 0;
+    let srMode = colorOnly ? 0 : (srMap[this.config.super_res] ?? 0);
     this.autoDowngraded4kSr = false;
     if (v.videoWidth >= 3200 && srMode >= 2) {
       srMode = 1; // Auto-downgrade heavy 4K->8K multi-layer CNN upscalers to lightweight CAS
       this.autoDowngraded4kSr = true;
     }
-    const interpMode = v.paused || this._prevMediaTime < 0 ? 0 : (interpMap[this.config.interp] ?? 0);
+    const requestedInterpMode = colorOnly || v.paused || v.seeking ? 0 : (interpMap[this.config.interp] ?? 0);
     const srStrength = Number(this.config.sr_strength ?? 1.0);
 
     const deviceClass = this._getDeviceClass();
@@ -3775,13 +3822,13 @@ export class WebGLCinemaPipeline {
       deviceClass === 'desktop' &&
       !(typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)')?.matches);
     const allow4kCanvas = isDesktop && v.videoWidth >= 2560;
-    const maxCapW = allow4kCanvas ? 3840 : deviceClass === 'phone' ? 1920 : 2560;
-    const maxCapH = allow4kCanvas ? 2160 : deviceClass === 'phone' ? 1080 : 1440;
+    const maxCapW = colorOnly ? 1280 : allow4kCanvas ? 3840 : deviceClass === 'phone' ? 1920 : 2560;
+    const maxCapH = colorOnly ? 720 : allow4kCanvas ? 2160 : deviceClass === 'phone' ? 1080 : 1440;
 
     const isMobile = deviceClass === 'phone' || deviceClass === 'ipad';
     const isMobileCasCrisp = isMobile && srMode === 1 && v.videoWidth > 0 && v.videoWidth <= 1920;
     const maxDpr = isMobileCasCrisp ? 2.2 : 2.0;
-    const baseDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    const baseDpr = Math.min(window.devicePixelRatio || 1, colorOnly ? 1 : maxDpr);
     const effScale = baseDpr;
 
     const rect = this.canvas.getBoundingClientRect();
@@ -3795,6 +3842,8 @@ export class WebGLCinemaPipeline {
 
     let resized = false;
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      // Resizing reallocates and clears the drawing buffer. Native video stays visible.
+      this.canvas.style.opacity = '0';
       this.canvas.width = targetW;
       this.canvas.height = targetH;
       resized = true;
@@ -3831,20 +3880,39 @@ export class WebGLCinemaPipeline {
     // Evaluate the actual media frame pair, and quantize to the target cadence.
     // Repeated RAF ticks after alpha reaches 1 must not rerun CNN or clean passes.
     const playbackRate = Math.max(0.25, Number(v.playbackRate) || 1);
-    const targetFps = interpMode > 0 ? 60 : (
+    const sourceMediaTime = Number.isFinite(this.lastMediaTime) && this.lastMediaTime >= 0
+      ? this.lastMediaTime : Number(v.currentTime);
+    // Metadata can outrun the actual texture upload under a slow GPU or background
+    // tab. Pair ONLY the timestamp of the last uploaded texture with its successor.
+    const pairStart = isNewVideoFrame ? this._uploadedMediaTime : this._uploadedPrevMediaTime;
+    const pairEnd = isNewVideoFrame ? sourceMediaTime : this._uploadedMediaTime;
+    const pairGap = Number.isFinite(pairStart) && Number.isFinite(pairEnd)
+      ? (pairEnd - pairStart) * 1000 : NaN;
+    const skippedSource = isNewVideoFrame && Number.isFinite(this._uploadedPresentedFrames)
+      && Number.isFinite(this.lastPresentedFrames) && this.lastPresentedFrames > this._uploadedPresentedFrames + 1;
+    const pairValid = !skippedSource && Number.isFinite(pairGap) && pairGap > 0.01
+      && pairGap <= Math.max(80, 1.9 * this.frameIntervalMs);
+    const timelineBreak = isNewVideoFrame && Number.isFinite(pairStart) && !pairValid;
+    const interpMode = requestedInterpMode > 0 && pairValid ? requestedInterpMode : 0;
+    const targetFps = requestedInterpMode > 0 ? 60 : (
       this._sourceCadenceSamples > 0 ? Math.min(60, Math.max(12, 1000 / this.frameIntervalMs * playbackRate)) : 30
     );
     const sample = interpMode > 0
-      ? interpolationSample(this._prevMediaTime, this.lastMediaTime,
+      ? interpolationSample(pairStart, pairEnd,
           this.frameArrivalTs > 0 ? Math.max(0, now - this.frameArrivalTs) : this.frameIntervalMs,
           playbackRate, targetFps)
-      : { key: 'off', alpha: 1, synthetic: false };
-    const interpolationKey = interpMode > 0 ? String(this.lastMediaTime) + ':' + sample.key : 'off';
+      : { key: 'off', alpha: 1, synthetic: false, mediaTime: pairEnd };
+    const interpolationKey = interpMode > 0 ? String(pairEnd) + ':' + sample.key : 'off';
     const changedSample = interpolationKey !== this._lastInterpolationKey;
+    // A new pair's alpha=0 often equals the already-presented old pair endpoint.
+    // Do not submit duplicate media time as a fabricated extra frame. Preserve
+    // pending source upload for the next nonduplicate presentation slot.
+    if (interpMode > 0 && !this.dirty && !resized && Number.isFinite(this._lastRenderedMediaTime)
+        && Number.isFinite(sample.mediaTime) && sample.mediaTime <= this._lastRenderedMediaTime + 1e-6) return;
     // A pair-local quantization alone can yield 3 renders per 24fps pair (72fps).
     // Enforce a global drift-corrected cadence while leaving pending source frames
     // intact, so faster monitors don't trigger extra neural passes.
-    if (interpMode > 0 && !this.dirty && !resized
+    if (requestedInterpMode > 0 && !this.dirty && !resized
         && this._nextPresentationAt > 0 && now + 0.25 < this._nextPresentationAt) return;
     if (!isNewVideoFrame && !this.dirty && !resized && !changedSample) return;
 
@@ -3862,6 +3930,14 @@ export class WebGLCinemaPipeline {
 
     try {
       if (isNewVideoFrame) {
+        // First frame/discontinuity must not warp an old title or stale seek frame.
+        if (timelineBreak) {
+          this._interpolationDiscontinuities += 1;
+          this._lastRenderedMediaTime = null;
+          this.hasPrev = false;
+          this.hasCurr = false;
+          this._hasPurifyPrev = false;
+        }
         if (this.hasCurr) {
           const tmp = this.texPrev;
           this.texPrev = this.texCurr;
@@ -3877,6 +3953,9 @@ export class WebGLCinemaPipeline {
           this._uploadVideoTexture(this.texPrev, v);
           this.hasPrev = true;
         }
+        this._uploadedPrevMediaTime = pairValid ? pairStart : null;
+        this._uploadedMediaTime = Number.isFinite(pairEnd) ? pairEnd : null;
+        this._uploadedPresentedFrames = this.lastPresentedFrames >= 0 ? this.lastPresentedFrames : null;
         this.flowValidForPair = false;
         this.pendingVideoFrame = false;
       }
@@ -3885,7 +3964,7 @@ export class WebGLCinemaPipeline {
       return;
     }
 
-    const purifyActive = this._isPurifyPassActive();
+    const purifyActive = !colorOnly && this._isPurifyPassActive();
     const pCfg = this.config.purify || {};
     const wmModeInt =
       pCfg.watermark_mode === 'auto_ai_inpaint'
@@ -4212,13 +4291,23 @@ export class WebGLCinemaPipeline {
     gl.uniform1f(this.uFinal.srStrength, srStrength);
     gl.uniform1i(this.uFinal.hdrMode, hdrMap[this.config.hdr_mode] ?? 0);
     gl.uniform1i(this.uFinal.lut, lutMap[this.config.lut] ?? 0);
-    gl.uniform1i(this.uFinal.deband, this.config.deband ? 1 : 0);
+    gl.uniform1i(this.uFinal.deband, !colorOnly && this.config.deband ? 1 : 0);
     gl.uniform1f(
       this.uFinal.split,
       this.config.split_compare_ratio != null ? this.config.split_compare_ratio : -1.0
     );
     gl.uniform1f(this.uFinal.time, now * 0.001);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
+    if (this.canvas.style.opacity !== '1') {
+      // Initial/resize frame may fail silently on some GL implementations.
+      // Only query error on reveal; avoid a GPU synchronization every frame.
+      if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) {
+        this.canvas.style.opacity = '0';
+        this.dirty = true;
+        return;
+      }
+      this.canvas.style.opacity = '1';
+    }
 
     this.dirty = false;
     this._drawnAspectMode = geometry.mode;
@@ -4229,7 +4318,11 @@ export class WebGLCinemaPipeline {
       this._nextPresentationAt = prior > now + 0.25 ? now + period
         : prior + Math.max(1, Math.floor((now - prior + 0.25) / period) + 1) * period;
     } else this._nextPresentationAt = 0;
-    if (interpMode > 0 && changedSample && sample.synthetic) this.interpFramesRendered += 1;
+    const distinctMediaTime = Number.isFinite(sample.mediaTime) &&
+      (!Number.isFinite(this._lastRenderedMediaTime) || sample.mediaTime > this._lastRenderedMediaTime + 1e-6);
+    if (interpMode > 0 && changedSample && sample.synthetic && distinctMediaTime) this.interpFramesRendered += 1;
+    if (requestedInterpMode > 0 && !distinctMediaTime && !timelineBreak) this._duplicateTimedDraws += 1;
+    if (Number.isFinite(sample.mediaTime)) this._lastRenderedMediaTime = sample.mediaTime;
     const elapsed = performance.now() - t0;
     this.cpuSubmitMsEma = this.cpuSubmitMsEma == null ? elapsed : this.cpuSubmitMsEma * 0.88 + elapsed * 0.12;
     this._frameMeta = {
@@ -4297,7 +4390,7 @@ export class WebGLCinemaPipeline {
       srKey === 'off'
         ? '原生直通'
         : isFsrKey
-          ? 'AMD FSR 1.0 (EASU+RCAS)'
+          ? 'FSR EASU + bounded detail'
           : isMobile
             ? `影院超分 (${deviceClass === 'phone' ? '720p' : '900p'} CNN)`
             : rtxDirect
@@ -4319,10 +4412,15 @@ export class WebGLCinemaPipeline {
       cpuSubmitMs: this.cpuSubmitMsEma == null ? null : Number(this.cpuSubmitMsEma.toFixed(2)),
       effectiveSrMode: this._platformBypassed ? 'platform_bypass' : this.needsWebGL() ? this._lastActualSr : 'native_unconfirmed',
       effectiveInterp: this.needsWebGL() ? this._lastActualInterp : 'off',
-      hdrOutputMode: this.needsWebGL() ? 'sdr_canvas' : 'native_unconfirmed',
+      spatialDetailPolicy: this._lastActualSr === 'spatial_fsr_fallback' ? 'fsr_easu_contrast_bounded' : null,
+      platformColorMode: this._platformColorPolicy || 'normal',
+      hdrOutputMode: !this._platformBypassed && this.needsWebGL() && this.canvas?.style.opacity === '1' ? 'sdr_canvas' : 'native_unconfirmed',
       requestedAspectMode: this.aspectMode,
       effectiveAspectMode: this.running && this.active && !this._platformBypassed && this.needsWebGL() && this.canvas?.style.opacity === '1' ? this._drawnAspectMode : null,
       syntheticFrames: this.interpFramesRendered,
+      interpolationDiscontinuities: this._interpolationDiscontinuities,
+      duplicateTimedDraws: this._duplicateTimedDraws,
+      interpolationMediaTime: this._lastRenderedMediaTime,
       webglActive: Boolean(this.running && this.active && !this._platformBypassed && this.needsWebGL()),
       zeroCopyPassthrough: !this.needsWebGL(),
       zeroCopyForced: this.zeroCopyForced,

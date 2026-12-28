@@ -1,6 +1,7 @@
 package io.biro.cinema
 
 import android.webkit.WebView
+import android.util.Log
 import org.json.JSONObject
 
 /** Synthetic local smoke diagnostics. Compiled into debug builds only. */
@@ -16,6 +17,10 @@ internal object BiroStartupGestureProbe {
         window.addEventListener('unhandledrejection', () => console.warn('BIRO_STARTUP_JS_REJECTION'));
         document.addEventListener('click', e => {
           if (!e.isTrusted) return;
+          const mig=e.target && e.target.closest && e.target.closest('[data-migration]');
+          if (mig && mig.dataset.migration==='pick') console.warn('BIRO_MIGRATION_JS_PICK_TAP');
+          if (mig && mig.dataset.migration==='preview') console.warn('BIRO_MIGRATION_JS_PREVIEW_TAP');
+          if (mig && mig.dataset.migration==='apply') console.warn('BIRO_MIGRATION_JS_APPLY_TAP');
           const target=e.target && e.target.closest && e.target.closest('[data-mtab="ai_short_drama"]');
           if (!target) return;
           console.warn('BIRO_STARTUP_JS_AI_TAP');
@@ -42,8 +47,22 @@ internal object BiroStartupGestureProbe {
         return if (x >= 0 && y >= 0) "BIRO_STARTUP_AI_TAP_TARGET x=$x y=$y" else null
     }
 
+    // No URI, filename, user contents, nonce, bytes or arbitrary values logged.
+    fun migrationPickerLaunch(ok: Boolean) = Log.d("BiroStartup", if (ok) "BIRO_MIGRATION_PICKER_LAUNCHED" else "BIRO_MIGRATION_PICKER_LAUNCH_FAILED")
+    fun migrationPickerResult(selected: Boolean) = Log.d("BiroStartup", if (selected) "BIRO_MIGRATION_URI_RETURNED" else "BIRO_MIGRATION_PICKER_CANCELLED")
+    fun migrationRead(ok: Boolean) = Log.d("BiroStartup", if (ok) "BIRO_MIGRATION_READ_OK" else "BIRO_MIGRATION_READ_FAILED")
+    fun migrationReply(status: String, delivered: Boolean) {
+        val event = if (!delivered) "BIRO_MIGRATION_REPLY_FAILED" else when (status) {
+            "ok" -> "BIRO_MIGRATION_REPLY_OK"
+            "cancelled" -> "BIRO_MIGRATION_REPLY_CANCELLED"
+            else -> "BIRO_MIGRATION_REPLY_ERROR"
+        }
+        Log.d("BiroStartup", event)
+    }
+
     fun allowedConsoleMarker(enabled: Boolean, value: String): String? = if (enabled && value in setOf(
         "BIRO_STARTUP_JS_ERROR", "BIRO_STARTUP_JS_REJECTION",
-        "BIRO_STARTUP_JS_AI_TAP", "BIRO_STARTUP_JS_AI_VIEW"
+        "BIRO_STARTUP_JS_AI_TAP", "BIRO_STARTUP_JS_AI_VIEW",
+        "BIRO_MIGRATION_JS_PICK_TAP", "BIRO_MIGRATION_JS_PREVIEW_TAP", "BIRO_MIGRATION_JS_APPLY_TAP"
     )) value else null
 }

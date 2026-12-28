@@ -228,7 +228,7 @@ fn upsert_suggestion_card(index: &mut SuggestIndex, card: &WebMediaCard, scope: 
         });
     let entry = SuggestEntry {
         id: card.id.clone(), kind: card.kind.clone(), scope, title: card.title.clone(),
-        year: card.year.clone(), sub_category: card.sub_category.clone(),
+        year: card.year.clone(), sub_category: card.sub_category.clone(), source_label:Some(card.source_label.clone()),poster_url:card.poster_url.clone(),
         aliases: card.original_title.iter().cloned().collect(),
         trusted_pinyin: Vec::new(), canonical_identity: None,
         heat: card.heat_score, low_quality,

@@ -1,0 +1,14 @@
+{
+  "FSR": {
+    "official_notice": "https://raw.githubusercontent.com/GPUOpen-Effects/FidelityFX-FSR/master/license.txt",
+    "sha256": "db089274ce766da70f5b7d791029c3486f9f9e27c8c79c652689603d3192e802",
+    "bytes": 1094,
+    "file": "FSR-AMD-MIT-LICENSE.txt"
+  },
+  "CAS": {
+    "official_notice": "https://raw.githubusercontent.com/GPUOpen-Effects/FidelityFX-CAS/master/LICENSE.txt",
+    "sha256": "e008031a95f6f655def9eaf914118531c9e1055b8ea201eb98b9f95f1af9bec4",
+    "bytes": 1094,
+    "file": "CAS-AMD-MIT-LICENSE.txt"
+  }
+}

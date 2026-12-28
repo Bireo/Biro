@@ -1,11 +1,20 @@
+/* Prediction cards replace the idle recommendation list in its original fixed-size slot. */
 .biro-suggest[hidden],#searchSuggest[hidden]{display:none!important}
-.biro-suggest{position:relative;z-index:12;box-sizing:border-box;border:1px solid var(--hairline,rgba(145,154,185,.3));border-radius:13px;background:var(--bg-elevated,#1b1e27);color:var(--text-primary,#f5f7fa);box-shadow:0 8px 24px #0003;max-width:100%;overflow:hidden;}
-body.theme-light .biro-suggest{background:var(--bg-card,#fff);color:var(--text-primary,#111318);}
-.biro-suggest-list{max-height:min(45vh,400px);overflow:auto;overscroll-behavior:contain;}
-.biro-suggest-status{font-size:.75rem;line-height:1.35;opacity:.82;padding:9px 12px;overflow-wrap:anywhere;}
-.biro-suggest-option{display:flex;flex-direction:column;gap:4px;min-width:0;padding:10px 12px;cursor:pointer;border-top:1px solid var(--hairline,#7772);overflow-wrap:anywhere;}
-.biro-suggest-option[aria-selected=true],.biro-suggest-option:hover{background:color-mix(in srgb,var(--text-primary,#f5f7fa) 12%,transparent);}
-.biro-suggest-title{font-size:.95rem;font-weight:600;line-height:1.35;}
-.biro-suggest-meta{font-size:.75rem;opacity:.74;line-height:1.4;}
-#searchSuggest{width:calc(100% - 16px);margin:6px auto;flex:0 0 auto;max-height:54%;display:flex;flex-direction:column;}
-#searchSuggest .biro-suggest-list{min-height:0;flex:1 1 auto;}
+.island-rec-region{min-width:0}.island-rec-region .search-section-head{min-width:0;white-space:nowrap;overflow:hidden}
+.island-rec-region .search-section-title{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.island-rec-slot{position:relative;width:100%;min-width:0;overflow:hidden;box-sizing:border-box}
+.island-idle-empty{min-height:66px;display:grid;place-content:center;color:var(--text-tertiary);font-size:12px}
+.island-rec-region[data-prediction-active="true"] #searchIdlePicks{position:relative;visibility:hidden;pointer-events:none}
+#searchSuggest.biro-suggest-cards{position:absolute;top:var(--prediction-visible-top,0px);left:0;right:0;height:var(--prediction-visible-height,100%);display:flex;flex-direction:column;min-height:0;min-width:0;width:100%;overflow:hidden;color:var(--text-primary);background:transparent;border:0;border-radius:0;margin:0;box-shadow:none;animation:searchPredictionIn .16s ease both}
+.biro-suggest-list{flex:1 1 auto;min-height:0;max-height:100%;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:rgba(150,155,170,.45) transparent;touch-action:pan-y;-webkit-overflow-scrolling:touch}
+.biro-suggest-list::-webkit-scrollbar{width:4px}.biro-suggest-list::-webkit-scrollbar-thumb{border-radius:4px;background:rgba(150,155,170,.45)}
+.biro-suggest-status{font-size:12px;line-height:1.35;opacity:.82;text-align:center;padding:14px 8px;overflow-wrap:anywhere}
+.biro-suggest[data-suggest-state="ready"] .biro-suggest-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);padding:0;margin:-1px}
+.biro-suggest[data-suggest-state="loading"] .biro-suggest-status,.biro-suggest[data-suggest-state="empty"] .biro-suggest-status,.biro-suggest[data-suggest-state="error"] .biro-suggest-status{flex:1 1 auto;display:grid;place-content:center}
+.biro-suggest[data-suggest-state="loading"] .biro-suggest-list,.biro-suggest[data-suggest-state="empty"] .biro-suggest-list,.biro-suggest[data-suggest-state="error"] .biro-suggest-list{display:none}
+.biro-suggest-option{min-width:0;flex:none;overflow:hidden;touch-action:pan-y}
+.biro-suggest-option[aria-selected="true"]{background:rgba(128,134,148,.20);border-color:var(--hairline-strong);outline:1px solid var(--hairline-strong);outline-offset:-1px}
+.biro-suggest-title,.biro-suggest-meta{display:block;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.biro-suggest-thumb-fallback{justify-content:center;align-items:center;padding:0;color:var(--text-tertiary)}
+@keyframes searchPredictionIn{from{opacity:0;transform:translateY(2px)}to{opacity:1;transform:translateY(0)}}
+@media(prefers-reduced-motion:reduce){#searchSuggest.biro-suggest-cards{animation:none}.biro-suggest-option{transition:none!important;transform:none!important}}

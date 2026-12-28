@@ -225,7 +225,9 @@ function classifyUrlPlatform(url, hint = '') {
 
 function resolveUpdaterUrls(u){
   const page=String(u.release_url||'');
-  const release=/^https:\/\/github\.com\/Bireo\/Biro\/releases(?:\/tag\/v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))?$/.test(page)?page:'https://github.com/Bireo/Biro/releases';
+  const android=u.platform==='android'&&u.android_mobile_channel===true&&u.release_channel==='android-mobile-v2';
+  const valid=android?/^https:\/\/github\.com\/Bireo\/Biro\/releases\/tag\/android-mobile-v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/:/^https:\/\/github\.com\/Bireo\/Biro\/releases\/tag\/v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+  const release=valid.test(page)?page:'https://github.com/Bireo/Biro/releases';
   return {release,windows:release,android:release,ios:release,primary:release};
 }
 
@@ -239,6 +241,7 @@ function getUpdaterCardSig(u) {
     (u.notes || []).length,
     u.platform || '',
     u.android_mobile_channel ? '1' : '0',
+    u.release_channel || '',
     u.download_allowed ? '1' : '0',
   ].join('|');
 }
@@ -337,7 +340,7 @@ function renderUpdaterCardInnerHtml(u) {
     ${plat==='android'?`<div class="setting-row">
       <div>
         <div class="setting-row-label">${u.android_mobile_channel?'新版 Android · 独立更新频道':'旧版 Android · 独立保留'}</div>
-        <div class="setting-row-desc">${u.android_mobile_channel?'新版与旧版并行，只更新已核验的 Mobile-arm64 安装包。旧版数据需通过备份迁移。':'新版不会覆盖旧版应用；请从官方发布页安装新版，并保留旧版用于导出备份。'}</div>
+        <div class="setting-row-desc">${u.android_mobile_channel?'新版与旧版并行，只更新 android-mobile-v 独立发布的已核验 Mobile-arm64 安装包。官方页显示 Pre-release 是频道隔离标识；旧版数据需通过备份迁移。':'新版不会覆盖旧版应用；请从官方发布页安装新版，并保留旧版用于导出备份。'}</div>
       </div>
       ${u.android_mobile_channel?'<button class="action-btn outline" id="btnOpenAndroidMigration" type="button">迁移旧版数据</button>':''}
     </div>`:''}
@@ -1245,6 +1248,17 @@ function renderHubSheetBody(kind, ctx) {
             <input class="cinema-input" id="srcRemotePass" type="password" placeholder="密码 / Token" />
             <button class="action-btn outline" id="hubScanRemoteBtn" type="button">挂载</button>
           </div>
+          <div class="form-row">
+            <label><input type="checkbox" id="srcRemoteRecursive" /> WebDAV / AList 同时扫描子目录</label>
+            <label>深度 <input class="cinema-input" id="srcRemoteScanDepth" type="number" min="1" max="16" value="4" style="width:66px" /></label>
+          </div>
+          <p class="hub-muted">默认仅扫描远程当前目录；有界分页，失败时保留已入库记录。</p>
+          <div class="form-row">
+            <select class="cinema-input" id="srcRemoteMountId" aria-label="选择挂载身份"><option value="">检查已有挂载／首次挂载</option><option value="__new">新建独立挂载</option></select>
+            <button class="action-btn outline" id="hubRevokeMountBtn" type="button">撤销所选挂载</button>
+          </div>
+          <label><input id="srcRemoteSameAccount" type="checkbox" /> 确认重新授权仍属于所选挂载的原账号</label>
+          <p class="hub-muted">不同服务器、账号与根目录彼此隔离。已有身份需明确选择；凭据变化请新建。旧版记录保留，重新挂载前不会冒认可播。重启后需确认原账号；无法核验账号的 AList / 匿名来源请新建。</p>
         </div>
       </details>
     `;
@@ -1301,10 +1315,33 @@ function renderHubSheetBody(kind, ctx) {
       const path = ($('#srcLocalPath', body)?.value || '').trim();
       if (!path) return showToast('请输入目录路径');
       const res = await apiPost('/api/sources/scan-local', { path, is_smb: path.startsWith('\\\\') });
-      showToast(res.ok ? `已入库 ${res.count} 部作品` : res.error || '扫描失败');
+      showToast(res.ok ? (res.partial ? `部分扫描，已入库 ${res.count} 部，保留旧记录` : `已入库 ${res.count} 部作品`) : res.error || '扫描失败');
       if (res.ok) await fetchLibraryData();
     });
 
+    const refreshMountChoices = async (prefer = '') => {
+      const select = $('#srcRemoteMountId', body);
+      if (!select) return;
+      const response = await apiGet('/api/sources/mounts');
+      if (!select.isConnected || response?.ok !== true) return;
+      const kind = $('#srcRemoteKind', body)?.value;
+      const current = prefer || select.value;
+      select.replaceChildren();
+      const add = (value,label) => { const opt=document.createElement('option');opt.value=value;opt.textContent=label;select.appendChild(opt); };
+      add('', '检查已有挂载／首次挂载');add('__new','新建独立挂载');
+      (Array.isArray(response.items) ? response.items : []).filter(item=>item?.kind===kind&&typeof item.id==='string').forEach(item=>add(item.id, `${item.label || item.id} · ${item.status || '待验证'}`));
+      if (Array.from(select.options).some(option=>option.value===current)) select.value=current;
+    };
+    $('#srcRemoteKind', body)?.addEventListener('change', ()=>{const s=$('#srcRemoteMountId',body);if(s)s.value='';void refreshMountChoices().catch(()=>{});});
+    void refreshMountChoices().catch(()=>{});
+    $('#hubRevokeMountBtn', body)?.addEventListener('click', async ()=>{
+      const mount_id=$('#srcRemoteMountId',body)?.value || '';
+      if (!mount_id || mount_id==='__new') return showToast('请先选择已有挂载');
+      if (!window.confirm('撤销该挂载的当前访问权限？已入库资料、收藏和续看记录会保留。')) return;
+      const res=await apiPost('/api/sources/mounts/revoke',{mount_id});
+      showToast(res?.ok?'挂载已撤销，保留旧资料':res?.error || '撤销未完成');
+      if(res?.ok){await refreshMountChoices(mount_id);await fetchLibraryData();}
+    });
     $('#hubScanRemoteBtn', body)?.addEventListener('click', async () => {
       const kind = $('#srcRemoteKind', body)?.value;
       const base_url = ($('#srcRemoteUrl', body)?.value || '').trim();
@@ -1317,9 +1354,18 @@ function renderHubSheetBody(kind, ctx) {
           : kind === 'alist'
             ? { kind, base_url, token: pass, root_path: '/' }
             : { kind, base_url, username: user, password: pass };
+      const selectedMount = $('#srcRemoteMountId', body)?.value || '';
+      if (selectedMount === '__new') payload.mount_new = true;
+      else if (selectedMount) { payload.mount_id = selectedMount; payload.confirm_same_account = !!$('#srcRemoteSameAccount', body)?.checked; }
+      if (kind === 'alist' && user) payload.account_profile = user;
+      if (kind === 'webdav' || kind === 'alist') {
+        payload.include_subfolders = !!$('#srcRemoteRecursive', body)?.checked;
+        if (payload.include_subfolders) payload.max_depth = Math.min(16, Math.max(1, Number.parseInt($('#srcRemoteScanDepth', body)?.value || '4', 10) || 4));
+      }
       const res = await apiPost('/api/sources/scan-remote', payload);
-      showToast(res.ok ? `已挂载 ${res.count} 部作品` : res.error || '连接失败');
-      if (res.ok) await fetchLibraryData();
+      showToast(res.ok ? (res.partial ? `部分扫描，已挂载 ${res.count} 部，保留旧记录` : `已挂载 ${res.count} 部作品`) : res.error || '连接失败');
+      if (res.ok) { await refreshMountChoices(res.mount_id || ''); await fetchLibraryData(); }
+      else if (res.code === 'mount_selection_required') await refreshMountChoices();
     });
     return;
   }

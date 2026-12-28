@@ -289,6 +289,13 @@ function ensurePopoverDom() {
     e.stopPropagation();
     handlePopoverClick(e);
   });
+  pop.addEventListener('input', (e) => {
+    const input=e.target.closest?.('[data-m-brightness-range]');
+    if (!input || activePopoverKind !== 'more') return;
+    e.stopPropagation();
+    if (ctx?.getPlayerBrightnessInfo?.()?.supported) ctx.setPlayerBrightness?.(Number(input.value));
+    updateMobileMorePopover(pop);
+  });
   pop.addEventListener('change', (e) => {
     e.stopPropagation();
     handlePopoverChange(e);
@@ -685,11 +692,10 @@ function renderEpisodesPopover(anchorEl, { replace = false } = {}) {
 /* ==================== Dedicated Quality & Audio Panel (Phone FSR vs iPad Silicon) ==================== */
 function getTouchSrKey(sr) {
   if (!sr || sr === 'off') return 'off';
-  if (sr === 'fsr_easu' || sr === 'cas_light') return 'fsr_easu';
-  if (isIpadShell()) {
-    return 'anime4k_medium';
-  }
-  return 'fsr_easu';
+  if (sr === 'fsr_easu') return sr;
+  if (isIpadShell()&&sr==='anime4k_medium') return sr;
+  // A precise advanced request cannot be shown as a different algorithm.
+  return sr;
 }
 
 function applyTouchSuperRes(nextVal) {
@@ -737,10 +743,81 @@ function mobileEvidenceHtml() {
     <dl>${[['播放','route'],['超分','sr'],['插帧','interp'],['输出','resolution'],['色彩','hdr'],['画帧','frames'],['耗时','timing']].map(([label,key])=>`<dt>${label}</dt><dd data-m-evidence="${key}">${esc(e[key])}</dd>`).join('')}</dl>
   </details>`;
 }
+const MOBILE_ADVANCED_MODES = Object.freeze({
+  super_res: [["off", "关闭"], ["fsr_easu", "FSR EASU"], ["cas_light", "CAS"], ["art_cnn_c4_f16", "ArtCNN F16"], ["art_cnn_c4_f32", "ArtCNN F32"], ["anime4k_small", "Anime4K S"], ["anime4k_medium", "Anime4K M"], ["anime4k_large", "Anime4K L"], ["rtx_vsr", "RTX VSR"], ["real_esrgan_onnx", "APISR ×2"], ["span_onnx", "SPAN ×2"], ["animejanai_onnx", "AnimeJaNai"]],
+  interp: [["off", "原帧率"], ["temporal_smooth", "引擎平滑"], ["rife_v4_25_lite", "RIFE 4.25 Lite"], ["rife_v4_26_heavy", "RIFE 4.26 Heavy"]],
+});
+
+function getMobileAdvancedMode(field,key) {
+  try {
+    const state=ctx?.getAdvancedModeState?.(field,key);
+    if(state&&typeof state==='object')return {
+      enabled:state.enabled===true,
+      selected:state.selected===true,
+      pending:state.pending===true,
+      retryable:state.retryable===true,
+      reason:String(state.reason||(!state.enabled?'当前设备或线路不可用':'')).slice(0,160),
+    };
+  }catch{}
+  return {enabled:false,selected:false,pending:false,retryable:false,reason:'等待能力检测'};
+}
+function mobileAdvancedSummary() {
+  const parts=[];
+  for(const [field,options] of Object.entries(MOBILE_ADVANCED_MODES)){
+    for(const [key,label] of options){
+      const s=getMobileAdvancedMode(field,key);
+      if(s.pending)parts.push(label+' · 切换中');
+      else if(s.selected)parts.push(label+(s.enabled?' · 已请求':' · 不可用'));
+    }
+  }
+  return parts.join(' / ')||'等待能力检测';
+}
+function mobileAdvancedRow(field,id,label,attribute) {
+  return `<div class="m-pop-label"><span>${label}</span></div>
+    <div class="m-pop-chips" id="${id}" role="group" aria-label="${label}">${MOBILE_ADVANCED_MODES[field].map(([key,name])=>{
+      const s=getMobileAdvancedMode(field,key);
+      const hint=s.pending?'切换中':s.enabled?'请求 '+name:s.reason;
+      return `<button class="m-chip ${s.selected?'active':''}" type="button" data-${attribute}="${key}" aria-pressed="${s.selected}" aria-disabled="${!s.enabled||s.pending}" aria-label="${esc(name+'：'+hint)}" title="${esc(hint)}">${name}</button>`;
+    }).join('')}</div>`;
+}
+function canRetryMobileAdvancedModes() {
+  return typeof ctx?.retryAdvancedModes==='function'&&Object.entries(MOBILE_ADVANCED_MODES)
+    .some(([field,opts])=>opts.some(([key])=>getMobileAdvancedMode(field,key).retryable));
+}
+function mobileAdvancedModeHtml() {
+  return `<details class="m-runtime-evidence" id="mobileAdvancedEngine">
+    <summary>引擎微调</summary>
+    ${mobileAdvancedRow('super_res','mobileAdvancedSrModeRow','超分算法','m-sr-mode')}
+    ${mobileAdvancedRow('interp','mobileAdvancedInterpModeRow','插帧算法','m-interp-mode')}
+    <div class="m-pop-hint" data-mobile-advanced-status role="status">${esc(mobileAdvancedSummary())}</div>
+    <div data-mobile-advanced-retry-row ${canRetryMobileAdvancedModes()?'':'hidden'}><button class="m-chip" type="button" data-m-advanced-retry>重新检测</button></div>
+  </details>`;
+}
+function updateMobileAdvancedModes(pop) {
+  for(const [field,attr] of [['super_res','data-m-sr-mode'],['interp','data-m-interp-mode']]){
+    for(const b of pop.querySelectorAll('['+attr+']')){
+      const key=b.getAttribute(attr);
+      const label=MOBILE_ADVANCED_MODES[field].find(([id])=>id===key)?.[1];
+      if(!label)continue;
+      const s=getMobileAdvancedMode(field,key);
+      const hint=s.pending?'切换中':s.enabled?'请求 '+label:s.reason;
+      b.classList.toggle('active',s.selected);
+      for(const [name,value] of [['aria-pressed',String(s.selected)],['aria-disabled',String(!s.enabled||s.pending)],['aria-label',label+'：'+hint],['title',hint]]) {
+        if(b.getAttribute(name)!==value)b.setAttribute(name,value);
+      }
+    }
+  }
+  const retryRow=pop.querySelector('[data-mobile-advanced-retry-row]');
+  if(retryRow)retryRow.hidden=!canRetryMobileAdvancedModes();
+  const status=pop.querySelector('[data-mobile-advanced-status]');
+  const value=mobileAdvancedSummary();
+  if(status&&status.textContent!==value)status.textContent=value;
+}
+
 function getMobileQualityRequestHint(srKey) {
-  if(srKey==='fsr_easu')return '请求 FSR';
-  if(isIpadShell()&&srKey==='anime4k_medium')return '请求影院超分';
-  return '原画请求';
+  const key=ctx?.state?.player?.enhancement?.super_res||srKey;
+  const label=MOBILE_ADVANCED_MODES.super_res.find(([id])=>id===key)?.[1];
+  return key==='off'?'原画请求':label?'请求 '+label:'待检测';
 }
 
 function buildQualityPopoverHtml() {
@@ -821,6 +898,7 @@ function buildQualityPopoverHtml() {
       <div class="m-pop-chips">
         ${[['contain','适应','等比完整'],['cover','填充','等比裁切'],['fill','铺满','拉伸画面']].map(([mode,label,hint])=>`<button class="m-chip ${getMobileVideoFitMode()===mode?'active':''}" type="button" data-m-fit="${mode}" aria-pressed="${getMobileVideoFitMode()===mode}" aria-label="${label}：${hint}">${label}</button>`).join('')}
       </div>
+      ${mobileAdvancedModeHtml()}
       ${mobileEvidenceHtml()}
     </div>
   `;
@@ -849,8 +927,8 @@ function getDecodeShortLabel(info) {
   return map[info?.route] || map[info?.active] || '智能最优';
 }
 
-function buildMorePopoverHtml() {
-  if (!ctx) return '';
+function readMobileMoreState() {
+  if (!ctx) return null;
   const s = ctx.state;
   const enh = s.player.enhancement || {};
   const pur = enh.purify || {};
@@ -886,15 +964,20 @@ function buildMorePopoverHtml() {
       ? `${dmCount} 条弹幕`
       : '自动匹配';
 
+  const brightness = ctx.getPlayerBrightnessInfo?.() || { supported: false, pct: 100 };
+  return { s, wmActive, roiCnt, purifySummary, decodeSummary, tracksSummary, dmBadgeText, brightness };
+}
+function buildMorePopoverHtml() {
+  const info = readMobileMoreState();
+  if (!info) return '';
+  const { s, wmActive, roiCnt, purifySummary, decodeSummary, tracksSummary, dmBadgeText, brightness } = info;
   return `
     <div class="m-pop-scroll">
       <div class="m-pop-top-bar">
         <span class="m-pop-title">更多设置</span>
       </div>
 
-      ${
-        isPhonePortrait()
-          ? `<div class="m-more-quick-strip">
+      <div class="m-more-quick-strip" data-m-more-quick${isPhonePortrait() ? '' : ' hidden'}>
               <button class="m-quick-action-tile" type="button" data-m-action="pip">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                   <rect x="3" y="4" width="18" height="15" rx="2.5"></rect>
@@ -909,25 +992,28 @@ function buildMorePopoverHtml() {
                 </svg>
                 <span>锁屏</span>
               </button>
-            </div>`
-          : ''
-      }
+      </div>
 
       <div class="m-settings-group">
         <button class="m-nav-row" type="button" data-m-open-purify="1">
-          <span class="m-nav-row-title">画面净化${wmActive || roiCnt > 0 ? '<span class="m-purify-dot"></span>' : ''}</span>
-          <span class="m-nav-row-val">${esc(purifySummary)} ›</span>
+          <span class="m-nav-row-title">画面净化<span class="m-purify-dot" data-m-more-purify-dot${wmActive || roiCnt > 0 ? '' : ' hidden'}></span></span>
+          <span class="m-nav-row-val" data-m-more-summary="purify">${esc(purifySummary)} ›</span>
         </button>
         <button class="m-nav-row" type="button" data-m-open-decode="1">
           <span class="m-nav-row-title">解码与引擎</span>
-          <span class="m-nav-row-val">${esc(decodeSummary)} ›</span>
+          <span class="m-nav-row-val" data-m-more-summary="decode">${esc(decodeSummary)} ›</span>
         </button>
         <button class="m-nav-row" type="button" data-m-open-tracks="1">
           <span class="m-nav-row-title">字幕与音轨</span>
-          <span class="m-nav-row-val">${esc(tracksSummary)} ›</span>
+          <span class="m-nav-row-val" data-m-more-summary="tracks">${esc(tracksSummary)} ›</span>
         </button>
       </div>
 
+      <div class="m-settings-group m-more-brightness-group">
+        <div class="m-brightness-top"><label for="mMoreBrightnessRange">画面亮度</label><span id="mMoreBrightnessVal" data-m-brightness-val>${brightness.supported ? `${brightness.pct}%` : '原生不可调'}</span></div>
+        <input id="mMoreBrightnessRange" class="m-brightness-range" data-m-brightness-range type="range" min="50" max="130" step="1" value="${brightness.pct}" aria-label="软件画面亮度" aria-valuetext="${brightness.supported ? `${brightness.pct}%` : '原生不可调'}" aria-disabled="${!brightness.supported}" ${brightness.supported ? '' : 'disabled'} />
+        <div class="m-pop-hint" data-m-brightness-hint>${brightness.supported ? '仅调整播放画面，不改变系统亮度' : '当前原生输出不支持软件亮度调节'}</div>
+      </div>
       <div class="m-pop-label"><span>定时关闭</span></div>
       <div class="m-pop-chips">
         ${[
@@ -963,7 +1049,7 @@ function buildMorePopoverHtml() {
         <div class="m-pop-row">
           <div>
             <div>弹幕源</div>
-            <div class="m-pop-hint">${esc(dmBadgeText)}</div>
+            <div class="m-pop-hint" data-m-more-summary="danmaku">${esc(dmBadgeText)}</div>
           </div>
           <button class="m-chip" type="button" data-m-import-xml="1">导入 XML</button>
         </div>
@@ -1296,6 +1382,7 @@ function updateMobileQualityPopover(pop) {
       if(button.getAttribute('aria-pressed')!==pressed)button.setAttribute('aria-pressed',pressed);
     }
   }
+  updateMobileAdvancedModes(pop);
   const split=pop.querySelector('[data-m-toggle="split_compare"]');
   if(split && split.checked!==(enhancement.split_compare_ratio!=null))split.checked=enhancement.split_compare_ratio!=null;
   const hint=getMobileQualityRequestHint(srKey);
@@ -1307,6 +1394,37 @@ function updateMobileQualityPopover(pop) {
   }
 }
 
+function updateMobileMorePopover(pop) {
+  const info = readMobileMoreState();
+  if (!info || !pop) return;
+  const { s, wmActive, roiCnt, purifySummary, decodeSummary, tracksSummary, dmBadgeText, brightness } = info;
+  const quick = pop.querySelector('[data-m-more-quick]');
+  if (quick) quick.hidden = !isPhonePortrait();
+  const dot = pop.querySelector('[data-m-more-purify-dot]');
+  if (dot) dot.hidden = !(wmActive || roiCnt > 0);
+  const summaries = { purify: `${purifySummary} ›`, decode: `${decodeSummary} ›`, tracks: `${tracksSummary} ›`, danmaku: dmBadgeText };
+  for (const node of pop.querySelectorAll('[data-m-more-summary]')) {
+    const value = summaries[node.dataset.mMoreSummary];
+    if (value !== undefined && node.textContent !== value) node.textContent = value;
+  }
+  for (const button of pop.querySelectorAll('[data-m-sleep]')) button.classList.toggle('active',String(s.player.sleepMode || '0')===button.dataset.mSleep);
+  for (const [selector, checked] of [['[data-m-toggle="vol_boost"]',Boolean(s.player.volumeBoostOn)],['[data-m-toggle="auto_skip"]',Boolean(s.settings?.autoSkipIntro)]]) {
+    const input = pop.querySelector(selector); if (input && input.checked !== checked) input.checked = checked;
+  }
+  const range=pop.querySelector('[data-m-brightness-range]');
+  const value=brightness.supported ? `${brightness.pct}%` : '原生不可调';
+  if (range) {
+    if (range.value !== String(brightness.pct)) range.value = String(brightness.pct);
+    if (range.disabled !== !brightness.supported) range.disabled = !brightness.supported;
+    if (range.getAttribute('aria-disabled') !== String(!brightness.supported)) range.setAttribute('aria-disabled',String(!brightness.supported));
+    if (range.getAttribute('aria-valuetext') !== value) range.setAttribute('aria-valuetext',value);
+  }
+  const label=pop.querySelector('[data-m-brightness-val]');if (label && label.textContent !== value) label.textContent=value;
+  const hint=pop.querySelector('[data-m-brightness-hint]');
+  const hintText=brightness.supported?'仅调整播放画面，不改变系统亮度':'当前原生输出不支持软件亮度调节';
+  if (hint && hint.textContent !== hintText) hint.textContent=hintText;
+}
+
 function refreshActivePopover() {
   if (!isMobilePopoverOpen()) return;
   const pop = $('#mobilePopover');
@@ -1316,7 +1434,7 @@ function refreshActivePopover() {
   } else if(activePopoverKind==='lines'){
     refreshMobileLinePopover();
   } else if (activePopoverKind === 'more') {
-    pop.innerHTML = buildMorePopoverHtml();
+    updateMobileMorePopover(pop);
   } else if (activePopoverKind === 'purify') {
     pop.innerHTML = buildPurifyPopoverHtml();
   } else if (activePopoverKind === 'decode') {
@@ -1525,6 +1643,33 @@ function handlePopoverClick(e) {
     const f = mobileCloudVisibleFiles[Number(cloudFileBtn.dataset.mCloudFile)];
     closeMobileSheet();
     if (f) ctx.playCloudShareFile?.(f);
+    return;
+  }
+
+  const retryAdvancedBtn=e.target.closest?.('[data-m-advanced-retry]');
+  if(retryAdvancedBtn){
+    if(!canRetryMobileAdvancedModes())return;
+    try{
+      Promise.resolve(ctx.retryAdvancedModes()).catch(()=>ctx.showGestureToast?.('检测失败，请重试',1300)).finally(refreshActivePopover);
+    }catch{ctx.showGestureToast?.('检测失败，请重试',1300);}
+    return;
+  }
+  const advancedModeBtn=e.target.closest?.('[data-m-sr-mode],[data-m-interp-mode]');
+  if(advancedModeBtn){
+    const field=advancedModeBtn.hasAttribute('data-m-sr-mode')?'super_res':'interp';
+    const key=advancedModeBtn.getAttribute(field==='super_res'?'data-m-sr-mode':'data-m-interp-mode');
+    if(!MOBILE_ADVANCED_MODES[field].some(([id])=>id===key))return;
+    const choice=getMobileAdvancedMode(field,key);
+    if(!choice.enabled||choice.pending){
+      ctx.showGestureToast?.(choice.pending?'切换中':choice.reason,1300);
+      return;
+    }
+    // Shared dispatcher owns the authoritative request and actual evidence.
+    try{
+      Promise.resolve(ctx.requestAdvancedMode?.(field,key)).catch(()=>{
+        ctx.showGestureToast?.('切换失败，请重试',1200);
+      }).finally(refreshActivePopover);
+    }catch{ctx.showGestureToast?.('切换失败，请重试',1200);}
     return;
   }
 
@@ -1920,8 +2065,9 @@ export function initMobileUi(bridgeCtx) {
         if(!isMobilePopoverOpen())return;
         const pop=$('#mobilePopover');
         const bounds=activeAnchorEl?.getBoundingClientRect();
-        if(pop && activePopoverLayout && ['quality','speed','lines'].includes(activePopoverKind)
+        if(pop && activePopoverLayout && ['quality','speed','lines','more'].includes(activePopoverKind)
           && ctx?.state?.player?.open && bounds?.width>0 && bounds.height>0){
+          if (activePopoverKind === 'more') updateMobileMorePopover(pop);
           positionPopover(pop,activeAnchorEl,activePopoverLayout);
           return;
         }

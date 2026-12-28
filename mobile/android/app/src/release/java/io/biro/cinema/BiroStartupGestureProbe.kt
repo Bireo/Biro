@@ -9,5 +9,9 @@ internal object BiroStartupGestureProbe {
     fun domFields(enabled: Boolean): String = ""
     fun nativeJavascript(enabled: Boolean): String = ""
     fun touchTargetMarker(enabled: Boolean, result: JSONObject?, webView: WebView): String? = null
+    fun migrationPickerLaunch(ok: Boolean) { }
+    fun migrationPickerResult(selected: Boolean) { }
+    fun migrationRead(ok: Boolean) { }
+    fun migrationReply(status: String, delivered: Boolean) { }
     fun allowedConsoleMarker(enabled: Boolean, value: String): String? = null
 }

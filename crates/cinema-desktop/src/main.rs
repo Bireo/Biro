@@ -520,7 +520,7 @@ fn build_player_window(
     #[cfg(not(target_os = "windows"))]
     let phost = NativeVideoHost::attach(0);
     let host_json = serde_json::to_string(&phost.info()).unwrap_or_else(|_| {
-        "{\"supported\":false,\"mode\":\"standalone\",\"wid\":0,\"dcomp_active\":false,\"active\":false}".to_string()
+        "{\"supported\":false,\"mode\":\"unavailable\",\"wid\":0,\"dcomp_active\":false,\"active\":false}".to_string()
     });
     let init_script = format!(
         "window.__CINEMA_DESKTOP__ = true; window.__BIRO_PLAYER_WINDOW__ = true; window.__BIRO_NATIVE_HOST__ = {host_json}; window.__BIRO_PLATFORM_KIND__ = '{}';",
@@ -655,7 +655,7 @@ fn main() {
     #[cfg(not(target_os = "windows"))]
     let native_host = NativeVideoHost::attach(0);
     let initial_host_json = serde_json::to_string(&native_host.info()).unwrap_or_else(|_| {
-        "{\"supported\":false,\"mode\":\"standalone\",\"wid\":0,\"dcomp_active\":false,\"active\":false}".to_string()
+        "{\"supported\":false,\"mode\":\"unavailable\",\"wid\":0,\"dcomp_active\":false,\"active\":false}".to_string()
     });
     let init_script = format!(
         "window.__CINEMA_DESKTOP__ = true; window.__BIRO_NATIVE_HOST__ = {initial_host_json}; window.__BIRO_PLATFORM_KIND__ = '{}';",

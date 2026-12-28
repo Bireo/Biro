@@ -70,7 +70,7 @@ jobs:
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'biro-cargo-target'
-          ./scripts/package-windows-installer.ps1 -Version "$env:BIRO_VERSION" -WorkRoot "$env:RUNNER_TEMP"
+          ./scripts/package-windows-installer.ps1 -Version "$env:BIRO_VERSION" -WorkRoot "$env:RUNNER_TEMP" -EmitPortablePayload
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $file = "dist-release/$env:BIRO_VERSION/Biro_${env:BIRO_VERSION}_x64-setup.exe"
           Get-FileHash -LiteralPath $file -Algorithm SHA256
@@ -79,6 +79,14 @@ jobs:
         with:
           name: Biro-Windows-x64-${{ inputs.version }}-test-installer
           path: dist-release/${{ inputs.version }}/Biro_${{ inputs.version }}_x64-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Biro-Windows-x64-${{ inputs.version }}-same-installer-portable-test-payload
+          path: |
+            dist-release/${{ inputs.version }}/Biro_${{ inputs.version }}_x64-portable-test.zip
+            dist-release/${{ inputs.version }}/Biro_${{ inputs.version }}_x64-portable-test.manifest.json
           if-no-files-found: error
           retention-days: 7
 
@@ -205,7 +213,17 @@ jobs:
           cp -r apps/cinema_web/* mobile/android/app/src/main/assets/web/
           cp assets/shaders/*.glsl mobile/android/app/src/main/assets/shaders/
           (cd mobile/android && gradle assembleDebug --no-daemon)
-      - name: Boot emulator and verify actual nonblank native UI, real AI tap, SAF import/rollback and lifecycle
+      - name: Generate a completely owned silent video with motion and fixed gray patch
+        timeout-minutes: 8
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc2=size=320x180:rate=24:duration=20' -vf 'drawbox=x=200:y=50:w=64:h=64:color=0x808080:t=fill' -an -c:v libx264 -pix_fmt yuv420p -g 24 -bf 0 -movflags +faststart "$RUNNER_TEMP/biro-ci-owned.mp4"
+          test -s "$RUNNER_TEMP/biro-ci-owned.mp4"
+          test "$(ffprobe -v error -select_streams a -show_entries stream=codec_name -of csv=p=0 "$RUNNER_TEMP/biro-ci-owned.mp4")" = ""
+      - name: Boot emulator and verify actual nonblank native UI, real AI tap, owned playback, SAF import/rollback and lifecycle
         timeout-minutes: 24
         run: |
           mkdir -p native-smoke-evidence/android
@@ -230,7 +248,7 @@ jobs:
           "$SDK_ROOT/platform-tools/adb" start-server
           "$SDK_ROOT/emulator/emulator" -avd biro-ci-api35 -port 5554 -wipe-data -no-window -no-snapshot -noaudio -no-boot-anim -gpu swiftshader_indirect >"$RUNNER_TEMP/biro-emulator.log" 2>&1 &
           emu_pid=$!
-          python3 scripts/ci-mobile-smoke.py fixture >"$RUNNER_TEMP/biro-fixture.log" 2>&1 &
+          python3 scripts/ci-mobile-smoke.py fixture --media "$RUNNER_TEMP/biro-ci-owned.mp4" >"$RUNNER_TEMP/biro-fixture.log" 2>&1 &
           fixture_pid=$!
           trap 'rc=$?; if [ "$rc" -ne 0 ]; then tail -n 40 "$RUNNER_TEMP/biro-emulator.log" || true; fi; kill "$fixture_pid" "$emu_pid" 2>/dev/null || true' EXIT
           export ANDROID_SERIAL=emulator-5554
@@ -251,7 +269,7 @@ jobs:
           adb shell settings put global animator_duration_scale 0
           adb shell input keyevent 82
           python3 scripts/ci-mobile-smoke.py android mobile/android/app/build/outputs/apk/debug/app-debug.apk native-smoke-evidence/android
-          echo "Android x86_64 real native nonblank UI, synthetic exact AI, actual touch, SAF preview/import/rollback and background/resume verified; independent ARM64 test APK unchanged." >> "$GITHUB_STEP_SUMMARY"
+          echo "Android x86_64 real native shell, actual exact synthetic playback/frames/brightness/rotation/resume, SAF import/rollback, supported PiP and background/resume gates verified; independent ARM64 test APK unchanged." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -346,6 +364,20 @@ jobs:
           path: dist-release/${{ inputs.version }}/Biro-iOS-iPadOS-${{ inputs.version }}-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
+      - name: Generate owned silent simulator-only media and stage read-only QA video observer
+        if: ${{ inputs.simulator_install }}
+        timeout-minutes: 10
+        run: |
+          # Physical unsigned device IPA has already been built/uploaded above.
+          # Only this disposable simulator resource copy gets the read-only
+          # exact localhost numeric playback diagnostics. No release payload.
+          if ! command -v ffmpeg >/dev/null; then brew install ffmpeg; fi
+          ffmpeg -hide_banner -loglevel error -f lavfi -i 'testsrc2=size=320x180:rate=24:duration=20' -vf 'drawbox=x=200:y=50:w=64:h=64:color=0x808080:t=fill' -an -c:v libx264 -pix_fmt yuv420p -g 24 -bf 0 -movflags +faststart "$RUNNER_TEMP/biro-ci-owned.mp4"
+          test -s "$RUNNER_TEMP/biro-ci-owned.mp4"
+          test "$(ffprobe -v error -select_streams a -show_entries stream=codec_name -of csv=p=0 "$RUNNER_TEMP/biro-ci-owned.mp4")" = ""
+          test -s mobile/ios/Resources/web/app.js
+          printf '\n' >> mobile/ios/Resources/web/app.js
+          cat scripts/ci-ios-owned-probe.js >> mobile/ios/Resources/web/app.js
       - name: Compile simulator build for runner architecture
         timeout-minutes: 35
         if: ${{ inputs.simulator_install }}
@@ -399,16 +431,17 @@ jobs:
             -destination 'generic/platform=iOS Simulator' -derivedDataPath build-uitest ARCHS="$arch" ONLY_ACTIVE_ARCH=YES CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES
       - name: Launch native iPhone and iPad simulators with isolated synthetic metadata
         if: ${{ inputs.simulator_install }}
-        timeout-minutes: 48
+        timeout-minutes: 65
         run: |
           mkdir -p native-smoke-evidence/ios
-          python3 scripts/ci-mobile-smoke.py fixture >"$RUNNER_TEMP/biro-ios-fixture.log" 2>&1 &
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool NO
+          python3 scripts/ci-mobile-smoke.py fixture --media "$RUNNER_TEMP/biro-ci-owned.mp4" >"$RUNNER_TEMP/biro-ios-fixture.log" 2>&1 &
           fixture_pid=$!
           trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
           args=()
           if [ -d mobile/ios/build-uitest ] && find mobile/ios/build-uitest -name '*.xctestrun' -print -quit | grep -q .; then args+=(--ui-derived mobile/ios/build-uitest); fi
           python3 scripts/ci-mobile-smoke.py ios mobile/ios/build-simulator/Build/Products/Release-iphonesimulator/Biro.app native-smoke-evidence/ios "${args[@]}"
-          echo "iPhone and iPad native nonblank simulator screens, local synthetic core, background/resume and official glass UI tap/drag gate verified; no real-device signing claim." >> "$GITHUB_STEP_SUMMARY"
+          echo "iPhone/iPad actual nonblank native simulator, official Glass tap/drag, actual software keyboard search/fixed prediction scroll/cancel, independent owned playback/frames/brightness/rotation/resume and supported PiP gates verified; no physical device or signing claim." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

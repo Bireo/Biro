@@ -217,16 +217,16 @@ pub fn clamp_enhancement_config(
     let caps = compute_capabilities(profile);
     let mut cfg = requested.clone();
 
-    // Enforce L4 ONNX hardware unlock: require Windows discrete GPU with >= 6GB (6000 MB) VRAM.
+    // Enforce L4 ONNX hardware unlock: require Windows 6GB-class discrete GPU (DXGI can expose ~5994 MB; threshold matches native engine).
     let low_battery = profile.on_battery && profile.battery_percent.is_some_and(|p| p < 20);
     let thermally_constrained = profile.thermal_state >= ThermalState::Moderate;
     let is_l4_requested = matches!(
         cfg.super_res,
-        SuperResMode::SpanOnnx | SuperResMode::AnimeJanaiOnnx
+        SuperResMode::SpanOnnx | SuperResMode::RealEsrganOnnx | SuperResMode::AnimeJanaiOnnx
     );
     let l4_hw_eligible = profile.os == PlatformOs::Windows
         && profile.is_discrete_gpu
-        && profile.vram_mb >= 6000
+        && profile.vram_mb >= 5600
         && !low_battery
         && !thermally_constrained;
     let mut l4_clamped_fallback = false;
@@ -240,7 +240,7 @@ pub fn clamp_enhancement_config(
                 HardwareTier::MobileTierA | HardwareTier::MobileTierB
             );
             cfg.super_res = match cfg.super_res {
-                SuperResMode::SpanOnnx => {
+                SuperResMode::SpanOnnx | SuperResMode::RealEsrganOnnx => {
                     if is_mobile {
                         SuperResMode::CasLight
                     } else {
@@ -329,6 +329,7 @@ pub fn clamp_enhancement_config(
                 | SuperResMode::ArtCnnC4F16
                 | SuperResMode::ArtCnnC4F32
                 | SuperResMode::SpanOnnx
+                | SuperResMode::RealEsrganOnnx
                 | SuperResMode::AnimeJanaiOnnx
         );
         max_interp = if heavy_sr {
@@ -342,7 +343,7 @@ pub fn clamp_enhancement_config(
     // L4 ONNX + RIFE VRAM Mutual Exclusion: require >= 10GB (10240 MB) VRAM for concurrent L4 + RIFE.
     if matches!(
         cfg.super_res,
-        SuperResMode::SpanOnnx | SuperResMode::AnimeJanaiOnnx
+        SuperResMode::SpanOnnx | SuperResMode::RealEsrganOnnx | SuperResMode::AnimeJanaiOnnx
     ) && matches!(
         cfg.interp,
         InterpMode::RifeLiteHalfScale | InterpMode::RifeLiteFull | InterpMode::RifeHighFull
@@ -369,7 +370,7 @@ fn super_res_rank(mode: SuperResMode) -> u8 {
         SuperResMode::ArtCnnC4F16 => 5,
         SuperResMode::ArtCnnC4F32 => 6,
         SuperResMode::RtxVsr => 7,
-        SuperResMode::SpanOnnx | SuperResMode::AnimeJanaiOnnx => 8,
+        SuperResMode::SpanOnnx | SuperResMode::RealEsrganOnnx | SuperResMode::AnimeJanaiOnnx => 8,
     }
 }
 
@@ -479,7 +480,7 @@ impl AdaptiveWatchdog {
 
         // Step 3: Step down heavy super-resolution shader.
         let stepped_sr = match next.super_res {
-            SuperResMode::SpanOnnx => Some(SuperResMode::ArtCnnC4F32),
+            SuperResMode::SpanOnnx | SuperResMode::RealEsrganOnnx => Some(SuperResMode::ArtCnnC4F32),
             SuperResMode::AnimeJanaiOnnx => Some(SuperResMode::Anime4kLarge),
             SuperResMode::ArtCnnC4F32 => Some(SuperResMode::ArtCnnC4F16),
             SuperResMode::Anime4kLarge => Some(SuperResMode::Anime4kMedium),

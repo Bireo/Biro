@@ -1,7 +1,9 @@
 //! Jellyfin & Emby unified client supporting poster walls, direct streams,
 //! and native bidirectional watch-progress / watched-status write-back.
 
-use crate::{MediaSource, SourceError};
+use crate::{MediaSource, SourceError,ScanPolicy,ScanReport};
+use crate::scan_policy::{Collector,Pager,PageStatus,numeric,fetch_readonly_page};
+use serde_json::Value;
 use async_trait::async_trait;
 use chrono::Utc;
 use core_domain::{
@@ -26,13 +28,6 @@ pub struct JellyfinEmbySource {
     user_id: String,
     api_token: String,
     client: Client,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct JfItemsResp {
-    #[serde(default)]
-    items: Vec<JfItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,15 +58,18 @@ impl JellyfinEmbySource {
         user_id: impl Into<String>,
         api_token: impl Into<String>,
     ) -> Result<Self, SourceError> {
-        let client = Client::builder().timeout(Duration::from_secs(20)).build()?;
-        Ok(Self {
-            source_id: source_id.into(),
-            flavor,
-            base_url: base_url.into().trim_end_matches('/').to_string(),
-            user_id: user_id.into(),
-            api_token: api_token.into(),
-            client,
-        })
+        let client = Client::builder().no_proxy().timeout(Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none()).build()?;
+        let base_url=base_url.into().trim_end_matches('/').to_owned();
+        let endpoint=url::Url::parse(&base_url).map_err(|_|SourceError::Config("invalid media server endpoint".into()))?;
+        if !matches!(endpoint.scheme(),"http"|"https")||endpoint.host_str().is_none()||!endpoint.username().is_empty()||endpoint.password().is_some()||endpoint.query().is_some()||endpoint.fragment().is_some(){
+            return Err(SourceError::Config("invalid media server endpoint".into()));
+        }
+        let user_id=user_id.into();
+        if !safe_server_id(&user_id){return Err(SourceError::Config("invalid media server user id".into()))}
+        let api_token=api_token.into();
+        if api_token.is_empty()||api_token.len()>4096||api_token.chars().any(char::is_control){return Err(SourceError::Config("invalid media server token".into()))}
+        Ok(Self {source_id:source_id.into(),flavor,base_url,user_id,api_token,client})
     }
 
     fn auth_header_value(&self) -> String {
@@ -129,6 +127,9 @@ impl JellyfinEmbySource {
     }
 }
 
+fn safe_server_id(id:&str)->bool{
+ !id.is_empty()&&id.len()<=256&&id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'))&&id!="."&&id!=".."
+}
 #[async_trait]
 impl MediaSource for JellyfinEmbySource {
     fn source_id(&self) -> &str {
@@ -142,28 +143,29 @@ impl MediaSource for JellyfinEmbySource {
         }
     }
 
-    async fn scan_library(&self) -> Result<Vec<MediaItem>, SourceError> {
-        let url = format!("{}/Users/{}/Items", self.base_url, self.user_id);
-        let resp: JfItemsResp = self
-            .client
-            .get(&url)
-            .header("X-Emby-Authorization", self.auth_header_value())
-            .query(&[
-                ("Recursive", "true"),
-                ("IncludeItemTypes", "Movie,Series,Episode"),
-                ("Fields", "Overview,Genres,ProviderIds,OriginalTitle"),
-                ("Limit", "500"),
-            ])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-
-        Ok(resp
-            .items
-            .into_iter()
-            .map(|it| {
+    async fn scan_library_report(&self,policy:ScanPolicy)->Result<ScanReport,SourceError>{
+        let url=format!("{}/Users/{}/Items",self.base_url,self.user_id);
+        let mut c=Collector::new(policy);let mut pager=Pager::new(500);
+        loop{
+            let Some(budget)=c.begin_page()else{break};
+            let start=pager.offset.to_string();let limit=pager.size.to_string();
+            let response=self.client.get(&url).timeout(budget)
+                .header("X-Emby-Authorization",self.auth_header_value())
+                .query(&[("Recursive","true"),("IncludeItemTypes","Movie,Series,Episode"),("Fields","Overview,Genres,ProviderIds,OriginalTitle"),
+                    ("SortBy","SortName"),("SortOrder","Ascending"),("StartIndex",start.as_str()),("Limit",limit.as_str())])
+                ;
+            let bytes=match fetch_readonly_page(response,budget).await{Ok(b)=>b,Err(_)=>{c.issue("page_unavailable");break}};
+            let data:Value=match serde_json::from_slice(&bytes){Ok(v)=>v,Err(_)=>{c.issue("invalid_page");break}};
+            let Some(raw)=data.get("Items").and_then(Value::as_array)else{c.issue("invalid_page");break};
+            if numeric(data.get("StartIndex")).is_some_and(|i|i!=pager.offset){c.issue("offset_mismatch");break;}
+            let total=numeric(data.get("TotalRecordCount"));
+            let status=pager.accept(raw,total,&mut c);
+            if matches!(status,PageStatus::Invalid("repeated_page")|PageStatus::Invalid("premature_empty_page")){if let PageStatus::Invalid(reason)=status{c.issue(reason);}break}
+            c.success();let count=c.count_raw(raw.len());
+            for raw_item in raw.iter().take(count){
+                let it:JfItem=match serde_json::from_value(raw_item.clone()){Ok(v)=>v,Err(_)=>{c.issue("invalid_entry");continue}};
+                if !safe_server_id(&it.id)||it.name.trim().is_empty()||it.name.len()>4096||it.name.chars().any(char::is_control){c.issue("invalid_entry");continue;}
+                let item={
                 let is_anime = it.genres.iter().any(|g| g.eq_ignore_ascii_case("animation") || g.contains("动画"));
                 let kind = if is_anime {
                     MediaKind::Anime
@@ -203,15 +205,22 @@ impl MediaSource for JellyfinEmbySource {
                     source_path: it.id,
                     updated_at: Utc::now(),
                 }
-            })
-            .collect())
+
+                };
+                if !c.add(item){return Ok(c.finish());}
+            }
+            if count<raw.len(){break}
+            match status{PageStatus::More if c.raw_entries>=c.policy.max_entries=>{c.issue("entry_limit");break},PageStatus::More=>{},PageStatus::Done=>break,PageStatus::Invalid(reason)=>{c.issue(reason);break}}
+        }
+        Ok(c.finish())
     }
 
     async fn resolve_streams(&self, item: &MediaItem) -> Result<Vec<StreamCandidate>, SourceError> {
-        let stream_url = format!(
-            "{}/Videos/{}/stream?static=true&api_key={}",
-            self.base_url, item.source_path, self.api_token
-        );
+        if item.source_id!=self.source_id||!safe_server_id(&item.source_path){return Err(SourceError::Config("invalid media server item identity".into()));}
+        let mut stream_url=url::Url::parse(&format!("{}/Videos/{}/stream",self.base_url,item.source_path))
+            .map_err(|_|SourceError::Config("invalid media server stream URL".into()))?;
+        stream_url.query_pairs_mut().append_pair("static","true").append_pair("api_key",&self.api_token);
+        let stream_url=stream_url.to_string();
         let mut headers = BTreeMap::new();
         headers.insert("X-Emby-Authorization".into(), self.auth_header_value());
 

@@ -1272,7 +1272,17 @@ impl PurifyExportManager {
                 }
                 return;
             }
-            let mut cmd = Command::new(&ffmpeg_path);
+            let mut cmd=match crate::pack_runtime_trust::verified_tool_command(&ffmpeg_path){
+                Ok(cmd)=>cmd,
+                Err(error)=>{
+                    cleanup_temp_planes(&temp_planes);
+                    if let Ok(mut g)=status_arc.lock(){
+                        g.running=false;g.state="error".into();g.message=error;
+                        g.elapsed_ms=started.elapsed().as_millis() as u64;
+                    }
+                    return;
+                }
+            };
             cmd.arg("-n")
                 .arg("-hide_banner")
                 .arg("-loglevel")

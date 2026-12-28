@@ -1,0 +1,4 @@
+# Preserve pinned build-owned native-derived shader source and exact notice text.
+assets/shaders/FSR.glsl text eol=lf
+assets/shaders/cas.glsl text eol=lf
+assets/shaders/licenses/biro-native-fsr-cas-20261228-r1/** text eol=lf

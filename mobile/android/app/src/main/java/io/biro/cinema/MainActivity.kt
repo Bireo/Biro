@@ -62,6 +62,7 @@ import java.net.URL
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
 
@@ -80,7 +81,11 @@ class MainActivity : AppCompatActivity() {
         (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val ocrExecutor = Executors.newSingleThreadExecutor()
-    private var textRecognizerInitialized = false
+    private val ocrInFlight = AtomicBoolean(false)
+    private val ocrActivityClosed = AtomicBoolean(false)
+    private var ocrPageGeneration: Long = 0
+    private var ocrDocumentToken: String? = null
+    @Volatile private var textRecognizerInitialized = false
     private val textRecognizer by lazy {
         textRecognizerInitialized = true
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
@@ -102,6 +107,12 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val ASSET_VERSION = "1.0.16-migration-r1"
         private const val MIGRATION_BACKEND_PORT = 18790
+        // Normal Web OCR frames are <=1280x720. Bound native inputs before
+        // bitmap allocation; only one ML Kit task at once.
+        private const val MAX_OCR_BYTES = 2 * 1024 * 1024
+        private const val MAX_OCR_ENCODED = 2_800_000
+        private const val MAX_OCR_AXIS = 2048
+        private const val MAX_OCR_PIXELS = 2_097_152L
         // Unpredictable per app process/backend lifetime. Not logged, persisted,
         // returned by public GET, or injected into non-owned-origin frames.
         private val migrationNonce: String by lazy {
@@ -156,6 +167,8 @@ class MainActivity : AppCompatActivity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    ocrPageGeneration++
+                    ocrDocumentToken = null
                     if (isBackendPage(url)) beginStartupAttempt()
                     // A new page cannot inherit the previous HTML player's PiP intent.
                     isPlayerOpen = false
@@ -194,6 +207,8 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                     rendererTerminated = true
+                    ocrPageGeneration++
+                    ocrDocumentToken = null
                     startupLog("renderer-gone")
                     if (::migrationDocuments.isInitialized) runCatching { migrationDocuments.close(view) }
                     rootContainer.removeView(view)
@@ -326,9 +341,20 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         startupGeneration++
-        if (::migrationDocuments.isInitialized && ::webView.isInitialized && !rendererTerminated)
-            runCatching { migrationDocuments.close(webView) }
+        ocrPageGeneration++
+        ocrDocumentToken = null
+        ocrActivityClosed.set(true)
         if (::platformMonitor.isInitialized) platformMonitor.close()
+        if (::webView.isInitialized && !rendererTerminated) {
+            if (::migrationDocuments.isInitialized) runCatching { migrationDocuments.close(webView) }
+            // Destroy only this finished Activity's WebView. Keep the
+            // matching process-scoped strict backend; no global pauseTimers.
+            runCatching { webView.stopLoading() }
+            runCatching { webView.removeJavascriptInterface("BiroAndroidBridge") }
+            if (::rootContainer.isInitialized) runCatching { rootContainer.removeView(webView) }
+            runCatching { webView.destroy() }
+        }
+        rendererTerminated = true
         ioExecutor.shutdown()
         try {
             multicastLock?.takeIf { it.isHeld }?.release()
@@ -353,14 +379,14 @@ class MainActivity : AppCompatActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         if (::platformMonitor.isInitialized) platformMonitor.publish()
-        if (::webView.isInitialized) {
+        if (::webView.isInitialized && !rendererTerminated && !isFinishing && !isDestroyed && isBackendPage(webView.url)) {
             webView.evaluateJavascript(
                 "window.__biroNativePipChanged && window.__biroNativePipChanged(${if (isInPictureInPictureMode) "true" else "false"});",
                 null,
             )
             if (!isInPictureInPictureMode) {
                 rootContainer.postDelayed({
-                    if (!isFinishing && !isDestroyed) {
+                    if (!rendererTerminated && !isFinishing && !isDestroyed && isBackendPage(webView.url)) {
                         pushSafeAreaInsets()
                         webView.evaluateJavascript(
                             "if(window.__biroRefreshPlatform)window.__biroRefreshPlatform();",
@@ -375,12 +401,13 @@ class MainActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (::platformMonitor.isInitialized) platformMonitor.publish()
-        if (::rootContainer.isInitialized && ::webView.isInitialized) {
+        if (::rootContainer.isInitialized && ::webView.isInitialized && !rendererTerminated) {
             rootContainer.postDelayed({
-                if (!isFinishing && !isDestroyed) {
+                if (!rendererTerminated && !isFinishing && !isDestroyed && isBackendPage(webView.url)) {
                     pushSafeAreaInsets()
+                    val tablet = resources.configuration.smallestScreenWidthDp >= 600
                     webView.evaluateJavascript(
-                        "if(window.__biroRefreshPlatform)window.__biroRefreshPlatform();",
+                        "if(window.__BIRO_NATIVE__)window.__BIRO_NATIVE__.isTablet=$tablet;if(window.__biroRefreshPlatform)window.__biroRefreshPlatform();",
                         null,
                     )
                 }
@@ -604,19 +631,28 @@ class MainActivity : AppCompatActivity() {
             (function(){
               if (window.top !== window) return;
               if (window.__BIRO_ANDROID_BOOTSTRAPPED__) {
+                try { BiroAndroidBridge.setOcrSession(window.__biroOcrPageToken || ''); } catch (e) {}
                 if (window.__biroRefreshPlatform) window.__biroRefreshPlatform();
                 return;
               }
               $startupJsHooks
               const pendingOcr = new Map();
               let ocrSeq = 1;
-              window.__biroNativeOcrResolve = function(id, lines) {
+              const ocrPageToken = Array.from(crypto.getRandomValues(new Uint32Array(4))).map(x=>x.toString(16).padStart(8,'0')).join('');
+              window.__biroOcrPageToken = ocrPageToken;
+              try { BiroAndroidBridge.setOcrSession(ocrPageToken); } catch (e) {}
+              window.__biroNativeOcrResolve = function(token, id, lines) {
+                if (token !== ocrPageToken) return;
                 const cb = pendingOcr.get(id);
                 if (cb) {
                   pendingOcr.delete(id);
-                  cb(Array.isArray(lines) ? lines : []);
+                  cb(Array.isArray(lines) ? lines : null);
                 }
               };
+              window.addEventListener('pagehide', () => {
+                pendingOcr.forEach(cb => cb(null));
+                pendingOcr.clear();
+              });
               window.__BIRO_NATIVE__ = {
                 platform: 'android',
                 applicationId: ${JSONObject.quote(packageName)},
@@ -656,20 +692,21 @@ class MainActivity : AppCompatActivity() {
                   try { BiroAndroidBridge.openExternalUrl(String(url || '')); } catch (e) {}
                 },
                 ocrProbe: function(imageB64, crop) {
+                  if (pendingOcr.size) return Promise.resolve(null);
                   return new Promise(function(resolve) {
                     const id = ocrSeq++;
                     pendingOcr.set(id, resolve);
                     setTimeout(function() {
                       if (pendingOcr.has(id)) {
                         pendingOcr.delete(id);
-                        resolve([]);
+                        resolve(null);
                       }
                     }, 4000);
                     try {
-                      BiroAndroidBridge.ocrProbe(id, String(imageB64 || ''), crop ? JSON.stringify(crop) : '');
+                      BiroAndroidBridge.ocrProbe(ocrPageToken, id, String(imageB64 || ''), crop ? JSON.stringify(crop) : '');
                     } catch (e) {
                       pendingOcr.delete(id);
-                      resolve([]);
+                      resolve(null);
                     }
                   });
                 }
@@ -698,11 +735,14 @@ class MainActivity : AppCompatActivity() {
         if (!rendererTerminated && isBackendPage(webView.url)) webView.evaluateJavascript(nativeBootstrapScript(), null)
     }
 
-    private fun resolveOcr(reqId: Int, jsonArrayStr: String) {
+    private fun resolveOcr(token: String, reqId: Int, generation: Long, jsonArrayStr: String?) {
         runOnUiThread {
-            if (!isFinishing && !isDestroyed && !rendererTerminated && ::webView.isInitialized) {
+            if (!isFinishing && !isDestroyed && !rendererTerminated && ::webView.isInitialized &&
+                ocrPageGeneration == generation && ocrDocumentToken == token && isBackendPage(webView.url)) {
+                val safeToken = JSONObject.quote(token)
+                val result = jsonArrayStr ?: "null"
                 webView.evaluateJavascript(
-                    "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve($reqId, $jsonArrayStr);",
+                    "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve($safeToken, $reqId, $result);",
                     null,
                 )
             }
@@ -710,7 +750,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pushSafeAreaInsets(insetsOpt: WindowInsetsCompat? = null) {
-        if (rendererTerminated) return
+        if (rendererTerminated || !::webView.isInitialized || isFinishing || isDestroyed) return
         val insets = insetsOpt ?: ViewCompat.getRootWindowInsets(rootContainer) ?: return
         val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
@@ -719,10 +759,10 @@ class MainActivity : AppCompatActivity() {
         val leftDp = (bars.left / density).toInt()
         val rightDp = (bars.right / density).toInt()
         val js = """
-            document.documentElement.style.setProperty('--safe-top','${topDp}px');
-            document.documentElement.style.setProperty('--safe-bottom','${botDp}px');
-            document.documentElement.style.setProperty('--safe-left','${leftDp}px');
-            document.documentElement.style.setProperty('--safe-right','${rightDp}px');
+            if (document.documentElement) document.documentElement.style.setProperty('--safe-top','${topDp}px');
+            if (document.documentElement) document.documentElement.style.setProperty('--safe-bottom','${botDp}px');
+            if (document.documentElement) document.documentElement.style.setProperty('--safe-left','${leftDp}px');
+            if (document.documentElement) document.documentElement.style.setProperty('--safe-right','${rightDp}px');
         """.trimIndent()
         webView.evaluateJavascript(js, null)
     }
@@ -744,6 +784,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun syncState(jsonStr: String) {
             runOnUiThread {
+                if (rendererTerminated || isFinishing || isDestroyed || !isBackendPage(webView.url)) return@runOnUiThread
                 try {
                     val obj = JSONObject(jsonStr)
                     val theme = obj.optString("theme", "dark")
@@ -768,137 +809,145 @@ class MainActivity : AppCompatActivity() {
         fun haptic(style: String) {
             if (style != "speed" && style != "lock" && style != "medium") return
             runOnUiThread {
-                webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                if (!rendererTerminated && !isFinishing && !isDestroyed && isBackendPage(webView.url))
+                    webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             }
         }
 
         @JavascriptInterface
-        fun ocrProbe(reqId: Int, imageB64: String, cropJson: String) {
-            try {
-                ocrExecutor.execute {
-                    var fullBmp: Bitmap? = null
-                    var croppedBmp: Bitmap? = null
-                    val cleanupBitmaps = {
-                        try {
-                            val cb = croppedBmp
-                            if (cb != null && cb !== fullBmp && !cb.isRecycled) {
-                                cb.recycle()
-                            }
-                        } catch (_: Throwable) {
-                        }
-                        try {
-                            val fb = fullBmp
-                            if (fb != null && !fb.isRecycled) {
-                                fb.recycle()
-                            }
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    try {
-                        val rawB64 = imageB64.indexOf("base64,").let { idx ->
-                            if (idx >= 0) imageB64.substring(idx + 7) else imageB64
-                        }.trim()
-                        if (rawB64.isEmpty()) {
-                            resolveOcr(reqId, "[]")
-                            return@execute
-                        }
-                        val bytes = Base64.decode(rawB64, Base64.DEFAULT)
-                        fullBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        val decoded = fullBmp
-                        if (decoded == null || decoded.width <= 0 || decoded.height <= 0) {
-                            cleanupBitmaps()
-                            resolveOcr(reqId, "[]")
-                            return@execute
-                        }
+        fun setOcrSession(token: String) {
+            if (!Regex("[0-9a-f]{32}").matches(token)) return
+            runOnUiThread {
+                if (!rendererTerminated && !isFinishing && !isDestroyed && isBackendPage(webView.url)) {
+                    ocrDocumentToken = token
+                }
+            }
+        }
 
-                        val fullW = decoded.width
-                        val fullH = decoded.height
-                        var offsetX = 0
-                        var offsetY = 0
-                        var targetBmp: Bitmap = decoded
-
-                        if (cropJson.isNotBlank()) {
-                            try {
+        @JavascriptInterface
+        fun ocrProbe(token: String, reqId: Int, imageB64: String, cropJson: String) {
+            if (!Regex("[0-9a-f]{32}").matches(token) || reqId <= 0) return
+            // Reject before posting a closure that could retain a large frame.
+            // Busy requests enqueue only small identity/status data, never pixels.
+            if (imageB64.length > MAX_OCR_ENCODED || cropJson.length > 128 || !ocrInFlight.compareAndSet(false, true)) {
+                runOnUiThread { resolveOcr(token, reqId, ocrPageGeneration, null) }
+                return
+            }
+            runOnUiThread {
+                if (rendererTerminated || isFinishing || isDestroyed || ocrActivityClosed.get() ||
+                    !isBackendPage(webView.url) || ocrDocumentToken != token) {
+                    ocrInFlight.set(false)
+                    return@runOnUiThread
+                }
+                val generation = ocrPageGeneration
+                try {
+                    ocrExecutor.execute {
+                        var fullBmp: Bitmap? = null
+                        var croppedBmp: Bitmap? = null
+                        val finished = AtomicBoolean(false)
+                        fun finish(result: String?) {
+                            if (!finished.compareAndSet(false, true)) return
+                            runCatching { croppedBmp?.takeIf { it !== fullBmp && !it.isRecycled }?.recycle() }
+                            runCatching { fullBmp?.takeIf { !it.isRecycled }?.recycle() }
+                            ocrInFlight.set(false)
+                            resolveOcr(token, reqId, generation, result)
+                        }
+                        try {
+                            if (ocrActivityClosed.get()) { finish(null); return@execute }
+                            val rawB64 = imageB64.indexOf("base64,").let { idx ->
+                                if (idx >= 0) imageB64.substring(idx + 7) else imageB64
+                            }.trim()
+                            if (rawB64.isEmpty() || rawB64.length > MAX_OCR_ENCODED) { finish(null); return@execute }
+                            val bytes = Base64.decode(rawB64, Base64.DEFAULT)
+                            if (bytes.isEmpty() || bytes.size > MAX_OCR_BYTES) { finish(null); return@execute }
+                            // Read image dimensions without allocating decoded pixels.
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                            val w = bounds.outWidth
+                            val h = bounds.outHeight
+                            val mime = bounds.outMimeType ?: ""
+                            if (w !in 1..MAX_OCR_AXIS || h !in 1..MAX_OCR_AXIS ||
+                                w.toLong() * h.toLong() > MAX_OCR_PIXELS ||
+                                mime !in setOf("image/jpeg", "image/png", "image/webp")) {
+                                finish(null); return@execute
+                            }
+                            fullBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            val decoded = fullBmp
+                            if (decoded == null || decoded.width != w || decoded.height != h) {
+                                finish(null); return@execute
+                            }
+                            val fullW = w
+                            val fullH = h
+                            var offsetX = 0
+                            var offsetY = 0
+                            var targetBmp = decoded
+                            if (cropJson.isNotBlank()) {
                                 val arr = JSONArray(cropJson)
-                                if (arr.length() == 4) {
-                                    val cx0 = arr.optDouble(0, 0.0).coerceIn(0.0, 1.0)
-                                    val cy0 = arr.optDouble(1, 0.0).coerceIn(0.0, 1.0)
-                                    val cx1 = arr.optDouble(2, 1.0).coerceIn(0.0, 1.0)
-                                    val cy1 = arr.optDouble(3, 1.0).coerceIn(0.0, 1.0)
-                                    if (cx1 > cx0 && cy1 > cy0) {
-                                        val px0 = (cx0 * fullW).toInt().coerceIn(0, fullW - 1)
-                                        val py0 = (cy0 * fullH).toInt().coerceIn(0, fullH - 1)
-                                        val px1 = (cx1 * fullW).toInt().coerceIn(px0 + 1, fullW)
-                                        val py1 = (cy1 * fullH).toInt().coerceIn(py0 + 1, fullH)
-                                        val pw = px1 - px0
-                                        val ph = py1 - py0
-                                        if (pw > 0 && ph > 0 && (pw < fullW || ph < fullH)) {
-                                            val sub = Bitmap.createBitmap(decoded, px0, py0, pw, ph)
-                                            croppedBmp = sub
-                                            targetBmp = sub
-                                            offsetX = px0
-                                            offsetY = py0
-                                        }
-                                    }
+                                if (arr.length() != 4) { finish(null); return@execute }
+                                val coords = (0 until 4).map { arr.optDouble(it, Double.NaN) }
+                                if (coords.any { !it.isFinite() || it !in 0.0..1.0 } ||
+                                    coords[2] <= coords[0] || coords[3] <= coords[1]) {
+                                    finish(null); return@execute
                                 }
-                            } catch (_: Throwable) {
+                                val px0 = (coords[0] * fullW).toInt().coerceIn(0, fullW - 1)
+                                val py0 = (coords[1] * fullH).toInt().coerceIn(0, fullH - 1)
+                                val px1 = (coords[2] * fullW).toInt().coerceIn(px0 + 1, fullW)
+                                val py1 = (coords[3] * fullH).toInt().coerceIn(py0 + 1, fullH)
+                                if (px1-px0 < fullW || py1-py0 < fullH) {
+                                    val sub = Bitmap.createBitmap(decoded, px0, py0, px1-px0, py1-py0)
+                                    croppedBmp = sub
+                                    targetBmp = sub
+                                    offsetX = px0
+                                    offsetY = py0
+                                }
                             }
-                        }
-
-                        textRecognizer.process(InputImage.fromBitmap(targetBmp, 0))
-                            .addOnSuccessListener { visionText ->
-                                try {
-                                    val out = JSONArray()
-                                    for (block in visionText.textBlocks) {
-                                        for (line in block.lines) {
-                                            val text = line.text.trim()
-                                            val box = line.boundingBox ?: continue
-                                            if (text.isEmpty()) continue
-                                            val x0 = ((offsetX + box.left).toDouble() / fullW).coerceIn(0.0, 1.0)
-                                            val y0 = ((offsetY + box.top).toDouble() / fullH).coerceIn(0.0, 1.0)
-                                            val x1 = ((offsetX + box.right).toDouble() / fullW).coerceIn(0.0, 1.0)
-                                            val y1 = ((offsetY + box.bottom).toDouble() / fullH).coerceIn(0.0, 1.0)
-                                            if (x1 > x0 && y1 > y0) {
-                                                out.put(
-                                                    JSONObject().apply {
-                                                        put("text", text)
-                                                        put("x0", x0)
-                                                        put("y0", y0)
-                                                        put("x1", x1)
-                                                        put("y1", y1)
-                                                    },
-                                                )
+                            if (ocrActivityClosed.get()) { finish(null); return@execute }
+                            val recognizer = textRecognizer
+                            if (ocrActivityClosed.get()) {
+                                runCatching { recognizer.close() }
+                                finish(null); return@execute
+                            }
+                            recognizer.process(InputImage.fromBitmap(targetBmp, 0))
+                                .addOnSuccessListener { visionText ->
+                                    try {
+                                        val out = JSONArray()
+                                        loop@ for (block in visionText.textBlocks) {
+                                            for (line in block.lines) {
+                                                val text = line.text.trim()
+                                                val box = line.boundingBox ?: continue
+                                                if (text.isEmpty()) continue
+                                                val x0 = ((offsetX + box.left).toDouble() / fullW).coerceIn(0.0, 1.0)
+                                                val y0 = ((offsetY + box.top).toDouble() / fullH).coerceIn(0.0, 1.0)
+                                                val x1 = ((offsetX + box.right).toDouble() / fullW).coerceIn(0.0, 1.0)
+                                                val y1 = ((offsetY + box.bottom).toDouble() / fullH).coerceIn(0.0, 1.0)
+                                                if (x1 > x0 && y1 > y0) {
+                                                    out.put(JSONObject().apply {
+                                                        put("text", text.take(512))
+                                                        put("x0", x0); put("y0", y0); put("x1", x1); put("y1", y1)
+                                                    })
+                                                    if (out.length() >= 512) break@loop
+                                                }
                                             }
                                         }
-                                    }
-                                    resolveOcr(reqId, out.toString())
-                                } catch (_: Throwable) {
-                                    resolveOcr(reqId, "[]")
-                                } finally {
-                                    cleanupBitmaps()
+                                        // Only successful recognition may be [].
+                                        finish(out.toString())
+                                    } catch (_: Throwable) { finish(null) }
                                 }
-                            }
-                            .addOnFailureListener {
-                                cleanupBitmaps()
-                                resolveOcr(reqId, "[]")
-                            }
-                            .addOnCanceledListener {
-                                cleanupBitmaps()
-                                resolveOcr(reqId, "[]")
-                            }
-                    } catch (_: Throwable) {
-                        cleanupBitmaps()
-                        resolveOcr(reqId, "[]")
+                                .addOnFailureListener { finish(null) }
+                                .addOnCanceledListener { finish(null) }
+                        } catch (_: Throwable) { finish(null) }
                     }
+                } catch (_: Throwable) {
+                    ocrInFlight.set(false)
+                    resolveOcr(token, reqId, generation, null)
                 }
-            } catch (_: Throwable) {
-                resolveOcr(reqId, "[]")
             }
         }
 
         @JavascriptInterface
         fun setOrientation(mode: String) {
             runOnUiThread {
+                if (rendererTerminated || isFinishing || isDestroyed || !isBackendPage(webView.url)) return@runOnUiThread
                 requestedOrientation = when (mode) {
                     "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                     "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -912,7 +961,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun setPlaybackRunning(running: Boolean) {
             runOnUiThread {
-                if (!isFinishing && !isDestroyed && isBackendPage(webView.url) && playbackRunning != running) {
+                if (!rendererTerminated && !isFinishing && !isDestroyed && isBackendPage(webView.url) && playbackRunning != running) {
                     playbackRunning = running
                     updatePipParams()
                 }
@@ -922,7 +971,7 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun updatePipState(active: Boolean, aspectW: Int, aspectH: Int) {
             runOnUiThread {
-                if (isFinishing || isDestroyed || !isBackendPage(webView.url)) return@runOnUiThread
+                if (rendererTerminated || isFinishing || isDestroyed || !isBackendPage(webView.url)) return@runOnUiThread
                 isPlayerOpen = active
                 if (!active) playbackRunning = false
                 if (aspectW > 0 && aspectH > 0) {
@@ -937,7 +986,7 @@ class MainActivity : AppCompatActivity() {
         fun enterPip(aspectW: Int, aspectH: Int): Boolean {
             if (!platformMonitor.supportsPip) return false
             runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
+                if (!rendererTerminated && !isFinishing && !isDestroyed) {
                     val accepted = if (!isPlayerOpen || !isBackendPage(webView.url)) false else try {
                         enterPictureInPictureMode(buildPipParams(aspectW, aspectH, playbackRunning))
                     } catch (_: RuntimeException) { false }
@@ -1023,6 +1072,8 @@ class MainActivity : AppCompatActivity() {
                 val reply=JSONObject(String(bytes,Charsets.UTF_8))
                 reply.optBoolean("ok")&&reply.optString("action")=="android_apk_intent"&&
                     reply.optString("application_id")=="io.biro.cinema.mobile"&&reply.optString("update_channel")=="android-mobile-v2"&&
+                    reply.optString("release_tag")=="android-mobile-v$version"&&
+                    reply.optString("release_url")=="https://github.com/Bireo/Biro/releases/tag/android-mobile-v$version"&&
                     reply.optString("version")==version&&reply.optString("sha256").equals(digest,true)&&
                     File(reply.optString("local_path")).canonicalFile==path
             }catch(_:Throwable){false}finally{connection.disconnect()}

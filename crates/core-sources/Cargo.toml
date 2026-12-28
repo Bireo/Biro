@@ -18,6 +18,7 @@ sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tokio.workspace = true
 url.workspace = true
 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "ios"))'.dependencies]
@@ -27,5 +28,5 @@ reqwest = { workspace = true, features = ["native-tls"] }
 reqwest = { workspace = true, features = ["rustls-tls"] }
 
 [dev-dependencies]
+axum.workspace = true
 tempfile.workspace = true
-tokio.workspace = true

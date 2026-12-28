@@ -99,19 +99,19 @@ struct BiroRootView: View {
     }
 
     private var showNativeTabBar: Bool {
-        !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+        bridgeState.pageLoadStatus == .ready && !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
     }
 
     private var showNativeSearchBtn: Bool {
-        isLiquidGlassOS && !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+        bridgeState.pageLoadStatus == .ready && isLiquidGlassOS && !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
     }
 
     private var showNativeIpadNav: Bool {
-        isLiquidGlassOS && isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+        bridgeState.pageLoadStatus == .ready && isLiquidGlassOS && isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
     }
 
     private var showNativeDetailBack: Bool {
-        isLiquidGlassOS && bridgeState.detailOpen && !bridgeState.playerOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+        bridgeState.pageLoadStatus == .ready && isLiquidGlassOS && bridgeState.detailOpen && !bridgeState.playerOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
     }
 
     var body: some View {
@@ -127,6 +127,29 @@ struct BiroRootView: View {
                 // capsule exposes all six directly (using the system glassEffect on iOS 26+).
                 BiroWebView(url: url, isIpad: isIpad, bridgeState: bridgeState)
                     .ignoresSafeArea()
+                if bridgeState.pageLoadStatus != .ready {
+                    VStack(spacing: 14) {
+                        if bridgeState.pageLoadStatus == .failed {
+                            Image(systemName: "exclamationmark.circle")
+                                .font(.system(size: 32, weight: .medium))
+                            Text(bridgeState.pageLoadMessage ?? "页面暂时不可用。")
+                                .multilineTextAlignment(.center)
+                            Button("重新打开页面") { bridgeState.retryPage?() }
+                                .buttonStyle(.borderedProminent)
+                                .accessibilityIdentifier("biro.web.recovery.retry")
+                        } else {
+                            ProgressView()
+                            Text(bridgeState.pageLoadStatus == .recovering ? "正在恢复 Biro 页面…" : "正在加载 Biro 页面…")
+                                .font(.system(size: 14, weight: .medium))
+                        }
+                    }
+                    .foregroundStyle(bridgeState.isDarkTheme ? Color.white : Color.black)
+                    .padding(28)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(bridgeState.isDarkTheme ? Color(red: 0.02, green: 0.024, blue: 0.032) : Color(red: 0.96, green: 0.96, blue: 0.97))
+                    .ignoresSafeArea()
+                    .accessibilityIdentifier("biro.web.recovery.overlay")
+                }
             } else if let err = bridgeState.startupError {
                 VStack(spacing: 14) {
                     Text("Biro 核心服务启动失败")

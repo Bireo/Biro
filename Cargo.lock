@@ -587,6 +587,7 @@ name = "core-sources"
 version = "1.0.16"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "core-domain",

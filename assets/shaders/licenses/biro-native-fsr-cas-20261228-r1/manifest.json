@@ -1,0 +1,10 @@
+{
+  "FSR.glsl": {
+    "before": "c12acb95f03ec31aeff3e3c5454170de9b0be36f7ebe99bbcb2ae156a48253e5",
+    "after": "8b6f54e43ed35ffc16c1aa9c0c959e37e126355e184724525cb028f85485303a"
+  },
+  "cas.glsl": {
+    "before": "dbec98453779499fd0857a5809ad9c21f16c4073b703ddb2b52edc67c6aa735a",
+    "after": "15ef7c56f8c10e71f1861358d7e369cae1c1bf4009e7ed3a1b809835fd4bf1ee"
+  }
+}

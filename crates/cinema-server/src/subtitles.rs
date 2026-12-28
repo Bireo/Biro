@@ -555,7 +555,7 @@ pub fn probe_media_tracks(
         return MediaTrackProbe::default();
     }
 
-    let mut cmd = Command::new(ffmpeg_exe);
+    let Ok(mut cmd)=crate::pack_runtime_trust::verified_tool_command(ffmpeg_exe)else{return MediaTrackProbe::default();};
     cmd.arg("-hide_banner");
     apply_ffmpeg_http_args(&mut cmd, url, headers);
     cmd.args(["-i", url]);
@@ -581,7 +581,7 @@ pub fn extract_embedded_subtitle_vtt(
         return Err("未找到 FFmpeg 可执行文件".to_string());
     }
 
-    let mut cmd = Command::new(ffmpeg_exe);
+    let mut cmd=crate::pack_runtime_trust::verified_tool_command(ffmpeg_exe)?;
     cmd.args(["-hide_banner", "-loglevel", "error"]);
     apply_ffmpeg_http_args(&mut cmd, url, headers);
     cmd.args([

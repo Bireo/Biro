@@ -315,6 +315,8 @@ export class SubtitleController {
     return Number.isFinite(sourceTime) ? Math.max(0, sourceTime) : (this.videoEl?.currentTime ?? Math.max(0, this._lastVideoTime));
   }
 
+  cancelPendingSelection() { this._invalidateSelection(); }
+
   snapshotReloadSelection() {
     if (!this.prefs.enabled || this.activeTrackId === 'off') return null;
     const track = this.tracks.find(t => t.id === this.activeTrackId);
@@ -630,25 +632,80 @@ export class SubtitleController {
       ? `${styleSig}|${activeCues.map((c) => `${c.start}:${c.end}:${c.html}`).join('||')}`
       : 'EMPTY';
 
+    // The actual DOM starts hidden; writing cues alone cannot display them
+    // because the shared .hidden rule is !important. Keep visibility in sync
+    // even for repeated cue signatures (e.g. after a native window redraw).
+    const visible = activeCues.length > 0;
+    if (visible) {
+      layer.classList.remove('hidden');
+      layer.classList.remove('empty');
+    } else {
+      layer.classList.add('hidden');
+      layer.classList.add('empty');
+    }
+    const size = this.prefs.size || 'md';
+    const position = this.prefs.position || 'low';
+    layer.dataset.subSize = size;
+    layer.dataset.subPos = position;
+    for (const item of ['sm','md','lg']) {
+      if (item === size) layer.classList.add('size-'+item);
+      else layer.classList.remove('size-'+item);
+    }
+    for (const item of ['low','mid','high']) {
+      if (item === position) layer.classList.add('pos-'+item);
+      else layer.classList.remove('pos-'+item);
+    }
+    // Native Biro subtitle layer has desktop/mobile/HUD-aware CSS. Avoid
+    // inline bottom/size overrides that place text under the HUD or safe area.
+    if (layer.id === 'cinemaSubLayer' || layer.classList.contains?.('cinema-sub-layer')) {
+      layer.style.bottom = '';
+      layer.style.fontSize = '';
+    } else {
+      // Preserve the explicitly supplied custom layer fallback.
+      layer.style.bottom = SUB_POS_BOTTOM[position] || SUB_POS_BOTTOM.low;
+      layer.style.fontSize = SUB_SIZE_PX[size] || SUB_SIZE_PX.md;
+    }
     if (cueSig === this._lastRenderedKey) return;
     this._lastRenderedKey = cueSig;
-
-    layer.dataset.subSize = this.prefs.size;
-    layer.dataset.subPos = this.prefs.position;
-
-    if (!activeCues.length) {
-      layer.innerHTML = '';
-      layer.classList.add('empty');
+    if (!visible) {
+      layer.textContent = '';
+      layer.setAttribute?.('aria-hidden','true');
       return;
     }
-
-    layer.classList.remove('empty');
-    layer.style.bottom = SUB_POS_BOTTOM[this.prefs.position] || SUB_POS_BOTTOM.low;
-    layer.style.fontSize = SUB_SIZE_PX[this.prefs.size] || SUB_SIZE_PX.md;
-
-    layer.innerHTML = activeCues
-      .map((cue) => `<span class="cinema-sub-cue">${cue.html}</span>`)
-      .join('');
+    layer.setAttribute?.('aria-hidden','false');
+    // Never insert provider subtitle text as raw HTML. Retain the existing
+    // tiny allowlist (<b>, <i>, line breaks) using constructed DOM nodes and
+    // text nodes only. No URL, style, event or attribute can become markup.
+    const doc = layer.ownerDocument;
+    if (!doc?.createElement || !doc?.createTextNode) {
+      layer.textContent = activeCues.map(cue => cue.text).join('\n');
+      return;
+    }
+    const entities = { amp:'&', lt:'<', gt:'>', quot:'"', '#39':"'" };
+    const textNode = text => doc.createTextNode(text.replace(/&(amp|lt|gt|quot|#39);/g, (_, k) => entities[k]));
+    const spans = activeCues.map(cue => {
+      const span = doc.createElement('span');
+      span.className = 'cinema-sub-cue';
+      const stack = [span];
+      for (const part of String(cue.html || '').split(/(<\/?[bi]>|<br>)/g)) {
+        if (!part) continue;
+        if (part === '<br>') { stack.at(-1).appendChild(doc.createElement('br')); continue; }
+        if (part === '<b>' || part === '<i>') {
+          const element = doc.createElement(part[1]);
+          stack.at(-1).appendChild(element);stack.push(element);continue;
+        }
+        if (part === '</b>' || part === '</i>') {
+          const tag=part[2].toUpperCase();
+          const index=stack.findLastIndex((node,index) => index>0 && node.tagName===tag);
+          if(index>0)stack.length=index;
+          continue;
+        }
+        stack.at(-1).appendChild(textNode(part));
+      }
+      return span;
+    });
+    if (layer.replaceChildren) layer.replaceChildren(...spans);
+    else { layer.textContent='';spans.forEach(span=>layer.appendChild(span)); }
   }
 
   clear() {
@@ -867,12 +924,11 @@ export class AudioTrackController {
 
     const mpvActive = Boolean(isNativeMpv || nativeMpvRemote?.isActive?.());
     if (mpvActive) {
-      const aid = track.trackOrder ?? (Number.isInteger(track.hlsIndex) ? track.hlsIndex + 1 : 1);
-      const res = nativeMpvRemote?.setAudioTrack
-        ? await nativeMpvRemote.setAudioTrack(aid)
-        : await this.apiPost('/api/native-player/command', {
-            command: ['set_property', 'aid', aid],
-          });
+      // FFprobe order is not an mpv track ID. The native menu uses its own real IPC list.
+      const aid = track.kind === 'mpv' ? track.nativeId : null;
+      if (!Number.isSafeInteger(aid) || aid <= 0 || !nativeMpvRemote?.setAudioTrack)
+        return {ok:false,error:'当前原生音轨标识未确认'};
+      const res = await nativeMpvRemote.setAudioTrack(aid);
       if (!commandSucceeded(res)) return rejectedCommand(res, '音轨切换未获原生播放器确认');
       if (generation !== this._probeGeneration) return { ok: false, stale: true };
       this._markActive(track.id);
@@ -1103,6 +1159,10 @@ export class NativeMpvRemoteController {
     this._aspectSerial = 0;
     this._aspectEvidenceEpoch = 0;
     this._aspectQueue = Promise.resolve();
+    this._hotUpdateQueue = Promise.resolve();
+    this._hotUpdateSerial = 0;
+    this._hotUpdatePending = false;
+    this.renderReconfigPending = false;
 
     this._pollTimer = null;
     this._polling = false;
@@ -1202,6 +1262,10 @@ export class NativeMpvRemoteController {
     aspectMode = null,
   } = {}) {
     this._runtimeGeneration += 1;
+    this._hotUpdateSerial += 1;
+    this._hotUpdatePending = false;
+    this.renderReconfigPending = false;
+    this._hotUpdateQueue = Promise.resolve();
     this._resetAspectSession(aspectMode || session?.requested_aspect_mode);
     this._clearNativeEvidence({ resetSession: true });
     this.runtime = null;
@@ -1245,6 +1309,10 @@ export class NativeMpvRemoteController {
 
   stop() {
     this._runtimeGeneration += 1;
+    this._hotUpdateSerial += 1;
+    this._hotUpdatePending = false;
+    this.renderReconfigPending = false;
+    this._hotUpdateQueue = Promise.resolve();
     this._resetAspectSession();
     this._clearNativeEvidence({ resetSession: true });
     this.runtime = null;
@@ -1271,10 +1339,13 @@ export class NativeMpvRemoteController {
 
   async sendCommand(command) {
     const generation = this._runtimeGeneration;
+    const expected = this.session?.session_id;
+    if (!this.isActive() || !this.embedded || typeof expected !== 'string' || !expected) return {ok:false,error:'native_session_missing'};
     let res;
-    try { res = await this.apiPost('/api/native-player/command', { command }); }
+    try { res = await this.apiPost('/api/native-player/command', { command, expected_session_id: expected }, {retries:0}); }
     catch (error) { res = { ok: false, error: String(error?.message || error) }; }
-    if (generation !== this._runtimeGeneration) return { ok: false, stale: true };
+    if (generation !== this._runtimeGeneration || this.session?.session_id !== expected) return { ok: false, stale: true };
+    if (res?.ok && res.result?.session_id !== expected) res = {ok:false,error:'native_session_unconfirmed'};
     if (!commandSucceeded(res)) {
       this.runtime = null;
       this._clearNativeEvidence();
@@ -1356,19 +1427,44 @@ export class NativeMpvRemoteController {
     return res;
   }
 
-  async hotUpdate(payload) {
+  hotUpdate(payload) {
     const generation = this._runtimeGeneration;
-    this.runtime = null;
     const expected = this.session?.session_id;
-    const body = { ...(payload || {}) };
-    if (typeof expected === 'string' && expected) body.expected_session_id = expected;
-    const res = await this.apiPost('/api/native-player/hot-update', body);
-    if (generation !== this._runtimeGeneration) return { ok: false, stale: true };
-    if (res?.ok && res?.session && (!expected || res.session.session_id === expected)) {
-      this.session = res.session;
+    if (!this.isActive() || !expected) return Promise.resolve({ok:false,error:'native_session_missing'});
+    const serial = ++this._hotUpdateSerial;
+    const body = { ...(payload || {}), expected_session_id: expected };
+    const valid = () => this.isActive() && generation === this._runtimeGeneration && this.session?.session_id === expected;
+    this._hotUpdatePending = true;
+    this._emitState();
+    // Only the latest queued intent is sent after an in-flight bounded GPU update.
+    // Keep the last genuinely observed frame/clock; pending is not a stop or ACK.
+    const run = async () => {
+      if (!valid() || serial !== this._hotUpdateSerial) return {ok:false,stale:true};
+      let res;
+      try { res = await this.apiPost('/api/native-player/hot-update', body, {timeoutMs:22000,retries:0}); }
+      catch { res = {ok:false,error:'当前原生画质请求未确认或超时'}; }
+      if (!valid()) return {ok:false,stale:true};
+      if (res?.recover_to_web === true && res.failed_session_id === expected && res.running === false) {
+        // Terminal response from the exact owned child. Snapshot only the last
+        // confirmed position; do not reuse numeric native track IDs on a new engine.
+        const recovery_snapshot={confirmedTimePos:this._lastConfirmedPos, timePosConfirmed:this._timePosConfirmed,
+          duration:this.duration, paused:this.paused, session_id:expected, activeAid:this.activeAid, activeSid:this.activeSid};
+        this.stop(); // invalidates even a newer queued GPU intent for the dead child
+        return {...res,recovery_snapshot};
+      }
+      if (res?.recover_to_web) res={ok:false,error:'native_recovery_session_unconfirmed'};
+      if (res?.ok && res?.session?.session_id !== expected) res = {ok:false,error:'native_session_unconfirmed'};
+      if (res?.ok) this.session = res.session;
+      if (serial !== this._hotUpdateSerial) return {ok:false,stale:true};
+      this._hotUpdatePending = false;
+      this.renderReconfigPending = false;
       this._emitState();
-    }
-    return res;
+      this._schedulePoll(160);
+      return res;
+    };
+    const pending = this._hotUpdateQueue.then(run,run);
+    this._hotUpdateQueue = pending.then(()=>{},()=>{});
+    return pending;
   }
 
   // A setting request is not proof that the native renderer applied it. Serialize
@@ -1394,15 +1490,15 @@ export class NativeMpvRemoteController {
       const expected = this.session?.session_id;
       try {
         const payload = { aspect_mode: value };
-        // Bound to the native process if the backend supplies its opaque session identity.
-        if (typeof expected === 'string' && expected) payload.expected_session_id = expected;
+        if (!expected) throw new Error('native_session_missing');
+        payload.expected_session_id = expected;
         res = await this.apiPost('/api/native-player/hot-update', payload, { timeoutMs: 10000, retries: 0 });
       } catch {
         res = null;
       }
       if (!this.isActive() || generation !== this._runtimeGeneration) return stale();
       this._aspectEvidenceEpoch += 1;
-      const matchingSession = !expected || res?.session?.session_id === expected;
+      const matchingSession = Boolean(expected && this.session?.session_id === expected && res?.session?.session_id === expected);
       if (res?.session && matchingSession) this.session = res.session;
       // Only the live IPC-derived effective field is evidence. The requested field,
       // mismatched session or even a general ok response are insufficient.
@@ -1437,7 +1533,8 @@ export class NativeMpvRemoteController {
   async setAudioTrack(id) {
     const val = id === 'no' ? 'no' : Number(id) || id;
     const res = await this.sendCommand(['set_property', 'aid', val]);
-    if (commandSucceeded(res)) this.activeAid = val;
+    if (commandSucceeded(res) && res.result?.confirmed_track != null) { this.activeAid = res.result.confirmed_track; this._emitState(); }
+    else if (commandSucceeded(res)) return {ok:false,error:'native_track_unconfirmed'};
     this._schedulePoll(400);
     return res;
   }
@@ -1445,7 +1542,8 @@ export class NativeMpvRemoteController {
   async setSubtitleTrack(id) {
     const val = id === 'no' || id === 'off' ? 'no' : Number(id) || id;
     const res = await this.sendCommand(['set_property', 'sid', val]);
-    if (commandSucceeded(res)) this.activeSid = val;
+    if (commandSucceeded(res) && res.result?.confirmed_track != null) { this.activeSid = res.result.confirmed_track; this._emitState(); }
+    else if (commandSucceeded(res)) return {ok:false,error:'native_track_unconfirmed'};
     this._schedulePoll(400);
     return res;
   }
@@ -1457,6 +1555,7 @@ export class NativeMpvRemoteController {
       absUrl = new URL(url, window.location.href).href;
     } catch {}
     const res = await this.sendCommand(['sub-add', absUrl, 'select', title]);
+    if (commandSucceeded(res) && res.result?.confirmed_track != null) { this.activeSid = res.result.confirmed_track; this._emitState(); }
     this._schedulePoll(450);
     return res;
   }
@@ -1477,13 +1576,15 @@ export class NativeMpvRemoteController {
         // non-fatal
       }
     }
+    const expected = this.session?.session_id;
     this.stop();
+    const stoppedGeneration = this._runtimeGeneration;
     try {
-      await this.apiPost('/api/native-player/stop', {});
+      if (expected) await this.apiPost('/api/native-player/stop', {expected_session_id:expected}, {retries:0});
     } catch {
       // non-fatal if mpv already closed
     }
-    if (this.onStopped) {
+    if (stoppedGeneration === this._runtimeGeneration && this.onStopped) {
       try {
         this.onStopped(snapshot);
       } catch {
@@ -1519,10 +1620,29 @@ export class NativeMpvRemoteController {
       }
 
       const data = res?.live || res?.status || res || {};
+      if (data.busy === true || data.render_reconfig_pending === true) {
+        if (data.render_reconfig_pending === true && data.session?.session_id === this.session?.session_id) {
+          this.renderReconfigPending = true;
+          this._emitState();
+        }
+        return;
+      }
+      this.renderReconfigPending = false;
+      if (data.running === true && (!this.session?.session_id || data.session?.session_id !== this.session.session_id)) {
+        // Never adopt a replacement session or its clock/track evidence.
+        this.runtime = null;
+        this._clearNativeEvidence();
+        this.tracks = []; this.activeAid = null; this.activeSid = null;
+        this._emitState();
+        return;
+      }
       this.runtime = data.runtime && typeof data.runtime === 'object' ? { ...data.runtime } : null;
       const running = Boolean(data.running ?? res?.running);
 
       if (!running) {
+        // The bounded hot-update may have quarantined the current child; wait
+        // for its exact typed terminal receipt before triggering normal stop.
+        if (this._hotUpdatePending) return;
         const stoppedAt = typeof data.time_pos === 'number' && Number.isFinite(data.time_pos) && data.time_pos >= 0
           ? data.time_pos : this._lastConfirmedPos;
         const duration = typeof data.duration === 'number' && Number.isFinite(data.duration) && data.duration > 0
@@ -1796,6 +1916,10 @@ export class NativeMpvRemoteController {
       pausedForCache: this.pausedForCache,
       voConfigured: this.voConfigured,
       ...this._aspectState(),
+      renderReconfigPending: this._hotUpdatePending || this.renderReconfigPending,
+      observedSuperRes: this.session?.observed_super_res ?? null,
+      requestedSrStrength: this.session?.requested_sr_strength ?? null,
+      effectiveSrStrength: this.session?.effective_sr_strength ?? null,
       duration: this.duration,
       paused: this.paused,
       speed: this.speed,

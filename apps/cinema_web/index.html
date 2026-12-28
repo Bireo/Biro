@@ -157,7 +157,7 @@
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"></path></svg>
         </button>
       </div>
-      <div id="searchSuggest" hidden></div>
+      <div id="searchSuggestParking" hidden><div id="searchSuggest" hidden></div></div>
       <div class="search-tabs-bar hidden" id="searchTabsBar"></div>
       <div class="search-body" id="searchBody"></div>
     </div>
@@ -565,10 +565,39 @@
           <summary><span>引擎微调</span><span class="pop-hint-val" id="aiEngineTuneSummary">自动</span></summary>
           <div style="display:flex;flex-direction:column;gap:10px;padding-top:10px">
             <div>
+              <div class="pop-label" style="margin-bottom:6px"><span>超分算法</span></div>
+              <div class="seg-row wrap" id="advancedSrModeRow" role="group" aria-label="超分算法">
+                <button class="seg-btn pack-locked" data-sr-mode="off" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">关闭</button>
+                <button class="seg-btn pack-locked" data-sr-mode="fsr_easu" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">FSR EASU</button>
+                <button class="seg-btn pack-locked" data-sr-mode="cas_light" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">CAS</button>
+                <button class="seg-btn pack-locked" data-sr-mode="art_cnn_c4_f16" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">ArtCNN F16</button>
+                <button class="seg-btn pack-locked" data-sr-mode="art_cnn_c4_f32" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">ArtCNN F32</button>
+                <button class="seg-btn pack-locked" data-sr-mode="anime4k_small" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">Anime4K S</button>
+                <button class="seg-btn pack-locked" data-sr-mode="anime4k_medium" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">Anime4K M</button>
+                <button class="seg-btn pack-locked" data-sr-mode="anime4k_large" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">Anime4K L</button>
+                <button class="seg-btn pack-locked" data-sr-mode="rtx_vsr" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">RTX VSR</button>
+                <button class="seg-btn pack-locked" data-sr-mode="real_esrgan_onnx" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">APISR ×2</button>
+                <button class="seg-btn pack-locked" data-sr-mode="span_onnx" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">SPAN ×2</button>
+                <button class="seg-btn pack-locked" data-sr-mode="animejanai_onnx" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">AnimeJaNai</button>
+              </div>
+            </div>
+            <div>
+              <div class="pop-label" style="margin-bottom:6px"><span>插帧算法</span></div>
+              <div class="seg-row wrap" id="advancedInterpModeRow" role="group" aria-label="插帧算法">
+                <button class="seg-btn pack-locked" data-interp-mode="off" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">原帧率</button>
+                <button class="seg-btn pack-locked" data-interp-mode="temporal_smooth" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">引擎平滑</button>
+                <button class="seg-btn pack-locked" data-interp-mode="rife_v4_25_lite" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">RIFE 4.25 Lite</button>
+                <button class="seg-btn pack-locked" data-interp-mode="rife_v4_26_heavy" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">RIFE 4.26 Heavy</button>
+              </div>
+            </div>
+            <div class="pop-hint-val" id="advancedModeState" role="status">等待能力检测</div>
+            <div id="advancedModeRetryRow" hidden><button class="seg-btn" id="advancedModeRetryBtn" type="button">重新检测</button></div>
+            <div>
               <div class="pop-label" style="margin-bottom:6px"><span>旗舰模型</span></div>
               <div class="seg-row wrap" id="flagshipModelRow">
                 <button class="seg-btn active" data-flagship-model="auto" type="button">自动</button>
                 <button class="seg-btn" data-flagship-model="span_onnx" type="button">SPAN 实拍</button>
+                <button class="seg-btn" data-flagship-model="real_esrgan_onnx" type="button">APISR ×2</button>
                 <button class="seg-btn" data-flagship-model="animejanai_onnx" type="button">AnimeJaNai 动漫</button>
               </div>
             </div>

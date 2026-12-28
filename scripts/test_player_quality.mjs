@@ -24,18 +24,18 @@ assert.equal(ai.language, 'und');
 console.log('OK subtitle overlap, end boundary, delayed cancellation, off, actual language');
 
 const audio = new AudioTrackController();
-audio.audioTracks = [{ id: 'one', trackOrder: 1, active: true }, { id: 'two', trackOrder: 2, active: false }];
+audio.audioTracks = [{ id: 'one', kind:'mpv', nativeId:11, active: true }, { id: 'two', kind:'mpv', nativeId:23, active: false }];
 audio.activeAudioId = 'one';
 const rejected = await audio.selectAudioTrack('two', { isNativeMpv: true, nativeMpvRemote: { setAudioTrack: async () => ({ ok: false, error: 'unsupported' }) } });
 assert.equal(rejected.ok, false); assert.equal(audio.activeAudioId, 'one');
 const nested = await audio.selectAudioTrack('two', { isNativeMpv: true, nativeMpvRemote: { setAudioTrack: async () => ({ ok: true, result: { error: 'unavailable' } }) } });
 assert.equal(nested.ok, false); assert.equal(audio.activeAudioId, 'one');
-const success = await audio.selectAudioTrack('two', { isNativeMpv: true, nativeMpvRemote: { setAudioTrack: async () => ({ ok: true, result: { error: 'success' } }) } });
+const success = await audio.selectAudioTrack('two', { isNativeMpv: true, nativeMpvRemote: { setAudioTrack: async id => ({ ok: true, result: { error: 'success', confirmed_track:id } }) } });
 assert.equal(success.ok, true); assert.equal(audio.activeAudioId, 'two');
 let resolver;
 const select = audio.selectAudioTrack('one', { isNativeMpv: true, nativeMpvRemote: { setAudioTrack: () => new Promise(r => resolver = r) } });
 while (!resolver) await Promise.resolve();
-audio.clear(); resolver({ ok: true }); assert.equal((await select).stale, true); assert.equal(audio.activeAudioId, null);
+audio.clear(); resolver({ ok: true,result:{error:'success',confirmed_track:11} }); assert.equal((await select).stale, true); assert.equal(audio.activeAudioId, null);
 console.log('OK native audio fail, nested IPC failure, success, old-session result');
 
 let allow = false;
@@ -75,13 +75,13 @@ console.log('OK danmaku backward seek, explicit seek, no repeated cues, episode 
 const mpv = new NativeMpvRemoteController({ apiPost: async () => ({ ok: false }) });
 mpv._schedulePoll = () => {};
 mpv._emitState = () => {};
-mpv.start({ initialTimePos: 12, duration: 45, speed: 1 });
+mpv.start({ embedded:true, session:{session_id:'runtime-a'}, initialTimePos: 12, duration: 45, speed: 1 });
 mpv.paused = true;
 mpv.runtime = { confirmed: true, hwdec_current: 'observed' };
 assert.equal((await mpv.seekAbsolute(30)).ok, false);
 assert.equal(mpv.timePos, 12); assert.equal(mpv.runtime, null);
 await mpv.togglePause(); assert.equal(mpv.paused, true);
-mpv.apiGet = async () => ({ ok: true, live: { running: true, time_pos: 15, runtime: { confirmed: true } } });
+mpv.apiGet = async () => ({ ok: true, live: { running: true, session:{session_id:'runtime-a'}, time_pos: 15, runtime: { confirmed: true } } });
 await mpv._pollOnce(); assert.equal(mpv.getState().runtime.confirmed, true);
 mpv.apiGet = async () => { throw new Error('simulated IPC loss'); };
 await mpv._pollOnce(); assert.equal(mpv.runtime, null);
@@ -93,16 +93,16 @@ console.log('OK native runtime IPC evidence and rejection, LAN user-decision ack
 
 const nativeReports=[];
 let playbackReply={ok:false}, nativeStopped=null;
-const readinessMpv=new NativeMpvRemoteController({apiGet:async()=>playbackReply,apiPost:async()=>({ok:true}),
+const readinessMpv=new NativeMpvRemoteController({apiGet:async()=>playbackReply,apiPost:async(_,body)=>({ok:true,result:{error:'success',session_id:body.expected_session_id}}),
   onSyncProgress:(t,d)=>nativeReports.push([t,d]),onStopped:s=>nativeStopped=s});
 readinessMpv._schedulePoll=()=>{};
-readinessMpv.start({embedded:true,initialTimePos:30,duration:100});
+readinessMpv.start({embedded:true,session:{session_id:'readiness-1'},initialTimePos:30,duration:100});
 assert.equal(readinessMpv.getDisplayTime(),30);
 assert.equal(readinessMpv.hasPlaybackEvidence(),false);
 readinessMpv.videoW=1920;readinessMpv.videoH=1080;readinessMpv.outW=1920;readinessMpv.outH=1080;readinessMpv.fps=60;
-readinessMpv.start({embedded:true,initialTimePos:0,duration:100});
+readinessMpv.start({embedded:true,session:{session_id:'readiness-2'},initialTimePos:0,duration:100});
 assert.deepEqual([readinessMpv.videoW,readinessMpv.videoH,readinessMpv.outW,readinessMpv.outH,readinessMpv.fps],[0,0,0,0,0]);
-const realNativeSample=(t,more={})=>({ok:true,live:{running:true,time_pos:t,duration:100,paused:false,
+const realNativeSample=(t,more={})=>({ok:true,live:{running:true,session:{session_id:readinessMpv.session?.session_id},time_pos:t,duration:100,paused:false,
   core_idle:false,paused_for_cache:false,vo_configured:true,video_w:1920,video_h:1080,video_out_w:1920,video_out_h:1080,
   runtime:{confirmed:true},...more}});
 playbackReply=realNativeSample(0);await readinessMpv._pollOnce();assert.equal(readinessMpv.hasPlaybackEvidence(),false);
@@ -115,12 +115,12 @@ playbackReply=realNativeSample(0,{paused:true});readinessMpv._lastProgressSyncAt
 assert.equal(nativeReports.at(-1)[0],0);
 playbackReply={ok:true,live:{running:false,time_pos:0,duration:100}};await readinessMpv._pollOnce();
 assert.equal(nativeStopped.timePos,0);assert.equal(nativeStopped.confirmedPlayback,true);
-readinessMpv.start({embedded:true,initialTimePos:40,duration:100});
+readinessMpv.start({embedded:true,session:{session_id:'readiness-3'},initialTimePos:40,duration:100});
 let releaseOldPoll;
 readinessMpv.apiGet=()=>new Promise(resolve=>releaseOldPoll=resolve);
 const oldPoll=readinessMpv._pollOnce();
-readinessMpv.start({embedded:true,initialTimePos:0,duration:100});
-releaseOldPoll(realNativeSample(90));await oldPoll;
+readinessMpv.start({embedded:true,session:{session_id:'readiness-4'},initialTimePos:0,duration:100});
+releaseOldPoll(realNativeSample(90,{session:{session_id:'readiness-3'}}));await oldPoll;
 assert.equal(readinessMpv.getState().confirmedTimePos,null);assert.equal(readinessMpv.hasPlaybackEvidence(),false);
 readinessMpv.apiGet=async()=>realNativeSample(0);await readinessMpv._pollOnce();
 readinessMpv.apiGet=async()=>realNativeSample(.3);await readinessMpv._pollOnce();assert.equal(readinessMpv.hasPlaybackEvidence(),true);
@@ -132,17 +132,17 @@ console.log('OK native readiness current IPC clock advance, actual video output,
 // request or a generic success. Race results from previous sessions/intent are inert.
 let aspectLive = 'contain', aspectResponseMode = 'contain', aspectCalls = [], aspectResult = null;
 const aspect = new NativeMpvRemoteController({
-  apiGet: async () => ({ ok: true, live: { running: true, aspect_mode: aspectLive, time_pos: 12, speed: 1.25 } }),
+  apiGet: async () => ({ ok: true, live: { running: true, session:{session_id:'aspect-1'}, aspect_mode: aspectLive, time_pos: 12, speed: 1.25 } }),
   apiPost: async (url, payload) => {
     aspectCalls.push([url, payload]);
     if (url.endsWith('/hot-update')) return aspectResult || { ok: true, running: true, applied: true,
-      session: { requested_aspect_mode: payload.aspect_mode, effective_aspect_mode: aspectResponseMode } };
+      session: { session_id:payload.expected_session_id, requested_aspect_mode: payload.aspect_mode, effective_aspect_mode: aspectResponseMode } };
     return { ok: true };
   },
 });
 aspect._schedulePoll = () => {};
 aspect.start({ embedded: true, initialTimePos: 12, duration: 30, speed: 1.25, volume: 62,
-  session: { requested_aspect_mode: 'contain', effective_aspect_mode: 'contain' } });
+  session: { session_id:'aspect-1', requested_aspect_mode: 'contain', effective_aspect_mode: 'contain' } });
 assert.equal(aspect.getState().requestedAspectMode, 'contain');
 assert.equal(aspect.getState().effectiveAspectMode, null);
 await aspect._pollOnce();
@@ -156,16 +156,16 @@ for (const mode of ['cover', 'fill', 'contain']) {
   assert.equal(result.ok, true);
   assert.equal(result.effectiveAspectMode, mode);
   assert.equal(result.aspectPending, false);
-  assert.deepEqual(aspectCalls.at(-1), ['/api/native-player/hot-update', { aspect_mode: mode }]);
+  assert.deepEqual(aspectCalls.at(-1), ['/api/native-player/hot-update', { aspect_mode: mode,expected_session_id:'aspect-1' }]);
 }
 assert.equal(aspect.speed, 1.25); assert.equal(aspect.volume, 62); assert.equal(aspect.timePos, 12);
 assert.equal((await aspect.setAspectMode('stretch')).error, 'invalid_aspect_mode');
-aspectResult = { ok: true, applied: true, running: true, session: { requested_aspect_mode: 'fill' } };
+aspectResult = { ok: true, applied: true, running: true, session: { session_id:'aspect-1',requested_aspect_mode: 'fill' } };
 assert.equal((await aspect.setAspectMode('fill')).ok, false);
 assert.equal(aspect.getState().requestedAspectMode, 'contain');
 assert.equal(aspect.getState().effectiveAspectMode, null);
 aspectResult = { ok: true, applied: false, running: true, needs_relaunch: true,
-  session: { requested_aspect_mode: 'fill', effective_aspect_mode: 'cover' } };
+  session: { session_id:'aspect-1',requested_aspect_mode: 'fill', effective_aspect_mode: 'cover' } };
 assert.equal((await aspect.setAspectMode('fill')).error, 'native_aspect_relaunch_required');
 assert.equal(aspect.getState().effectiveAspectMode, 'cover');
 assert.equal(aspect.getState().requestedAspectMode, 'cover');
@@ -174,16 +174,16 @@ let releaseAspectPoll;
 aspect.apiGet = () => new Promise(resolve => releaseAspectPoll = resolve);
 const oldAspectPoll = aspect._pollOnce();
 assert.equal((await aspect.setAspectMode('fill')).ok, true);
-releaseAspectPoll({ ok: true, live: { running: true, aspect_mode: 'cover', time_pos: 12 } });
+releaseAspectPoll({ ok: true, live: { running: true,session:{session_id:'aspect-1'}, aspect_mode: 'cover', time_pos: 12 } });
 await oldAspectPoll;
 assert.equal(aspect.getState().effectiveAspectMode, 'fill');
 let finishAspectWrite; aspect.apiPost = (_, payload) => new Promise(resolve => {
   finishAspectWrite = () => resolve({ ok: true, running: true,
-    session: { requested_aspect_mode: payload.aspect_mode, effective_aspect_mode: payload.aspect_mode } });
+    session: { session_id:payload.expected_session_id,requested_aspect_mode: payload.aspect_mode, effective_aspect_mode: payload.aspect_mode } });
 });
 const oldSessionAspect = aspect.setAspectMode('cover');
 while (!finishAspectWrite) await Promise.resolve();
-aspect.start({ embedded: true, aspectMode: 'contain' });
+aspect.start({ embedded:true, session:{session_id:'aspect-2'}, aspectMode:'contain' });
 finishAspectWrite(); assert.equal((await oldSessionAspect).stale, true);
 assert.equal(aspect.getState().requestedAspectMode, 'contain');
 assert.equal(aspect.getState().effectiveAspectMode, null);
@@ -194,19 +194,19 @@ while (!pendingAspectWrites.length) await Promise.resolve();
 const a2 = aspect.setAspectMode('fill');
 const a3 = aspect.setAspectMode('contain');
 assert.equal(pendingAspectWrites.length, 1);
-pendingAspectWrites[0].resolve({ ok: true, running: true, session: { effective_aspect_mode: 'cover' } });
+pendingAspectWrites[0].resolve({ ok: true, running: true, session: { session_id:'aspect-2',effective_aspect_mode: 'cover' } });
 assert.equal((await a1).stale, true);
 assert.equal((await a2).stale, true);
 while (pendingAspectWrites.length < 2) await Promise.resolve();
-assert.deepEqual(pendingAspectWrites[1].payload, { aspect_mode: 'contain' });
-pendingAspectWrites[1].resolve({ ok: true, running: true, session: { effective_aspect_mode: 'contain' } });
+assert.deepEqual(pendingAspectWrites[1].payload, { aspect_mode:'contain',expected_session_id:'aspect-2' });
+pendingAspectWrites[1].resolve({ ok: true, running: true, session: { session_id:'aspect-2',effective_aspect_mode: 'contain' } });
 assert.equal((await a3).ok, true);
 assert.equal(aspect.getState().aspectPending, false);
 assert.equal(aspect.getState().effectiveAspectMode, 'contain');
-aspectLive = null; aspect.apiGet = async () => ({ ok: true, live: { running: true, aspect_mode: aspectLive } });
+aspectLive = null; aspect.apiGet = async () => ({ ok: true, live: { running:true,session:{session_id:'aspect-2'},aspect_mode:aspectLive } });
 await aspect._pollOnce(); assert.equal(aspect.getState().effectiveAspectMode, null);
 aspect.stop(); assert.equal((await aspect.setAspectMode('fill')).error, 'native_not_active');
-aspect.start({ session: { session_id: 'synthetic-session-a', requested_aspect_mode: 'contain' } });
+aspect.start({ embedded:true,session: { session_id: 'synthetic-session-a', requested_aspect_mode: 'contain' } });
 let aspectSessionReply = 'synthetic-session-a';
 aspect.apiPost = async (url, payload) => {
   assert.equal(url, '/api/native-player/hot-update');

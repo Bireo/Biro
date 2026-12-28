@@ -10,7 +10,8 @@
 #>
 param(
     [string]$Version = "1.0.16",
-    [string]$WorkRoot = ""
+    [string]$WorkRoot = "",
+    [switch]$EmitPortablePayload
 )
 
 $ErrorActionPreference = "Stop"
@@ -78,6 +79,28 @@ $TempOutInstaller = Join-Path $TempBuildDir $InstallerName
 # 4. Package spotless NSIS installer (*-setup.exe)
 Write-Host "[3/3] Packaging $InstallerName via NSIS..."
 New-Item -ItemType Directory -Force -Path $OutVersionDir | Out-Null
+# Optional artifact-only QA payload. Exact staged installer input before
+# NSIS, with no installed user profile, and without running the installer.
+if ($EmitPortablePayload) {
+    $PortableName = "Biro_${Version}_x64-portable-test.zip"
+    $PortablePath = Join-Path $OutVersionDir $PortableName
+    $PortableTemp = Join-Path $TempBuildDir $PortableName
+    $StageRoot = (Resolve-Path -LiteralPath $StageDir).ProviderPath.TrimEnd('\')
+    $Files = @(Get-ChildItem -LiteralPath $StageRoot -File -Recurse | Sort-Object FullName)
+    if ($Files.Count -lt 4) { throw "Unexpectedly empty portable payload" }
+    $Rows = @($Files | ForEach-Object {
+        $FullName = $_.FullName
+        if (-not $FullName.StartsWith("$StageRoot\",[StringComparison]::OrdinalIgnoreCase)) { throw "Unexpected portable item path" }
+        $Rel = $FullName.Substring($StageRoot.Length+1).Replace('\','/')
+        if ($Rel -ne 'Biro.exe' -and -not $Rel.StartsWith('web/') -and -not $Rel.StartsWith('assets/shaders/')) { throw "Unexpected portable item $Rel" }
+        [ordered]@{ path=$Rel; bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
+    })
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($StageRoot,$PortableTemp,[IO.Compression.CompressionLevel]::Optimal,$false)
+    $Meta = [ordered]@{ version=$Version; purpose="same staged installer payload; QA only"; artifact=$PortableName; sha256=(Get-FileHash -LiteralPath $PortableTemp -Algorithm SHA256).Hash.ToLowerInvariant(); files=$Rows }
+    Move-Item -LiteralPath $PortableTemp -Destination $PortablePath -Force
+    [IO.File]::WriteAllText((Join-Path $OutVersionDir "Biro_${Version}_x64-portable-test.manifest.json"),($Meta | ConvertTo-Json -Depth 5),(New-Object Text.UTF8Encoding($false)))
+}
 $NsiPath = Join-Path $TempBuildDir "installer.nsi"
 $iconDefines = if (Test-Path $StageIconPath) {
 @"

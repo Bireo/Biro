@@ -31,6 +31,7 @@ function officialStaticMetadata(body){
   if(!/^[v](?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(tag)||body?.draft!==false||body?.prerelease!==false||
     !Number.isSafeInteger(body?.id)||body.id<=0||body.html_url!==OFFICIAL_RELEASES_PAGE+'/tag/'+tag||
     body.url!=='https://api.github.com/repos/Bireo/Biro/releases/'+body.id)return null;
+  if(Array.isArray(body.assets)&&body.assets.some(a=>String(a?.name||'').toLowerCase().startsWith('biro-android-mobile-')))return null;
   return {...DEFAULT_MANIFEST,trusted_release:true,tag,version:tag.slice(1),release_url:OFFICIAL_RELEASES_PAGE+'/tag/'+tag,
     released_at:typeof body.published_at==='string'?body.published_at:null};
 }

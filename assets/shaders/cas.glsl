@@ -1,7 +1,3 @@
-//!HOOK MAIN
-//!BIND HOOKED
-//!DESC Linear-Light Noise-Gated Contrast Adaptive Sharpening (CAS+)
-
 //!PARAM sharpness
 //!TYPE float
 //!MINIMUM 0.0
@@ -13,6 +9,10 @@
 //!MINIMUM 0.0
 //!MAXIMUM 1.0
 0.55
+
+//!HOOK SCALED
+//!BIND HOOKED
+//!DESC Biro CAS (bounded noise-gated contrast sharpening)
 
 vec3 toLinear(vec3 c) {
     return pow(max(c, vec3(0.0)), vec3(2.2));
@@ -71,6 +71,13 @@ vec4 hook() {
     vec3 rcpWeightRGB = 1.0 / (1.0 + 4.0 * wRGB);
 
     // 5-tap edge-adaptive sharpening kernel in linear light, then encode back to gamma space
-    vec3 outLinear = clamp(((b + d + f + h) * wRGB + e) * rcpWeightRGB, 0.0, 1.0);
-    return vec4(toGamma(outLinear), center.a);
+    vec3 proposed = toGamma(clamp(((b + d + f + h) * wRGB + e) * rcpWeightRGB, 0.0, 1.0));
+    vec3 lo = min(center.rgb, min(min(toGamma(b),toGamma(d)),min(toGamma(f),toGamma(h))));
+    vec3 hi = max(center.rgb, max(max(toGamma(b),toGamma(d)),max(toGamma(f),toGamma(h))));
+    float contrast = luma709(hi-lo);
+    float moderate = smoothstep(0.012,0.055,contrast)*(1.0-smoothstep(0.12,0.34,contrast));
+    // Do not create overshoot or a high-contrast halo. CAS is sharpening, not an
+    // increase in recovered source information or an AI inference.
+    vec3 delta = clamp((proposed-center.rgb)*moderate,-vec3(2.0/255.0),vec3(2.0/255.0));
+    return vec4(clamp(center.rgb+delta,lo,hi),center.a);
 }

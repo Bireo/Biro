@@ -2231,7 +2231,13 @@ body.theme-light .calendar-refresh-btn {
 /* ==================== Refined Diagonal Shimmer Skeletons (App-Wide) ==================== */
 .skel {
   position: relative;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
+  isolation: isolate;
+  contain: paint;
+  pointer-events: none;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.055);
 }
@@ -2240,6 +2246,7 @@ body.theme-light .skel {
 }
 .skel::after {
   content: "";
+  pointer-events: none;
   position: absolute;
   inset: 0;
   transform: translateX(-100%);
@@ -2267,11 +2274,17 @@ body.theme-light .skel::after {
 
 .skel-search-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
   gap: 14px;
 }
 .skel-search-card {
   display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  height: 134px;
+  overflow: hidden;
   gap: 14px;
   padding: 12px;
   border-radius: 15px;
@@ -2279,8 +2292,8 @@ body.theme-light .skel::after {
   background: rgba(255, 255, 255, 0.025);
 }
 body.theme-light .skel-search-card { background: rgba(255, 255, 255, 0.65); }
-.skel-thumb { flex: 0 0 72px; width: 72px; height: 106px; border-radius: 9px; }
-.skel-lines { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 10px; }
+.skel-thumb { flex: 0 0 74px; width: 74px; height: 110px; border-radius: 9px; }
+.skel-lines { flex: 1; min-width: 0; max-width: 100%; display: flex; flex-direction: column; justify-content: center; gap: 10px; }
 .skel-bar { height: 12px; border-radius: 6px; }
 .skel-bar.lg { height: 16px; width: 62%; }
 .skel-bar.md { width: 44%; }
@@ -2288,6 +2301,10 @@ body.theme-light .skel-search-card { background: rgba(255, 255, 255, 0.65); }
 
 .skel-home-hero {
   position: relative;
+  box-sizing: border-box;
+  width: 100%;
+  overflow: hidden;
+  isolation: isolate;
   height: 100vh;
   height: 100dvh;
   min-height: 620px;
@@ -2307,8 +2324,18 @@ body.theme-light .skel-home-hero {
   padding: 12px 52px 24px;
   overflow: hidden;
 }
-.skel-poster-card { flex: 0 0 178px; width: 178px; display: flex; flex-direction: column; gap: 10px; }
-.skel-poster-box { width: 178px; height: 267px; border-radius: var(--radius-card); }
+.skel-poster-card { box-sizing: border-box; flex: 0 0 178px; width: 178px; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+.skel-poster-box { width: 100%; height: auto; aspect-ratio: 2 / 3; border-radius: var(--radius-card); }
+/* Grid placeholders fill their own track rather than the horizontal rail width. */
+.poster-grid > .skel-poster-card { flex: unset; width: 100%; min-width: 0; max-width: 100%; }
+.poster-grid > .skel-poster-card > .skel-poster-box { width: 100%; max-width: 100%; height: auto; aspect-ratio: 2 / 3; flex: 0 0 auto; }
+.skel-home-hero > div:not(.skel), .detail-page:not(#detailPageShell) .detail-hero-main > div:not(.skel) { min-width: 0; max-width: 100%; flex-wrap: wrap; }
+@media (prefers-reduced-motion: reduce) {
+  .skel::after, .skeleton-row { animation: none !important; }
+  .skel::after { transform: none; opacity: 0; }
+}
+body.reduced-motion .skel::after, body.reduced-motion .skeleton-row { animation: none !important; }
+body.reduced-motion .skel::after { transform: none; opacity: 0; }
 
 /* ==================== Full-Page Apple TV+ / Tencent Video Detail View ==================== */
 .detail-page {

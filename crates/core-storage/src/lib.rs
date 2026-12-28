@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod db;
+pub mod episode_progress;
 pub mod sync;
 
 use thiserror::Error;

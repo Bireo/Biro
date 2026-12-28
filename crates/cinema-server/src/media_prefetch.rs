@@ -47,6 +47,7 @@ struct StreamMeta {
     total_len: u64,
     content_type: String,
     supports_range: bool,
+    strong_etag: Option<String>,
     probed_at: Instant,
 }
 
@@ -234,6 +235,19 @@ impl MediaPrefetchEngine {
         if !meta.supports_range || meta.total_len < MIN_PREFETCH_FILE_BYTES {
             return None;
         }
+        // Never stitch independently fetched ranges without a strong validator.
+        // For servers that omit it, keep the original single-response route.
+        let validator = meta.strong_etag.as_deref()?;
+        if req_headers.get(header::IF_RANGE).is_some_and(|v| v.to_str().ok() != Some(validator)) {
+            return None;
+        }
+        let version_key = format!("{token}\n{validator}");
+        let token = version_key.as_str();
+        let mut versioned_headers = extra_headers.clone();
+        versioned_headers.retain(|k, _| !k.eq_ignore_ascii_case("if-range") && !k.eq_ignore_ascii_case("accept-encoding"));
+        versioned_headers.insert("If-Range".into(), validator.to_string());
+        versioned_headers.insert("Accept-Encoding".into(), "identity".into());
+        let extra_headers = &versioned_headers;
 
         let range_header = req_headers
             .get(header::RANGE)
@@ -393,7 +407,10 @@ impl MediaPrefetchEngine {
                 StatusCode::OK
             })
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_TYPE, meta.content_type)
+            .header(header::CONTENT_TYPE, crate::media_security::media_content_type(&meta.content_type))
+            .header("X-Content-Type-Options","nosniff")
+            .header("Content-Security-Policy","default-src 'none'; sandbox")
+            .header(header::ETAG, validator)
             .header(header::CONTENT_LENGTH, content_len.to_string())
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_PREFETCH_HEADERS)
@@ -421,24 +438,26 @@ impl MediaPrefetchEngine {
             .read()
             .ok()
             .and_then(|m| m.get(token).cloned());
+        let version_key = meta.as_ref().and_then(|m| m.strong_etag.as_ref()).map(|tag| format!("{token}\n{tag}"));
+        let stats_key = version_key.as_deref().unwrap_or(token);
         let stats = self
             .inner
             .stats
             .lock()
             .ok()
-            .and_then(|s| s.get(token).cloned())
+            .and_then(|s| s.get(stats_key).cloned())
             .unwrap_or_default();
         let cached_chunks = self
             .inner
             .chunk_cache
             .lock()
-            .map(|mut c| c.count_for_token(token))
+            .map(|mut c| c.count_for_token(stats_key))
             .unwrap_or(0);
 
         let (total_len, active) = match meta {
             Some(m) => (
                 m.total_len,
-                m.supports_range && m.total_len >= MIN_PREFETCH_FILE_BYTES,
+                m.supports_range && m.strong_etag.is_some() && m.total_len >= MIN_PREFETCH_FILE_BYTES,
             ),
             None => (0, false),
         };
@@ -561,6 +580,7 @@ impl PrefetchInner {
         // 1. Try lightweight HEAD first, except for signed cloud CDNs that reject HEAD or add RTT.
         if !should_skip_head_probe(url) {
             let head_req = apply_extra_headers(client.head(url), extra_headers)
+                .header(header::ACCEPT_ENCODING, "identity")
                 .timeout(PROBE_TIMEOUT);
             if let Ok(resp) = head_req.send().await {
                 if resp.status().is_success() {
@@ -572,6 +592,7 @@ impl PrefetchInner {
                             total_len: 0,
                             content_type: ct,
                             supports_range: false,
+                            strong_etag: strong_etag(resp.headers()),
                             probed_at: Instant::now(),
                         };
                         self.store_meta(token, meta.clone());
@@ -589,17 +610,19 @@ impl PrefetchInner {
                                 total_len: content_len.unwrap_or(0),
                                 content_type: ct,
                                 supports_range: false,
+                                strong_etag: strong_etag(resp.headers()),
                                 probed_at: Instant::now(),
                             };
                             self.store_meta(token, meta.clone());
                             return Some(meta);
                         }
                         if ar.contains("bytes") {
-                            if let Some(len) = content_len {
+                            if let Some(len) = content_len.filter(|_| strong_etag(resp.headers()).is_some()) {
                                 let meta = StreamMeta {
                                     total_len: len,
                                     content_type: ct,
                                     supports_range: true,
+                                    strong_etag: strong_etag(resp.headers()),
                                     probed_at: Instant::now(),
                                 };
                                 self.store_meta(token, meta.clone());
@@ -614,6 +637,7 @@ impl PrefetchInner {
         // 2. Single `Range: bytes=0-0` probe for signed cloud CDNs or servers rejecting HEAD.
         let probe_req = apply_extra_headers(client.get(url), extra_headers)
             .header(header::RANGE, "bytes=0-0")
+            .header(header::ACCEPT_ENCODING, "identity")
             .timeout(PROBE_TIMEOUT);
         let mut resp = probe_req.send().await.ok()?;
         let status = resp.status();
@@ -626,6 +650,7 @@ impl PrefetchInner {
                 total_len: 0,
                 content_type: ct,
                 supports_range: false,
+                strong_etag: strong_etag(resp.headers()),
                 probed_at: Instant::now(),
             };
             self.store_meta(token, meta.clone());
@@ -634,13 +659,17 @@ impl PrefetchInner {
 
         if status == reqwest::StatusCode::PARTIAL_CONTENT {
             let total_len = header_str(resp.headers(), header::CONTENT_RANGE)
-                .and_then(parse_content_range_total);
+                .and_then(|raw| {
+                    let len = parse_content_range_total(raw)?;
+                    (raw == format!("bytes 0-0/{len}")).then_some(len)
+                });
             if let Ok(Some(first_chunk)) = resp.chunk().await {
                 if looks_like_hls_manifest_prefix(&first_chunk) {
                     let meta = StreamMeta {
                         total_len: total_len.unwrap_or(0),
                         content_type: ct,
                         supports_range: false,
+                        strong_etag: strong_etag(resp.headers()),
                         probed_at: Instant::now(),
                     };
                     self.store_meta(token, meta.clone());
@@ -652,6 +681,7 @@ impl PrefetchInner {
                     total_len: len,
                     content_type: ct,
                     supports_range: true,
+                    strong_etag: strong_etag(resp.headers()),
                     probed_at: Instant::now(),
                 };
                 self.store_meta(token, meta.clone());
@@ -667,6 +697,7 @@ impl PrefetchInner {
                 total_len,
                 content_type: ct,
                 supports_range: false,
+                strong_etag: strong_etag(resp.headers()),
                 probed_at: Instant::now(),
             };
             self.store_meta(token, meta.clone());
@@ -1019,33 +1050,49 @@ async fn fetch_upstream_chunk(
                 if status != reqwest::StatusCode::PARTIAL_CONTENT && !accept_200 {
                     return Err(format!("unexpected upstream status {code} for {range_val}"));
                 }
-                match resp.bytes().await {
-                    Ok(bytes) => {
-                        if bytes.len() < expected_len {
-                            last_err = format!(
-                                "truncated chunk {chunk_idx}: got {} of {} bytes",
-                                bytes.len(),
-                                expected_len
-                            );
-                            if attempt < 2 {
-                                tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt]))
-                                    .await;
-                                continue;
-                            }
-                            return Err(last_err);
-                        }
-                        return Ok(if bytes.len() == expected_len {
-                            bytes
-                        } else {
-                            bytes.slice(0..expected_len)
-                        });
+                let required_etag = extra_headers.iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("if-range")).map(|(_, value)| value.as_str());
+                if let Some(expected) = required_etag {
+                    if status != reqwest::StatusCode::PARTIAL_CONTENT
+                        || strong_etag(resp.headers()).as_deref() != Some(expected) {
+                        return Err("upstream representation changed or validator missing".into());
                     }
+                }
+                if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                    let expected = format!("bytes {chunk_start}-{chunk_end}/{total_len}");
+                    if header_str(resp.headers(), header::CONTENT_RANGE) != Some(expected.as_str()) {
+                        return Err("upstream Content-Range does not match requested bytes".into());
+                    }
+                }
+                if header_str(resp.headers(), header::CONTENT_ENCODING).is_some_and(|v| !v.eq_ignore_ascii_case("identity")) {
+                    return Err("encoded range response is unsafe to join".into());
+                }
+                let mut body = Vec::with_capacity(expected_len);
+                let mut resp = resp;
+                let result = loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if chunk.len() > expected_len.saturating_sub(body.len()) {
+                                break Err("upstream chunk exceeds expected range length".to_string());
+                            }
+                            body.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => {
+                            if body.len() == expected_len { break Ok(Bytes::from(body)); }
+                            break Err(format!("truncated chunk {chunk_idx}: got {} of {} bytes", body.len(), expected_len));
+                        }
+                        Err(e) => break Err(format!("chunk read error: {e}")),
+                    }
+                };
+                match result {
+                    Ok(bytes) => return Ok(bytes),
                     Err(e) => {
-                        last_err = format!("chunk read error: {e}");
+                        last_err = e;
                         if attempt < 2 {
                             tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
                             continue;
                         }
+                        return Err(last_err);
                     }
                 }
             }
@@ -1059,6 +1106,15 @@ async fn fetch_upstream_chunk(
         }
     }
     Err(last_err)
+}
+
+fn strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let value = header_str(headers, header::ETAG)?;
+    let bytes = value.as_bytes();
+    if bytes.len() >= 2 && bytes.first() == Some(&b'"') && bytes.last() == Some(&b'"')
+        && !bytes[1..bytes.len()-1].contains(&b'"') {
+        Some(value.to_string())
+    } else { None }
 }
 
 fn is_p2p_torrent_url(url: &str) -> bool {
@@ -1201,6 +1257,7 @@ mod tests {
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"")
                 .header(header::CONTENT_LENGTH, MOCK_LARGE_LEN.to_string())
                 .header(header::ACCEPT_RANGES, "bytes")
                 .body(Body::empty())
@@ -1224,6 +1281,7 @@ mod tests {
         Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"")
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, body.len().to_string())
             .header(
@@ -1239,6 +1297,7 @@ mod tests {
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"")
                 .header(header::CONTENT_LENGTH, MOCK_SMALL_LEN.to_string())
                 .header(header::ACCEPT_RANGES, "bytes")
                 .body(Body::empty())
@@ -1254,6 +1313,7 @@ mod tests {
         Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"")
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, body.len().to_string())
             .header(
@@ -1268,6 +1328,7 @@ mod tests {
         let mut b = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"")
             .header(header::CONTENT_LENGTH, MOCK_LARGE_LEN.to_string())
             .header(header::ACCEPT_RANGES, "none");
         if method == Method::HEAD {
@@ -1276,7 +1337,8 @@ mod tests {
             // Return small body on GET so test client doesn't stall if probed
             b = Response::builder()
                 .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "video/mp4");
+                .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"");
             b.body(Body::from(vec![0u8; 64])).unwrap()
         }
     }
@@ -1295,6 +1357,7 @@ mod tests {
         Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::CONTENT_TYPE, "video/x-matroska")
+            .header(header::ETAG, "\"biro-test-head405-v1\"")
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, body.len().to_string())
             .header(
@@ -1625,4 +1688,45 @@ mod tests {
             .await;
         assert!(hls.is_none(), "HLS #EXTM3U body should bypass prefetch");
     }
+
+    #[tokio::test]
+    async fn strict_range_validation_rejects_wrong_extent_version_and_oversize() {
+        let app = Router::new()
+            .route("/wrong-range", get(|| async {
+                Response::builder().status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::ETAG, "\"v1\"")
+                    .header(header::CONTENT_RANGE, "bytes 1-1024/1024")
+                    .body(Body::from(vec![0; 1024])).unwrap()
+            }))
+            .route("/wrong-version", get(|| async {
+                Response::builder().status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::ETAG, "\"v2\"")
+                    .header(header::CONTENT_RANGE, "bytes 0-1023/1024")
+                    .body(Body::from(vec![0; 1024])).unwrap()
+            }))
+            .route("/oversize", get(|| async {
+                Response::builder().status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::ETAG, "\"v1\"")
+                    .header(header::CONTENT_RANGE, "bytes 0-1023/1024")
+                    .body(Body::from(vec![0; 1025])).unwrap()
+            }))
+            .route("/weak", get(|| async {
+                Response::builder().status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::ETAG, "W/\"v1\"")
+                    .header(header::CONTENT_RANGE, format!("bytes 0-0/{MOCK_LARGE_LEN}"))
+                    .body(Body::from(vec![0])).unwrap()
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let extra = HashMap::from([("If-Range".to_string(), "\"v1\"".to_string())]);
+        for suffix in ["wrong-range", "wrong-version", "oversize"] {
+            let url = format!("http://{addr}/{suffix}");
+            assert!(fetch_upstream_chunk(&client, &url, &extra, 1024, 0).await.is_err(), "{suffix}");
+        }
+        let engine = MediaPrefetchEngine::new_allowing_loopback_for_test();
+        assert!(engine.serve_range("weak", &client, &format!("http://{addr}/weak"), &HashMap::new(), &HeaderMap::new()).await.is_none());
+    }
+
 }

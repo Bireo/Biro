@@ -122,19 +122,11 @@ struct BiroRootView: View {
                 .ignoresSafeArea()
 
             if let url = bridgeState.serverUrl {
-                if isLiquidGlassOS && !isIpad {
-                    // Authentic Apple iOS 26+ UITabBarController Liquid Glass floating capsule
-                    BiroNativeLiquidTabShell(
-                        url: url,
-                        isIpad: false,
-                        bridgeState: bridgeState,
-                        showTabBar: showNativeTabBar
-                    )
+                // Keep one persistent web view on all iPhone generations. UITabBarController
+                // moves a sixth top-level destination into More; the existing SwiftUI glass
+                // capsule exposes all six directly (using the system glassEffect on iOS 26+).
+                BiroWebView(url: url, isIpad: isIpad, bridgeState: bridgeState)
                     .ignoresSafeArea()
-                } else {
-                    BiroWebView(url: url, isIpad: isIpad, bridgeState: bridgeState)
-                        .ignoresSafeArea()
-                }
             } else if let err = bridgeState.startupError {
                 VStack(spacing: 14) {
                     Text("Biro 核心服务启动失败")
@@ -163,8 +155,8 @@ struct BiroRootView: View {
                 }
             }
 
-            // iOS 16–18 continuous linear-drag fallback tab bar (iOS 26+ uses native UITabBarController above)
-            if bridgeState.serverUrl != nil && !isLiquidGlassOS && showNativeTabBar {
+            // Six first-level destinations remain visible; never hide AI shorts in More.
+            if bridgeState.serverUrl != nil && showNativeTabBar {
                 BiroLiquidGlassTabBar(
                     activeTab: bridgeState.activeTab,
                     isDark: bridgeState.isDarkTheme

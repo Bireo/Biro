@@ -41,6 +41,25 @@ CREATE TABLE IF NOT EXISTS watch_progress (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS episode_progress (
+    media_id TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    hlc_physical_ms INTEGER NOT NULL,
+    hlc_logical INTEGER NOT NULL,
+    hlc_device_id TEXT NOT NULL,
+    PRIMARY KEY(media_id,episode_id)
+);
+CREATE TABLE IF NOT EXISTS episode_progress_sessions (
+    media_id TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    last_seq INTEGER NOT NULL,
+    active INTEGER NOT NULL,
+    PRIMARY KEY(media_id,episode_id,device_id,session_id)
+);
+
 CREATE TABLE IF NOT EXISTS oplog (
     op_id TEXT PRIMARY KEY,
     entity_type TEXT NOT NULL,
@@ -312,6 +331,7 @@ impl LocalDatabase {
             };
 
             if should_apply {
+                crate::episode_progress::apply_episode_oplog(&tx, entry)?;
                 tx.execute(
                     r#"
                     INSERT INTO lww_state(

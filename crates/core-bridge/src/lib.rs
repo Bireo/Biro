@@ -326,6 +326,27 @@ impl CinemaCore {
         Ok(self.db.get_watch_progress(media_id)?)
     }
 
+    pub fn record_episode_progress(&self, input: core_storage::episode_progress::EpisodeProgressInput)
+        -> Result<core_storage::episode_progress::EpisodeProgressRecord, BridgeError> {
+        let install_id = self.db.episode_progress_install_id()?;
+        Ok(self.db.save_episode_progress(input, &install_id)?)
+    }
+
+    pub fn get_episode_progress(&self, media_id: &str, episode_id: &str)
+        -> Result<Option<core_storage::episode_progress::EpisodeProgressRecord>, BridgeError> {
+        Ok(self.db.get_episode_progress(media_id, episode_id)?)
+    }
+
+    pub fn list_episode_progress(&self, media_id: Option<&str>)
+        -> Result<Vec<core_storage::episode_progress::EpisodeProgressRecord>, BridgeError> {
+        Ok(self.db.list_episode_progress(media_id)?)
+    }
+
+    pub fn merge_episode_progress_records(&self, records: Vec<core_storage::episode_progress::EpisodeProgressRecord>)
+        -> Result<usize, BridgeError> {
+        Ok(self.db.merge_episode_progress_records(records)?)
+    }
+
     pub async fn run_webdav_oplog_sync(
         &self,
         webdav_url: &str,
@@ -514,6 +535,16 @@ impl CinemaCore {
             .lock()
             .map_err(|_| BridgeError::LockPoisoned)?;
         Ok(slot.as_ref().and_then(|s| s.pop_incoming()))
+    }
+
+    pub fn peek_incoming_handoff(&self) -> Result<Option<HandoffPayload>, BridgeError> {
+        let slot = self.handoff_server.lock().map_err(|_| BridgeError::LockPoisoned)?;
+        Ok(slot.as_ref().and_then(|s| s.peek_incoming()))
+    }
+
+    pub fn acknowledge_incoming_handoff(&self, handoff_id: &str) -> Result<bool, BridgeError> {
+        let slot = self.handoff_server.lock().map_err(|_| BridgeError::LockPoisoned)?;
+        Ok(slot.as_ref().is_some_and(|s| s.acknowledge_incoming(handoff_id)))
     }
 
     pub async fn discover_lan_handoff_peers(

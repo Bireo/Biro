@@ -83,6 +83,13 @@ function extractMediaTokenPrefix(urlOrPrefix) {
   return null;
 }
 
+function commandSucceeded(res) {
+  return res?.ok === true && (!res.result?.error || res.result.error === 'success');
+}
+function rejectedCommand(res, fallback) {
+  return { ok: false, error: String(res?.error || res?.result?.error || fallback) };
+}
+
 function isElementVisible(el) {
   if (!el) return false;
   if (el.classList?.contains('hidden')) return false;
@@ -244,6 +251,10 @@ export class SubtitleController {
     this.cues = [];
     this._vttCache = new Map();
     this._tokenPrefix = null;
+    this._selectionGeneration = 0;
+    this._selectionAbort = null;
+    this._cueIndexSource = null;
+    this._cueMaxEnds = [];
 
     this._lastSyncMs = 0;
     this._lastVideoTime = -1;
@@ -340,7 +351,22 @@ export class SubtitleController {
     this._onSeeked = null;
   }
 
+  _invalidateSelection() {
+    this._selectionGeneration += 1;
+    this._selectionAbort?.abort();
+    this._selectionAbort = null;
+    return this._selectionGeneration;
+  }
+
+  _cacheVtt(key, text) {
+    this._vttCache.delete(key);
+    while (this._vttCache.size >= 32) this._vttCache.delete(this._vttCache.keys().next().value);
+    this._vttCache.set(key, text);
+  }
+
   setTracks(tracks = [], { tokenPrefix = null, preserveLocal = false } = {}) {
+    this._invalidateSelection();
+    const previousTrack = this.tracks.find(t => t.id === this.activeTrackId);
     if (tokenPrefix) {
       this._tokenPrefix = extractMediaTokenPrefix(tokenPrefix) || tokenPrefix;
     }
@@ -358,7 +384,11 @@ export class SubtitleController {
     }));
 
     this.tracks = [...normalized, ...existingLocals];
-    if (this.activeTrackId !== 'off' && !this.tracks.some((t) => t.id === this.activeTrackId)) {
+    const nextTrack = this.tracks.find(t => t.id === this.activeTrackId);
+    const changedSource = previousTrack && nextTrack && previousTrack !== nextTrack &&
+      (previousTrack.kind !== nextTrack.kind || previousTrack.tokenPrefix !== nextTrack.tokenPrefix ||
+       previousTrack.url !== nextTrack.url || previousTrack.streamIndex !== nextTrack.streamIndex);
+    if (this.activeTrackId !== 'off' && (!nextTrack || changedSource)) {
       this.activeTrackId = 'off';
       this.cues = [];
       this._renderCues([]);
@@ -369,7 +399,10 @@ export class SubtitleController {
 
   async loadLocalFile(file) {
     if (!file) throw new Error('未选择字幕文件');
+    if (Number(file.size) > 8 * 1024 * 1024) throw new Error('字幕文件过大');
+    const generation = this._invalidateSelection();
     const content = await file.text();
+    if (generation !== this._selectionGeneration) return null;
     const name = String(file.name || 'local.vtt');
     const dotIdx = name.lastIndexOf('.');
     const ext = dotIdx >= 0 ? name.slice(dotIdx + 1).toLowerCase() : 'srt';
@@ -391,6 +424,7 @@ export class SubtitleController {
       }
     }
 
+    if (generation !== this._selectionGeneration) return null;
     if (!vttText.trim()) {
       throw new Error('转换后的字幕内容为空');
     }
@@ -406,30 +440,34 @@ export class SubtitleController {
     };
 
     this.tracks.push(track);
-    this._vttCache.set(trackId, vttText);
+    this._cacheVtt(trackId, vttText);
     await this.selectTrack(trackId);
     return track;
   }
 
-  async loadVttText(label, vttText) {
+  async loadVttText(label, vttText, { language = '' } = {}) {
     const clean = String(vttText || '').trim();
     if (!clean) throw new Error('字幕内容为空');
     const trackId = `ai_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const track = {
       id: trackId,
       label: label || 'AI 字幕',
-      language: 'zh',
+      language: String(language || ''),
       kind: 'local',
       streamIndex: null,
       vtt: clean,
     };
     this.tracks.push(track);
-    this._vttCache.set(trackId, clean);
+    this._cacheVtt(trackId, clean);
     await this.selectTrack(trackId);
     return track;
   }
 
   async selectTrack(trackId, tokenPrefix = null) {
+    const generation = this._invalidateSelection();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    this._selectionAbort = controller;
+    const isCurrent = () => generation === this._selectionGeneration;
     if (tokenPrefix) {
       this._tokenPrefix = extractMediaTokenPrefix(tokenPrefix) || tokenPrefix;
     }
@@ -449,7 +487,8 @@ export class SubtitleController {
       throw new Error(`未找到字幕轨道: ${trackId}`);
     }
 
-    let vttText = track.vtt || this._vttCache.get(track.id) || '';
+    let vttText = track.vtt || (track.kind === 'local' ? this._vttCache.get(track.id) : '') || '';
+    try {
 
     if (!vttText && track.kind === 'embedded' && track.streamIndex != null) {
       const prefix = extractMediaTokenPrefix(tokenPrefix || track.tokenPrefix || this._tokenPrefix);
@@ -458,7 +497,7 @@ export class SubtitleController {
       if (this._vttCache.has(cacheKey)) {
         vttText = this._vttCache.get(cacheKey);
       } else {
-        const res = await fetch(`${prefix}/subtitle/${encodeURIComponent(track.streamIndex)}`);
+        const res = await fetch(`${prefix}/subtitle/${encodeURIComponent(track.streamIndex)}`, { signal: controller?.signal });
         if (!res.ok) throw new Error(`内嵌字幕提取失败 (HTTP ${res.status})`);
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (ct.includes('application/json')) {
@@ -468,7 +507,7 @@ export class SubtitleController {
         } else {
           vttText = await res.text();
         }
-        this._vttCache.set(cacheKey, vttText);
+        if (isCurrent()) this._cacheVtt(cacheKey, vttText);
       }
       track.vtt = vttText;
     } else if (!vttText && track.kind === 'remote' && track.url) {
@@ -476,14 +515,20 @@ export class SubtitleController {
       if (this._vttCache.has(cacheKey)) {
         vttText = this._vttCache.get(cacheKey);
       } else {
-        const res = await fetch(track.url);
+        const res = await fetch(track.url, { signal: controller?.signal });
         if (!res.ok) throw new Error(`远程字幕加载失败 (HTTP ${res.status})`);
         vttText = await res.text();
-        this._vttCache.set(cacheKey, vttText);
+        if (isCurrent()) this._cacheVtt(cacheKey, vttText);
       }
       track.vtt = vttText;
     }
 
+    } catch (err) {
+      if (!isCurrent() || err?.name === 'AbortError') return null;
+      throw err;
+    }
+    if (!isCurrent() || !this.tracks.includes(track)) return null;
+    if (this._selectionAbort === controller) this._selectionAbort = null;
     this.cues = parseWebVttCues(vttText);
     this.activeTrackId = track.id;
     this.prefs.enabled = true;
@@ -539,11 +584,22 @@ export class SubtitleController {
         hi = mid - 1;
       }
     }
-    // Scan backwards from startIdx - 1 while cues might still be active (handles overlapping cues).
-    const scanStart = Math.max(0, startIdx - 12);
-    for (let i = scanStart; i < startIdx; i++) {
+    // Prefix maximum ends locate every overlapping cue, without a fixed back-scan limit.
+    if (this._cueIndexSource !== this.cues) {
+      this._cueIndexSource = this.cues;
+      let maxEnd = -Infinity;
+      this._cueMaxEnds = this.cues.map(cue => (maxEnd = Math.max(maxEnd, cue.end)));
+    }
+    lo = 0;
+    hi = startIdx;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this._cueMaxEnds[mid] <= lookupTime) lo = mid + 1;
+      else hi = mid;
+    }
+    for (let i = lo; i < startIdx; i++) {
       const cue = this.cues[i];
-      if (cue.start <= lookupTime && lookupTime <= cue.end) {
+      if (cue.start <= lookupTime && lookupTime < cue.end) {
         active.push(cue);
       }
     }
@@ -582,6 +638,10 @@ export class SubtitleController {
   }
 
   clear() {
+    this._invalidateSelection();
+    this._vttCache.clear();
+    this._cueIndexSource = null;
+    this._cueMaxEnds = [];
     this.tracks = [];
     this.activeTrackId = 'off';
     this.cues = [];
@@ -629,6 +689,8 @@ export class AudioTrackController {
     this.subtitleTracks = [];
     this.activeAudioId = null;
     this.tokenPrefix = null;
+    this._probeGeneration = 0;
+    this._selectionTail = Promise.resolve();
   }
 
   _emitChange() {
@@ -642,8 +704,8 @@ export class AudioTrackController {
   }
 
   async probeForStream(proxyUrl, hls = null, videoEl = null) {
+    const generation = ++this._probeGeneration;
     const tokenPrefix = extractMediaTokenPrefix(proxyUrl);
-    this.tokenPrefix = tokenPrefix;
 
     const hlsTracks = [];
     if (hls && Array.isArray(hls.audioTracks) && hls.audioTracks.length) {
@@ -741,6 +803,8 @@ export class AudioTrackController {
       }
     }
 
+    if (generation !== this._probeGeneration) return null;
+    this.tokenPrefix = tokenPrefix;
     // Prefer HLS multi-audio if present (>1 or no probed), then native audioTracks, then FFmpeg probed tracks.
     if (hlsTracks.length > 1 || (hlsTracks.length === 1 && probedAudio.length <= 1)) {
       this.audioTracks = hlsTracks;
@@ -764,7 +828,18 @@ export class AudioTrackController {
     };
   }
 
-  async selectAudioTrack(trackOrId, { hls = null, videoEl = null, onNeedRemuxAudioIdx = null, isNativeMpv = false, nativeMpvRemote = null } = {}) {
+  selectAudioTrack(trackOrId, options = {}) {
+    const generation = this._probeGeneration;
+    // Serialize backend-changing commands so newer requests execute last.
+    const operation = this._selectionTail.catch(() => {}).then(() => {
+      if (generation !== this._probeGeneration) return { ok: false, stale: true };
+      return this._selectAudioTrack(trackOrId, options, generation);
+    });
+    this._selectionTail = operation;
+    return operation;
+  }
+
+  async _selectAudioTrack(trackOrId, { hls = null, videoEl = null, onNeedRemuxAudioIdx = null, isNativeMpv = false, nativeMpvRemote = null } = {}, generation) {
     const track =
       typeof trackOrId === 'string'
         ? this.audioTracks.find((t) => t.id === trackOrId)
@@ -774,19 +849,36 @@ export class AudioTrackController {
     const mpvActive = Boolean(isNativeMpv || nativeMpvRemote?.isActive?.());
     if (mpvActive) {
       const aid = track.trackOrder ?? (Number.isInteger(track.hlsIndex) ? track.hlsIndex + 1 : 1);
-      if (nativeMpvRemote?.setAudioTrack) {
-        await nativeMpvRemote.setAudioTrack(aid);
-      } else {
-        await this.apiPost('/api/native-player/command', {
-          command: ['set_property', 'aid', aid],
-        });
-      }
+      const res = nativeMpvRemote?.setAudioTrack
+        ? await nativeMpvRemote.setAudioTrack(aid)
+        : await this.apiPost('/api/native-player/command', {
+            command: ['set_property', 'aid', aid],
+          });
+      if (!commandSucceeded(res)) return rejectedCommand(res, '音轨切换未获原生播放器确认');
+      if (generation !== this._probeGeneration) return { ok: false, stale: true };
       this._markActive(track.id);
       return { ok: true, mode: 'mpv', track };
     }
 
     if (track.kind === 'hls' && hls && Array.isArray(hls.audioTracks) && Number.isInteger(track.hlsIndex)) {
-      hls.audioTrack = track.hlsIndex;
+      const index = track.hlsIndex;
+      if (index < 0 || index >= hls.audioTracks.length) return { ok: false, error: 'HLS 音轨不存在' };
+      if (hls.audioTrack !== index && typeof hls.on === 'function' && typeof hls.off === 'function') {
+        const event = hls.constructor?.Events?.AUDIO_TRACK_SWITCHED || 'hlsAudioTrackSwitched';
+        const matched = await new Promise(resolve => {
+          let timer;
+          const finish = value => { clearTimeout(timer); hls.off(event, listener); resolve(value); };
+          const listener = (_, data) => { if (Number(data?.id) === index) finish(true); };
+          hls.on(event, listener);
+          timer = setTimeout(() => finish(false), 7000);
+          try { hls.audioTrack = index; } catch { finish(false); }
+        });
+        if (!matched) return { ok: false, error: 'HLS 音轨切换尚未确认' };
+      } else {
+        hls.audioTrack = index;
+        if (hls.audioTrack !== index) return { ok: false, error: 'HLS 音轨切换失败' };
+      }
+      if (generation !== this._probeGeneration) return { ok: false, stale: true };
       this._markActive(track.id);
       return { ok: true, mode: 'hls', track };
     }
@@ -796,12 +888,17 @@ export class AudioTrackController {
       for (let i = 0; i < list.length; i++) {
         list[i].enabled = i === track.nativeIndex;
       }
+      if (!list[track.nativeIndex]?.enabled) return { ok: false, error: '系统未启用所选音轨' };
+      if (generation !== this._probeGeneration) return { ok: false, stale: true };
       this._markActive(track.id);
       return { ok: true, mode: 'native', track };
     }
 
     if (track.streamIndex != null && typeof onNeedRemuxAudioIdx === 'function') {
-      await onNeedRemuxAudioIdx(track.streamIndex, track);
+      const res = await onNeedRemuxAudioIdx(track.streamIndex, track);
+      if (res?.ok === false) return rejectedCommand(res, '转封装音轨切换失败');
+      if (generation !== this._probeGeneration) return { ok: false, stale: true };
+      if (res?.ok !== true) return { ok: false, pending: true, mode: 'remux', track };
       this._markActive(track.id);
       return { ok: true, mode: 'remux', track };
     }
@@ -825,6 +922,7 @@ export class AudioTrackController {
   }
 
   clear() {
+    this._probeGeneration += 1;
     this.audioTracks = [];
     this.subtitleTracks = [];
     this.activeAudioId = null;
@@ -954,6 +1052,8 @@ export class NativeMpvRemoteController {
     this.tracks = [];
     this.activeAid = null;
     this.activeSid = null;
+    this.runtime = null;
+    this._runtimeGeneration = 0;
 
     this._pollTimer = null;
     this._polling = false;
@@ -997,6 +1097,14 @@ export class NativeMpvRemoteController {
     volume = 100,
     muted = false,
   } = {}) {
+    this._runtimeGeneration += 1;
+    this.runtime = null;
+    this.hwdecCurrent = '';
+    this.activeVf = [];
+    this.activeShaders = [];
+    this.tracks = [];
+    this.activeAid = null;
+    this.activeSid = null;
     this.active = true;
     this.running = true;
     this.embedded = Boolean(embedded);
@@ -1029,6 +1137,14 @@ export class NativeMpvRemoteController {
   }
 
   stop() {
+    this._runtimeGeneration += 1;
+    this.runtime = null;
+    this.hwdecCurrent = '';
+    this.activeVf = [];
+    this.activeShaders = [];
+    this.tracks = [];
+    this.activeAid = null;
+    this.activeSid = null;
     this.active = false;
     this.running = false;
     this.embedded = false;
@@ -1045,18 +1161,30 @@ export class NativeMpvRemoteController {
   }
 
   async sendCommand(command) {
-    return this.apiPost('/api/native-player/command', { command });
+    const generation = this._runtimeGeneration;
+    let res;
+    try { res = await this.apiPost('/api/native-player/command', { command }); }
+    catch (error) { res = { ok: false, error: String(error?.message || error) }; }
+    if (generation !== this._runtimeGeneration) return { ok: false, stale: true };
+    if (!commandSucceeded(res)) {
+      this.runtime = null;
+      this._emitState();
+    }
+    return res;
   }
 
   async togglePause() {
     const nowTime = this.getDisplayTime();
-    this.timePos = nowTime;
-    this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
-    this.paused = !this.paused;
-    const bar = this._getBarEl();
-    if (bar && !this.embedded) this._updateBarUi(bar);
-    this._emitState();
-    const res = await this.sendCommand(['set_property', 'pause', this.paused]);
+    const paused = !this.paused;
+    const res = await this.sendCommand(['set_property', 'pause', paused]);
+    if (commandSucceeded(res)) {
+      this.timePos = nowTime;
+      this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
+      this.paused = paused;
+      const bar = this._getBarEl();
+      if (bar && !this.embedded) this._updateBarUi(bar);
+      this._emitState();
+    }
     this._schedulePoll(this.embedded ? 160 : 300);
     return res;
   }
@@ -1064,51 +1192,63 @@ export class NativeMpvRemoteController {
   async seekRelative(deltaSec) {
     const delta = Number(deltaSec) || 0;
     const next = Math.max(0, this.getDisplayTime() + delta);
-    this.timePos = this.duration > 0 ? Math.min(this.duration, next) : next;
-    this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
-    this._eofFired = false;
-    const bar = this._getBarEl();
-    if (bar && !this.embedded) this._updateBarUi(bar);
     const res = await this.sendCommand(['seek', delta, 'relative']);
+    if (commandSucceeded(res)) {
+      this.timePos = this.duration > 0 ? Math.min(this.duration, next) : next;
+      this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
+      this._eofFired = false;
+      const bar = this._getBarEl();
+      if (bar && !this.embedded) this._updateBarUi(bar);
+    }
     this._schedulePoll(this.embedded ? 160 : 300);
     return res;
   }
 
   async seekAbsolute(sec) {
     const target = Math.max(0, Number(sec) || 0);
-    this.timePos = this.duration > 0 ? Math.min(this.duration, target) : target;
-    this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
-    this._eofFired = false;
-    const res = await this.sendCommand(['seek', this.timePos, 'absolute']);
+    const next = this.duration > 0 ? Math.min(this.duration, target) : target;
+    const res = await this.sendCommand(['seek', next, 'absolute']);
+    if (commandSucceeded(res)) {
+      this.timePos = next;
+      this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
+      this._eofFired = false;
+    }
     this._schedulePoll(this.embedded ? 160 : 300);
     return res;
   }
 
   async setSpeed(rate) {
     const clamped = Math.max(0.25, Math.min(4.0, Number(rate) || 1.0));
-    this.timePos = this.getDisplayTime();
-    this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
-    this.speed = clamped;
+    const position = this.getDisplayTime();
     const res = await this.sendCommand(['set_property', 'speed', clamped]);
+    if (commandSucceeded(res)) {
+      this.timePos = position;
+      this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
+      this.speed = clamped;
+    }
     this._emitState();
     return res;
   }
 
   async setVolume(vol0to100) {
     const clamped = Math.max(0, Math.min(100, Math.round(Number(vol0to100) || 0)));
-    this.volume = clamped;
     const res = await this.sendCommand(['set_property', 'volume', clamped]);
+    if (commandSucceeded(res)) this.volume = clamped;
     return res;
   }
 
   async setMuted(muted) {
-    this.muted = Boolean(muted);
-    const res = await this.sendCommand(['set_property', 'mute', this.muted]);
+    const next = Boolean(muted);
+    const res = await this.sendCommand(['set_property', 'mute', next]);
+    if (commandSucceeded(res)) this.muted = next;
     return res;
   }
 
   async hotUpdate(payload) {
+    const generation = this._runtimeGeneration;
+    this.runtime = null;
     const res = await this.apiPost('/api/native-player/hot-update', payload || {});
+    if (generation !== this._runtimeGeneration) return { ok: false, stale: true };
     if (res?.ok && res?.session) {
       this.session = res.session;
       this._emitState();
@@ -1118,16 +1258,16 @@ export class NativeMpvRemoteController {
 
   async setAudioTrack(id) {
     const val = id === 'no' ? 'no' : Number(id) || id;
-    this.activeAid = val;
     const res = await this.sendCommand(['set_property', 'aid', val]);
+    if (commandSucceeded(res)) this.activeAid = val;
     this._schedulePoll(400);
     return res;
   }
 
   async setSubtitleTrack(id) {
     const val = id === 'no' || id === 'off' ? 'no' : Number(id) || id;
-    this.activeSid = val;
     const res = await this.sendCommand(['set_property', 'sid', val]);
+    if (commandSucceeded(res)) this.activeSid = val;
     this._schedulePoll(400);
     return res;
   }
@@ -1185,11 +1325,19 @@ export class NativeMpvRemoteController {
   async _pollOnce() {
     if (!this.active || this._polling) return;
     this._polling = true;
+    const generation = this._runtimeGeneration;
     try {
       const res = await this.apiGet('/api/native-player/live');
-      if (!this.active) return;
+      if (!this.active || generation !== this._runtimeGeneration) return;
+      if (res?.ok === false) {
+        this.runtime = null;
+        this._lastSyncPerfMs = 0;
+        this._emitState();
+        return;
+      }
 
       const data = res?.live || res?.status || res || {};
+      this.runtime = data.runtime && typeof data.runtime === 'object' ? { ...data.runtime } : null;
       const running = Boolean(data.running ?? res?.running);
 
       if (!running) {
@@ -1291,7 +1439,12 @@ export class NativeMpvRemoteController {
 
       this._emitState();
     } catch {
-      // Transient IPC hiccup; keep polling while active.
+      // IPC loss invalidates evidence; retain last reported position, do not extrapolate it.
+      if (generation === this._runtimeGeneration) {
+        this.runtime = null;
+        this._lastSyncPerfMs = 0;
+        this._emitState();
+      }
     } finally {
       this._polling = false;
       if (this.active) this._schedulePoll();
@@ -1435,6 +1588,7 @@ export class NativeMpvRemoteController {
       tracks: this.tracks,
       activeAid: this.activeAid,
       activeSid: this.activeSid,
+      runtime: this.runtime,
     };
   }
 
@@ -1456,6 +1610,8 @@ export class DlnaRemoteController {
     this.pollIntervalMs = Math.max(2000, Number(opts.pollIntervalMs) || 4000);
 
     this.session = null; // { controlUrl, deviceName, title, positionSec, durationSec, paused }
+    this._controlTail = Promise.resolve();
+    this._controlEpoch = 0;
     this._pollTimer = null;
     this._polling = false;
   }
@@ -1501,18 +1657,32 @@ export class DlnaRemoteController {
     return { ...this.session };
   }
 
-  async sendControl(action, seekSec = 0) {
+  sendControl(action, seekSec = 0) {
+    const session = this.session;
+    const operation = this._controlTail.catch(() => {}).then(() => {
+      if (session !== this.session) return { ok: false, stale: true };
+      return this._sendControl(action, seekSec);
+    });
+    this._controlTail = operation;
+    return operation;
+  }
+
+  async _sendControl(action, seekSec = 0) {
+    this._controlEpoch += 1;
     if (!this.session?.controlUrl) {
       throw new Error('当前无正在投屏的 DLNA 设备');
     }
     const act = String(action || '').toLowerCase();
     const pos = Math.max(0, Math.round(Number(seekSec) || 0));
 
+    const session = this.session;
     const res = await this.apiPost('/api/cast/control', {
-      control_url: this.session.controlUrl,
+      control_url: session.controlUrl,
       action: act,
       position_sec: pos,
     });
+    if (this.session !== session) return { ok: false, stale: true };
+    if (!commandSucceeded(res)) return rejectedCommand(res, '投屏设备未确认该操作');
 
     if (act === 'play') {
       this.session.paused = false;
@@ -1553,13 +1723,15 @@ export class DlnaRemoteController {
 
     this._polling = true;
     try {
+      const session = this.session;
+      const epoch = this._controlEpoch;
       const res = await this.apiPost('/api/cast/control', {
-        control_url: this.session.controlUrl,
+        control_url: session.controlUrl,
         action: 'position',
         position_sec: 0,
       });
-      if (!this.session) return null;
-      const data = res?.data || res || {};
+      if (this.session !== session || epoch !== this._controlEpoch || !commandSucceeded(res)) return null;
+      const data = res.data || {};
       const pos = parseClockToSec(
         data.position_sec ?? data.rel_time_sec ?? data.rel_time ?? data.RelTime ?? this.session.positionSec
       );
@@ -1568,6 +1740,21 @@ export class DlnaRemoteController {
       );
       this.session.positionSec = pos;
       if (dur > 0) this.session.durationSec = dur;
+      // UPnP GetTransportInfo may be unsupported by a device; do not infer
+      // a paused/playing state from its position or a failing query.
+      try {
+        const transport = await this.apiPost('/api/cast/control', {
+          control_url: session.controlUrl, action: 'transport', position_sec: 0,
+        });
+        if (this.session !== session || epoch !== this._controlEpoch) return null;
+        if (commandSucceeded(transport)) {
+          const actual = String(transport.data?.transport_state || '');
+          this.session.transportState = actual;
+          if (actual === 'PLAYING') this.session.paused = false;
+          else if (actual === 'PAUSED_PLAYBACK' || actual === 'STOPPED') this.session.paused = true;
+        }
+      } catch {}
+      if (this.session !== session || epoch !== this._controlEpoch) return null;
       this._updateControlsUi();
       this._emitState();
       return { positionSec: pos, durationSec: dur };
@@ -1670,6 +1857,7 @@ export class DlnaRemoteController {
   }
 
   clear() {
+    this._controlEpoch += 1;
     this.session = null;
     this._stopPolling();
     const container = this._getContainerEl();
@@ -1685,6 +1873,32 @@ export class DlnaRemoteController {
 }
 
 // ==================== 6. LanHandoffController ====================
+
+export function normalizeHandoffPayload(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  if (payload.protocol_version != null && Number(payload.protocol_version) !== 1) return null;
+  const source = payload.candidate?.url ?? payload.stream_url;
+  if (!source || typeof source !== 'string') return null;
+  try {
+    const parsed = new URL(source);
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return null;
+  } catch { return null; }
+  const seconds = payload.position_ms != null ? Number(payload.position_ms) / 1000 :
+    Number(payload.position_sec ?? payload.positionSec ?? 0);
+  if (!Number.isFinite(seconds) || seconds < 0) return null;
+  return {
+    id: payload.id ?? payload.handoff_id ?? null,
+    protocol_version: payload.protocol_version ?? 1,
+    media_id: String(payload.media_id || ''),
+    title: String(payload.title || '局域网接力播放'),
+    stream_url: source,
+    position_sec: seconds,
+    from_device: String(payload.sender_device_id || payload.from_device || payload.fromDevice || '同局域网设备'),
+    selected_audio_track: payload.selected_audio_track ?? null,
+    selected_subtitle_track: payload.selected_subtitle_track ?? null,
+    episode_id: payload.episode_id ?? null,
+  };
+}
 
 export class LanHandoffController {
   constructor(opts = {}) {
@@ -1767,25 +1981,17 @@ export class LanHandoffController {
     try {
       const res = await this.apiGet('/api/cast/handoff/pending');
       const payload = res?.handoff || res?.pending || (res?.stream_url ? res : null);
-      if (!payload || !payload.stream_url) {
-        return null;
-      }
-
-      const normalized = {
-        id: payload.id ?? null,
-        title: String(payload.title || '局域网接力播放'),
-        stream_url: String(payload.stream_url),
-        position_sec: Math.max(0, Number(payload.position_sec ?? payload.positionSec ?? 0) || 0),
-        from_device: String(payload.from_device || payload.fromDevice || '同局域网设备'),
-        raw: payload,
-      };
+      const normalized = normalizeHandoffPayload(payload);
+      if (!normalized) return null;
       const key = String(
         normalized.id || `${normalized.stream_url}|${payload.created_at ?? payload.timestamp ?? normalized.position_sec}`
       );
 
-      if (this._dismissedKeys.has(key) || key === this._currentKey) {
+      if (this._dismissedKeys.has(key)) {
+        if (normalized.id) await this._acknowledge(normalized.id);
         return normalized;
       }
+      if (key === this._currentKey) return normalized;
 
       this._currentHandoff = normalized;
       this._currentKey = key;
@@ -1847,8 +2053,18 @@ export class LanHandoffController {
     banner.classList.remove('hidden');
   }
 
+  async _acknowledge(id) {
+    if (!id) return false;
+    try {
+      const res = await this.apiPost('/api/cast/handoff/ack', { handoff_id: String(id) });
+      return res?.ok === true;
+    } catch { return false; }
+  }
+
   dismiss({ markDismissed = true } = {}) {
     if (markDismissed && this._currentKey) {
+      if (this._currentHandoff?.id) void this._acknowledge(this._currentHandoff.id);
+      if (this._dismissedKeys.size >= 128) this._dismissedKeys.delete(this._dismissedKeys.values().next().value);
       this._dismissedKeys.add(this._currentKey);
     }
     this._currentHandoff = null;
@@ -1878,8 +2094,10 @@ export class PlayerAutoPilot {
     this._timer = null;
     this._running = false;
     this._ticking = false;
-    this._prevDropped = 0;
-    this._prevTotal = 0;
+    this._prevDropped = null;
+    this._prevTotal = null;
+    this._counterKey = null;
+    this._generation = 0;
 
     this._battery = null;
     this._batteryInit = false;
@@ -1904,6 +2122,7 @@ export class PlayerAutoPilot {
   }
 
   stop() {
+    this._generation += 1;
     this._running = false;
     if (this._timer) {
       clearInterval(this._timer);
@@ -1912,6 +2131,7 @@ export class PlayerAutoPilot {
   }
 
   resetEpisode(episodeKey = '') {
+    this._generation += 1;
     this._snapshotFrameCounters();
     if (episodeKey) {
       this._hintCheckedEpisodes.delete(String(episodeKey));
@@ -1932,61 +2152,97 @@ export class PlayerAutoPilot {
   }
 
   _snapshotFrameCounters() {
-    const q = this.videoEl?.getVideoPlaybackQuality?.();
-    this._prevDropped = Number(q?.droppedVideoFrames || 0);
-    this._prevTotal = Number(q?.totalVideoFrames || 0);
+    this._prevDropped = null;
+    this._prevTotal = null;
+    this._counterKey = null;
   }
 
   _collectTelemetry(ctx) {
-    const q = this.videoEl?.getVideoPlaybackQuality?.();
-    const curDropped = Number(q?.droppedVideoFrames || 0);
-    const curTotal = Number(q?.totalVideoFrames || 0);
-    const droppedFrames = Math.max(0, curDropped - this._prevDropped);
-    const totalFrames = Math.max(0, curTotal - this._prevTotal);
+    const positive = x => typeof x === 'number' && Number.isFinite(x) && x > 0 ? x : null;
+    const counter = x => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0 ? x : null;
+    const engine = String(ctx.engine || '');
+    const m = ctx.engineMetrics || {};
+    const isNative = engine.startsWith('mpv') || engine === 'native_mpv';
+    const isWebCodecs = engine.startsWith('webcodecs');
+    const key = [engine,ctx.episodeKey,ctx.streamGeneration].join('|');
+    let curDropped = null, curTotal = null;
+    if (isWebCodecs && m.active === true) {
+      curDropped = counter(m.droppedFrames);
+      const presented = counter(m.presentedFrames);
+      if (presented != null && curDropped != null) curTotal = presented + curDropped;
+    } else if (!isNative && !isWebCodecs && ['browser_native','hls_mse','hls_compat','ffmpeg_transcode','remux_aac'].includes(engine)) {
+      const q = this.videoEl?.getVideoPlaybackQuality?.();
+      curDropped = counter(q?.droppedVideoFrames);
+      curTotal = counter(q?.totalVideoFrames);
+    }
+    let droppedFrames = null, totalFrames = null;
+    if (key === this._counterKey && curDropped != null && curTotal != null &&
+        this._prevDropped != null && this._prevTotal != null &&
+        curTotal >= this._prevTotal && curDropped >= this._prevDropped) {
+      const td = curTotal - this._prevTotal, dd = curDropped - this._prevDropped;
+      if (td > 0 && dd <= td && td <= 0xffffffff) { totalFrames = td; droppedFrames = dd; }
+    }
+    this._counterKey = key;
     this._prevDropped = curDropped;
     this._prevTotal = curTotal;
 
-    const renderMs = Number(ctx.renderMs ?? 0) || 0;
-    const battery = this._battery
-      ? {
-          level: Number.isFinite(this._battery.level) ? Math.round(this._battery.level * 100) : null,
-          charging: Boolean(this._battery.charging),
-        }
-      : null;
-
-    return {
-      droppedFrames,
-      totalFrames,
-      renderMs,
-      battery,
-      payload: {
-        hw_decoder: ctx.hwDecoder || null,
-        video_fps: Number(ctx.specs?.fps || 24),
-        display_fps: Number(ctx.displayFps || 60),
-        frame_render_ms: renderMs,
-        dropped_frames_window: droppedFrames,
-        total_frames_window: totalFrames,
-        cache_speed_kbps: Number(ctx.cacheSpeedKbps || 0),
-        on_battery: battery ? !battery.charging : undefined,
-        battery_percent: battery?.level ?? undefined,
-      },
+    const renderMs = isNative ? null : positive(ctx.renderMs);
+    const fps = positive(ctx.specs?.fps) ?? (isWebCodecs && m.active === true ? positive(m.fps) : null);
+    const displayFps = positive(ctx.displayFps);
+    const cache = positive(ctx.cacheSpeedKbps);
+    const battery = this._battery ? {
+      level: Number.isFinite(this._battery.level) ? Math.round(this._battery.level * 100) : null,
+      charging: Boolean(this._battery.charging),
+    } : null;
+    const thermal = ['nominal','fair','moderate','serious','critical'].includes(ctx.platformRuntime?.thermal)
+      ? ctx.platformRuntime.thermal : null;
+    const payload = {
+      hw_decoder: ctx.hwDecoder || (isNative && m.confirmed === true ? m.hwdec_current : null) || null,
+      video_fps: fps,
+      display_fps: displayFps,
+      frame_render_ms: renderMs,
+      dropped_frames_window: droppedFrames,
+      total_frames_window: totalFrames,
+      cache_speed_kbps: cache == null ? null : Math.min(0xffffffff, Math.floor(cache)),
+      thermal_state: thermal,
     };
+    return {
+      droppedFrames, totalFrames, renderMs, battery, payload,
+      measured: fps != null && displayFps != null && renderMs != null && cache != null &&
+        droppedFrames != null && totalFrames != null,
+    };
+  }
+
+  _reduceWork(ctx) {
+    const runtime = ctx.platformRuntime || {};
+    return runtime.reduceBackgroundWork === true || runtime.lowPower === true ||
+      ['background','inactive'].includes(runtime.lifecycle) ||
+      ['serious','critical'].includes(runtime.thermal) ||
+      (typeof document !== 'undefined' && document.hidden) ||
+      this._battery?.charging === false && Number(this._battery?.level) < 0.15;
   }
 
   async tick() {
     if (!this._running || this._ticking) return;
     const ctx = this.getPlaybackContext() || {};
-    const playing = ctx.playing !== undefined ? Boolean(ctx.playing) : Boolean(this.videoEl && !this.videoEl.paused && !this.videoEl.ended);
-    if (!playing) return;
+    const playing = ctx.playing === true;
+    if (!playing || this._reduceWork(ctx)) { this._snapshotFrameCounters(); return; }
+    const generation = this._generation;
+    const currentSession = () => {
+      const latest = this.getPlaybackContext() || {};
+      return generation === this._generation && this._running && latest.playing === true &&
+        String(latest.episodeKey || '') === String(ctx.episodeKey || '') &&
+        latest.streamGeneration === ctx.streamGeneration && !this._reduceWork(latest);
+    };
 
     this._ticking = true;
     try {
-      const currentTime = Number(ctx.currentTime ?? this.videoEl?.currentTime ?? 0);
-      const duration = Number(ctx.duration ?? this.videoEl?.duration ?? 0);
+      const currentTime = ctx.currentTime;
+      const duration = ctx.duration;
 
       // 1. Hardware Watchdog telemetry check
       const telemetry = this._collectTelemetry(ctx);
-      if (ctx.enhancement) {
+      if (ctx.enhancement && telemetry.measured) {
         try {
           const wdRes = await this.apiPost('/api/player/watchdog', {
             enhancement: ctx.enhancement,
@@ -1994,7 +2250,7 @@ export class PlayerAutoPilot {
           });
           const decision = wdRes?.decision || wdRes;
           const nextConfig = decision?.next_config || decision?.updated_config || null;
-          if (decision?.degraded === true && nextConfig && this.onAutoDegrade) {
+          if (wdRes?.ok === true && decision?.degraded === true && nextConfig && this.onAutoDegrade && currentSession()) {
             this.onAutoDegrade(nextConfig, decision.reason || '检测到掉帧或渲染负载过高，已自动降级画质增强');
           }
         } catch {
@@ -2003,17 +2259,20 @@ export class PlayerAutoPilot {
       }
 
       // 2. Smart One-Shot Hint check (once per episode unless reset)
-      const epKey = String(ctx.episodeKey || 'default');
-      if (ctx.enhancement && ctx.specs && !this._hintCheckedEpisodes.has(epKey)) {
+      const epKey = String(ctx.episodeKey || '');
+      const specs = ctx.specs;
+      const knownSpecs = specs && ['width','height','fps','bitrate_kbps'].every(k => Number.isFinite(specs[k]) && specs[k] > 0)
+        && typeof specs.video_codec === 'string' && typeof specs.audio_codec === 'string' && Array.isArray(specs.dynamic_range) && specs.dynamic_range.length > 0;
+      if (ctx.enhancement && knownSpecs && epKey && currentSession() && !this._hintCheckedEpisodes.has(epKey)) {
         this._hintCheckedEpisodes.add(epKey);
         try {
           const hintRes = await this.apiPost('/api/player/hint', {
-            kind: ctx.kind || 'movie',
+            kind: ctx.kind || ctx.mediaKind || 'movie',
             specs: ctx.specs,
             enhancement: ctx.enhancement,
           });
           const hint = hintRes?.hint || null;
-          if (hintRes?.ok && hint && !this._dismissedHints.has(hint.hint_key) && this.onHint) {
+          if (hintRes?.ok && hint && !this._dismissedHints.has(hint.hint_key) && this.onHint && currentSession()) {
             this.onHint(hint);
           }
         } catch {
@@ -2022,7 +2281,7 @@ export class PlayerAutoPilot {
       }
 
       // 3. Next-Episode Smart Preloader
-      await this.checkPreload(currentTime, duration, ctx);
+      if (currentSession()) await this.checkPreload(currentTime, duration, ctx);
     } finally {
       this._ticking = false;
     }
@@ -2042,25 +2301,29 @@ export class PlayerAutoPilot {
   _isCellularConnection() {
     const conn = typeof navigator !== 'undefined' ? navigator.connection || navigator.mozConnection || navigator.webkitConnection : null;
     if (!conn) return false;
-    return String(conn.type || '').toLowerCase() === 'cellular';
+    return conn.saveData === true || String(conn.type || '').toLowerCase() === 'cellular';
   }
 
   async checkPreload(currentTime, duration, ctxOverride = null) {
     if (this._isCellularConnection()) return null;
-    const cur = Number(currentTime);
-    const dur = Number(duration);
+    const ctx = ctxOverride || this.getPlaybackContext() || {};
+    if (ctx.playing !== true || ctx.preloadAllowed === false || this._reduceWork(ctx)) return null;
+    const cur = currentTime;
+    const dur = duration;
     if (!Number.isFinite(cur) || !Number.isFinite(dur) || dur <= 60) return null;
 
     const remaining = dur - cur;
     if (remaining > 60 || remaining <= 5) return null;
 
-    const ctx = ctxOverride || this.getPlaybackContext() || {};
     const epKey = String(ctx.episodeKey || '');
+    const generation = this._generation;
     if (!epKey || this._preloadedEpisodes.has(epKey) || this._preloadingEpisodes.has(epKey)) {
       return null;
     }
 
-    const nextEp = ctx.nextEpisode || null;
+    const nextEp = ctx.nextEpisode || (ctx.nextEpisodeUrl ? {
+      url: ctx.nextEpisodeUrl, episodeKey: ctx.nextEpisodeKey, raw: ctx.wantRaw === true,
+    } : null);
     if (!nextEp && typeof ctx.resolveNextStream !== 'function') return null;
 
     this._preloadingEpisodes.add(epKey);
@@ -2081,13 +2344,20 @@ export class PlayerAutoPilot {
       }
 
       if (!targetUrl) return null;
+      const stillCurrent = () => {
+        const latest = this.getPlaybackContext() || {};
+        return generation === this._generation && latest.playing === true &&
+          String(latest.episodeKey || '') === epKey && latest.streamGeneration === ctx.streamGeneration &&
+          latest.preloadAllowed !== false && !this._reduceWork(latest) && !this._isCellularConnection();
+      };
+      if (!stillCurrent()) return null;
 
       const reg = await this.apiPost('/api/play/register', {
         url: targetUrl,
         headers,
         raw,
       });
-      if (!reg?.ok || !reg?.proxy_url) return null;
+      if (!reg?.ok || !reg?.proxy_url || !stillCurrent()) return null;
 
       const record = {
         episodeKey: nextKey || targetUrl,
@@ -2097,6 +2367,8 @@ export class PlayerAutoPilot {
         is_hls: Boolean(reg.is_hls),
         registeredAt: Date.now(),
       };
+      while (this._preloadedEpisodes.size >= 32) this._preloadedEpisodes.delete(this._preloadedEpisodes.values().next().value);
+      while (this._preloadedStreams.size >= 12) this._preloadedStreams.delete(this._preloadedStreams.keys().next().value);
       this._preloadedEpisodes.add(epKey);
       this._preloadedStreams.set(record.episodeKey, record);
       this._preloadedStreams.set(targetUrl, record);
@@ -2118,13 +2390,19 @@ export class PlayerAutoPilot {
 
   getPreloaded(keyOrUrl) {
     if (!keyOrUrl) return null;
-    return this._preloadedStreams.get(String(keyOrUrl)) || null;
+    const rec = this._preloadedStreams.get(String(keyOrUrl)) || null;
+    if (rec && Date.now() - rec.registeredAt > 120000) {
+      this._preloadedStreams.delete(rec.episodeKey);
+      this._preloadedStreams.delete(rec.sourceUrl);
+      return null;
+    }
+    return rec;
   }
 
   consumePreloaded(keyOrUrl) {
     if (!keyOrUrl) return null;
     const key = String(keyOrUrl);
-    const rec = this._preloadedStreams.get(key) || null;
+    const rec = this.getPreloaded(key);
     if (rec) {
       this._preloadedStreams.delete(rec.episodeKey);
       this._preloadedStreams.delete(rec.sourceUrl);

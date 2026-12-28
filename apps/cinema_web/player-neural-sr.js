@@ -199,6 +199,26 @@ export class WebGLNeuralSR {
     this.baseH = h;
   }
 
+  releaseTargets() {
+    this._resetTargets(0, 0);
+    this.estimatedAllocatedBytes = 0;
+  }
+
+  _estimateBytesPerPixel(mode, isNvidia) {
+    const networks = mode === 1 || mode === 5 ? ['anime4k_restore_s']
+      : mode === 2 ? [isNvidia ? 'anime4k_restore_m' : 'anime4k_restore_s', 'anime4k_upscale_s']
+      : mode === 4 ? ['anime4k_restore_s','fsrcnnx_x2'] : ['fsrcnnx_x2'];
+    const tensors = new Map();
+    for (const id of networks) {
+      const passes = NETWORK_SPECS[id]?.passes || [];
+      passes.slice(0, -1).forEach(p => tensors.set(String(p.scale) + ':' + p.save, p.scale === 2 ? 32 : 8));
+    }
+    let bytes = 4; // RGBA8 output1x.
+    if (mode !== 1 && mode !== 5) bytes += 16; // RGBA8 output2x.
+    if (mode === 3 || mode === 4) bytes += 40; // RGBA16F luma1x + luma2x.
+    return bytes + Array.from(tensors.values()).reduce((sum, item) => sum + item, 0);
+  }
+
   _getTensor(name, scale) {
     const pool = scale === 2 ? this.tensorPool2x : this.tensorPool1x;
     let t = pool.get(name);
@@ -286,21 +306,18 @@ export class WebGLNeuralSR {
     return finalTarget;
   }
 
-  _updateWatchdog(elapsedMs, isNvidia, deviceClass = 'desktop') {
+  _updateWatchdog(elapsedMs) {
+    // This is CPU-side command submission, not GPU execution time.
     this.lastRunMs = elapsedMs;
-    if ((isNvidia && deviceClass === 'desktop') || this._compiledDuringRun) {
-      this._slowStreak = 0;
-      return;
-    }
-    const slowThreshold = deviceClass === 'phone' ? 28 : deviceClass === 'ipad' ? 26 : 44;
-    if (elapsedMs > slowThreshold) {
+  }
+
+  noteGpuFrameTime(elapsedMs, deviceClass = 'desktop', targetFps = 30) {
+    if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return;
+    const budget = 1000 / Math.max(12, Math.min(60, targetFps)) * 0.80;
+    if (elapsedMs > budget) {
       this._slowStreak += 1;
-      if (this._slowStreak >= 3) {
-        if (this.adaptiveCapScale > 0.85) {
-          this.adaptiveCapScale = 0.80;
-        } else if (this.adaptiveCapScale > 0.70) {
-          this.adaptiveCapScale = 0.65;
-        }
+      if (this._slowStreak >= 6) {
+        this.adaptiveCapScale = Math.max(0.65, this.adaptiveCapScale * 0.8);
         this._slowStreak = 0;
       }
     } else {
@@ -327,6 +344,7 @@ export class WebGLNeuralSR {
       this._lastDeviceClass = deviceClass;
       this._slowStreak = 0;
       this.adaptiveCapScale = 1.0;
+      this.releaseTargets();
     }
     this._compiledDuringRun = false;
 
@@ -363,12 +381,24 @@ export class WebGLNeuralSR {
       maxH = Math.max(180, Math.round(maxH * this.adaptiveCapScale));
     }
 
-    const scaleDown = Math.min(1.0, maxW / vidW, maxH / vidH);
+    if (isNvidia && !isTouchDevice) {
+      maxW = Math.max(320, Math.round(maxW * this.adaptiveCapScale));
+      maxH = Math.max(180, Math.round(maxH * this.adaptiveCapScale));
+    }
+    const textureLimit = this.gl.getParameter(this.gl.MAX_TEXTURE_SIZE);
+    const maxInput = mode === 5 || mode === 1 ? textureLimit : Math.floor(textureLimit / 2);
+    // WebGL has no trustworthy free VRAM query. Limit our own known allocations,
+    // not a fictitious system/GPU budget. Values are conservative starting caps.
+    const capMiB = deviceClass === 'phone' ? 96 : deviceClass === 'ipad' ? 160 : isNvidia ? 384 : 192;
+    const bytesPerPixel = this._estimateBytesPerPixel(mode, isNvidia);
+    const memoryScale = Math.sqrt(capMiB * 1024 * 1024 / Math.max(1, vidW * vidH * bytesPerPixel));
+    const scaleDown = Math.min(1.0, maxW / vidW, maxH / vidH, maxInput / vidW, maxInput / vidH, memoryScale);
     const baseW = Math.max(16, Math.round(vidW * scaleDown));
     const baseH = Math.max(16, Math.round(vidH * scaleDown));
     const inputScale = baseW / vidW;
     this.lastInputScale = inputScale;
     this._resetTargets(baseW, baseH);
+    this.estimatedAllocatedBytes = Math.round(baseW * baseH * bytesPerPixel);
 
     const gl = this.gl;
     if (!this.output1x) this.output1x = this._createTarget(baseW, baseH, false);

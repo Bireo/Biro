@@ -9,11 +9,13 @@
   .\scripts\package-windows-installer.ps1 -Version "1.0.15"
 #>
 param(
-    [string]$Version = "1.0.15"
+    [string]$Version = "1.0.16",
+    [string]$WorkRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $PSScriptRoot
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid build version" }
+$RepoRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).ProviderPath
 $OutVersionDir = Join-Path $RepoRoot "dist-release\$Version"
 $InstallerName = "Biro_${Version}_x64-setup.exe"
 $InstallerOutPath = Join-Path $OutVersionDir $InstallerName
@@ -21,10 +23,11 @@ $IconPath = Join-Path $RepoRoot "assets\icons\biro.ico"
 
 # 1. Locate NSIS makensis.exe
 $makensis = @(
+    (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source,
     "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe",
     "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
     "$env:ProgramFiles\NSIS\makensis.exe"
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
 
 if (-not $makensis) {
     throw "makensis.exe not found. Please install NSIS or ensure Tauri NSIS cache is present."
@@ -33,11 +36,11 @@ if (-not $makensis) {
 # 2. Build Release Biro.exe via MSVC toolchain
 Write-Host "[1/3] Building Biro.exe (Release, x86_64-pc-windows-msvc)..."
 if (-not $env:CARGO_TARGET_DIR) {
-    $env:CARGO_TARGET_DIR = "E:\AI\cinema-target-msvc"
+    $env:CARGO_TARGET_DIR = Join-Path $RepoRoot "target"
 }
 Push-Location $RepoRoot
 try {
-    cargo build --release -p cinema-desktop --bin Biro
+    cargo build --locked --release -p cinema-desktop --bin Biro
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
@@ -50,11 +53,15 @@ if (-not (Test-Path $ExePath)) {
 
 # 3. Stage clean application payload strictly inside a pure-ASCII temp dir
 Write-Host "[2/3] Staging clean Windows application bundle..."
-$TempBuildDir = "E:\AI\biro-nsis-tmp-$Version"
-$StageDir = Join-Path $TempBuildDir "payload"
-if (Test-Path $TempBuildDir) {
-    Remove-Item $TempBuildDir -Recurse -Force
+if (-not $WorkRoot) {
+    $WorkRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { Join-Path $RepoRoot ".biro-build-temp" }
 }
+New-Item -ItemType Directory -Path $WorkRoot -Force | Out-Null
+$ResolvedWorkRoot = (Resolve-Path -LiteralPath $WorkRoot).ProviderPath
+$UniqueName = "biro-nsis-$Version-$([Guid]::NewGuid().ToString('N'))"
+$TempBuildDir = Join-Path $ResolvedWorkRoot $UniqueName
+$StageDir = Join-Path $TempBuildDir "payload"
+if (Test-Path -LiteralPath $TempBuildDir) { throw "Unexpected installer temp collision" }
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "web") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "assets\shaders") | Out-Null
 
@@ -165,13 +172,15 @@ SectionEnd
 & $makensis /INPUTCHARSET UTF8 $NsiPath
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Move-Item -Path $TempOutInstaller -Destination $InstallerOutPath -Force
-Remove-Item $TempBuildDir -Recurse -Force -ErrorAction SilentlyContinue
-
-# Strictly retain ONLY clean installers inside dist-release/<version>/
-Get-ChildItem $OutVersionDir -Force | Where-Object {
-    $_.Name -notmatch '(-setup\.exe|\.msi|\.apk|\.ipa)$'
-} | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Move-Item -LiteralPath $TempOutInstaller -Destination $InstallerOutPath -Force
+# Only remove our newly allocated temporary child after verifying its resolved parent and name.
+if (Test-Path -LiteralPath $TempBuildDir) {
+    $ResolvedTemp = (Resolve-Path -LiteralPath $TempBuildDir).ProviderPath
+    if ((Split-Path -Parent $ResolvedTemp) -eq $ResolvedWorkRoot -and (Split-Path -Leaf $ResolvedTemp) -eq $UniqueName) {
+        Remove-Item -LiteralPath $ResolvedTemp -Recurse -Force
+    } else { throw "Refusing to clean unexpected NSIS staging path" }
+}
+# Leave all unrelated prior artifacts/data intact. Upload workflow selects the exact installer path.
 
 $artifact = Get-Item $InstallerOutPath
 Write-Host ""

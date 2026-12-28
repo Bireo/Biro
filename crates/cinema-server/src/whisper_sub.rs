@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -23,6 +25,10 @@ pub struct WhisperSubStartReq {
     /// `"bilingual"` | `"zh"` | `"original"`
     #[serde(default = "default_mode")]
     pub mode: String,
+    /// Explicit per-job authorization to send recognized text (never the audio)
+    /// to the online translation provider. Never inferred from language/mode.
+    #[serde(default)]
+    pub allow_online_translation: bool,
     /// `"auto"` | `"en"` | `"ja"` | `"ko"` | `"zh"`
     #[serde(default = "default_lang")]
     pub language: String,
@@ -33,7 +39,7 @@ fn default_window_sec() -> f64 {
 }
 
 fn default_mode() -> String {
-    "bilingual".to_string()
+    "original".to_string()
 }
 
 fn default_lang() -> String {
@@ -48,6 +54,9 @@ pub struct WhisperSubJobState {
     pub progress: u8,
     pub message: String,
     pub mode: String,
+    pub actual_mode: String,
+    pub translation_state: String,
+    pub language: String,
     pub cue_count: usize,
     pub translated: bool,
     pub vtt: Option<String>,
@@ -57,6 +66,34 @@ pub struct WhisperSubJobState {
 #[derive(Clone, Default)]
 pub struct WhisperSubManager {
     jobs: Arc<RwLock<HashMap<String, WhisperSubJobState>>>,
+    busy: Arc<AtomicBool>,
+    cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+struct JobGuard {
+    busy: Arc<AtomicBool>,
+    cancellations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    job_id: String,
+}
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut jobs) = self.cancellations.lock() { jobs.remove(&self.job_id); }
+        self.busy.store(false, Ordering::Release);
+    }
+}
+
+fn translate_requested(mode: &str, language: &str, allowed: bool) -> bool {
+    mode != "original" && language != "zh" && allowed
+}
+
+fn translation_summary(mode: &str, language: &str, allowed: bool, translated: usize, count: usize)
+    -> (&'static str, &'static str) {
+    if mode == "original" { return ("original", "not_requested"); }
+    if language == "zh" { return ("original", "not_needed"); }
+    if !allowed { return ("original", "not_authorized"); }
+    if translated == 0 || count == 0 { return ("original", "unavailable"); }
+    if translated < count { return ("partial", "partial"); }
+    (if mode == "zh" { "zh" } else { "bilingual" }, "completed")
 }
 
 impl WhisperSubManager {
@@ -71,12 +108,25 @@ impl WhisperSubManager {
     fn update_job(&self, st: WhisperSubJobState) {
         if let Ok(mut map) = self.jobs.write() {
             if map.len() > 12 {
-                if let Some(oldest) = map.keys().next().cloned() {
+                // Do not evict live jobs. Evict an already completed/failed job instead.
+                if let Some(oldest) = map.iter().find(|(key, val)| *key != &st.job_id &&
+                    matches!(val.status.as_str(), "completed" | "failed" | "cancelled"))
+                    .map(|(key, _)| key.clone()) {
                     map.remove(&oldest);
                 }
             }
             map.insert(st.job_id.clone(), st);
         }
+    }
+
+    pub fn cancel_job(&self, job_id: &str) -> bool {
+        if let Ok(map) = self.cancellations.lock() {
+            if let Some(flag) = map.get(job_id) {
+                flag.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn start_job(
@@ -90,8 +140,8 @@ impl WhisperSubManager {
         let job_id = format!("wh_{}", uuid::Uuid::new_v4().simple());
         let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
             "zh" => "zh".to_string(),
-            "original" => "original".to_string(),
-            _ => "bilingual".to_string(),
+            "bilingual" => "bilingual".to_string(),
+            _ => "original".to_string(),
         };
         let lang = {
             let l = req.language.trim().to_ascii_lowercase();
@@ -101,29 +151,48 @@ impl WhisperSubManager {
                 l
             }
         };
-        let start_sec = req.start_sec.max(0.0);
+        let reported_lang = if lang == "auto" { "und".to_string() } else { lang.clone() };
+        let allow = req.allow_online_translation;
+        let start_sec = if req.start_sec.is_finite() { req.start_sec.max(0.0) } else { 0.0 };
         let duration_sec = if req.duration_sec <= 0.0 {
             1800.0
         } else {
             req.duration_sec.clamp(60.0, 3600.0)
         };
 
-        let init = WhisperSubJobState {
+        let mut init = WhisperSubJobState {
             job_id: job_id.clone(),
             status: "extracting".into(),
             progress: 8,
             message: "正在用 FFmpeg 提取 16kHz 音轨…".into(),
             mode: mode.clone(),
+            actual_mode: "original".into(),
+            translation_state: "not_started".into(),
+            language: reported_lang.clone(),
             cue_count: 0,
             translated: false,
             vtt: None,
             error: None,
         };
+        if self.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            init.status = "failed".into();
+            init.progress = 0;
+            init.message = "已有本地字幕作业，无需重复启动".into();
+            init.error = Some("本地字幕作业繁忙，请等待或取消".into());
+            self.update_job(init.clone());
+            return init;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.cancellations.lock() {
+            map.insert(job_id.clone(), cancelled.clone());
+        }
+        let guard = JobGuard { busy: self.busy.clone(), cancellations: self.cancellations.clone(), job_id: job_id.clone() };
         self.update_job(init.clone());
 
         let mgr = self.clone();
         let stream_url = req.stream_url.clone();
         tokio::spawn(async move {
+            let _guard = guard;
             let work_dir = std::env::temp_dir().join(format!("biro-whisper-{}", job_id));
             let _ = std::fs::create_dir_all(&work_dir);
             let wav_path = work_dir.join("audio_16k.wav");
@@ -135,7 +204,8 @@ impl WhisperSubManager {
                 let ffmpeg_exe = ffmpeg_exe.clone();
                 let stream_url = stream_url.clone();
                 let wav_path = wav_path.clone();
-                move || extract_audio_wav(&ffmpeg_exe, &stream_url, start_sec, duration_sec, &wav_path)
+                let flag = cancelled.clone();
+                move || extract_audio_wav(&ffmpeg_exe, &stream_url, start_sec, duration_sec, &wav_path, &flag)
             })
             .await;
 
@@ -145,10 +215,13 @@ impl WhisperSubManager {
                     let _ = std::fs::remove_dir_all(&work_dir);
                     mgr.update_job(WhisperSubJobState {
                         job_id,
-                        status: "failed".into(),
+                        status: if cancelled.load(Ordering::Acquire) { "cancelled".into() } else { "failed".into() },
                         progress: 0,
                         message: "音轨提取失败".into(),
                         mode,
+                        actual_mode: "original".into(),
+                        translation_state: "not_started".into(),
+                        language: reported_lang.clone(),
                         cue_count: 0,
                         translated: false,
                         vtt: None,
@@ -160,10 +233,13 @@ impl WhisperSubManager {
                     let _ = std::fs::remove_dir_all(&work_dir);
                     mgr.update_job(WhisperSubJobState {
                         job_id,
-                        status: "failed".into(),
+                        status: if cancelled.load(Ordering::Acquire) { "cancelled".into() } else { "failed".into() },
                         progress: 0,
                         message: "音轨提取线程异常".into(),
                         mode,
+                        actual_mode: "original".into(),
+                        translation_state: "not_started".into(),
+                        language: reported_lang.clone(),
                         cue_count: 0,
                         translated: false,
                         vtt: None,
@@ -180,6 +256,9 @@ impl WhisperSubManager {
                 progress: 35,
                 message: "Whisper large-v3-turbo 正在本地识别语音并生成时间轴…".into(),
                 mode: mode.clone(),
+                actual_mode: "original".into(),
+                translation_state: "not_started".into(),
+                language: reported_lang.clone(),
                 cue_count: 0,
                 translated: false,
                 vtt: None,
@@ -193,7 +272,8 @@ impl WhisperSubManager {
                 let out_prefix = out_prefix.clone();
                 let raw_vtt_path = raw_vtt_path.clone();
                 let lang = lang.clone();
-                move || run_whisper_cli(&whisper_cli, &whisper_model, &wav_path, &out_prefix, &raw_vtt_path, &lang)
+                let flag = cancelled.clone();
+                move || run_whisper_cli(&whisper_cli, &whisper_model, &wav_path, &out_prefix, &raw_vtt_path, &lang, &flag)
             })
             .await;
 
@@ -203,10 +283,13 @@ impl WhisperSubManager {
                     let _ = std::fs::remove_dir_all(&work_dir);
                     mgr.update_job(WhisperSubJobState {
                         job_id,
-                        status: "failed".into(),
+                        status: if cancelled.load(Ordering::Acquire) { "cancelled".into() } else { "failed".into() },
                         progress: 0,
                         message: "Whisper 本地识别失败".into(),
                         mode,
+                        actual_mode: "original".into(),
+                        translation_state: "not_started".into(),
+                        language: reported_lang.clone(),
                         cue_count: 0,
                         translated: false,
                         vtt: None,
@@ -218,10 +301,13 @@ impl WhisperSubManager {
                     let _ = std::fs::remove_dir_all(&work_dir);
                     mgr.update_job(WhisperSubJobState {
                         job_id,
-                        status: "failed".into(),
+                        status: if cancelled.load(Ordering::Acquire) { "cancelled".into() } else { "failed".into() },
                         progress: 0,
                         message: "Whisper 识别线程异常".into(),
                         mode,
+                        actual_mode: "original".into(),
+                        translation_state: "not_started".into(),
+                        language: reported_lang.clone(),
                         cue_count: 0,
                         translated: false,
                         vtt: None,
@@ -241,6 +327,9 @@ impl WhisperSubManager {
                     progress: 0,
                     message: "当前片段未识别到有效人声对白".into(),
                     mode,
+                    actual_mode: "original".into(),
+                    translation_state: "not_started".into(),
+                    language: reported_lang.clone(),
                     cue_count: 0,
                     translated: false,
                     vtt: None,
@@ -249,42 +338,49 @@ impl WhisperSubManager {
                 return;
             }
 
-            // Step 3: Optional zero-key Chinese / bilingual translation (graceful offline fallback)
-            let mut translated = false;
-            if mode != "original" && !is_mostly_chinese(&cues) {
+            // Only a per-job explicit authorization can send recognized text online.
+            if translate_requested(&mode, &lang, allow) && !cancelled.load(Ordering::Acquire) {
                 mgr.update_job(WhisperSubJobState {
                     job_id: job_id.clone(),
-                    status: "translating".into(),
-                    progress: 78,
-                    message: format!("已识别 {} 条对白，正在生成中文/双语字幕…", cues.len()),
-                    mode: mode.clone(),
-                    cue_count: cues.len(),
-                    translated: false,
-                    vtt: None,
-                    error: None,
+                    status: "translating".into(), progress: 78,
+                    message: format!("经确认正在在线翻译 {} 条识别文字…", cues.len()),
+                    mode: mode.clone(), actual_mode: "original".into(),
+                    translation_state: "translating".into(), language: reported_lang.clone(),
+                    cue_count: cues.len(), translated: false, vtt: None, error: None,
                 });
-                translated = translate_cues_to_zh(&http, &mut cues).await;
+                let _ = translate_cues_to_zh(&http, &mut cues, &cancelled).await;
             }
-
-            let final_vtt = render_vtt(&cues, &mode, translated);
-            let done_msg = if translated && mode == "bilingual" {
-                format!("AI 双语字幕已就绪（共 {} 条）", cues.len())
-            } else if translated && mode == "zh" {
-                format!("AI 中文字幕已就绪（共 {} 条）", cues.len())
-            } else {
-                format!("AI 原语字幕已就绪（共 {} 条）", cues.len())
+            if cancelled.load(Ordering::Acquire) {
+                mgr.update_job(WhisperSubJobState {
+                    job_id, status: "cancelled".into(), progress: 0,
+                    message: "字幕作业已取消".into(), mode, actual_mode: "original".into(),
+                    translation_state: "cancelled".into(), language: reported_lang,
+                    cue_count: 0, translated: false, vtt: None, error: None,
+                });
+                return;
+            }
+            let translated_count = cues.iter().filter(|cue| cue.zh_text.is_some()).count();
+            let (actual_mode, translation_state) =
+                translation_summary(&mode, &lang, allow, translated_count, cues.len());
+            let final_vtt = render_vtt(&cues, &mode, translated_count > 0);
+            let language = match actual_mode {
+                "zh" => "zh".into(),
+                "bilingual" | "partial" => "mul".into(),
+                _ => reported_lang,
             };
-
+            let done_msg = match translation_state {
+                "completed" => format!("AI {}字幕已就绪（{} 条）", if actual_mode == "zh" {"中文"} else {"双语"}, cues.len()),
+                "partial" => format!("部分字幕已翻译（{translated_count}/{} 条），其他保留原语", cues.len()),
+                "not_authorized" => "未授权在线翻译，已保留本地原语字幕".into(),
+                "unavailable" => "在线翻译未完成，已保留本地原语字幕".into(),
+                _ => format!("AI 原语字幕已就绪（{} 条）", cues.len()),
+            };
             mgr.update_job(WhisperSubJobState {
-                job_id,
-                status: "completed".into(),
-                progress: 100,
-                message: done_msg,
-                mode,
-                cue_count: cues.len(),
-                translated,
-                vtt: Some(final_vtt),
-                error: None,
+                job_id, status: "completed".into(), progress: 100,
+                message: done_msg, mode, actual_mode: actual_mode.into(),
+                translation_state: translation_state.into(), language,
+                cue_count: cues.len(), translated: translated_count > 0,
+                vtt: Some(final_vtt), error: None,
             });
         });
 
@@ -306,6 +402,7 @@ fn extract_audio_wav(
     start_sec: f64,
     duration_sec: f64,
     wav_path: &Path,
+    cancelled: &AtomicBool,
 ) -> Result<(), String> {
     let mut cmd = std::process::Command::new(ffmpeg_exe);
     cmd.arg("-y").arg("-nostdin");
@@ -331,21 +428,9 @@ fn extract_audio_wav(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("启动 FFmpeg 提取音轨失败: {e}"))?;
-    if !out.status.success() || !wav_path.is_file() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let tail: String = stderr
-            .lines()
-            .rev()
-            .take(4)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<_>>()
-            .join(" | ");
-        return Err(format!("FFmpeg 音轨提取失败: {tail}"));
+    run_bounded(&mut cmd, cancelled, Duration::from_secs(180))?;
+    if !wav_path.is_file() {
+        return Err("FFmpeg 未生成有效音轨".into());
     }
     Ok(())
 }
@@ -357,6 +442,7 @@ fn run_whisper_cli(
     out_prefix: &Path,
     raw_vtt_path: &Path,
     lang: &str,
+    cancelled: &AtomicBool,
 ) -> Result<String, String> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8))
@@ -385,17 +471,35 @@ fn run_whisper_cli(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("启动 whisper-cli 失败: {e}"))?;
-    if !out.status.success() || !raw_vtt_path.is_file() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "whisper-cli 推理异常: {}",
-            stderr.trim().chars().take(240).collect::<String>()
-        ));
+    run_bounded(&mut cmd, cancelled, Duration::from_secs(1800))?;
+    if !raw_vtt_path.is_file() {
+        return Err("Whisper 未生成有效字幕文件".into());
     }
     std::fs::read_to_string(raw_vtt_path).map_err(|e| format!("读取 Whisper VTT 输出失败: {e}"))
+}
+
+fn run_bounded(cmd: &mut std::process::Command, cancelled: &AtomicBool, timeout: Duration) -> Result<(), String> {
+    if cancelled.load(Ordering::Acquire) { return Err("字幕作业已取消".into()); }
+    // Do not propagate potentially sensitive URL/credential/text from subprocess logs.
+    let mut child = cmd.stderr(Stdio::null()).spawn().map_err(|_| "无法启动本地字幕子进程")?;
+    let started = Instant::now();
+    loop {
+        if cancelled.load(Ordering::Acquire) || started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if cancelled.load(Ordering::Acquire) { "字幕作业已取消" } else { "本地字幕子进程超时" }.into());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err("本地字幕子进程返回失败".into()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("无法监测本地字幕子进程".into());
+            }
+        }
+    }
 }
 
 fn parse_vtt_ts_ms(s: &str) -> Option<u64> {
@@ -479,10 +583,11 @@ fn is_mostly_chinese(cues: &[VttCue]) -> bool {
     total > 0 && (han * 100 / total) >= 45
 }
 
-async fn translate_cues_to_zh(http: &Client, cues: &mut [VttCue]) -> bool {
+async fn translate_cues_to_zh(http: &Client, cues: &mut [VttCue], cancelled: &AtomicBool) -> bool {
     const SEP: &str = "\n";
     let mut any_ok = false;
     for chunk in cues.chunks_mut(16) {
+        if cancelled.load(Ordering::Acquire) { break; }
         let joined: String = chunk
             .iter()
             .map(|c| c.text.replace('\n', " "))
@@ -566,6 +671,20 @@ pub fn render_vtt(cues: &[VttCue], mode: &str, translated: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whisper_defaults_local_and_online_requires_explicit_authorization() {
+        let req: WhisperSubStartReq = serde_json::from_str(r#"{"stream_url":"http://127.0.0.1/test"}"#).unwrap();
+        assert_eq!(req.mode, "original");
+        assert!(!req.allow_online_translation);
+        assert!(!translate_requested("zh", "en", false));
+        assert!(!translate_requested("original", "en", true));
+        assert!(translate_requested("zh", "en", true));
+        assert!(!translate_requested("zh", "zh", true));
+        assert_eq!(translation_summary("zh", "en", false, 0, 4), ("original", "not_authorized"));
+        assert_eq!(translation_summary("bilingual", "en", true, 2, 4), ("partial", "partial"));
+        assert_eq!(translation_summary("zh", "en", true, 4, 4), ("zh", "completed"));
+    }
 
     #[test]
     fn parses_shifts_and_renders_bilingual_vtt() {

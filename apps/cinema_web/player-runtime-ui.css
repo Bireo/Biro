@@ -1,0 +1,8 @@
+.biro-evidence { margin-top: 12px; }
+.biro-evidence dl { display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 10px;margin:10px 0 2px;font-size:12px;line-height:1.5; }
+.biro-evidence dt { font-weight:600; }
+.biro-evidence dd { margin:0;overflow-wrap:anywhere; }
+.biro-evidence-note, .biro-consent { font-size:12px;line-height:1.6; }
+.biro-evidence-note { margin:6px 0; }
+.biro-consent { display:flex;align-items:baseline;gap:8px;margin:8px 0 12px;cursor:pointer; }
+.biro-consent input { flex-shrink:0;accent-color:var(--accent, #7db2ff); }

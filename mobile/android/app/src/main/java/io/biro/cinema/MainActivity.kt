@@ -54,13 +54,20 @@ class MainActivity : AppCompatActivity() {
     }
     private var lastBackTapMs: Long = 0
     private var isPlayerOpen: Boolean = false
+    private var playbackRunning = false
+    private lateinit var platformMonitor: BiroPlatformMonitor
+    private var backendPort = 0
+    private fun isBackendPage(url: String?): Boolean {
+        val u = url?.let { Uri.parse(it) } ?: return false
+        return backendPort > 0 && u.scheme == "http" && u.host == "127.0.0.1" && u.port == backendPort
+    }
     private var isDarkTheme: Boolean = true
     private var pipAspectW: Int = 16
     private var pipAspectH: Int = 9
     private var multicastLock: WifiManager.MulticastLock? = null
 
     companion object {
-        private const val ASSET_VERSION = "1.0.15-r1"
+        private const val ASSET_VERSION = "1.0.16-r1"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -104,9 +111,19 @@ class MainActivity : AppCompatActivity() {
             }
             addJavascriptInterface(AndroidBridge(), "BiroAndroidBridge")
             webViewClient = object : WebViewClient() {
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    // A new page cannot inherit the previous HTML player's PiP intent.
+                    isPlayerOpen = false
+                    playbackRunning = false
+                    updatePipParams()
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    if (!isBackendPage(url)) return
                     injectNativeBootstrap()
+                    platformMonitor.publish(force = true)
                     pushSafeAreaInsets()
                 }
 
@@ -114,8 +131,7 @@ class MainActivity : AppCompatActivity() {
                     view: WebView?,
                     request: WebResourceRequest?,
                 ): Boolean {
-                    val host = request?.url?.host ?: return false
-                    return host != "127.0.0.1" && host != "localhost"
+                    return !isBackendPage(request?.url?.toString())
                 }
             }
             webChromeClient = WebChromeClient()
@@ -159,6 +175,12 @@ class MainActivity : AppCompatActivity() {
             },
         )
 
+        platformMonitor = BiroPlatformMonitor(this) { payload ->
+            if (isBackendPage(webView.url)) {
+                webView.evaluateJavascript("window.__BIRO_PLATFORM_SNAPSHOT__=$payload;window.dispatchEvent(new CustomEvent('biro-platform-snapshot',{detail:window.__BIRO_PLATFORM_SNAPSHOT__}));", null)
+            }
+        }
+        platformMonitor.start()
         bootRustServer()
         acquireMulticastLock()
     }
@@ -175,7 +197,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (::platformMonitor.isInitialized) platformMonitor.phase("active")
+    }
+
+    override fun onPause() {
+        if (::platformMonitor.isInitialized) platformMonitor.phase("inactive")
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (::platformMonitor.isInitialized) platformMonitor.phase("background")
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        if (::platformMonitor.isInitialized) platformMonitor.close()
+        ioExecutor.shutdown()
         try {
             multicastLock?.takeIf { it.isHeld }?.release()
         } catch (_: Throwable) {
@@ -198,6 +237,7 @@ class MainActivity : AppCompatActivity() {
         newConfig: Configuration,
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (::platformMonitor.isInitialized) platformMonitor.publish()
         if (::webView.isInitialized) {
             webView.evaluateJavascript(
                 "window.__biroNativePipChanged && window.__biroNativePipChanged(${if (isInPictureInPictureMode) "true" else "false"});",
@@ -219,6 +259,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (::platformMonitor.isInitialized) platformMonitor.publish()
         if (::rootContainer.isInitialized && ::webView.isInitialized) {
             rootContainer.postDelayed({
                 if (!isFinishing && !isDestroyed) {
@@ -254,14 +295,14 @@ class MainActivity : AppCompatActivity() {
     private fun updatePipParams() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         try {
-            setPictureInPictureParams(buildPipParams(pipAspectW, pipAspectH, isPlayerOpen))
+            setPictureInPictureParams(buildPipParams(pipAspectW, pipAspectH, isPlayerOpen && playbackRunning))
         } catch (_: Throwable) {
         }
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (isPlayerOpen && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+        if (isPlayerOpen && playbackRunning && platformMonitor.supportsPip && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             try {
                 enterPictureInPictureMode(buildPipParams(pipAspectW, pipAspectH, true))
             } catch (_: Throwable) {
@@ -292,7 +333,9 @@ class MainActivity : AppCompatActivity() {
             )
 
             runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
                 if (port > 0) {
+                    backendPort = port
                     webView.loadUrl("http://127.0.0.1:$port/")
                 } else {
                     webView.loadDataWithBaseURL(
@@ -358,6 +401,8 @@ class MainActivity : AppCompatActivity() {
                   try { BiroAndroidBridge.setOrientation(mode || 'auto'); } catch (e) {}
                 },
                 enterPip: function(w, h) {
+                  const v = document.getElementById('cinemaVideo');
+                  if (!v || v.readyState < 2 || !v.videoWidth || v.ended) return false;
                   try { return Boolean(BiroAndroidBridge.enterPip(Number(w || 16), Number(h || 9))); } catch (e) { return false; }
                 },
                 updatePipState: function(active, w, h) {
@@ -391,6 +436,20 @@ class MainActivity : AppCompatActivity() {
                   });
                 }
               };
+              // Keep OS auto-PiP off for paused/ended and auxiliary/off-screen media.
+              if (!window.__biroPipPlaybackObserver) {
+                function syncPlaying(e) {
+                  const v = document.getElementById('cinemaVideo');
+                  if (!e || !v || e.target === v) {
+                    try { BiroAndroidBridge.setPlaybackRunning(Boolean(v && v.readyState >= 2 && v.videoWidth && !v.paused && !v.ended)); } catch (error) {}
+                  }
+                }
+                ['playing','play','pause','ended','emptied','loadeddata'].forEach(t => document.addEventListener(t,syncPlaying,true));
+                window.addEventListener('pagehide', () => { try { BiroAndroidBridge.setPlaybackRunning(false); } catch (e) {} });
+                window.addEventListener('pageshow', () => syncPlaying());
+                window.__biroPipPlaybackObserver = true;
+                syncPlaying();
+              }
               if (window.__biroRefreshPlatform) window.__biroRefreshPlatform();
             })();
         """.trimIndent()
@@ -450,6 +509,7 @@ class MainActivity : AppCompatActivity() {
                     if (nextDark != isDarkTheme || playerOpen != isPlayerOpen) {
                         isDarkTheme = nextDark
                         isPlayerOpen = playerOpen
+                        if (!isPlayerOpen) playbackRunning = false
                         val bgColor = if (isDarkTheme) Color.parseColor("#050608") else Color.parseColor("#F5F5F7")
                         rootContainer.setBackgroundColor(bgColor)
                         webView.setBackgroundColor(bgColor)
@@ -607,9 +667,21 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun setPlaybackRunning(running: Boolean) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && isBackendPage(webView.url) && playbackRunning != running) {
+                    playbackRunning = running
+                    updatePipParams()
+                }
+            }
+        }
+
+        @JavascriptInterface
         fun updatePipState(active: Boolean, aspectW: Int, aspectH: Int) {
             runOnUiThread {
+                if (isFinishing || isDestroyed || !isBackendPage(webView.url)) return@runOnUiThread
                 isPlayerOpen = active
+                if (!active) playbackRunning = false
                 if (aspectW > 0 && aspectH > 0) {
                     pipAspectW = aspectW
                     pipAspectH = aspectH
@@ -620,17 +692,16 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun enterPip(aspectW: Int, aspectH: Int): Boolean {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
-            if (aspectW > 0 && aspectH > 0) {
-                pipAspectW = aspectW
-                pipAspectH = aspectH
-            }
+            if (!platformMonitor.supportsPip) return false
             runOnUiThread {
-                try {
-                    enterPictureInPictureMode(buildPipParams(pipAspectW, pipAspectH, true))
-                } catch (_: Throwable) {
+                if (!isFinishing && !isDestroyed) {
+                    val accepted = if (!isPlayerOpen || !isBackendPage(webView.url)) false else try {
+                        enterPictureInPictureMode(buildPipParams(aspectW, aspectH, playbackRunning))
+                    } catch (_: RuntimeException) { false }
+                    webView.evaluateJavascript("window.dispatchEvent(new CustomEvent('biro-pip-request-result',{detail:{accepted:$accepted}}));", null)
                 }
             }
+            // Enqueued, not proof of activation. onPictureInPictureModeChanged is authoritative.
             return true
         }
 

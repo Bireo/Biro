@@ -818,9 +818,22 @@ function renderHubSheetBody(kind, ctx) {
                   <span>${esc(v.name)}</span>
                   ${v.last_latency_ms ? `<span class="meta-pill">${v.last_latency_ms}ms</span>` : ''}
                   ${v.ad_free ? `<span class="meta-pill ok">无广</span>` : ''}
+                  ${v.ai_short?.state==='supported' ? '<span class="meta-pill">AI短剧</span>' : ''}
+                  ${v.ai_short?.official_watch===true ? '<span class="meta-pill">官方入口</span>' : ''}
                 </div>
                 <div class="hub-mini-item-sub">${esc(v.status || v.api_url)}</div>
+                ${v.ai_short && v.ai_short.provider_kind!=='official_catalog' && !v.readonly ? `
+                  <details class="hub-card-fold">
+                    <summary>AI分类映射</summary>
+                    <div class="hub-card-fold-body">
+                      <textarea class="hub-textarea" data-hub-ai-hints aria-label="AI短剧分类ID及名称" placeholder="分类ID=分类名称（留空自动匹配）">${esc((v.ai_short.category_hints||[]).map(h=>h.category_id+'='+h.category_name).join('\n'))}</textarea>
+                      <button class="action-btn outline" data-hub-ai-save="${esc(v.id)}">保存</button>
+                    </div>
+                  </details>` : ''}
               </div>
+              ${v.ai_short ? `<select class="cinema-input" style="width:auto;min-width:90px" data-hub-ai-mode="${esc(v.id)}" aria-label="${esc(v.name)} AI短剧收录" ${v.readonly?'disabled':''}>
+                <option value="auto" ${v.ai_short.mode!=='off'?'selected':''}>AI自动</option><option value="off" ${v.ai_short.mode==='off'?'selected':''}>AI关闭</option>
+              </select>` : ''}
               <label class="ios-switch sm"><input type="checkbox" data-hub-toggle-vod="${esc(v.id)}" ${v.enabled ? 'checked' : ''} /><i></i></label>
             </div>`
             )
@@ -833,7 +846,7 @@ function renderHubSheetBody(kind, ctx) {
       const res = await apiPost('/api/hub/vod/demote', { demote_watermarked_vod: e.target.checked });
       if (res.ok) {
         if (res.hub) hubCache = res.hub;
-        if (res.sources) state.vodSources = res.sources;
+        if (res.sources) {state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();}
         showToast(e.target.checked ? '已自动降权水印站点' : '已恢复默认排序');
         refreshAll();
       }
@@ -844,7 +857,7 @@ function renderHubSheetBody(kind, ctx) {
       try {
         const res = await apiPost('/api/vod/sources/sync-ziyuanzhan', {});
         if (res.ok) {
-          if (res.sources) state.vodSources = res.sources;
+          if (res.sources) {state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();}
           showToast(res.added_count > 0 ? `新增 ${res.added_count} 个健康源` : '已是最新健康源列表');
           refreshAll();
         } else showToast(res.error || '同步失败');
@@ -860,7 +873,7 @@ function renderHubSheetBody(kind, ctx) {
       try {
         const res = await apiPost('/api/hub/vod/import-sub', { url });
         if (res.ok) {
-          if (res.sources) state.vodSources = res.sources;
+          if (res.sources) {state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();}
           showToast(`已新增 ${res.added_count} 个片源`);
           refreshAll();
         } else showToast(res.error || '导入失败');
@@ -874,7 +887,7 @@ function renderHubSheetBody(kind, ctx) {
       if (!raw_json) return showToast('请粘贴 JSON 内容');
       const res = await apiPost('/api/hub/vod/import-sub', { raw_json });
       if (res.ok) {
-        if (res.sources) state.vodSources = res.sources;
+        if (res.sources) {state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();}
         showToast(`已解析并新增 ${res.added_count} 个片源`);
         refreshAll();
       } else showToast(res.error || 'JSON 解析失败');
@@ -886,17 +899,48 @@ function renderHubSheetBody(kind, ctx) {
       if (!name || !api_url) return showToast('请填写站点名称和地址');
       const res = await apiPost('/api/vod/sources/add', { name, api_url, ad_free: false });
       if (res.ok) {
-        if (res.sources) state.vodSources = res.sources;
+        if (res.sources) {state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();}
         showToast(`已添加「${name}」`);
         refreshAll();
       } else showToast(res.error || '添加失败');
     });
 
+    $$('[data-hub-ai-mode]',body).forEach(select=>{
+      select.addEventListener('change',async()=>{
+        const old=(state.vodSources||[]).find(v=>v.id===select.dataset.hubAiMode)?.ai_short?.mode||'auto';
+        select.disabled=true;
+        try{
+          const res=await apiPost('/api/vod/sources',{id:select.dataset.hubAiMode,ai_short_mode:select.value});
+          if(!res?.ok||!Array.isArray(res.sources))throw new Error(res?.error||'保存片源失败');
+          state.vodSources=res.sources;ctx.invalidateCatalogForProviderChange?.();refreshAll();showToast('片源设置已保存');
+        }catch(e){select.value=old;showToast(e?.message||'保存失败');}
+        finally{select.disabled=false;}
+      });
+    });
+    $$('[data-hub-ai-save]',body).forEach(btn=>{
+      btn.addEventListener('click',async()=>{
+        const input=btn.closest('details')?.querySelector('[data-hub-ai-hints]');
+        const lines=(input?.value||'').split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+        const hints=[];
+        for(const row of lines){
+          const at=row.indexOf('='),category_id=row.slice(0,at).trim(),category_name=row.slice(at+1).trim();
+          if(at<1||!/^\d{1,10}$/.test(category_id)||!category_name)return showToast('请输入 分类ID=分类名称，每行一个');
+          hints.push({category_id,category_name});
+        }
+        btn.disabled=true;
+        try{
+          const res=await apiPost('/api/vod/sources',{id:btn.dataset.hubAiSave,ai_category_hints:hints});
+          if(!res?.ok||!Array.isArray(res.sources))throw new Error(res?.error||'保存片源失败');
+          state.vodSources=res.sources;ctx.invalidateCatalogForProviderChange?.();refreshAll();showToast('分类映射已保存');
+        }catch(e){showToast(e?.message||'保存失败');}
+        finally{btn.disabled=false;}
+      });
+    });
     $$('[data-hub-toggle-vod]', body).forEach((chk) => {
       chk.addEventListener('change', async () => {
         const res = await apiPost('/api/vod/sources/toggle', { id: chk.dataset.hubToggleVod, enabled: chk.checked });
         if (res.ok && res.sources) {
-          state.vodSources = res.sources;
+          state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();
           refreshAll();
         }
       });
@@ -2334,10 +2378,9 @@ export function renderRevampedSettingsPage(ctx) {
         const res = await apiPost('/api/user-state/import', { backup: parsed });
         if (!res?.ok) return showToast(res?.error || '导入恢复失败');
         if (res.state) {
-          state.favorites = res.state.favorites || [];
+          await ctx.refreshFavorites();
           state.continueWatching = res.state.continueWatching || [];
           try {
-            localStorage.setItem('cinema_fav_v2', JSON.stringify(state.favorites));
             localStorage.setItem('cinema_cw_v2', JSON.stringify(state.continueWatching));
           } catch {}
         }
@@ -2525,32 +2568,12 @@ export function renderRevampedSettingsPage(ctx) {
       const auto_sync = Boolean($('#syncAutoChk', root)?.checked);
       state.syncConfig = { webdav_url, username, password, companion_url, auto_sync };
       await apiPost('/api/sync/config', state.syncConfig).catch(() => {});
-      const res = await apiPost('/api/sync/run', {
+      const res = await ctx.syncWebdavLibrary({
         webdav_url,
         username: username || null,
         password: password || null,
         companion_url: companion_url || null,
-      });
-      if (res.ok && res.state) {
-        const favMap = new Map();
-        for (const it of [...(state.favorites || []), ...(res.state.favorites || [])]) {
-          if (it?.id && !favMap.has(it.id)) favMap.set(it.id, it);
-        }
-        const cwMap = new Map();
-        for (const it of [...(res.state.continueWatching || []), ...(state.continueWatching || [])]) {
-          if (!it?.id) continue;
-          const prev = cwMap.get(it.id);
-          if (!prev || (Number(it.updatedAt) || 0) >= (Number(prev.updatedAt) || 0)) cwMap.set(it.id, it);
-        }
-        state.favorites = [...favMap.values()].slice(0, 120);
-        state.continueWatching = [...cwMap.values()]
-          .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
-          .slice(0, 60);
-        try {
-          localStorage.setItem('cinema_fav_v2', JSON.stringify(state.favorites));
-          localStorage.setItem('cinema_cw_v2', JSON.stringify(state.continueWatching));
-        } catch {}
-      }
+      }).catch((e) => ({ ok: false, error: e.message || '同步失败' }));
       state.settingsStatusMsg = res.ok
         ? `同步完成（${(state.continueWatching || []).length} 条历史 · ${(state.favorites || []).length} 部收藏）`
         : res.error || '同步失败';

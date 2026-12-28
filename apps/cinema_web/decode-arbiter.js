@@ -90,6 +90,7 @@ export function buildOptimalDecodeLadder({
     candidates.push({
       engine,
       score: Math.round((rawScore - penalty) * 10) / 10,
+      rawScore: Number(rawScore),
       reason: penalty > 0 ? `${reason} (penalized -${penalty})` : reason,
     });
   };
@@ -349,7 +350,8 @@ export class DecodeArbiter {
     for (const item of this._ladder) {
       const eng = typeof item === 'string' ? item : item?.engine;
       if (!eng || eng === this._activeEngine || this._triedEngines.has(eng)) continue;
-      const baseScore = typeof item === 'object' && Number.isFinite(item.score) ? item.score : 50;
+      const baseScore = typeof item === 'object' && Number.isFinite(item.rawScore) ? item.rawScore :
+        (typeof item === 'object' && Number.isFinite(item.score) ? item.score : 50);
       const effective = baseScore - (this.penalties.get(eng) || 0);
       if (effective > bestScore) {
         bestScore = effective;
@@ -422,18 +424,18 @@ export class DecodeArbiter {
       return this._lastSnapshot;
     }
 
-    const deltaTotal = this._hasBaseline ? Math.max(0, totalFrames - this._prevTotalFrames) : totalFrames;
+    const deltaTotal = this._hasBaseline ? Math.max(0, totalFrames - this._prevTotalFrames) : 0;
     const deltaDropped = this._hasBaseline
       ? Math.max(0, droppedFrames - this._prevDroppedFrames)
-      : droppedFrames;
-    const stallDelta = this._hasBaseline ? Math.max(0, stallCount - this._prevStallCount) : stallCount;
+      : 0;
+    const stallDelta = this._hasBaseline ? Math.max(0, stallCount - this._prevStallCount) : 0;
 
     this._prevTotalFrames = totalFrames;
     this._prevDroppedFrames = droppedFrames;
     this._prevStallCount = stallCount;
     this._hasBaseline = true;
 
-    const dropRate = deltaTotal > 0 ? deltaDropped / deltaTotal : 0;
+    const dropRate = deltaTotal > 0 ? Math.min(1, deltaDropped / deltaTotal) : 0;
     const fps = Number.isFinite(m.fps)
       ? m.fps
       : deltaTotal > 0

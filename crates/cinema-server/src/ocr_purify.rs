@@ -1594,106 +1594,36 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn live_winrt_ocr_0839_bright_table_3line_and_0003_clean_license() {
-        let dir = Path::new(
-            r"C:\Users\十二\.gemini\antigravity\brain\a6d9535b-cfd8-47e0-b6c2-3c081e0fc60e\.user_uploaded",
-        );
-
-        // 1) 08:39 screenshot: 3-line corner gambling block over bright wooden table
-        let ad_path = dir.join("media_1798178073589_5a2f18ef.jpg");
-        if ad_path.exists() {
-            let bytes = std::fs::read(&ad_path).expect("read 08:39 screenshot");
+    #[ignore = "opt-in: provide authorized synthetic ad-block.png and clean-card.png via BIRO_OCR_TEST_FIXTURE_DIR"]
+    fn live_winrt_ocr_authorized_ad_block_and_clean_card() {
+        let dir = std::env::var_os("BIRO_OCR_TEST_FIXTURE_DIR")
+            .expect("set BIRO_OCR_TEST_FIXTURE_DIR to an explicitly authorized fixture directory");
+        for (name, expected) in [("ad-block.png", true), ("clean-card.png", false)] {
+            let bytes = std::fs::read(Path::new(&dir).join(name))
+                .expect("required authorized fixture not found");
             let resp = probe_image_bytes(&bytes, true);
-            println!(
-                "[WinRT OCR 08:39 bright-table 3-line] ok={} available={} engine={} elapsed_ms={} line_count={} is_ad={}",
-                resp.ok, resp.available, resp.engine, resp.elapsed_ms, resp.line_count, resp.is_ad
-            );
-            for (i, b) in resp.boxes.iter().enumerate() {
-                println!(
-                    "  box[{i}]: x0={:.4} y0={:.4} x1={:.4} y1={:.4} score={} text={:?}",
-                    b.x0, b.y0, b.x1, b.y1, b.score, b.text
-                );
-            }
-            assert!(resp.ok, "08:39 OCR failed: {:?}", resp.error);
-            assert!(
-                resp.is_ad,
-                "08:39 bright-table 3-line gambling block MUST be detected as ad!"
-            );
-            assert_eq!(
-                resp.boxes.len(),
-                1,
-                "expected 1 tight merged 3-line ad box on 08:39, got {:?}",
-                resp.boxes
-            );
-            let b = &resp.boxes[0];
-            assert!(
-                b.y0 <= 0.625 && b.y1 >= 0.700,
-                "box y=({:.4}..{:.4}) did not cover all 3 lines (官网 69107.com -> 抢庄牛牛 麻将胡了 炸金花): {:?}",
-                b.y0,
-                b.y1,
-                b
-            );
-            assert!(
-                b.text.contains("69107.com") && b.text.contains("麻") && b.text.contains("炸"),
-                "expected all 3 lines recognized in text, got: {:?}",
-                b.text
-            );
-        } else {
-            println!("Skipping 08:39 test: file not found at {}", ad_path.display());
-        }
-
-        // 2) 00:03 clean license screen: ONLY "网络剧片发行许可证 / 发证机关：上海广播电视局"
-        let clean_path = dir.join("media_1798177984290_3160b8e4.jpg");
-        if clean_path.exists() {
-            let bytes = std::fs::read(&clean_path).expect("read 00:03 clean screenshot");
-            let resp = probe_image_bytes(&bytes, true);
-            println!(
-                "[WinRT OCR 00:03 clean license] ok={} available={} engine={} elapsed_ms={} line_count={} is_ad={} boxes={:?}",
-                resp.ok, resp.available, resp.engine, resp.elapsed_ms, resp.line_count, resp.is_ad, resp.boxes
-            );
-            assert!(resp.ok, "00:03 OCR failed: {:?}", resp.error);
-            assert!(
-                !resp.is_ad,
-                "00:03 clean license screen MUST remain is_ad=false, got boxes={:?}",
-                resp.boxes
-            );
-        } else {
-            println!("Skipping 00:03 test: file not found at {}", clean_path.display());
+            assert!(resp.ok && resp.available, "OCR engine unavailable for authorized fixture");
+            assert_eq!(resp.is_ad, expected, "incorrect classification for {name}");
+            if expected { assert!(!resp.boxes.is_empty(), "no box for known ad fixture"); }
         }
     }
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn live_winrt_ocr_real_gambling_watermark_image() {
-        let path = Path::new(
-            r"C:\Users\十二\.gemini\antigravity\brain\a6d9535b-cfd8-47e0-b6c2-3c081e0fc60e\.user_uploaded\media_1798175609127_980d0e52.png",
-        );
-        if !path.exists() {
-            println!("Skipping live WinRT OCR test: sample image not found at {}", path.display());
-            return;
-        }
-
-        let bytes = std::fs::read(path).expect("read sample image");
+    #[ignore = "opt-in: provide authorized synthetic corner-ad.png via BIRO_OCR_TEST_FIXTURE_DIR"]
+    fn live_winrt_ocr_authorized_corner_sample() {
+        let dir = std::env::var_os("BIRO_OCR_TEST_FIXTURE_DIR")
+            .expect("set BIRO_OCR_TEST_FIXTURE_DIR to an explicitly authorized fixture directory");
+        let bytes = std::fs::read(Path::new(&dir).join("corner-ad.png"))
+            .expect("required authorized fixture not found");
         let resp = probe_image_bytes(&bytes, true);
-        println!(
-            "[WinRT OCR live test] ok={} available={} engine={} elapsed_ms={} line_count={} is_ad={}",
-            resp.ok, resp.available, resp.engine, resp.elapsed_ms, resp.line_count, resp.is_ad
-        );
-        for (i, b) in resp.boxes.iter().enumerate() {
-            println!(
-                "  box[{i}]: x0={:.4} y0={:.4} x1={:.4} y1={:.4} score={} text={:?}",
-                b.x0, b.y0, b.x1, b.y1, b.score, b.text
-            );
-        }
-        assert!(resp.ok, "OCR failed: {:?}", resp.error);
-        assert!(resp.available, "WinRT OCR not available");
-        assert!(resp.is_ad, "expected real gambling watermark to be detected as ad");
-        assert_eq!(
-            resp.boxes.len(),
-            1,
-            "expected exactly 1 tight ad box, got: {:?}",
-            resp.boxes
-        );
+        assert!(resp.ok && resp.available && resp.is_ad);
+        let b = resp.boxes.first().expect("missing bounding box on known synthetic ad");
+        let crop = [b.x0, b.y0, b.x1, b.y1];
+        assert!(b.x0 >= 0.0 && b.x1 <= 1.0 && b.x0 < b.x1);
+        assert!(b.y0 >= 0.0 && b.y1 <= 1.0 && b.y0 < b.y1);
+        let cropped = probe_image_bytes_with_crop(&bytes, true, Some(crop));
+        assert!(cropped.ok && cropped.is_ad, "known positive crop not confirmed");
     }
 
     #[cfg(target_os = "windows")]
@@ -1709,15 +1639,6 @@ mod tests {
         assert_eq!(score_line(&subtitle2).score, 0);
         assert!(classify_ad_lines(&[subtitle2], true).is_empty());
 
-        let base_dir = Path::new(
-            r"C:\Users\十二\.gemini\antigravity\brain\a6d9535b-cfd8-47e0-b6c2-3c081e0fc60e\.user_uploaded",
-        );
-        let real_names = [
-            "media_1798176577863_db2814d2.jpg",
-            "media_1798176611277_f97fa608.jpg",
-            "media_1798176647569_71ac39b8.jpg",
-        ];
-
         // Build a valid blank synthetic PNG for fallback/negative image probing.
         let blank_png = {
             let img = image::RgbaImage::from_pixel(320, 180, image::Rgba([24, 24, 28, 255]));
@@ -1728,64 +1649,23 @@ mod tests {
             Arc::new(buf.into_inner())
         };
 
-        let mut samples: Vec<(String, Arc<Vec<u8>>, bool)> = Vec::new();
-        for name in real_names {
-            let p = base_dir.join(name);
-            if p.exists() {
-                let bytes = Arc::new(std::fs::read(&p).expect("read user screenshot"));
-                samples.push((name.to_string(), bytes, true));
-            } else {
-                println!("Note: optional real screenshot not present on disk: {}", p.display());
-            }
-        }
-
-        // First warm up the permanent cached OcrEngine and inspect each real screenshot individually.
-        let warmup = probe_image_bytes(&blank_png, true);
-        assert!(warmup.ok, "warmup OCR failed: {:?}", warmup.error);
-        assert!(!warmup.is_ad, "blank image must not be flagged as ad");
-        println!(
-            "[WinRT OCR warmup] engine={} elapsed_ms={} is_ad={}",
-            warmup.engine, warmup.elapsed_ms, warmup.is_ad
-        );
-
-        let mut detected_crops: Vec<(String, Arc<Vec<u8>>, [f32; 4])> = Vec::new();
-        for (name, bytes, expect_ad) in &samples {
-            let resp = probe_image_bytes(bytes, true);
-            println!(
-                "[WinRT OCR real sample {name}] ok={} elapsed_ms={} line_count={} is_ad={} boxes={:?}",
-                resp.ok, resp.elapsed_ms, resp.line_count, resp.is_ad, resp.boxes
-            );
-            assert!(resp.ok, "{name} OCR failed: {:?}", resp.error);
-            assert_eq!(
-                resp.is_ad, *expect_ad,
-                "{name} expected is_ad={expect_ad}, got {} (boxes={:?})",
-                resp.is_ad, resp.boxes
-            );
-            if let Some(b) = resp.boxes.first() {
-                detected_crops.push((name.clone(), bytes.clone(), [b.x0, b.y0, b.x1, b.y1]));
-            }
-        }
-
-        // Verify optional crop re-verification maps boxes back into full-frame [0..1] space cleanly & fast.
-        for (name, bytes, crop) in detected_crops {
-            let crop_resp = probe_image_bytes_with_crop(&bytes, true, Some(crop));
-            println!(
-                "[WinRT OCR crop re-verify {name}] crop={crop:?} ok={} elapsed_ms={} line_count={} is_ad={} boxes={:?}",
-                crop_resp.ok, crop_resp.elapsed_ms, crop_resp.line_count, crop_resp.is_ad, crop_resp.boxes
-            );
-            assert!(crop_resp.ok, "crop re-verify {name} failed: {:?}", crop_resp.error);
-            assert!(crop_resp.is_ad, "crop re-verify {name} should keep is_ad=true");
-            for b in &crop_resp.boxes {
-                assert!(b.x0 >= 0.0 && b.x1 <= 1.0 && b.x0 < b.x1);
-                assert!(b.y0 >= 0.0 && b.y1 <= 1.0 && b.y0 < b.y1);
-                let cx = (b.x0 + b.x1) * 0.5;
-                let cy = (b.y0 + b.y1) * 0.5;
-                assert!(
-                    cx >= (crop[0] - 0.05) && cx <= (crop[2] + 0.05)
-                        && cy >= (crop[1] - 0.05) && cy <= (crop[3] + 0.05),
-                    "remapped box center ({cx:.3}, {cy:.3}) outside crop {crop:?}"
-                );
-            }
+        // Do not auto-discover user screenshots. Two in-memory, generated negative images
+        // exercise real WinRT, crop mapping and concurrency without access to personal media.
+        let bars = image::RgbaImage::from_fn(320, 180, |x, y| {
+            if x > 76 && x < 242 && y > 48 && y < 114 {
+                image::Rgba([192, 204, 216, 255])
+            } else { image::Rgba([24, 32, 40, 255]) }
+        });
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(bars).write_to(&mut data, image::ImageFormat::Png)
+            .expect("encode synthetic shape");
+        let samples: Vec<(String, Arc<Vec<u8>>, bool)> = vec![
+            ("synthetic_blank".into(), blank_png.clone(), false),
+            ("synthetic_shape".into(), Arc::new(data.into_inner()), false),
+        ];
+        for (name, bytes, _) in &samples {
+            let cropped = probe_image_bytes_with_crop(bytes, true, Some([0.12, 0.14, 0.88, 0.82]));
+            assert!(cropped.ok && cropped.available && !cropped.is_ad, "false positive crop in {name}");
         }
 
         // Malformed bytes must fail cleanly without panicking or crashing the permanent worker.

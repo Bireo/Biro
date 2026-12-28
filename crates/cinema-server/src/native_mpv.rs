@@ -11,6 +11,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const PIPE_PATH: &str = r"\\.\pipe\biro-mpv-ipc";
+#[path = "native_mpv_ipc.rs"]
+mod ipc;
 const BUNDLED_ALPHA_DEBLEND_GLSL: &str =
     include_str!("../../../assets/shaders/alpha_deblend_purify.glsl");
 
@@ -487,6 +489,7 @@ pub struct ResolvedNativeLaunchPlan {
     pub effective_hwdec: String,
     pub gpu_api: String,
     pub uses_vapoursynth: bool,
+    pub effective_rtx_hdr: bool,
     pub embedded: bool,
     pub active_shaders: Vec<String>,
     pub shader_paths: Vec<PathBuf>,
@@ -515,6 +518,10 @@ pub struct NativePlayerSessionInfo {
     pub gpu_api: String,
     pub uses_vapoursynth: bool,
     pub rtx_hdr: bool,
+    // Resolved request, not evidence that an NVIDIA driver actually applied it.
+    pub effective_rtx_hdr: bool,
+    pub runtime_confirmed: bool,
+    pub gpu_identity: Option<Value>,
     pub deband: bool,
     pub lut: String,
     pub audio_dsp: String,
@@ -545,7 +552,7 @@ pub fn resolve_native_launch_plan(
     // 2) Live Cinema:    cinema / rtx_vsr / art_cnn_c4_f32 (+ legacy art_cnn_c4_f16 / dlss_detail / ultra_4k)
     // 3) Anime Pro:      anime / anime4k_large (+ legacy anime4k_small / anime4k_medium)
     // 4) Flagship AI:    flagship / span_onnx / animejanai_onnx (+ legacy real_esrgan_onnx / anime_janai_onnx)
-    let (tier, mut effective_super_res) = match req.super_res.as_str() {
+    let (mut tier, mut effective_super_res) = match req.super_res.as_str() {
         "off" | "" => ("off".to_string(), "off".to_string()),
         "light" | "fsr_easu" => ("FSR".to_string(), "fsr_easu".to_string()),
         "cas_light" => ("FSR".to_string(), "cas_light".to_string()),
@@ -604,6 +611,42 @@ pub fn resolve_native_launch_plan(
         effective_super_res = "art_cnn_c4_f32".to_string();
     }
 
+    // Resolve frame interpolation + L4/RIFE VRAM mutual exclusion (<10240 MB)
+    let wants_rife = matches!(
+        req.interp.as_str(),
+        "rife_60fps" | "rife_lite_half_scale" | "rife_lite_full" | "rife_high_full"
+    );
+    let mut active_rife_vpy: Option<&Path> = None;
+    let effective_interp = if wants_rife {
+        if tier == "L4" && env.vram_mb < 10_240 {
+            warnings.push(
+                "6–8GB 显存下 L4 ONNX 超分与 RIFE 补帧互斥，已自动切换为影院平滑防爆卡".into(),
+            );
+            "display_resample".to_string()
+        } else if let Some(vpy) = env.rife_vpy {
+            active_rife_vpy = Some(vpy);
+            "rife_60fps".to_string()
+        } else {
+            return Err(
+                "尚未安装「真 AI 补帧引擎包 (RIFE v4.25 + VapourSynth)」，请先下载安装".into(),
+            );
+        }
+    } else if matches!(req.interp.as_str(), "display_resample" | "temporal_smooth") {
+        "display_resample".to_string()
+    } else {
+        "off".to_string()
+    };
+
+    let uses_vapoursynth = active_l4_vpy.is_some() || active_rife_vpy.is_some();
+    if uses_vapoursynth && effective_super_res == "rtx_vsr" {
+        warnings.push("VapourSynth 已占用复制式解码链路，RTX VSR 不会生效；已选择 ArtCNN 着色器回退".into());
+        effective_super_res = "art_cnn_c4_f32".into();
+    }
+    let effective_rtx_hdr = req.rtx_hdr && !uses_vapoursynth && hwdec_req != "sw";
+    if req.rtx_hdr && !effective_rtx_hdr {
+        warnings.push("当前解码/滤镜链路无法同时应用 RTX HDR，保留普通色彩管理".into());
+    }
+
     // Collect GLSL shaders in strict pass order:
     //   1) Pre-upscale purify: letterbox_purify.glsl, alpha_deblend_purify.glsl
     //   2) Super-resolution:   FSR / CAS+ / ArtCNN / Anime4K
@@ -650,12 +693,23 @@ pub fn resolve_native_launch_plan(
             "art_cnn_c4_f32" => &["ArtCNN_C4F32.glsl"],
             _ => &[],
         };
-        for f in list {
-            let p = env.shaders_dir.join(f);
-            if p.is_file() {
-                active_shaders.push((*f).to_string());
-                shader_paths.push(p);
+        let selected_list: &[&str] = if list.iter().all(|f| env.shaders_dir.join(f).is_file()) {
+            list
+        } else {
+            warnings.push(format!("超分着色器链不完整: {}，回退至基础缩放", list.join(", ")));
+            if env.shaders_dir.join("FSR.glsl").is_file() {
+                tier = "FSR".into();
+                effective_super_res = "fsr_easu".into();
+                &["FSR.glsl"]
+            } else {
+                tier = "off".into();
+                effective_super_res = "off".into();
+                &[]
             }
+        };
+        for f in selected_list {
+            active_shaders.push((*f).to_string());
+            shader_paths.push(env.shaders_dir.join(f));
         }
     }
     if req.split_compare.is_some() {
@@ -665,32 +719,6 @@ pub fn resolve_native_launch_plan(
             shader_paths.push(sp);
         }
     }
-
-    // Resolve frame interpolation + L4/RIFE VRAM mutual exclusion (<10240 MB)
-    let wants_rife = matches!(
-        req.interp.as_str(),
-        "rife_60fps" | "rife_lite_half_scale" | "rife_lite_full" | "rife_high_full"
-    );
-    let mut active_rife_vpy: Option<&Path> = None;
-    let effective_interp = if wants_rife {
-        if tier == "L4" && env.vram_mb < 10_240 {
-            warnings.push(
-                "6–8GB 显存下 L4 ONNX 超分与 RIFE 补帧互斥，已自动切换为影院平滑防爆卡".into(),
-            );
-            "display_resample".to_string()
-        } else if let Some(vpy) = env.rife_vpy {
-            active_rife_vpy = Some(vpy);
-            "rife_60fps".to_string()
-        } else {
-            return Err(
-                "尚未安装「真 AI 补帧引擎包 (RIFE v4.25 + VapourSynth)」，请先下载安装".into(),
-            );
-        }
-    } else if matches!(req.interp.as_str(), "display_resample" | "temporal_smooth") {
-        "display_resample".to_string()
-    } else {
-        "off".to_string()
-    };
 
     let embedded = req.wid.map(|w| w > 0).unwrap_or(false);
     let mut args = vec![
@@ -728,8 +756,8 @@ pub fn resolve_native_launch_plan(
         ));
     }
 
-    if req.start_sec > 2.0 {
-        args.push(format!("--start={:.1}", req.start_sec));
+    if req.start_sec.is_finite() && req.start_sec > 0.0 {
+        args.push(format!("--start={:.3}", req.start_sec));
     }
     if let Some(spd) = req.speed.filter(|v| v.is_finite()) {
         let clamped = spd.clamp(0.25, 4.0);
@@ -778,13 +806,11 @@ pub fn resolve_native_launch_plan(
         args.push(format!("--af={af}"));
     }
 
-    let uses_vapoursynth = active_l4_vpy.is_some() || active_rife_vpy.is_some();
-
     // On Windows, native D3D11 + DXGI Flip-Model + d3d11va avoids hybrid-GPU Vulkan init latency
     // and CUDA->Vulkan stride corruption on non-mod16 streams while keeping full libplacebo/GLSL shader support.
     // When VapourSynth (RIFE 60fps / L4 ONNX) is active, use d3d11va-copy so mpv passes hardware-decoded
     // YUV frames directly into VapourSynth DirectML without zero-copy D3D11 surface rejection.
-    let wants_vulkan = hwdec_req == "vulkan" && effective_super_res != "rtx_vsr" && !req.rtx_hdr;
+    let wants_vulkan = hwdec_req == "vulkan" && effective_super_res != "rtx_vsr" && !effective_rtx_hdr;
     let gpu_api: String;
     let effective_hwdec: String;
     let mut vf_entries: Vec<String> = Vec::new();
@@ -805,16 +831,16 @@ pub fn resolve_native_launch_plan(
         args.push("--d3d11-flip=yes".to_string());
         if uses_vapoursynth {
             args.push("--hwdec=d3d11va-copy".to_string());
-            effective_hwdec = "d3d11va-copy (D3D11 + VapourSynth DirectML)".to_string();
+            effective_hwdec = "d3d11va-copy (D3D11 / CPU 回读 + VapourSynth)".to_string();
         } else {
             args.push("--hwdec=d3d11va".to_string());
-            effective_hwdec = "d3d11va (D3D11 零拷贝硬解)".to_string();
+            effective_hwdec = "d3d11va (D3D11 硬解，实际表面复制需验证)".to_string();
             let mut opts = Vec::new();
             if effective_super_res == "rtx_vsr" {
                 opts.push("scaling-mode=nvidia");
                 opts.push("scale=2");
             }
-            if req.rtx_hdr {
+            if effective_rtx_hdr {
                 opts.push("nvidia-true-hdr");
             }
             if !opts.is_empty() {
@@ -831,6 +857,13 @@ pub fn resolve_native_launch_plan(
         .filter(|p| p.is_dir())
         .map(|p| p.to_path_buf());
 
+    // Temporal interpolation stays on source-sized frames; an explicitly selected
+    // L4 spatial stage can consume the new cadence. Never upscale then downscale.
+    if let Some(vpy) = active_rife_vpy {
+        let vf = format_vapoursynth_vf(vpy);
+        args.push(format!("--vf-append={vf}"));
+        vf_entries.push(vf);
+    }
     let backend = if let Some(vpy) = active_l4_vpy {
         let vf = format_vapoursynth_vf(vpy);
         args.push(format!("--vf-append={vf}"));
@@ -849,9 +882,7 @@ pub fn resolve_native_launch_plan(
                 .join(";");
             args.push(format!("--glsl-shaders={joined}"));
         }
-        if req.rtx_hdr {
-            "mpv gpu-next (D3D11 + L4 ONNX DirectML + RTX HDR)".to_string()
-        } else if gpu_api == "d3d11" {
+        if gpu_api == "d3d11" {
             "mpv gpu-next (D3D11 + L4 ONNX DirectML)".to_string()
         } else {
             "mpv gpu-next (Vulkan + L4 ONNX DirectML)".to_string()
@@ -865,7 +896,11 @@ pub fn resolve_native_launch_plan(
                 .join(";");
             args.push(format!("--glsl-shaders={joined}"));
         }
-        "mpv gpu-next (D3D11 + RTX VSR 2x/HDR)".to_string()
+        if effective_rtx_hdr {
+            "mpv gpu-next (D3D11 + RTX VSR / HDR 已选)".to_string()
+        } else {
+            "mpv gpu-next (D3D11 + RTX VSR 已选)".to_string()
+        }
     } else {
         if !shader_paths.is_empty() {
             let joined = shader_paths
@@ -875,8 +910,8 @@ pub fn resolve_native_launch_plan(
                 .join(";");
             args.push(format!("--glsl-shaders={joined}"));
         }
-        if req.rtx_hdr {
-            "mpv gpu-next (D3D11 + libplacebo + RTX HDR)".to_string()
+        if effective_rtx_hdr {
+            "mpv gpu-next (D3D11 + libplacebo + RTX HDR 已选)".to_string()
         } else if gpu_api == "d3d11" {
             "mpv gpu-next (D3D11 libplacebo)".to_string()
         } else {
@@ -885,9 +920,6 @@ pub fn resolve_native_launch_plan(
     };
 
     if let Some(vpy) = active_rife_vpy {
-        let vf = format_vapoursynth_vf(vpy);
-        args.push(format!("--vf-append={vf}"));
-        vf_entries.push(vf);
         args.push("--video-sync=display-resample".to_string());
         args.push("--blend-subtitles=no".to_string());
         if vs_env_dir.is_none() {
@@ -910,6 +942,7 @@ pub fn resolve_native_launch_plan(
         effective_hwdec,
         gpu_api,
         uses_vapoursynth,
+        effective_rtx_hdr,
         embedded,
         active_shaders,
         shader_paths,
@@ -921,6 +954,16 @@ pub fn resolve_native_launch_plan(
         args,
         vs_env_dir,
     })
+}
+
+fn selected_vs_backend(requested: &str, tensorrt_ready: bool) -> &'static str {
+    let cuda_confirmed = std::env::var("BIRO_TRT_DEVICE_ID").ok()
+        .and_then(|s| s.parse::<u32>().ok()).is_some();
+    if tensorrt_ready && cuda_confirmed && matches!(requested.to_ascii_lowercase().as_str(), "trt" | "tensorrt") {
+        "tensorrt"
+    } else {
+        "directml"
+    }
 }
 
 struct RunningMpv {
@@ -937,6 +980,8 @@ struct RunningMpv {
 #[derive(Clone, Default)]
 pub struct NativeMpvController {
     inner: Arc<Mutex<Option<RunningMpv>>>,
+    // Serialize lifecycle / full hot configurations, not high-frequency observations.
+    configuration_lock: Arc<Mutex<()>>,
 }
 
 impl NativeMpvController {
@@ -963,16 +1008,23 @@ impl NativeMpvController {
     }
 
     pub fn stop(&self) -> bool {
+        let Ok(_operation) = self.configuration_lock.lock() else { return false };
+        self.stop_unlocked()
+    }
+
+    fn stop_unlocked(&self) -> bool {
         let mut guard = match self.inner.lock() {
             Ok(g) => g,
             Err(_) => return false,
         };
-        let _ = send_mpv_ipc_json(&json!({ "command": ["quit"] }));
         if let Some(mut run) = guard.take() {
+            let _ = send_mpv_ipc_json(&json!({ "command": ["quit"] }));
             let _ = run.child.kill();
             let _ = run.child.wait();
+            ipc::invalidate();
             return true;
         }
+        ipc::invalidate();
         false
     }
 
@@ -985,13 +1037,28 @@ impl NativeMpvController {
         if !mpv_exe.is_file() {
             return Err("尚未安装「原生 GPU-Next 影院内核 (mpv)」，请先在扩展包中一键下载".into());
         }
-        self.stop();
+        let _operation = self.configuration_lock.lock().map_err(|_| "播放器配置锁不可用".to_string())?;
+        self.stop_unlocked();
         ensure_alpha_deblend_shader(env.shaders_dir);
 
         let plan = resolve_native_launch_plan(env, req)?;
 
         let mut cmd = Command::new(mpv_exe);
         cmd.args(&plan.args);
+        #[cfg(windows)]
+        let preferred_gpu = core_hw::probe_preferred_dxgi_adapter();
+        #[cfg(windows)]
+        let gpu_identity = preferred_gpu.as_ref().and_then(|g| serde_json::to_value(g).ok());
+        #[cfg(not(windows))]
+        let gpu_identity = None;
+        #[cfg(windows)]
+        if let Some(g) = preferred_gpu.as_ref() {
+            if plan.gpu_api == "d3d11" && (plan.uses_vapoursynth || plan.effective_super_res == "rtx_vsr" || plan.effective_rtx_hdr) {
+                cmd.arg(format!("--d3d11-adapter={}", g.gpu_name));
+            }
+            cmd.env("BIRO_DML_DEVICE_ID", g.adapter_index.to_string());
+        }
+        cmd.env("BIRO_TARGET_FPS", "60");
 
         // Always mount Portable VapourSynth + VS-ORT + optional NVIDIA TensorRT (vstrt) DLLs
         // so live IPC vf hot-swapping into RIFE / Real-ESRGAN / SPAN / AnimeJaNai works with zero restarts.
@@ -1001,13 +1068,11 @@ impl NativeMpvController {
             "directml" | "dml" => "directml",
             _ => "auto",
         };
-        let effective_vs_backend = if requested_vs_backend == "directml" {
-            "directml".to_string()
-        } else if env.tensorrt_ready {
-            "tensorrt".to_string()
-        } else {
-            "directml".to_string()
-        };
+        let effective_vs_backend = selected_vs_backend(requested_vs_backend, env.tensorrt_ready).to_string();
+        let mut warnings = plan.warnings.clone();
+        if requested_vs_backend == "tensorrt" && effective_vs_backend != "tensorrt" {
+            warnings.push("TensorRT CUDA 设备序号尚未显式确认，使用 DirectML 路径".into());
+        }
         if let Some(vs_dir) = &plan.vs_env_dir {
             if vs_dir.is_dir() {
                 let plugins_dir = vs_dir.join("vs-plugins");
@@ -1062,13 +1127,16 @@ impl NativeMpvController {
             gpu_api: plan.gpu_api,
             uses_vapoursynth: plan.uses_vapoursynth,
             rtx_hdr: req.rtx_hdr,
+            effective_rtx_hdr: plan.effective_rtx_hdr,
+            runtime_confirmed: false,
+            gpu_identity,
             deband: req.deband,
             lut: req.lut.clone(),
             audio_dsp: req.audio_dsp.clone(),
             active_shaders: plan.active_shaders,
             backend: plan.backend,
             vs_backend: effective_vs_backend,
-            warnings: plan.warnings,
+            warnings,
         };
 
         if let Ok(mut g) = self.inner.lock() {
@@ -1116,6 +1184,7 @@ impl NativeMpvController {
         env: &NativeLaunchEnv<'_>,
         upd: &NativeHotUpdateReq,
     ) -> Result<Value, String> {
+        let _operation = self.configuration_lock.lock().map_err(|_| "播放器配置锁不可用".to_string())?;
         ensure_alpha_deblend_shader(env.shaders_dir);
         let (
             cur,
@@ -1189,13 +1258,7 @@ impl NativeMpvController {
         };
         let plan = resolve_native_launch_plan(env, &probe_req)?;
 
-        let desired_eff_backend = if next_vs_backend.eq_ignore_ascii_case("directml") {
-            "directml"
-        } else if env.tensorrt_ready {
-            "tensorrt"
-        } else {
-            "directml"
-        };
+        let desired_eff_backend = selected_vs_backend(&next_vs_backend, env.tensorrt_ready);
         // Zero-restart live IPC switching across Off / FSR / Anime4K / ArtCNN / RTX VSR 2x / RTX HDR /
         // Alpha Deblend / Letterbox Purify / VapourSynth RIFE 60fps / SPAN / AnimeJaNai!
         // Only relaunch when gpu_api, hwdec_mode, or BIRO_VS_BACKEND (TensorRT <-> DirectML) changes.
@@ -1212,6 +1275,7 @@ impl NativeMpvController {
             }));
         }
 
+        let mut commands: Vec<Value> = Vec::new();
         // Apply live `hwdec` + `vf` filter chain (empty, d3d11vpp RTX VSR 2x/HDR, and/or vapoursynth=file="...")
         // without restarting mpv.exe. Switch hwdec between d3d11va-copy (for VapourSynth) and d3d11va (for d3d11vpp).
         if upd.super_res.is_some() || upd.rtx_hdr.is_some() || upd.interp.is_some() {
@@ -1222,26 +1286,14 @@ impl NativeMpvController {
                     "d3d11va"
                 };
                 if !plan.uses_vapoursynth {
-                    let _ = self.send_command(json!(["set_property", "vf", ""]));
-                    let _ = self.send_command(json!(["set_property", "hwdec", target_hwdec]));
+                    commands.push(json!(["set_property", "vf", ""]));
+                    commands.push(json!(["set_property", "hwdec", target_hwdec]));
                 } else {
-                    let _ = self.send_command(json!(["set_property", "hwdec", target_hwdec]));
+                    commands.push(json!(["set_property", "hwdec", target_hwdec]));
                 }
             }
             let vf_str = plan.vf_entries.join(",");
-            let vf_res = self.send_command(json!(["set_property", "vf", vf_str]));
-            let vf_failed = vf_res
-                .as_ref()
-                .map(|v| v.get("error").and_then(|e| e.as_str()) != Some("success"))
-                .unwrap_or(true);
-            if vf_failed && !plan.vf_entries.is_empty() {
-                return Ok(json!({
-                    "applied": false,
-                    "running": true,
-                    "needs_relaunch": true,
-                    "warnings": plan.warnings,
-                }));
-            }
+            commands.push(json!(["set_property", "vf", vf_str]));
         }
 
         // Apply live GLSL shader chain update when SR / letterbox / alpha_purify / split changed
@@ -1257,35 +1309,35 @@ impl NativeMpvController {
                 .iter()
                 .map(|p| p.to_string_lossy().to_string())
                 .collect();
-            let _ = self.send_command(json!(["set_property", "glsl-shaders", shader_list]));
-            let _ = self.send_command(json!(["set_property", "glsl-shader-opts", plan.shader_opts]));
+            commands.push(json!(["set_property", "glsl-shaders", shader_list]));
+            commands.push(json!(["set_property", "glsl-shader-opts", plan.shader_opts]));
         }
         if upd.audio_dsp.is_some() {
             let af_val = audio_dsp_af_filter(next_audio_dsp.as_str()).unwrap_or("");
-            let _ = self.send_command(json!(["set_property", "af", af_val]));
+            commands.push(json!(["set_property", "af", af_val]));
         }
         if let Some(db) = upd.deband {
-            let _ = self.send_command(json!(["set_property", "deband", db]));
+            commands.push(json!(["set_property", "deband", db]));
         }
         if upd.lut.is_some() {
             if let Some(cube_path) = &plan.lut_cube_path {
-                let _ = self.send_command(json!(["set_property", "contrast", 0]));
-                let _ = self.send_command(json!(["set_property", "saturation", 0]));
-                let _ = self.send_command(json!(["set_property", "gamma", 0]));
-                let _ = self.send_command(json!(["set_property", "brightness", 0]));
-                let _ = self.send_command(json!([
+                commands.push(json!(["set_property", "contrast", 0]));
+                commands.push(json!(["set_property", "saturation", 0]));
+                commands.push(json!(["set_property", "gamma", 0]));
+                commands.push(json!(["set_property", "brightness", 0]));
+                commands.push(json!([
                     "set_property",
                     "lut",
                     cube_path.to_string_lossy().to_string()
                 ]));
-                let _ = self.send_command(json!(["set_property", "lut-type", "normalized"]));
+                commands.push(json!(["set_property", "lut-type", "normalized"]));
             } else {
-                let _ = self.send_command(json!(["set_property", "lut", ""]));
+                commands.push(json!(["set_property", "lut", ""]));
                 let (c, s, g, b) = lut_eq_params(next_lut.as_str());
-                let _ = self.send_command(json!(["set_property", "contrast", c]));
-                let _ = self.send_command(json!(["set_property", "saturation", s]));
-                let _ = self.send_command(json!(["set_property", "gamma", g]));
-                let _ = self.send_command(json!(["set_property", "brightness", b]));
+                commands.push(json!(["set_property", "contrast", c]));
+                commands.push(json!(["set_property", "saturation", s]));
+                commands.push(json!(["set_property", "gamma", g]));
+                commands.push(json!(["set_property", "brightness", b]));
             }
         }
         if upd.interp.is_some() || plan.effective_interp != cur.effective_interp {
@@ -1294,22 +1346,39 @@ impl NativeMpvController {
                 "display_resample" => ("display-resample", true),
                 _ => ("audio", false),
             };
-            let _ = self.send_command(json!(["set_property", "video-sync", sync_mode]));
-            let _ = self.send_command(json!(["set_property", "interpolation", interp_flag]));
+            commands.push(json!(["set_property", "video-sync", sync_mode]));
+            commands.push(json!(["set_property", "interpolation", interp_flag]));
             if plan.effective_interp != "off" {
-                let _ = self.send_command(json!(["set_property", "blend-subtitles", "no"]));
+                commands.push(json!(["set_property", "blend-subtitles", "no"]));
             }
         }
         if let Some(spd) = upd.speed.filter(|v| v.is_finite()) {
-            let _ = self.send_command(json!(["set_property", "speed", spd.clamp(0.25, 4.0)]));
+            commands.push(json!(["set_property", "speed", spd.clamp(0.25, 4.0)]));
         }
         if let Some(vol) = upd.volume.filter(|v| v.is_finite()) {
-            let _ = self.send_command(json!(["set_property", "volume", vol.clamp(0.0, 100.0)]));
+            commands.push(json!(["set_property", "volume", vol.clamp(0.0, 100.0)]));
         }
         if let Some(m) = upd.muted {
-            let _ = self.send_command(json!(["set_property", "mute", m]));
+            commands.push(json!(["set_property", "mute", m]));
         }
 
+        // Confirm command replies before committing configured values; preserve old
+        // properties on a partial hot-update failure whenever mpv supports rollback.
+        let mut touched: Vec<String> = commands.iter()
+            .filter_map(|cmd| cmd.get(1).and_then(Value::as_str).map(str::to_string))
+            .collect();
+        touched.sort();
+        touched.dedup();
+        let names = touched.iter().map(String::as_str).collect::<Vec<_>>();
+        let previous = query_mpv_properties(&names);
+        if let Err(error) = ipc::commands(commands) {
+            let restore = previous.iter().map(|(prop, value)| json!(["set_property", prop, value])).collect::<Vec<_>>();
+            let complete = restore.len() == touched.len();
+            let restored = ipc::commands(restore).is_ok() && complete;
+            return Err(format!("{error}；{}", if restored { "已恢复原配置" } else { "部分状态无法确认，请重新切换播放器" }));
+        }
+        let confirmed_state = query_mpv_properties(&["vf", "glsl-shaders", "hwdec-current"]);
+        let runtime_confirmed = confirmed_state.contains_key("vf") && confirmed_state.contains_key("hwdec-current");
         let updated = if let Ok(mut guard) = self.inner.lock() {
             if let Some(run) = guard.as_mut() {
                 run.info.tier = plan.tier;
@@ -1319,6 +1388,9 @@ impl NativeMpvController {
                 run.info.effective_interp = plan.effective_interp;
                 run.info.uses_vapoursynth = plan.uses_vapoursynth;
                 run.info.rtx_hdr = next_rtx_hdr;
+                run.info.effective_rtx_hdr = plan.effective_rtx_hdr;
+                run.info.runtime_confirmed = runtime_confirmed;
+                run.info.effective_hwdec = plan.effective_hwdec.clone();
                 run.info.deband = next_deband;
                 run.info.lut = next_lut;
                 run.info.audio_dsp = next_audio_dsp;
@@ -1339,8 +1411,8 @@ impl NativeMpvController {
         };
 
         Ok(json!({
-            "applied": true,
-            "running": true,
+            "applied": updated.is_some(),
+            "running": updated.is_some(),
             "needs_relaunch": false,
             "session": updated,
         }))
@@ -1385,6 +1457,12 @@ impl NativeMpvController {
             "aid",
             "sid",
             "track-list",
+            "current-vo",
+            "options/gpu-api",
+            "video-params/primaries",
+            "video-params/gamma",
+            "video-out-params/primaries",
+            "video-out-params/gamma",
         ]);
 
         let tracks = props
@@ -1421,6 +1499,21 @@ impl NativeMpvController {
             "aid": props.get("aid").cloned().unwrap_or(Value::Null),
             "sid": props.get("sid").cloned().unwrap_or(Value::Null),
             "tracks": tracks,
+            "runtime": {
+                "confirmed": props.contains_key("hwdec-current") && props.contains_key("vf"),
+                "gpu_api_option": props.get("options/gpu-api").cloned().unwrap_or(Value::Null),
+                "current_vo": props.get("current-vo").cloned().unwrap_or(Value::Null),
+                "hwdec_current": props.get("hwdec-current").cloned().unwrap_or(Value::Null),
+                "active_vf": props.get("vf").cloned().unwrap_or(Value::Null),
+                "active_shaders": props.get("glsl-shaders").cloned().unwrap_or(Value::Null),
+                "video_out_w": props.get("video-out-params/w").cloned().unwrap_or(Value::Null),
+                "video_out_h": props.get("video-out-params/h").cloned().unwrap_or(Value::Null),
+                "estimated_vf_fps": props.get("estimated-vf-fps").cloned().unwrap_or(Value::Null),
+                "source_primaries": props.get("video-params/primaries").cloned().unwrap_or(Value::Null),
+                "source_transfer": props.get("video-params/gamma").cloned().unwrap_or(Value::Null),
+                "output_primaries": props.get("video-out-params/primaries").cloned().unwrap_or(Value::Null),
+                "output_transfer": props.get("video-out-params/gamma").cloned().unwrap_or(Value::Null),
+            },
         })
     }
 }
@@ -1439,83 +1532,12 @@ fn parse_mpv_property_response(line: &str, expected_req_id: u64) -> Option<Optio
 }
 
 fn query_mpv_properties(props: &[&str]) -> std::collections::HashMap<String, Value> {
-    let mut out = std::collections::HashMap::new();
-    #[cfg(target_os = "windows")]
-    {
-        use std::fs::OpenOptions;
-        use std::io::{BufRead, BufReader, Write};
-        let Ok(mut pipe) = OpenOptions::new().read(true).write(true).open(PIPE_PATH) else {
-            return out;
-        };
-        let mut req_ids: Vec<(u64, &str)> = Vec::with_capacity(props.len());
-        for (idx, prop) in props.iter().enumerate() {
-            let req_id = (idx as u64) + 101;
-            let payload = json!({
-                "command": ["get_property", prop],
-                "request_id": req_id,
-            });
-            let line = format!("{payload}\n");
-            if pipe.write_all(line.as_bytes()).is_err() {
-                return out;
-            }
-            req_ids.push((req_id, *prop));
-        }
-        let _ = pipe.flush();
-
-        let mut reader = BufReader::new(pipe);
-        let mut remaining = req_ids.len();
-        // Bound reads so noisy unsolicited mpv events can never stall this call
-        for _ in 0..(req_ids.len() * 6 + 12) {
-            if remaining == 0 {
-                break;
-            }
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    for (req_id, prop) in &req_ids {
-                        if let Some(maybe_val) = parse_mpv_property_response(&line, *req_id) {
-                            if let Some(v) = maybe_val {
-                                out.insert((*prop).to_string(), v);
-                            }
-                            remaining = remaining.saturating_sub(1);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = props;
-    }
-    out
+    ipc::properties(props)
 }
 
 fn send_mpv_ipc_json(payload: &Value) -> Result<Value, String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::fs::OpenOptions;
-        use std::io::{BufRead, BufReader, Write};
-        let mut pipe = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(PIPE_PATH)
-            .map_err(|e| format!("连接 mpv IPC 通道失败: {e}"))?;
-        let line = format!("{}\n", payload);
-        pipe.write_all(line.as_bytes())
-            .map_err(|e| format!("写入 mpv IPC 失败: {e}"))?;
-        let mut reader = BufReader::new(pipe);
-        let mut resp = String::new();
-        let _ = reader.read_line(&mut resp);
-        serde_json::from_str(&resp).or_else(|_| Ok(json!({ "raw": resp.trim() })))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = payload;
-        Err("原生 mpv IPC 仅在 Windows 桌面端启用".into())
-    }
+    let command = payload.get("command").cloned().ok_or_else(|| "mpv IPC 缺少 command".to_string())?;
+    ipc::command(command)
 }
 
 #[cfg(test)]
@@ -1735,6 +1757,8 @@ mod tests {
         assert!(plan_12gb.args.iter().any(|a| a == r#"--vf-append=vapoursynth=file="C:/Biro/enhancer-pack/scripts/sr_l4_span.vpy""#));
         assert!(plan_12gb.args.iter().any(|a| a == r#"--vf-append=vapoursynth=file="C:/Biro/enhancer-pack/scripts/rife_60fps.vpy""#));
         assert!(plan_12gb.warnings.is_empty());
+        assert!(plan_12gb.vf_entries[0].contains("rife_60fps.vpy"));
+        assert!(plan_12gb.vf_entries[1].contains("sr_l4_span.vpy"));
 
         let _ = std::fs::remove_dir_all(&shaders);
     }

@@ -45,12 +45,17 @@ struct BiroWebView: UIViewRepresentable {
         )
     }
 
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: BiroWebCoordinator) {
+        coordinator.detachPlatformSignals()
+    }
+
     func updateUIView(_ uiView: WKWebView, context: Context) {
         let bg = bridgeState.isDarkTheme
             ? UIColor(red: 0.02, green: 0.024, blue: 0.032, alpha: 1.0)
             : UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
         uiView.backgroundColor = bg
         uiView.scrollView.backgroundColor = bg
+        context.coordinator.refreshPlatformSignals()
     }
 }
 
@@ -118,14 +123,15 @@ enum BiroWebViewFactory {
                 window.webkit.messageHandlers.biroBridge.postMessage({ type: 'openUrl', url: String(url || '') });
               } catch (e) {}
             },
-            enterIosPip: function(streamUrl, startSec, rate) {
+            enterIosPip: function(streamUrl, startSec, rate, wasPlaying) {
               if (!streamUrl) return false;
               try {
                 window.webkit.messageHandlers.biroBridge.postMessage({
                   type: 'enterPip',
                   url: String(streamUrl),
                   startSec: Number(startSec || 0),
-                  rate: Number(rate || 1)
+                  rate: Number(rate || 1),
+                  wasPlaying: wasPlaying === true
                 });
                 return true;
               } catch (e) {
@@ -188,6 +194,7 @@ enum BiroWebViewFactory {
         webView.addGestureRecognizer(edgeBack)
 
         bridgeState.webView = webView
+        coordinator.attachPlatformSignals(webView: webView, origin: url)
         webView.load(URLRequest(url: url))
         return webView
     }
@@ -198,6 +205,109 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
 
     init(bridgeState: BiroWebBridgeState) {
         self.bridgeState = bridgeState
+    }
+
+    private var backendOrigin: URL?
+    private weak var attachedWebView: WKWebView?
+    private var pipRequest: UUID?
+    private var platformObservers: [NSObjectProtocol] = []
+    private var lastPayload: Data?
+
+    func attachPlatformSignals(webView: WKWebView, origin: URL) {
+        detachPlatformSignals()
+        attachedWebView = webView
+        backendOrigin = origin
+        let events: [Notification.Name] = [
+            UIApplication.didBecomeActiveNotification, UIApplication.willResignActiveNotification,
+            UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification,
+            .NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification,
+            UIScreen.modeDidChangeNotification, UIScreen.didConnectNotification, UIScreen.didDisconnectNotification,
+            UIWindow.didBecomeKeyNotification, UIScene.didActivateNotification, UIScene.willDeactivateNotification
+        ]
+        for name in events {
+            platformObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async { self?.publishPlatformSnapshot() }
+            })
+        }
+    }
+
+    func detachPlatformSignals() {
+        cancelPipForPage()
+        if let current = attachedWebView {
+            current.configuration.userContentController.removeScriptMessageHandler(forName: "biroBridge")
+            current.navigationDelegate = nil
+            if bridgeState.webView === current { bridgeState.webView = nil }
+        }
+        attachedWebView = nil
+        for observer in platformObservers { NotificationCenter.default.removeObserver(observer) }
+        platformObservers.removeAll()
+        lastPayload = nil
+        backendOrigin = nil
+    }
+
+    private func isBackend(_ url: URL?) -> Bool {
+        guard let base = backendOrigin, let url = url else { return false }
+        return base.scheme == url.scheme && base.host == url.host && base.port == url.port
+    }
+
+    private func cancelPipForPage() {
+        if let token = pipRequest {
+            pipRequest = nil
+            BiroNativePipManager.shared.cancel(owner: token)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard attachedWebView === webView else { return }
+        cancelPipForPage()
+        lastPayload = nil
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard attachedWebView === webView else { return }
+        publishPlatformSnapshot(force: true)
+    }
+
+    func refreshPlatformSignals() { publishPlatformSnapshot() }
+
+    private func publishPlatformSnapshot(force: Bool = false) {
+        guard let w = attachedWebView, bridgeState.webView === w, isBackend(w.url) else { return }
+        let scene = w.window?.windowScene
+        let phase: String
+        switch scene?.activationState {
+        case .foregroundActive: phase = "active"
+        case .background, .unattached: phase = "background"
+        default: phase = "inactive"
+        }
+        let thermal: String
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: thermal = "nominal"
+        case .fair: thermal = "fair"
+        case .serious: thermal = "serious"
+        case .critical: thermal = "critical"
+        @unknown default: thermal = "unknown"
+        }
+        var display: [String: Any] = [:]
+        if let screen = scene?.screen {
+            display["widthPx"] = Int(screen.nativeBounds.width)
+            display["heightPx"] = Int(screen.nativeBounds.height)
+            display["maxRefreshHz"] = screen.maximumFramesPerSecond
+        }
+        let value: [String: Any] = ["platform": UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios",
+            "lifecycle": phase, "lowPower": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "thermal": thermal, "display": display, "pipSupported": BiroNativePipManager.shared.isSupported,
+            "pipActive": BiroNativePipManager.shared.isActive(owner: pipRequest)]
+        guard let bytes = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+              force || lastPayload != bytes, let json = String(data: bytes, encoding: .utf8) else { return }
+        lastPayload = bytes
+        w.evaluateJavaScript("window.__BIRO_PLATFORM_SNAPSHOT__=\(json);window.dispatchEvent(new CustomEvent('biro-platform-snapshot',{detail:window.__BIRO_PLATFORM_SNAPSHOT__}));", completionHandler: nil)
+    }
+
+    private func sendPipState(_ active: Bool, _ seconds: Double, _ wasPlaying: Bool) {
+        guard let w = attachedWebView, bridgeState.webView === w, isBackend(w.url) else { return }
+        let position = seconds.isFinite ? max(0, seconds) : 0
+        w.evaluateJavaScript("window.__biroNativePipChanged && window.__biroNativePipChanged(\(active),\(position),\(wasPlaying));", completionHandler: nil)
+        publishPlatformSnapshot()
     }
 
     @objc func handleLeftEdgeBack(_ recognizer: UIScreenEdgePanGestureRecognizer) {
@@ -229,7 +339,12 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "biroBridge",
+        let origin = message.frameInfo.securityOrigin
+        guard message.name == "biroBridge", message.frameInfo.isMainFrame,
+              let attached = attachedWebView, message.webView === attached,
+              bridgeState.webView === attached,
+              let base = backendOrigin, base.scheme == origin.protocol,
+              base.host == origin.host, base.port == origin.port,
               let dict = message.body as? [String: Any],
               let type = dict["type"] as? String else {
             return
@@ -281,42 +396,50 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                 }
             }
         case "enterPip":
+            let startSec = max(0, (dict["startSec"] as? Double) ?? 0)
+            guard pipRequest == nil else { return } // Ignore duplicate taps during an existing handoff.
+            let wasPlaying = (dict["wasPlaying"] as? Bool) ?? false
             guard let urlStr = dict["url"] as? String,
-                  let streamUrl = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                  let streamUrl = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  ["http", "https"].contains(streamUrl.scheme?.lowercased() ?? "") else {
+                sendPipState(false, startSec, wasPlaying)
                 return
             }
-            let startSec = (dict["startSec"] as? Double) ?? 0
             let rate = Float((dict["rate"] as? Double) ?? 1.0)
+            let request = UUID()
+            pipRequest = request
             DispatchQueue.main.async {
-                guard let hostView = self.bridgeState.webView?.window ?? self.bridgeState.webView else {
+                guard self.pipRequest == request else { return }
+                guard let hostView = self.attachedWebView?.window else {
+                    self.pipRequest = nil
+                    self.sendPipState(false, startSec, wasPlaying)
                     return
                 }
                 let ok = BiroNativePipManager.shared.start(
+                    owner: request,
                     streamUrl: streamUrl,
                     startSec: startSec,
                     rate: rate,
+                    wasPlaying: wasPlaying,
                     in: hostView
                 ) { [weak self] active, sec, wasPlaying in
                     DispatchQueue.main.async {
-                        let js = String(
-                            format: "window.__biroNativePipChanged && window.__biroNativePipChanged(%@, %.3f, %@);",
-                            active ? "true" : "false",
-                            sec,
-                            wasPlaying ? "true" : "false"
-                        )
-                        self?.bridgeState.webView?.evaluateJavaScript(js, completionHandler: nil)
+                        guard let self = self, self.pipRequest == request else { return }
+                        if !active { self.pipRequest = nil }
+                        self.sendPipState(active, sec, wasPlaying)
                     }
                 }
                 if !ok {
-                    self.bridgeState.webView?.evaluateJavaScript(
-                        "window.__biroNativePipChanged && window.__biroNativePipChanged(false, 0, true);",
-                        completionHandler: nil
-                    )
+                    self.pipRequest = nil
+                    self.sendPipState(false, startSec, wasPlaying)
                 }
             }
         case "stopPip":
-            DispatchQueue.main.async {
-                BiroNativePipManager.shared.stop()
+            if let request = pipRequest {
+                DispatchQueue.main.async {
+                    guard self.pipRequest == request else { return }
+                    BiroNativePipManager.shared.stop(owner: request)
+                }
             }
         case "ocr":
             guard let reqId = dict["id"] as? Int,

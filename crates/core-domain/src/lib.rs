@@ -346,6 +346,8 @@ pub struct OplogEntry {
 pub enum SuperResMode {
     Off,
     CasLight,
+    /// Edge-adaptive spatial upsampling; not the same algorithm as CAS sharpening.
+    FsrEasu,
     Anime4kSmall,
     Anime4kMedium,
     Anime4kLarge,
@@ -410,6 +412,9 @@ pub enum WatermarkPurifyMode {
     Off,
     /// Level 3: Auto-detect top scrolling marquees & corner logos; stroke-level temporal borrowing & alpha unblend.
     AutoTemporal,
+    /// Explicit alpha-matte editing request, separate from automatic temporal restoration.
+    /// A verified, authorized matte is required by the execution adapter.
+    AlphaDeblend,
     /// Level 4 (Windows RTX): Auto-detect + local ROI TensorRT FP16 inpainting for opaque static marks.
     AutoAiInpaint,
 }
@@ -578,5 +583,30 @@ mod tests {
         assert_eq!(cfg.interp, InterpMode::Off);
         assert_eq!(cfg.lut, LutPreset::None);
         assert_eq!(cfg.audio_dsp, AudioDspProfile::Native);
+    }
+}
+
+#[cfg(test)]
+mod enhancement_wire_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_browser_enhancement_modes_without_breaking_legacy_serialization() {
+        let cfg: EnhancementConfig = serde_json::from_value(serde_json::json!({
+            "super_res": "fsr_easu",
+            "purify": {"watermark_mode": "alpha_deblend"}
+        })).unwrap();
+        assert_eq!(cfg.super_res, SuperResMode::FsrEasu);
+        assert_eq!(cfg.purify.watermark_mode, WatermarkPurifyMode::AlphaDeblend);
+        let legacy: EnhancementConfig = serde_json::from_value(serde_json::json!({
+            "super_res": "cas_light",
+            "purify": {"watermark_mode": "auto_temporal"}
+        })).unwrap();
+        assert_eq!(legacy.super_res, SuperResMode::CasLight);
+        assert_eq!(legacy.purify.watermark_mode, WatermarkPurifyMode::AutoTemporal);
+        assert_ne!(cfg, legacy);
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["super_res"], "fsr_easu");
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["purify"]["watermark_mode"], "alpha_deblend");
+        assert!(serde_json::from_value::<SuperResMode>(serde_json::json!("invalid")).is_err());
     }
 }

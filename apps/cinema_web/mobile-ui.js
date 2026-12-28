@@ -9,7 +9,9 @@
  *  - Q-Bounce Jelly Bottom Tab Bar Physics with pixel-exact offsetLeft/offsetWidth tracking
  */
 
-const TAB_ORDER = ['home', 'all', 'calendar', 'library', 'profile'];
+import { playbackEvidence } from './player-runtime-ui.js';
+
+const TAB_ORDER = ['home', 'all', 'ai_short_drama', 'calendar', 'library', 'profile'];
 
 let ctx = null;
 let activePopoverKind = null; // 'hero' | 'speed' | 'lines' | 'episodes' | 'quality' | 'more' | 'decode' | 'tracks'
@@ -589,17 +591,33 @@ function applyTouchSuperRes(nextVal) {
   ctx.setEnhancementField('super_res', safeVal);
 
   if (hadWm) {
-    ctx.showGestureToast('已开启影院超分（已暂停去水印保持满帧）', 1700);
+    ctx.showGestureToast('已请求影院超分；暂停叠层校正以减轻负载', 1700);
   } else if (safeVal === 'fsr_easu') {
-    ctx.showGestureToast('已开启 AMD FSR 1.0 超分', 1200);
+    ctx.showGestureToast('已请求 FSR 缩放', 1200);
   } else if (safeVal === 'anime4k_medium') {
-    ctx.showGestureToast('已开启影院超分', 1300);
+    ctx.showGestureToast('已请求影院超分', 1300);
   } else {
     ctx.showGestureToast('已切回原画', 1100);
   }
   refreshMobilePlayerUi();
 }
 
+function getMobilePlaybackEvidence() {
+  const video = $('#cinemaVideo');
+  let tel=null,route=null,quality=null;
+  try { tel=window.__cinemaWebgl?.getTelemetry?.() || null; } catch {}
+  try { route=ctx?.getDecodeRouteInfo?.()?.active; } catch {}
+  try { quality=typeof video?.getVideoPlaybackQuality === 'function' ? video.getVideoPlaybackQuality() : null; } catch {}
+  const mode = !ctx?.state?.player?.open ? 'idle' : route === 'webcodecs_hw' ? 'webcodecs' : tel?.webglActive === true ? 'webgl' : 'web';
+  return playbackEvidence({mode, request:ctx?.state?.player?.enhancement || {}, webgl:tel, quality, packs:ctx?.state?.packsData?.packs});
+}
+function mobileEvidenceHtml() {
+  const e=getMobilePlaybackEvidence();
+  return `<details class="m-runtime-evidence" id="mobileRuntimeEvidence">
+    <summary>本次播放诊断</summary>
+    <dl>${[['播放',e.route],['超分',e.sr],['插帧',e.interp],['输出',e.resolution],['色彩',e.hdr],['画帧',e.frames],['耗时',e.timing]].map(([key,value])=>`<dt>${key}</dt><dd>${esc(value)}</dd>`).join('')}</dl>
+  </details>`;
+}
 function buildQualityPopoverHtml() {
   if (!ctx) return '';
   const enh = ctx.state.player.enhancement || {};
@@ -621,13 +639,13 @@ function buildQualityPopoverHtml() {
 
   const srHint = isIpad
     ? srKey === 'off'
-      ? '原画直通'
+      ? '原画请求'
       : srKey === 'fsr_easu'
-        ? 'AMD FSR 1.0'
-        : 'Apple Silicon 加速'
+        ? '请求 FSR'
+        : '请求影院超分'
     : srKey === 'fsr_easu'
-      ? 'AMD FSR 1.0'
-      : '原画省电';
+      ? '请求 FSR'
+      : '原画请求';
 
   return `
     <div class="m-pop-scroll">
@@ -687,6 +705,7 @@ function buildQualityPopoverHtml() {
         <button class="m-chip ${!isFillMode ? 'active' : ''}" type="button" data-m-fit="contain">适应</button>
         <button class="m-chip ${isFillMode ? 'active' : ''}" type="button" data-m-fit="cover">满屏</button>
       </div>
+      ${mobileEvidenceHtml()}
     </div>
   `;
 }
@@ -705,11 +724,11 @@ function getDecodeShortLabel(info) {
   const map = {
     auto: '智能最优',
     browser_native: '原生直解',
-    hls_mse: 'MSE 硬解',
+    hls_mse: 'Hls.js MSE',
     webcodecs_hw: 'WebCodecs',
     hls_compat: 'AAC 流畅流',
-    remux_aac: '无损 Remux',
-    ffmpeg_transcode: '全能软解',
+    remux_aac: '兼容封装',
+    ffmpeg_transcode: '兼容转码',
   };
   return map[info?.route] || map[info?.active] || '智能最优';
 }
@@ -724,8 +743,8 @@ function buildMorePopoverHtml() {
   const roiCnt = pur.fallback_rois?.length || 0;
   const purifySummary = wmActive
     ? isIpadShell()
-      ? '无损去混合'
-      : '极速无痕'
+      ? '物理逆混合'
+      : '局部校正'
     : roiCnt > 0
       ? `手动框选(${roiCnt})`
       : pur.clean_hls_ads !== false
@@ -848,14 +867,14 @@ function buildPurifyPopoverHtml() {
   const splitOn = enh.split_compare_ratio != null;
   const rois = pur.fallback_rois || [];
   const tier = ctx.getPurifyTierInfo?.() || {
-    label: isIpad ? 'iPad 物理去混合' : '手机轻量无痕',
-    badge: isIpad ? '60FPS · 触控框选' : '逆混合 · 零发热',
+    label: isIpad ? 'iPad 物理去混合' : '手机局部校正',
+    badge: isIpad ? '触控框选' : '性能以实测为准',
     allowManualRoi: isIpad,
   };
   const sum = ctx.getPurifyEngineSummary?.() || {
     active: wmActive,
-    pill: wmActive ? '✦ 逆向去混合运行中' : '待命',
-    detail: '自动分离半透明水印，不伤原画并护画质',
+    pill: wmActive ? '局部校正已请求' : '待命',
+    detail: '仅处理有权修改的素材，效果请对比预览',
   };
 
   return `
@@ -875,10 +894,10 @@ function buildPurifyPopoverHtml() {
 
       <div class="m-purify-tier-pill">${esc(tier.label)} · ${esc(tier.badge)}</div>
 
-      <div class="m-pop-label"><span>水印消除</span><span class="m-nav-row-val">${wmActive ? (isIpad ? '无损去混合' : '极速无痕') : '关闭'}</span></div>
+      <div class="m-pop-label"><span>叠层校正</span><span class="m-nav-row-val">${wmActive ? (isIpad ? '物理逆混合' : '局部校正') : '关闭'}</span></div>
       <div class="m-pop-chips" style="margin-bottom:8px">
         <button class="m-chip ${!wmActive ? 'active' : ''}" type="button" data-m-wm-mode="off">关闭</button>
-        <button class="m-chip ${wmActive ? 'active' : ''}" type="button" data-m-wm-mode="auto_temporal">${isIpad ? '无损去混合' : '极速无痕'}</button>
+        <button class="m-chip ${wmActive ? 'active' : ''}" type="button" data-m-wm-mode="auto_temporal">${isIpad ? '物理逆混合' : '局部校正'}</button>
       </div>
 
       <div class="m-purify-status-card">
@@ -916,15 +935,15 @@ function buildPurifyPopoverHtml() {
       <div class="m-settings-group" style="margin-top:8px">
         <div class="m-pop-row">
           <div>
-            <div>自动去插播广告</div>
-            <div class="m-pop-hint">切片层无感跳过 · 零耗电</div>
+            <div>按广告标记跳过</div>
+            <div class="m-pop-hint">未标记片段可能保留</div>
           </div>
           <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_hls" ${pur.clean_hls_ads !== false ? 'checked' : ''} /><i></i></label>
         </div>
         <div class="m-pop-row">
           <div>
             <div>宽屏黑边净化</div>
-            <div class="m-pop-hint">上下黑边硬字无损清零</div>
+            <div class="m-pop-hint">按识别区域处理，注意字幕</div>
           </div>
           <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_lb" ${pur.clean_letterbox_ads !== false ? 'checked' : ''} /><i></i></label>
         </div>
@@ -1042,7 +1061,7 @@ function buildDecodePopoverHtml() {
   const info = ctx?.getDecodeRouteInfo?.() || {
     route: 'auto',
     active: 'browser_native',
-    reason: '原生硬解',
+    reason: '系统播放',
     telemetry: '',
     caps: null,
     ffmpegReady: false,
@@ -1051,18 +1070,18 @@ function buildDecodePopoverHtml() {
   const caps = info.caps;
   const badge = (label, c) => {
     const cls = !c ? '' : c.supported && c.powerEfficient ? 'active' : '';
-    const mark = !c ? '·' : c.supported && c.powerEfficient ? '硬解' : c.supported ? '软解' : '无';
+    const mark = !c ? '·' : c.supported && c.powerEfficient ? '支持·节能' : c.supported ? '支持' : '无';
     return `<span class="m-chip ${cls}" style="pointer-events:none;font-size:10px;padding:3px 6px">${label} ${mark}</span>`;
   };
   const webcodecsAvail = typeof VideoDecoder === 'function' && info.webcodecsSupported !== false;
   const opts = [
-    { key: 'auto', label: '智能最优', hint: '自动探测 4K 硬解与异常降级' },
-    { key: 'browser_native', label: '原生直解', hint: '系统 VideoToolbox / MediaCodec' },
-    { key: 'hls_mse', label: 'Hls.js MSE', hint: 'Web Worker 多线程硬解' },
+    { key: 'auto', label: '智能最优', hint: '能力探测与异常回退' },
+    { key: 'browser_native', label: '原生直解', hint: '系统播放能力' },
+    { key: 'hls_mse', label: 'Hls.js MSE', hint: 'HLS/MSE 播放' },
     {
       key: 'webcodecs_hw',
-      label: webcodecsAvail ? 'WebCodecs 硬解' : 'WebCodecs (不可用)',
-      hint: 'GPU 硬解 4K HEVC/MKV',
+      label: webcodecsAvail ? 'WebCodecs' : 'WebCodecs (不可用)',
+      hint: '解码设备以实测为准',
       disabled: !webcodecsAvail,
     },
   ];
@@ -1070,19 +1089,18 @@ function buildDecodePopoverHtml() {
     opts.push({ key: 'hls_compat', label: 'AAC HLS', hint: '有声兼容流畅流' });
   }
   if (info.ffmpegReady) {
-    opts.push({ key: 'remux_aac', label: '无损 Remux', hint: '视频直通 + AAC 音频' });
-    opts.push({ key: 'ffmpeg_transcode', label: '全能软解转码', hint: '万能 H.264 + AAC 防黑屏' });
+    opts.push({ key: 'remux_aac', label: '兼容封装', hint: '视频直通 + AAC 音频' });
+    opts.push({ key: 'ffmpeg_transcode', label: '兼容转码', hint: '请求 H.264 / AAC 兼容输出' });
   }
   const activeMap = {
-    browser_native: '原生硬解',
-    hls_mse: 'MSE 硬解',
-    webcodecs_hw: 'WebCodecs 硬解',
+    browser_native: '系统播放',
+    hls_mse: 'Hls.js MSE',
+    webcodecs_hw: 'WebCodecs',
     hls_compat: 'AAC HLS',
     remux_aac: 'Remux',
     ffmpeg_transcode: '软解转码',
   };
   const extraBits = [];
-  if (info.zeroCopy === true || info.zero_copy === true) extraBits.push('零拷贝直通');
   if (typeof info.prefetch === 'string' && info.prefetch) {
     extraBits.push(info.prefetch);
   } else if (info.prefetch && typeof info.prefetch === 'object') {
@@ -1154,7 +1172,13 @@ function refreshActivePopover() {
   const pop = $('#mobilePopover');
   if (!pop) return;
   if (activePopoverKind === 'quality') {
+    const expanded=Boolean(pop.querySelector('#mobileRuntimeEvidence')?.open);
+    const scrollTop=pop.querySelector('.m-pop-scroll')?.scrollTop || 0;
     pop.innerHTML = buildQualityPopoverHtml();
+    const details=pop.querySelector('#mobileRuntimeEvidence');
+    if (details) details.open=expanded;
+    const scroll=pop.querySelector('.m-pop-scroll');
+    if (scroll) scroll.scrollTop=scrollTop;
   } else if (activePopoverKind === 'more') {
     pop.innerHTML = buildMorePopoverHtml();
   } else if (activePopoverKind === 'purify') {
@@ -1385,7 +1409,7 @@ function handlePopoverClick(e) {
     // Phone thermal guard: disable heavy super-res only on phones (iPad allows concurrent SR + P1 deblend!)
     if (targetMode !== 'off' && !isIpadShell() && ctx.state.player.enhancement?.super_res !== 'off') {
       ctx.setEnhancementField('super_res', 'off');
-      ctx.showGestureToast('手机端防发热自动切回原画以运行极速无痕去水印', 1800);
+      ctx.showGestureToast('为减轻负载，已请求原画并暂停超分', 1800);
     }
     ctx.setWatermarkMode(targetMode);
     refreshActivePopover();

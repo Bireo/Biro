@@ -1,6 +1,6 @@
 //! Pure-Rust DLNA / UPnP SSDP discovery and AVTransport SOAP controller.
 
-use crate::CastError;
+use crate::{CastError, local_control_url};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::Client;
@@ -118,8 +118,8 @@ pub fn parse_position_info_soap(xml: &str) -> Result<DlnaPositionInfo, CastError
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut tag = String::new();
-    let mut rel_sec = 0u64;
-    let mut dur_sec = 0u64;
+    let mut rel_sec = None;
+    let mut dur_sec = None;
 
     loop {
         match reader.read_event() {
@@ -133,9 +133,9 @@ pub fn parse_position_info_soap(xml: &str) -> Result<DlnaPositionInfo, CastError
             Ok(Event::Text(t)) => {
                 let txt = t.unescape().unwrap_or_default();
                 if tag == "RelTime" {
-                    rel_sec = parse_hms_to_sec(&txt);
+                    rel_sec = parse_hms_checked(&txt);
                 } else if tag == "TrackDuration" {
-                    dur_sec = parse_hms_to_sec(&txt);
+                    dur_sec = parse_hms_checked(&txt);
                 }
             }
             Ok(Event::End(_)) => tag.clear(),
@@ -145,8 +145,8 @@ pub fn parse_position_info_soap(xml: &str) -> Result<DlnaPositionInfo, CastError
         }
     }
     Ok(DlnaPositionInfo {
-        rel_time_sec: rel_sec,
-        track_duration_sec: dur_sec,
+        rel_time_sec: rel_sec.ok_or_else(|| CastError::Protocol("Missing/invalid DLNA position".into()))?,
+        track_duration_sec: dur_sec.unwrap_or(0),
     })
 }
 
@@ -157,16 +157,57 @@ pub fn format_sec_to_hms(total_sec: u64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-pub fn parse_hms_to_sec(hms: &str) -> u64 {
-    let parts: Vec<u64> = hms
-        .trim()
-        .split(':')
-        .filter_map(|p| p.split('.').next()?.parse::<u64>().ok())
-        .collect();
+fn parse_hms_checked(hms: &str) -> Option<u64> {
+    let parts: Vec<u64> = hms.trim().split(':')
+        .map(|p| p.split('.').next()?.parse::<u64>().ok())
+        .collect::<Option<_>>()?;
     match parts.as_slice() {
-        [h, m, s] => h * 3600 + m * 60 + s,
-        [m, s] => m * 60 + s,
-        _ => 0,
+        [h, m, s] if *m < 60 && *s < 60 => h.checked_mul(3600)?.checked_add(m.checked_mul(60)?)?.checked_add(*s),
+        [m, s] if *s < 60 => m.checked_mul(60)?.checked_add(*s),
+        _ => None,
+    }
+}
+
+pub fn parse_hms_to_sec(hms: &str) -> u64 {
+    parse_hms_checked(hms).unwrap_or(0)
+}
+
+pub fn parse_transport_state_soap(xml: &str) -> Result<String, CastError> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut in_state = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let name = e.name();
+                in_state = name.as_ref().rsplit(|ch| *ch == b':').next() == Some(b"CurrentTransportState");
+            }
+            Ok(Event::Text(text)) if in_state => {
+                let value = text.unescape().map_err(|e| CastError::Protocol(e.to_string()))?.into_owned();
+                return Ok(value);
+            }
+            Ok(Event::End(_)) => in_state = false,
+            Ok(Event::Eof) => return Err(CastError::Protocol("Missing DLNA transport state".into())),
+            Err(e) => return Err(CastError::Protocol(e.to_string())),
+            _ => {}
+        }
+    }
+}
+
+fn has_soap_fault(xml: &str) -> Result<bool, CastError> {
+    let mut reader = Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                let name = e.name();
+                if name.as_ref().rsplit(|ch| *ch == b':').next() == Some(b"Fault") {
+                    return Ok(true);
+                }
+            }
+            Ok(Event::Eof) => return Ok(false),
+            Err(e) => return Err(CastError::Protocol(e.to_string())),
+            _ => {}
+        }
     }
 }
 
@@ -177,11 +218,15 @@ pub struct DlnaController {
 impl DlnaController {
     pub fn new() -> Result<Self, CastError> {
         Ok(Self {
-            client: Client::builder().timeout(Duration::from_secs(8)).build()?,
+            client: Client::builder().timeout(Duration::from_secs(8))
+                .redirect(reqwest::redirect::Policy::none()).no_proxy().build()?,
         })
     }
 
     async fn send_soap(&self, control_url: &str, action: &str, body: String) -> Result<String, CastError> {
+        if !local_control_url(control_url) {
+            return Err(CastError::Protocol("Renderer control URL is not a local numeric address".into()));
+        }
         let resp = self
             .client
             .post(control_url)
@@ -193,6 +238,9 @@ impl DlnaController {
             .error_for_status()?
             .text()
             .await?;
+        if has_soap_fault(&resp)? {
+            return Err(CastError::Protocol("Renderer returned SOAP Fault".into()));
+        }
         Ok(resp)
     }
 
@@ -202,6 +250,26 @@ impl DlnaController {
         let play_body = build_simple_av_soap("Play", "<Speed>1</Speed>");
         self.send_soap(control_url, "Play", play_body).await?;
         Ok(())
+    }
+
+    pub async fn play(&self, control_url: &str) -> Result<(), CastError> {
+        self.send_soap(control_url, "Play", build_simple_av_soap("Play", "<Speed>1</Speed>")).await?;
+        Ok(())
+    }
+
+    pub async fn pause(&self, control_url: &str) -> Result<(), CastError> {
+        self.send_soap(control_url, "Pause", build_simple_av_soap("Pause", "")).await?;
+        Ok(())
+    }
+
+    pub async fn stop(&self, control_url: &str) -> Result<(), CastError> {
+        self.send_soap(control_url, "Stop", build_simple_av_soap("Stop", "")).await?;
+        Ok(())
+    }
+
+    pub async fn get_transport_state(&self, control_url: &str) -> Result<String, CastError> {
+        let xml = self.send_soap(control_url, "GetTransportInfo", build_simple_av_soap("GetTransportInfo", "")).await?;
+        parse_transport_state_soap(&xml)
     }
 
     pub async fn seek(&self, control_url: &str, target_sec: u64) -> Result<(), CastError> {
@@ -215,6 +283,21 @@ impl DlnaController {
         let body = build_simple_av_soap("GetPositionInfo", "");
         let xml = self.send_soap(control_url, "GetPositionInfo", body).await?;
         parse_position_info_soap(&xml)
+    }
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+    #[test]
+    fn transport_position_and_fault_contracts() {
+        assert_eq!(parse_transport_state_soap("<r><CurrentTransportState>PLAYING</CurrentTransportState></r>").unwrap(), "PLAYING");
+        assert!(parse_transport_state_soap("<r/>").is_err());
+        assert!(parse_position_info_soap("<r><RelTime>NOT_IMPLEMENTED</RelTime></r>").is_err());
+        assert!(has_soap_fault("<s:Envelope><s:Fault/></s:Envelope>").unwrap());
+        assert!(local_control_url("http://192.168.1.2/avtransport"));
+        assert!(!local_control_url("https://example.invalid/avtransport"));
+        assert!(!local_control_url("http://name:secret@192.168.1.2/"));
     }
 }
 

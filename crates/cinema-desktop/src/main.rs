@@ -26,6 +26,7 @@ pub static NvOptimusEnablement: u32 = 1;
 pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
 
 mod native_video_host;
+mod platform_runtime;
 
 use native_video_host::{NativeHostInfo, NativeVideoHost};
 use serde::Deserialize;
@@ -375,6 +376,69 @@ impl Drop for RqbitDaemonGuard {
     }
 }
 
+fn geometry_intersects_monitor(
+    pos: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    monitor_pos: PhysicalPosition<i32>,
+    monitor_size: PhysicalSize<u32>,
+) -> bool {
+    // Require a reachable 48x48 region, including the window's upper border.
+    let left = i64::from(pos.x).max(i64::from(monitor_pos.x));
+    let top = i64::from(pos.y).max(i64::from(monitor_pos.y));
+    let right = (i64::from(pos.x) + i64::from(size.width))
+        .min(i64::from(monitor_pos.x) + i64::from(monitor_size.width));
+    let bottom = (i64::from(pos.y) + i64::from(size.height.min(48)))
+        .min(i64::from(monitor_pos.y) + i64::from(monitor_size.height));
+    right - left >= 48 && bottom - top >= i64::from(size.height.min(48))
+}
+
+/// Restore the exact pre-PiP geometry/pin state before hiding or reusing a player window.
+fn restore_mini_pip_window(
+    window: &Window,
+    pinned: &mut bool,
+    mini_pip: &mut bool,
+    saved: &mut Option<SavedWindowGeom>,
+) {
+    if !*mini_pip {
+        // Never resurrect a snapshot from a previous media session.
+        *saved = None;
+        return;
+    }
+    *mini_pip = false;
+    if let Some(g) = saved.take() {
+        *pinned = g.was_pinned;
+        window.set_always_on_top(*pinned);
+        let has_visible_corner = window.available_monitors().any(|monitor| {
+            let p = monitor.position();
+            let s = monitor.size();
+            geometry_intersects_monitor(g.outer_pos, g.inner_size, p, s)
+        });
+        if has_visible_corner {
+            window.set_inner_size(g.inner_size);
+            window.set_outer_position(g.outer_pos);
+        } else if let Some(monitor) = window.current_monitor().or_else(|| window.primary_monitor()) {
+            // The original monitor may have been disconnected while the player was in mini mode.
+            let size = monitor.size();
+            let p = monitor.position();
+            let fit = PhysicalSize::new(g.inner_size.width.min(size.width), g.inner_size.height.min(size.height));
+            window.set_inner_size(fit);
+            window.set_outer_position(PhysicalPosition::new(
+                p.x.saturating_add((size.width.saturating_sub(fit.width) / 2) as i32),
+                p.y.saturating_add((size.height.saturating_sub(fit.height) / 2) as i32),
+            ));
+        } else {
+            window.set_inner_size(g.inner_size);
+        }
+        if g.was_maximized {
+            window.set_maximized(true);
+        }
+    } else {
+        *pinned = false;
+        window.set_always_on_top(false);
+        window.set_inner_size(LogicalSize::new(1280.0, 720.0));
+    }
+}
+
 fn push_window_state(
     webview: &wry::WebView,
     maximized: bool,
@@ -383,7 +447,7 @@ fn push_window_state(
     mini_pip: bool,
 ) {
     let js = format!(
-        "window.__cinemaDesktopEvent && window.__cinemaDesktopEvent({{type:'window_state',maximized:{maximized},pinned:{pinned},fullscreen:{fullscreen},mini_pip:{mini_pip}}});"
+        "window.__biroScheduleDesktopSnapshot?.(); window.__cinemaDesktopEvent && window.__cinemaDesktopEvent({{type:'window_state',maximized:{maximized},pinned:{pinned},fullscreen:{fullscreen},mini_pip:{mini_pip}}});"
     );
     let _ = webview.evaluate_script(&js);
 }
@@ -459,7 +523,8 @@ fn build_player_window(
         "{\"supported\":false,\"mode\":\"standalone\",\"wid\":0,\"dcomp_active\":false,\"active\":false}".to_string()
     });
     let init_script = format!(
-        "window.__CINEMA_DESKTOP__ = true; window.__BIRO_PLAYER_WINDOW__ = true; window.__BIRO_NATIVE_HOST__ = {host_json};"
+        "window.__CINEMA_DESKTOP__ = true; window.__BIRO_PLAYER_WINDOW__ = true; window.__BIRO_NATIVE_HOST__ = {host_json}; window.__BIRO_PLATFORM_KIND__ = '{}';",
+        std::env::consts::OS,
     );
     let player_url = format!("{app_url}?mode=player");
     let mut builder = WebViewBuilder::new_with_web_context(web_context)
@@ -593,7 +658,8 @@ fn main() {
         "{\"supported\":false,\"mode\":\"standalone\",\"wid\":0,\"dcomp_active\":false,\"active\":false}".to_string()
     });
     let init_script = format!(
-        "window.__CINEMA_DESKTOP__ = true; window.__BIRO_NATIVE_HOST__ = {initial_host_json};"
+        "window.__CINEMA_DESKTOP__ = true; window.__BIRO_NATIVE_HOST__ = {initial_host_json}; window.__BIRO_PLATFORM_KIND__ = '{}';",
+        std::env::consts::OS,
     );
 
     let mut web_context = WebContext::new(Some(webview_dir));
@@ -684,11 +750,10 @@ fn main() {
                             p_fullscreen = false;
                             pw.set_fullscreen(None);
                         }
-                        if p_mini_pip {
-                            p_mini_pip = false;
-                            pw.set_always_on_top(false);
-                        }
+                        restore_mini_pip_window(pw, &mut p_pinned, &mut p_mini_pip, &mut p_saved_geom);
                         pw.set_visible(false);
+                        push_window_state(pwv, pw.is_maximized(), p_pinned, p_fullscreen, p_mini_pip);
+                        platform_runtime::publish(pw, pwv, p_mini_pip);
                     }
                     push_main_event(&webview, "player_window_closed");
                 } else {
@@ -708,6 +773,30 @@ fn main() {
                 }
                 native_host.destroy();
                 rqbit_guard.shutdown();
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Focused(_),
+                ..
+            } => {
+                // Don't depend on throttled JS timers to announce that a minimized window was restored.
+                if is_player_win_id(window_id) {
+                    if let Some((pw, _, pwv)) = player_win_state.as_ref() {
+                        platform_runtime::publish(pw, pwv, p_mini_pip);
+                    }
+                } else {
+                    platform_runtime::publish(&window, &webview, is_mini_pip);
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. },
+                ..
+            } => {
+                let target = if is_player_win_id(window_id) {
+                    player_win_state.as_ref().map(|(_, _, wv)| wv)
+                } else { Some(&webview) };
+                if let Some(wv) = target { let _ = wv.evaluate_script("window.__biroScheduleDesktopSnapshot?.()"); }
             }
             Event::WindowEvent {
                 window_id,
@@ -769,6 +858,7 @@ fn main() {
                     if let Some((pw, ph, pwv)) = player_win_state.as_ref() {
                         pw.set_minimized(false);
                         pw.set_visible(true);
+                        platform_runtime::publish(pw, pwv, p_mini_pip);
                         let _ = pw.set_focus();
                         let _ = pwv.focus();
                         ph.sync_geometry();
@@ -808,17 +898,16 @@ fn main() {
                 }
                 if msg.cmd == "close_player_window" {
                     cinema_server::stop_native_mpv();
-                    if let Some((pw, ph, _)) = player_win_state.as_ref() {
+                    if let Some((pw, ph, pwv)) = player_win_state.as_ref() {
                         let _ = ph.exit_video();
                         if p_fullscreen {
                             p_fullscreen = false;
                             pw.set_fullscreen(None);
                         }
-                        if p_mini_pip {
-                            p_mini_pip = false;
-                            pw.set_always_on_top(false);
-                        }
+                        restore_mini_pip_window(pw, &mut p_pinned, &mut p_mini_pip, &mut p_saved_geom);
                         pw.set_visible(false);
+                        push_window_state(pwv, pw.is_maximized(), p_pinned, p_fullscreen, p_mini_pip);
+                        platform_runtime::publish(pw, pwv, p_mini_pip);
                     }
                     push_main_event(&webview, "player_window_closed");
                     return;
@@ -851,27 +940,20 @@ fn main() {
                 };
 
                 match msg.cmd.as_str() {
+                    "platform_snapshot" => platform_runtime::publish(tw, twv, *t_pip),
                     "drag" => {
                         let _ = tw.drag_window();
                     }
                     "minimize" => {
                         tw.set_minimized(true);
+                        platform_runtime::publish(tw, twv, *t_pip);
                     }
                     "maximize" => {
                         if *t_fs {
                             *t_fs = false;
                             tw.set_fullscreen(None);
                         } else if *t_pip {
-                            *t_pip = false;
-                            if let Some(g) = t_saved.take() {
-                                *t_pinned = g.was_pinned;
-                                tw.set_always_on_top(*t_pinned);
-                                tw.set_inner_size(g.inner_size);
-                                tw.set_outer_position(g.outer_pos);
-                                if g.was_maximized {
-                                    tw.set_maximized(true);
-                                }
-                            }
+                            restore_mini_pip_window(tw, t_pinned, t_pip, t_saved);
                         } else {
                             tw.set_maximized(!tw.is_maximized());
                         }
@@ -891,7 +973,10 @@ fn main() {
                                 *t_fs = false;
                                 tw.set_fullscreen(None);
                             }
+                            restore_mini_pip_window(tw, t_pinned, t_pip, t_saved);
                             tw.set_visible(false);
+                            push_window_state(twv, tw.is_maximized(), *t_pinned, *t_fs, *t_pip);
+                            platform_runtime::publish(tw, twv, *t_pip);
                             push_main_event(&webview, "player_window_closed");
                         } else {
                             cinema_server::stop_native_mpv();
@@ -911,6 +996,9 @@ fn main() {
                     }
                     "set_fullscreen" => {
                         let want = msg.enabled.unwrap_or(!*t_fs);
+                        if want && *t_pip {
+                            restore_mini_pip_window(tw, t_pinned, t_pip, t_saved);
+                        }
                         *t_fs = want;
                         if want {
                             tw.set_fullscreen(Some(Fullscreen::Borderless(None)));
@@ -969,20 +1057,7 @@ fn main() {
                     }
                     "exit_mini_pip" => {
                         if *t_pip {
-                            *t_pip = false;
-                            if let Some(g) = t_saved.take() {
-                                *t_pinned = g.was_pinned;
-                                tw.set_always_on_top(*t_pinned);
-                                tw.set_inner_size(g.inner_size);
-                                tw.set_outer_position(g.outer_pos);
-                                if g.was_maximized {
-                                    tw.set_maximized(true);
-                                }
-                            } else {
-                                *t_pinned = false;
-                                tw.set_always_on_top(false);
-                                tw.set_inner_size(LogicalSize::new(1360.0, 840.0));
-                            }
+                            restore_mini_pip_window(tw, t_pinned, t_pip, t_saved);
                             let max = tw.is_maximized();
                             #[cfg(target_os = "windows")]
                             apply_dwm_chrome(tw, is_dark, !max);

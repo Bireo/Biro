@@ -68,6 +68,11 @@ pub struct AggregatedVodItem {
     pub poster_fallbacks: Vec<String>,
 }
 
+pub fn provider_kind(source: &VodSourceConfig) -> &'static str {
+    if source.id.starts_with("official_catalog:") { "official_catalog" } else { "maccms" }
+}
+pub fn is_maccms_source(source: &VodSourceConfig) -> bool { provider_kind(source) == "maccms" }
+
 /// Rank poster CDN reliability/speed so slow or flaky hosts (e.g. jinyingimg) never beat fast CDNs!
 pub fn poster_cdn_score(url: &str) -> i32 {
     let u = url.to_ascii_lowercase();
@@ -270,6 +275,28 @@ pub fn default_vod_sources() -> Vec<VodSourceConfig> {
             last_latency_ms: Some(1250),
             status: "在线 · 12万+片库".into(),
         },
+        // Official read-only creator catalog. It uses a dedicated metadata adapter and external
+        // watch links only, never the MacCMS aggregating/stream adapter.
+        VodSourceConfig {
+            id: "official_catalog:hollywood_ai".into(),
+            name: "Hollywood.AI 官方国际AI剧集".into(),
+            api_url: "https://hollywood.ai/api/agent/search".into(),
+            enabled: false,
+            ad_free: false,
+            priority: 180,
+            last_latency_ms: None,
+            status: "官方目录 · 原站观看".into(),
+        },
+        VodSourceConfig {
+            id: "official_catalog:cctv_ai".into(),
+            name: "央视AI创作官方作品精选".into(),
+            api_url: "https://5gai.cctv.com/aiart/h5/index.shtml".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 179,
+            last_latency_ms: None,
+            status: "官方策展 · 原站观看".into(),
+        },
     ]
 }
 
@@ -471,7 +498,7 @@ fn infer_quality_badge(remarks: &str, source_name: &str) -> String {
     }
 }
 
-fn clean_html(s: &str) -> String {
+pub(crate) fn clean_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut inside = false;
     for ch in s.chars() {
@@ -638,7 +665,9 @@ fn parse_vod_entry(v: &Value, src: &VodSourceConfig, filter_low_quality: bool) -
         .get("type_name")
         .and_then(|x| x.as_str())
         .unwrap_or("");
-    if is_blocked_category(type_name, title) {
+    if is_blocked_category(type_name, title) || crate::ai_short_core::explicit_ai_drama(type_name).is_some() {
+        // Explicit AI taxonomy is owned by the strict dedicated catalog. Preserve the original
+        // global short-drama/adult checks and do not let AI comic drama enter generic series merging.
         return Err(true); // filtered
     }
     let Some(kind) = infer_kind(type_name) else {
@@ -800,11 +829,21 @@ fn parse_vod_entry_multi(
 }
 
 pub async fn fetch_vod_query(
+    http:&Client, src:&VodSourceConfig, params:&str, filter_low_quality:bool,
+) -> (Vec<ParsedVodRaw>, usize, Option<u32>) {
+    let (items, filtered, latency, _) = fetch_vod_query_page(http,src,params,filter_low_quality).await;
+    (items,filtered,latency)
+}
+
+pub async fn fetch_vod_query_page(
     http: &Client,
     src: &VodSourceConfig,
     params: &str,
     filter_low_quality: bool,
-) -> (Vec<ParsedVodRaw>, usize, Option<u32>) {
+) -> (Vec<ParsedVodRaw>, usize, Option<u32>, Option<bool>) {
+    if !is_maccms_source(src) {
+        return (Vec::new(), 0, None, None);
+    }
     let sep = if src.api_url.contains('?') { "&" } else { "?" };
     let url = format!("{}{sep}{params}", src.api_url);
     let t0 = Instant::now();
@@ -816,14 +855,14 @@ pub async fn fetch_vod_query(
         .await
     {
         Ok(r) if r.status().is_success() => r,
-        _ => return (Vec::new(), 0, None),
+        _ => return (Vec::new(), 0, None, None),
     };
     let latency = t0.elapsed().as_millis() as u32;
     let Ok(val) = resp.json::<Value>().await else {
-        return (Vec::new(), 0, Some(latency));
+        return (Vec::new(), 0, None, None);
     };
     let Some(list) = val.get("list").and_then(|x| x.as_array()) else {
-        return (Vec::new(), 0, Some(latency));
+        return (Vec::new(), 0, None, None);
     };
 
     let mut parsed = Vec::new();
@@ -834,7 +873,11 @@ pub async fn fetch_vod_query(
             Err(_) => filtered += 1,
         }
     }
-    (parsed, filtered, Some(latency))
+    let as_page = |v: &Value| v.as_u64().or_else(||v.as_str()?.parse::<u64>().ok());
+    let request_page=params.split('&').find_map(|p|p.strip_prefix("pg=")?.parse::<u64>().ok()).unwrap_or(1);
+    let actual_page=val.get("page").and_then(as_page).unwrap_or(request_page);
+    let has_more=val.get("pagecount").and_then(as_page).map(|n|actual_page<n).or(Some(!list.is_empty()));
+    (parsed, filtered, Some(latency), has_more)
 }
 
 /// Adaptive multi-factor line scoring (Quality + Ad-Free + Completeness + Latency + Runtime Health).

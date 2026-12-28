@@ -276,7 +276,7 @@ pub fn clamp_enhancement_config(
             cfg.super_res = caps.max_super_res;
         }
         cfg.super_res = match (caps.tier, cfg.super_res) {
-            (HardwareTier::MobileTierB, SuperResMode::Off | SuperResMode::CasLight) => cfg.super_res,
+            (HardwareTier::MobileTierB, SuperResMode::Off | SuperResMode::CasLight | SuperResMode::FsrEasu) => cfg.super_res,
             (HardwareTier::MobileTierB, _) => SuperResMode::CasLight,
             (
                 HardwareTier::MobileTierA,
@@ -362,7 +362,7 @@ pub fn clamp_enhancement_config(
 fn super_res_rank(mode: SuperResMode) -> u8 {
     match mode {
         SuperResMode::Off => 0,
-        SuperResMode::CasLight => 1,
+        SuperResMode::CasLight | SuperResMode::FsrEasu => 1,
         SuperResMode::Anime4kSmall => 2,
         SuperResMode::Anime4kMedium => 3,
         SuperResMode::Anime4kLarge => 4,
@@ -485,7 +485,7 @@ impl AdaptiveWatchdog {
             SuperResMode::Anime4kLarge => Some(SuperResMode::Anime4kMedium),
             SuperResMode::ArtCnnC4F16 | SuperResMode::Anime4kMedium => Some(SuperResMode::Anime4kSmall),
             SuperResMode::Anime4kSmall | SuperResMode::RtxVsr => Some(SuperResMode::CasLight),
-            SuperResMode::CasLight if thermal >= ThermalState::Serious => Some(SuperResMode::Off),
+            SuperResMode::CasLight | SuperResMode::FsrEasu if thermal >= ThermalState::Serious => Some(SuperResMode::Off),
             _ => None,
         };
         if let Some(lower) = stepped_sr {

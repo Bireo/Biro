@@ -23,6 +23,7 @@
 //   4. Tear-Free Edge-Aware Optical Flow MEMC (320x180 bilateral flow + 4-tap joint-bilateral upsample).
 
 import { WebGLNeuralSR } from './player-neural-sr.js';
+import { GpuFrameTimer, interpolationSample } from './gpu-frame-scheduler.js';
 
 const VERT_SRC = `#version 300 es
 in vec2 a_pos;
@@ -1744,7 +1745,20 @@ export class WebGLCinemaPipeline {
     this.vfcId = null;
     this.lastFrameTs = 0;
     this.fpsEma = 0;
-    this.renderMsEma = 0;
+    this.renderMsEma = null;
+    this.cpuSubmitMsEma = null;
+    this._gpuSampleAt = 0;
+    this._gpuTimer = null;
+    this._drawWindowStart = 0;
+    this._drawWindowCount = 0;
+    this._presentFps = null;
+    this._sourceCadenceSamples = 0;
+    this._prevMediaTime = -1;
+    this._lastInterpolationKey = '';
+    this._nextPresentationAt = 0;
+    this._lastActualSr = null;
+    this._lastActualInterp = 'off';
+    this._textureSizes = new WeakMap();
     this.purifyMsEma = 0;
     this.interpFramesRendered = 0;
     this.uniqueVideoFrames = 0;
@@ -1926,6 +1940,10 @@ export class WebGLCinemaPipeline {
       this._manualMiss1 = 0;
       this._presenceLastProbeTs = 0;
       this._lastAlphaForPair = 0;
+      this._prevMediaTime = -1;
+      this.lastMediaTime = -1;
+      this._sourceCadenceSamples = 0;
+      this._lastInterpolationKey = '';
       this._cachedNeuralKey = '';
       if (this.cleanRefKind === 2) {
         this.hasCleanRef = false;
@@ -1948,15 +1966,28 @@ export class WebGLCinemaPipeline {
       }) || null;
       this.active = Boolean(this.gl);
       if (this.gl) {
-        this.canvas?.addEventListener(
-          'webglcontextlost',
-          (e) => {
+        this._gpuTimer = new GpuFrameTimer(this.gl);
+        if (!this._contextEventsInstalled) {
+          this._contextEventsInstalled = true;
+          this.canvas?.addEventListener('webglcontextlost', e => {
             e.preventDefault();
             this.active = false;
+            this._gpuTimer = null;
+            this.renderMsEma = null;
+            this._gpuSampleAt = 0;
             if (this.canvas) this.canvas.style.opacity = '0';
-          },
-          { once: true }
-        );
+          });
+          this.canvas?.addEventListener('webglcontextrestored', () => {
+            // Prior handles are invalid after context loss.
+            for (const key of ['fboClean','fboFlowRaw','fboFlowSmooth','fboPurifyMask','fboPurifyTemp','fboPurifyCurr','fboPurifyPrev','texRoiRing','fboRingCopy']) this[key] = null;
+            this.vidW = this.vidH = 0;
+            this.hasAlphaMatte = this.hasStaticGrad = this.hasCleanRef = false;
+            this._textureSizes = new WeakMap();
+            this._glInitialized = false;
+            this.clearFrame();
+            this._ensureGL();
+          });
+        }
         try {
           const dbg = this.gl.getExtension('WEBGL_debug_renderer_info');
           const rStr = dbg
@@ -2020,6 +2051,19 @@ export class WebGLCinemaPipeline {
     return tex;
   }
 
+  _uploadVideoTexture(tex, video) {
+    const gl = this.gl;
+    const width = video.videoWidth, height = video.videoHeight;
+    const last = this._textureSizes.get(tex);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (last && last[0] === width && last[1] === height) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      this._textureSizes.set(tex, [width, height]);
+    }
+  }
+
   _createFboTarget(w, h) {
     const gl = this.gl;
     const tex = this._createTex();
@@ -2028,6 +2072,12 @@ export class WebGLCinemaPipeline {
     const fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+      throw new Error("WebGL framebuffer allocation unsupported");
+    }
     gl.viewport(0, 0, w, h);
     gl.clearColor(0.5, 0.5, 0.0, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -3065,7 +3115,7 @@ export class WebGLCinemaPipeline {
   }
 
   needsWebGL() {
-    if (this.zeroCopyForced) return false;
+    if (this.zeroCopyForced || this.active === false) return false;
     if (this.isHardwareRtxDirectActive()) return false;
     const c = this.config;
     return (
@@ -3457,9 +3507,11 @@ export class WebGLCinemaPipeline {
     this.vfcId = this.video.requestVideoFrameCallback((now, meta) => {
       if (!this.running) return;
       if (meta && meta.presentedFrames !== this.lastPresentedFrames) {
+        this._prevMediaTime = this.lastMediaTime;
         if (this.lastMediaTime >= 0 && meta.mediaTime > this.lastMediaTime) {
           const mediaDtMs = (meta.mediaTime - this.lastMediaTime) * 1000;
-          if (mediaDtMs >= 14 && mediaDtMs <= 100) {
+          if (mediaDtMs >= 4 && mediaDtMs <= 500) {
+            this._sourceCadenceSamples += 1;
             this._dtRing[this._dtIdx] = mediaDtMs;
             this._dtIdx = (this._dtIdx + 1) % 5;
             const sorted = this._dtRing.slice().sort((a, b) => a - b);
@@ -3470,6 +3522,7 @@ export class WebGLCinemaPipeline {
         this.lastMediaTime = meta.mediaTime ?? -1;
         this.frameArrivalTs = performance.now();
         this._lastAlphaForPair = 0;
+        this._lastInterpolationKey = '';
         this.pendingVideoFrame = true;
         this.uniqueVideoFrames += 1;
       }
@@ -3500,6 +3553,10 @@ export class WebGLCinemaPipeline {
     this.flowValidForPair = false;
     this._cachedNeuralKey = '';
     this._cachedNeuralOut = null;
+    this._lastInterpolationKey = '';
+    this._nextPresentationAt = 0;
+    this._lastActualSr = null;
+    this._lastActualInterp = 'off';
     this.dirty = true;
     if (this.canvas) {
       this.canvas.style.opacity = '0';
@@ -3542,13 +3599,103 @@ export class WebGLCinemaPipeline {
     this.interpFramesRendered = 0;
     this.uniqueVideoFrames = 0;
     this.maxRafGapMs = 0;
+    this._gpuTimer?.reset();
+    this.neuralSr?.releaseTargets();
+    if (this.gl && !this.gl.isContextLost()) {
+      for (const key of ['fboPurifyMask','fboPurifyTemp','fboPurifyCurr','fboPurifyPrev','fboClean']) {
+        this._destroyFboTarget(this[key]);
+        this[key] = null;
+      }
+      this.vidW = this.vidH = 0;
+    }
+    this.renderMsEma = this.cpuSubmitMsEma = null;
+    this._gpuSampleAt = 0;
+    this._sourceCadenceSamples = 0;
+    this._prevMediaTime = -1;
+    this._presentFps = null;
+    this._drawWindowCount = 0;
+    this._drawWindowStart = 0;
+    this.lastFrameTs = 0;
+    this.fpsEma = 0;
   }
 
   _draw(now) {
+    if (!this.gl || !this.active || this.gl.isContextLost()) return;
+    const timing = this._gpuTimer?.poll();
+    if (timing?.invalidated) {
+      this.renderMsEma = null;
+      this._gpuSampleAt = 0;
+    }
+    for (const sample of timing?.samples || []) {
+      this.renderMsEma = this.renderMsEma == null ? sample.ms : this.renderMsEma * 0.88 + sample.ms * 0.12;
+      this._gpuSampleAt = now;
+      if (sample.meta.neural && this.config.super_res === sample.meta.srKey && this.neuralSr) {
+        this.neuralSr.noteGpuFrameTime(sample.ms, sample.meta.deviceClass, sample.meta.targetFps);
+        if (
+          (sample.meta.deviceClass === 'phone' || sample.meta.deviceClass === 'ipad') &&
+          sample.meta.srKey === 'anime4k_small' &&
+          !sample.meta.compiled
+        ) {
+          if (this._l2WarmupFrames < 15) this._l2WarmupFrames += 1;
+          else {
+            const threshold = 1000 / sample.meta.targetFps * 0.9;
+            if (sample.ms > threshold) {
+              this._l2SlowStreak += 1;
+              this._l2SlowSumMs += sample.ms;
+            } else {
+              this._l2SlowStreak = 0;
+              this._l2SlowSumMs = 0;
+            }
+            if (this._l2SlowStreak >= 12) {
+              const avgMs = Math.round(this._l2SlowSumMs / this._l2SlowStreak);
+              this.config.super_res = 'cas_light';
+              this._cachedNeuralKey = '';
+              this._cachedNeuralOut = null;
+              this.thermalFallbackCount += 1;
+              this._l2SlowStreak = 0;
+              this._l2SlowSumMs = 0;
+              this.dirty = true;
+              this.onThermalFallback?.({ from:'anime4k_small',to:'cas_light',avgMs,cap:'GPU budget' });
+            }
+          }
+        }
+      }
+    }
+    this._frameMeta = { drawn: false };
+    try {
+      this._drawFrame(now);
+    } catch (error) {
+      // Never leave a broken enhanced canvas covering a playable native video.
+      console.warn('[Biro WebGL] fallback to video', error);
+      this.active = false;
+      this._lastActualSr = null;
+      this.canvas.style.opacity = '0';
+    } finally {
+      this._gpuTimer?.end(this._frameMeta);
+    }
+  }
+
+  _drawFrame(now) {
     const gl = this.gl;
     const v = this.video;
     if (!v || v.readyState < 2 || v.videoWidth === 0 || v.videoHeight === 0) return;
-
+    const platform = globalThis.window?.BiroPlatformRuntime?.getSnapshot?.();
+    if (platform?.reduceBackgroundWork) {
+      this.canvas.style.opacity = '0';
+      this.pendingVideoFrame = true;
+      this.hasPrev = false;
+      this._hasPurifyPrev = false;
+      this.flowValidForPair = false;
+      this._lastInterpolationKey = '';
+      this._lastActualSr = 'platform_bypass';
+      this._lastActualInterp = 'off';
+      this._platformBypassed = true;
+      return;
+    }
+    if (this._platformBypassed) {
+      this._platformBypassed = false;
+      this.dirty = true;
+    }
     this._probePurifySignals(now, v);
 
     const showCanvas = this.needsWebGL();
@@ -3613,7 +3760,7 @@ export class WebGLCinemaPipeline {
       srMode = 1; // Auto-downgrade heavy 4K->8K multi-layer CNN upscalers to lightweight CAS
       this.autoDowngraded4kSr = true;
     }
-    const interpMode = v.paused ? 0 : (interpMap[this.config.interp] ?? 0);
+    const interpMode = v.paused || this._prevMediaTime < 0 ? 0 : (interpMap[this.config.interp] ?? 0);
     const srStrength = Number(this.config.sr_strength ?? 1.0);
 
     const deviceClass = this._getDeviceClass();
@@ -3628,8 +3775,7 @@ export class WebGLCinemaPipeline {
     const isMobileCasCrisp = isMobile && srMode === 1 && v.videoWidth > 0 && v.videoWidth <= 1920;
     const maxDpr = isMobileCasCrisp ? 2.2 : 2.0;
     const baseDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-    const srBoost = srMode === 4 ? 1.5 : (srMode >= 2 && srMode <= 3) ? 1.35 : srMode >= 1 ? 1.15 : 1.0;
-    const effScale = Math.min(maxDpr, Math.max(baseDpr, srBoost));
+    const effScale = baseDpr;
 
     const rect = this.canvas.getBoundingClientRect();
     const rawW = Math.max(2, Math.round(rect.width * effScale));
@@ -3652,8 +3798,15 @@ export class WebGLCinemaPipeline {
     const hasVfc = typeof v.requestVideoFrameCallback === 'function';
     let isNewVideoFrame = this.pendingVideoFrame || !this.hasCurr;
     if (!hasVfc) {
+      const quality = v.getVideoPlaybackQuality?.();
+      const total = Number(quality?.totalVideoFrames);
+      const hasCounter = Number.isFinite(total) && total > 0;
       const elapsedSec = Math.abs(v.currentTime - this.lastFallbackTime);
-      if (elapsedSec >= 0.036) {
+      if ((hasCounter && total !== this.lastPresentedFrames) || (!hasCounter && elapsedSec >= 0.036)) {
+        const prev = this.lastMediaTime;
+        this._prevMediaTime = prev;
+        this.lastMediaTime = v.currentTime;
+        if (hasCounter) this.lastPresentedFrames = total;
         isNewVideoFrame = true;
         this.lastFallbackTime = v.currentTime;
         this.frameArrivalTs = performance.now();
@@ -3670,11 +3823,28 @@ export class WebGLCinemaPipeline {
     }
     this.lastFrameTs = now;
 
-    if (interpMode === 0 && !isNewVideoFrame && !this.dirty && !resized) {
-      return;
-    }
+    // Evaluate the actual media frame pair, and quantize to the target cadence.
+    // Repeated RAF ticks after alpha reaches 1 must not rerun CNN or clean passes.
+    const playbackRate = Math.max(0.25, Number(v.playbackRate) || 1);
+    const targetFps = interpMode > 0 ? 60 : (
+      this._sourceCadenceSamples > 0 ? Math.min(60, Math.max(12, 1000 / this.frameIntervalMs * playbackRate)) : 30
+    );
+    const sample = interpMode > 0
+      ? interpolationSample(this._prevMediaTime, this.lastMediaTime,
+          this.frameArrivalTs > 0 ? Math.max(0, now - this.frameArrivalTs) : this.frameIntervalMs,
+          playbackRate, targetFps)
+      : { key: 'off', alpha: 1, synthetic: false };
+    const interpolationKey = interpMode > 0 ? String(this.lastMediaTime) + ':' + sample.key : 'off';
+    const changedSample = interpolationKey !== this._lastInterpolationKey;
+    // A pair-local quantization alone can yield 3 renders per 24fps pair (72fps).
+    // Enforce a global drift-corrected cadence while leaving pending source frames
+    // intact, so faster monitors don't trigger extra neural passes.
+    if (interpMode > 0 && !this.dirty && !resized
+        && this._nextPresentationAt > 0 && now + 0.25 < this._nextPresentationAt) return;
+    if (!isNewVideoFrame && !this.dirty && !resized && !changedSample) return;
 
     const t0 = performance.now();
+    this._gpuTimer?.begin();
 
     const viewAspect = targetW / targetH;
     let vpW = targetW, vpH = targetH, vpX = 0, vpY = 0;
@@ -3699,14 +3869,12 @@ export class WebGLCinemaPipeline {
           this.hasPrev = true;
         }
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.texCurr);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+        this._uploadVideoTexture(this.texCurr, v);
         this.hasCurr = true;
 
         if (!this.hasPrev) {
           gl.activeTexture(gl.TEXTURE1);
-          gl.bindTexture(gl.TEXTURE_2D, this.texPrev);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+          this._uploadVideoTexture(this.texPrev, v);
           this.hasPrev = true;
         }
         this.flowValidForPair = false;
@@ -3960,17 +4128,8 @@ export class WebGLCinemaPipeline {
       this.flowValidForPair = true;
     }
 
-    const elapsedSinceFrame =
-      this.frameArrivalTs > 0 ? Math.max(0, performance.now() - this.frameArrivalTs) : this.frameIntervalMs;
-    const rawAlpha = Math.max(0.0, Math.min(1.0, elapsedSinceFrame / Math.max(16, this.frameIntervalMs)));
-    const interpAlpha = Math.max(this._lastAlphaForPair, rawAlpha);
-    this._lastAlphaForPair = interpAlpha;
-    if (interpMode > 0 && interpAlpha > 0.04 && interpAlpha < 0.96) {
-      this.interpFramesRendered += 1;
-    }
-
-    // === PASS 3: Edge-Aware Joint-Bilateral MEMC + 4:2:0->4:4:4 Chroma SR ===
-    const needCleanUpdate = isNewVideoFrame || this.dirty || interpMode > 0;
+    const interpAlpha = sample.alpha;
+    const needCleanUpdate = isNewVideoFrame || this.dirty || changedSample;
     if (needCleanUpdate) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboClean.fbo);
       gl.viewport(0, 0, this.vidW, this.vidH);
@@ -4061,46 +4220,31 @@ export class WebGLCinemaPipeline {
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     this.dirty = false;
+    this._lastInterpolationKey = interpolationKey;
+    if (interpMode > 0) {
+      const period = 1000 / targetFps;
+      const prior = this._nextPresentationAt || now;
+      this._nextPresentationAt = prior > now + 0.25 ? now + period
+        : prior + Math.max(1, Math.floor((now - prior + 0.25) / period) + 1) * period;
+    } else this._nextPresentationAt = 0;
+    if (interpMode > 0 && changedSample && sample.synthetic) this.interpFramesRendered += 1;
     const elapsed = performance.now() - t0;
-    this.renderMsEma = this.renderMsEma ? this.renderMsEma * 0.88 + elapsed * 0.12 : elapsed;
-
-    // Mobile / iPad Thermal Frame-Time Circuit Breaker for L2 lightweight CNN
-    if (
-      (deviceClass === 'phone' || deviceClass === 'ipad') &&
-      this.config.super_res === 'anime4k_small' &&
-      ranNeuralThisFrame &&
-      !this.neuralSr?._compiledDuringRun
-    ) {
-      if (this._l2WarmupFrames < 15) {
-        this._l2WarmupFrames += 1;
-      } else {
-        const thresholdMs = deviceClass === 'phone' ? 28 : 26;
-        if (elapsed > thresholdMs) {
-          this._l2SlowStreak += 1;
-          this._l2SlowSumMs += elapsed;
-          if (this._l2SlowStreak >= 12) {
-            const avgMs = Math.round(this._l2SlowSumMs / this._l2SlowStreak);
-            this.config.super_res = 'cas_light';
-            this._cachedNeuralKey = '';
-            this._cachedNeuralOut = null;
-            this.thermalFallbackCount += 1;
-            this._l2WarmupFrames = 0;
-            this._l2SlowStreak = 0;
-            this._l2SlowSumMs = 0;
-            this.dirty = true;
-            this.onThermalFallback?.({
-              from: 'anime4k_small',
-              to: 'cas_light',
-              avgMs,
-              cap: deviceClass === 'phone' ? '720p' : '900p',
-            });
-          }
-        } else if (this._l2SlowStreak > 0) {
-          const prevStreak = this._l2SlowStreak;
-          this._l2SlowStreak = Math.max(0, prevStreak - 1);
-          this._l2SlowSumMs = this._l2SlowStreak === 0 ? 0 : this._l2SlowSumMs * (this._l2SlowStreak / prevStreak);
-        }
-      }
+    this.cpuSubmitMsEma = this.cpuSubmitMsEma == null ? elapsed : this.cpuSubmitMsEma * 0.88 + elapsed * 0.12;
+    this._frameMeta = {
+      drawn: true, neural: ranNeuralThisFrame, compiled: Boolean(this.neuralSr?._compiledDuringRun),
+      srKey: this.config.super_res, deviceClass, targetFps
+    };
+    this._lastActualSr = srMode === 0 ? 'off' : neuralOut
+      ? (this.neuralSr.lastActiveModel || 'webgl_cnn')
+      : 'spatial_fsr_fallback';
+    this._lastActualInterp = interpMode > 0 ? 'webgl_optical_flow' : 'off';
+    if (!this._drawWindowStart) this._drawWindowStart = now;
+    this._drawWindowCount += 1;
+    const windowMs = now - this._drawWindowStart;
+    if (windowMs >= 1000) {
+      this._presentFps = this._drawWindowCount * 1000 / windowMs;
+      this._drawWindowCount = 0;
+      this._drawWindowStart = now;
     }
   }
 
@@ -4110,7 +4254,10 @@ export class WebGLCinemaPipeline {
       : null;
     const deviceClass = this._getDeviceClass();
     const isMobile = deviceClass === 'phone' || deviceClass === 'ipad';
-    const rtxDirect = !isMobile && this.isHardwareRtxDirectActive();
+    const rtxDirectEligible = !isMobile && this.isHardwareRtxDirectActive();
+    const rtxDirect = false; // WebGL cannot verify driver RTX Video processing.
+    const validGpuTiming = this.renderMsEma != null && performance.now() - this._gpuSampleAt < 2500;
+    const validPresentation = Boolean(this.running && this._drawWindowStart && performance.now() - this._drawWindowStart < 2500);
     const srKey = this.config.super_res || 'off';
     const isFsrKey = srKey === 'fsr_easu' || srKey === 'cas_light';
     const srTier = rtxDirect
@@ -4160,10 +4307,19 @@ export class WebGLCinemaPipeline {
       (this.ocrBox1Live[2] > this.ocrBox1Live[0] + 0.005 ? 1 : 0);
     const wmEnabled = Boolean(this.config.purify?.watermark_mode && this.config.purify.watermark_mode !== 'off');
     return {
-      fps: Math.round(this.fpsEma || 60),
-      sourceFps: Math.round(1000 / Math.max(16, this.frameIntervalMs || 41.67)),
-      renderMs: Number((this.renderMsEma || 0.7).toFixed(2)),
-      webglActive: this.active && this.needsWebGL(),
+      fps: !validPresentation || this._presentFps == null ? null : Math.round(this._presentFps),
+      presentFps: !validPresentation || this._presentFps == null ? null : Math.round(this._presentFps),
+      rafFps: this.fpsEma > 0 ? Math.round(this.fpsEma) : null,
+      sourceFps: this._sourceCadenceSamples >= 3 ? Math.round(1000 / this.frameIntervalMs) : null,
+      renderMs: validGpuTiming ? Number(this.renderMsEma.toFixed(2)) : null,
+      gpuMs: validGpuTiming ? Number(this.renderMsEma.toFixed(2)) : null,
+      gpuTimingValid: validGpuTiming,
+      cpuSubmitMs: this.cpuSubmitMsEma == null ? null : Number(this.cpuSubmitMsEma.toFixed(2)),
+      effectiveSrMode: this._platformBypassed ? 'platform_bypass' : this.needsWebGL() ? this._lastActualSr : 'native_unconfirmed',
+      effectiveInterp: this.needsWebGL() ? this._lastActualInterp : 'off',
+      hdrOutputMode: this.needsWebGL() ? 'sdr_canvas' : 'native_unconfirmed',
+      syntheticFrames: this.interpFramesRendered,
+      webglActive: Boolean(this.running && this.active && !this._platformBypassed && this.needsWebGL()),
       zeroCopyPassthrough: !this.needsWebGL(),
       zeroCopyForced: this.zeroCopyForced,
       isNative4k: this.isNative4kSource(),
@@ -4171,6 +4327,7 @@ export class WebGLCinemaPipeline {
       webglRenderer: this.webglRenderer,
       isNvidiaWebGL: this.isNvidiaWebGL,
       rtxDirectActive: rtxDirect,
+      rtxDirectEligible,
       srTier,
       srLabel,
       mobileResCap,
@@ -4178,7 +4335,9 @@ export class WebGLCinemaPipeline {
       neuralSupported: Boolean(this.neuralSr?.supported),
       neuralActive,
       neuralModel,
-      neuralMs: Number((this.neuralSr?.lastRunMs || 0).toFixed(2)),
+      neuralMs: null,
+      neuralCpuSubmitMs: this.neuralSr?.lastRunMs > 0 ? Number(this.neuralSr.lastRunMs.toFixed(2)) : null,
+      estimatedNeuralAllocationBytes: this.neuralSr?.estimatedAllocatedBytes ?? null,
       neuralW: neuralOut?.w || 0,
       neuralH: neuralOut?.h || 0,
       neuralInputScale: Number((this.neuralSr?.lastInputScale ?? 1.0).toFixed(3)),

@@ -1,5 +1,6 @@
 // Biro Static Web Cinema API (GitHub Pages Pure-Static Mode)
-// Zero-dependency ES module serving /api/* directly from static JSON + localStorage + optional live CORS MacCMS search.
+// Static JSON + localStorage + optional live CORS MacCMS search for explicit search submission only.
+import { CatalogSuggestionIndex, catalogSuggestionEntry, staticSuggestionResponse } from './search-suggest-index.js';
 
 const SETTINGS_KEY = 'biro_static_settings_v1';
 const PROGRESS_KEY = 'biro_static_progress_v1';
@@ -16,6 +17,9 @@ const CURATED_VOD_SOURCES = [
 ];
 
 const LQ_RE = /(TC|TS|CAM|HDTC|HDTS|抢版|枪版|预告|先导|片花|解说|伦理|福利|写真|色情|三级|里番|情色|成人)/i;
+// Ordinary suggestions preserve the backend's unconditional blocked-category policy,
+// independently of the optional low-quality filter.
+const SUGGEST_BLOCKED = /(伦理|福利|成人|里番|写真|三级|情色|色情|午夜|美女|热舞|短剧|爽文|女频|反转|有声|解说|预告|花絮|体育|足球|篮球|赛事)/u;
 
 const DEFAULT_MANIFEST = {
   version: '1.0.7',
@@ -92,6 +96,12 @@ function normKey(raw) {
 function isLowQualityItem(item) {
   const text = `${item?.title || ''} ${item?.quality || ''} ${item?.episodeLabel || ''} ${item?.sub_category || ''} ${item?.sub || ''}`;
   return LQ_RE.test(text);
+}
+
+function isAdmittedStaticSuggestion(item) {
+  if (!item || item.ai_short || item.kind === 'short_drama' || /^ai-short:/i.test(String(item.id || ''))) return false;
+  if (item.local_path || item.source_path || /^(local|private|webdav|smb|emby|jellyfin)$/i.test(String(item.source_kind || ''))) return false;
+  return !SUGGEST_BLOCKED.test([item.title, item.sub_category, item.type_name, item.sub].filter(Boolean).join(' '));
 }
 
 function isHttpsM3u8(url) {
@@ -342,8 +352,12 @@ async function liveClientMacCmsSearch(query, filterLq) {
 export function createStaticWebApi() {
   let discoverCache = null;
   let catalogCache = null;
+  let catalogLoadPromise = null;
   let manifestCache = null;
   const liveItemCache = new Map();
+  const suggestionIndex = new CatalogSuggestionIndex();
+  let suggestCatalogLoaded = false;
+  let suggestCatalogLoad = null;
 
   async function fetchJsonSafe(url, fallback) {
     try {
@@ -375,15 +389,41 @@ export function createStaticWebApi() {
   }
 
   async function loadCatalog() {
-    if (!catalogCache) {
-      catalogCache = await fetchJsonSafe('./data/catalog.json', {
-        generated_at: new Date().toISOString(),
-        sources_queried: CURATED_VOD_SOURCES.length,
-        filtered_low_quality: 0,
-        items: [],
-      });
-    }
-    return catalogCache;
+    if (catalogCache) return catalogCache;
+    if (!catalogLoadPromise) catalogLoadPromise = (async () => {
+      const loaded = await fetchJsonSafe('./data/catalog.json', null);
+      if (loaded && Array.isArray(loaded.items)) {
+        catalogCache = loaded;
+        return loaded;
+      }
+      // Preserve legacy explicit catalog fallback, but do not cache a transport
+      // failure as a successful empty catalog (typeahead must be able to retry).
+      return { generated_at: new Date().toISOString(), sources_queried: 0, filtered_low_quality: 0, items: [] };
+    })().finally(() => { catalogLoadPromise = null; });
+    return await catalogLoadPromise;
+  }
+
+  function updateStaticSuggestion(item){
+    const entry=isAdmittedStaticSuggestion(item)?catalogSuggestionEntry(item,{lowQuality:isLowQualityItem(item)}):null;
+    if(entry)suggestionIndex.upsert(entry);
+    else if(typeof item?.kind==='string'&&typeof item?.id==='string')suggestionIndex.remove('catalog',item.kind,item.id);
+  }
+  async function loadSuggestionCatalog() {
+    if (suggestCatalogLoaded) return;
+    if (!suggestCatalogLoad) suggestCatalogLoad = (async () => {
+      // No partial query reaches the network. This fetch is a fixed same-origin bundled data file.
+      const [catalog, discover] = await Promise.all([loadCatalog(), loadDiscover()]);
+      if (!catalogCache) throw new Error('Suggestion catalog unavailable');
+      const pools = [catalog?.items, discover?.hero, discover?.hot_all, discover?.movies,
+        discover?.series, discover?.cn_anime, discover?.jp_anime, discover?.anime,
+        discover?.variety, discover?.documentary, [...liveItemCache.values()]];
+      for (const items of pools) for (const item of (Array.isArray(items)?items:[])) {
+        // Static deployment currently has no admitted AI provider index. Never infer from titles.
+        updateStaticSuggestion(item);
+      }
+      suggestCatalogLoaded = true;
+    })().finally(() => { suggestCatalogLoad = null; });
+    await suggestCatalogLoad;
   }
 
   async function loadUpdateManifest() {
@@ -579,6 +619,24 @@ export function createStaticWebApi() {
       return { ok: true, ...result, catalog: result };
     }
 
+    // Local cached title suggestions, deliberately separate from live explicit search.
+    if (pathname === '/api/search/suggest' && m === 'GET') {
+      try {
+        await loadSuggestionCatalog();
+        return staticSuggestionResponse(suggestionIndex, qs);
+      } catch {
+        return { ok: false, error: 'suggestion_unavailable' };
+      }
+    }
+    if (pathname === '/api/ai-short-dramas' && m === 'GET') {
+      return { ok: true, items: [], page: Number(qs.get('page') || 1), page_size: Number(qs.get('page_size') || 24),
+        total: 0, has_more: false, source_status: 'unavailable', sources_queried: 0,
+        classified_count: 0, source_options: [] };
+    }
+    if (pathname === '/api/ai-short-dramas/sources') {
+      return { ok: false, error: '静态网页没有已授权的 AI 短剧来源管理服务' };
+    }
+
     // 4. Search
     if (pathname === '/api/search') {
       const query = (qs.get('q') || '').trim();
@@ -620,6 +678,7 @@ export function createStaticWebApi() {
         const existingKeys = new Set(matches.map((m) => normKey(m.title)));
         for (const hit of liveHits) {
           liveItemCache.set(hit.id, hit);
+          updateStaticSuggestion(hit);
           const k = normKey(hit.title);
           if (!existingKeys.has(k)) {
             existingKeys.add(k);
@@ -650,6 +709,7 @@ export function createStaticWebApi() {
     // 5. Detail
     if (pathname.startsWith('/api/detail/')) {
       if (pathname === '/api/detail/enrich' && m === 'POST') {
+        if (/^ai-short:/i.test(String(body?.id || ''))) return { ok: false, error: '静态网页没有该 AI 短剧专属索引' };
         const [catalog, discover] = await Promise.all([loadCatalog(), loadDiscover()]);
         const item = findItemInAllSources(catalog, discover, body?.id, body?.title);
         return item
@@ -659,6 +719,7 @@ export function createStaticWebApi() {
       const parts = pathname.replace(/^\/api\/detail\//, '').split('/');
       const id = decodeURIComponent(parts.slice(1).join('/') || parts[0] || '');
       const titleHint = qs.get('title') || '';
+      if (/^ai-short:/i.test(id)) return { ok: false, error: '静态网页没有该 AI 短剧专属索引' };
       const [catalog, discover] = await Promise.all([loadCatalog(), loadDiscover()]);
       const item = findItemInAllSources(catalog, discover, id, titleHint);
       return buildDetailResponse(item, catalog);
@@ -704,12 +765,12 @@ export function createStaticWebApi() {
 
     // 8. Progress
     if (pathname === '/api/progress') {
-      const store = readStorage(PROGRESS_KEY, {});
+      const store = Object.assign(Object.create(null),readStorage(PROGRESS_KEY,{})||{});
       if (m === 'POST' && body && typeof body === 'object') {
         const mediaId = String(body.media_id || body.id || '').trim();
         if (mediaId) {
           store[mediaId] = {
-            ...store[mediaId],
+            ...(Object.hasOwn(store,mediaId)?store[mediaId]:{}),
             ...body,
             media_id: mediaId,
             updated_at: Date.now(),
@@ -752,7 +813,8 @@ export function createStaticWebApi() {
     }
 
     if (pathname === '/api/vod/sources') {
-      return { ok: true, static_web: true, sources: CURATED_VOD_SOURCES };
+      if(m!=='GET')return {ok:false,error:'静态网页的片源设置为只读'};
+      return { ok: true, static_web: true, sources: CURATED_VOD_SOURCES.map(v=>({...v,ai_short:{mode:'auto',state:'unknown',categories:[],category_hints:[],provider_kind:'maccms',metadata_only:false,official_watch:false}})) };
     }
 
     // 11. Hardware & AI status

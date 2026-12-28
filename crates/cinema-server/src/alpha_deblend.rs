@@ -841,6 +841,10 @@ pub fn solve_alpha_matte_blocking(
 #[derive(Debug, Clone, Deserialize)]
 pub struct PurifyExportRequest {
     pub stream_url: String,
+    /// The caller has explicitly confirmed ownership or authorization to edit
+    /// this media, and will preserve attribution and the original asset.
+    #[serde(default)]
+    pub authorized_media: bool,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -873,6 +877,11 @@ pub struct PurifyExportStatus {
     pub output_path: String,
     pub output_dir: String,
     pub elapsed_ms: u64,
+    pub output_codec: String,
+    pub output_pixel_format: String,
+    pub output_bit_depth: u8,
+    pub lossless: bool,
+    pub output_verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -881,6 +890,34 @@ pub struct PurifyExportStatus {
 pub struct PurifyExportManager {
     status: Arc<Mutex<PurifyExportStatus>>,
     cancel_flag: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
+}
+
+// One admission spans preparation, execution and finalization. It is released
+// even on an early validation/preparation error or worker unwind.
+struct ExportAdmission {
+    busy: Arc<AtomicBool>,
+    status: Arc<Mutex<PurifyExportStatus>>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for ExportAdmission {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.status.lock() {
+            if g.running {
+                g.running = false;
+                if self.cancel.load(Ordering::SeqCst) {
+                    g.state = "cancelled".into();
+                    g.message = "已取消授权媒体导出".into();
+                    g.error = None;
+                } else {
+                    g.state = "error".into();
+                    g.message = "导出任务异常结束，已释放作业占用".into();
+                    g.error = Some("导出未正常完成".into());
+                }
+            }
+        }
+        self.busy.store(false, Ordering::Release);
+    }
 }
 
 fn sanitize_filename(raw: &str) -> String {
@@ -1039,6 +1076,29 @@ fn build_purify_export_filter(
     }
 }
 
+fn verify_export_output(ffmpeg_path: &Path, file: &Path) -> Result<bool, String> {
+    let Some(parent) = ffmpeg_path.parent() else { return Ok(false); };
+    #[cfg(target_os = "windows")]
+    let probe = parent.join("ffprobe.exe");
+    #[cfg(not(target_os = "windows"))]
+    let probe = parent.join("ffprobe");
+    if !probe.is_file() { return Ok(false); }
+    let output = Command::new(&probe)
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries",
+               "stream=codec_name,pix_fmt,bits_per_raw_sample", "-of", "json"])
+        .arg(file).output().map_err(|_| "无法调用 ffprobe")?;
+    if !output.status.success() { return Err("ffprobe 无法读取导出文件".into()); }
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| "ffprobe 输出无效")?;
+    let stream = &data["streams"][0];
+    if stream["codec_name"] != "h264" || stream["pix_fmt"] != "yuv420p" {
+        return Err("实际输出编码或像素格式与 H.264 yuv420p 契约不一致".into());
+    }
+    if let Some(bits) = stream["bits_per_raw_sample"].as_str().and_then(|s| s.parse::<u8>().ok()) {
+        if bits != 8 { return Err("实际输出位深与 8 位契约不一致".into()); }
+    }
+    Ok(true)
+}
+
 impl PurifyExportManager {
     pub fn new() -> Self {
         Self {
@@ -1047,7 +1107,14 @@ impl PurifyExportManager {
                 ..Default::default()
             })),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            busy: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn try_admit(&self) -> Result<ExportAdmission, String> {
+        self.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "当前已有离线净化导出任务在运行，请等待完成或先取消".to_string())?;
+        Ok(ExportAdmission { busy: self.busy.clone(), status: self.status.clone(), cancel: self.cancel_flag.clone() })
     }
 
     pub fn get_status(&self) -> PurifyExportStatus {
@@ -1058,9 +1125,11 @@ impl PurifyExportManager {
     }
 
     pub fn cancel(&self) -> PurifyExportStatus {
-        self.cancel_flag.store(true, Ordering::SeqCst);
         if let Ok(mut g) = self.status.lock() {
             if g.running {
+                // Idle cancellation must never poison a future job. Admission resets
+                // this flag in the same lock that publishes the new running state.
+                self.cancel_flag.store(true, Ordering::SeqCst);
                 g.message = "正在取消离线净化导出…".into();
             }
             return g.clone();
@@ -1080,11 +1149,15 @@ impl PurifyExportManager {
         _propainter_dir: Option<PathBuf>,
         req: PurifyExportRequest,
     ) -> Result<PurifyExportStatus, String> {
-        {
-            let g = self.status.lock().map_err(|_| "导出状态锁异常".to_string())?;
-            if g.running {
-                return Err("当前已有离线净化导出任务在运行，请等待完成或先取消".into());
-            }
+        let admission = self.try_admit()?;
+        if !req.authorized_media {
+            return Err("仅允许用户明确确认拥有或获授权编辑的媒体，必须保留原片及归属信息".into());
+        }
+        if req.roi.is_none() || req.roi.is_some_and(|roi| {
+            !roi.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0)
+                || roi[2] <= roi[0] || roi[3] <= roi[1]
+        }) {
+            return Err("导出需要明确选择有效的授权编辑范围".into());
         }
         if req.stream_url.trim().is_empty() {
             return Err("缺少有效的视频源地址".into());
@@ -1095,7 +1168,40 @@ impl PurifyExportManager {
             .map_err(|e| format!("创建无痕导出目录失败: {e}"))?;
         let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
         let base_name = sanitize_filename(&req.title);
-        let out_file = exports_dir.join(format!("{base_name}_clean_{ts}.mp4"));
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let out_file = exports_dir.join(format!("{base_name}_edit_{ts}_{unique}.mp4"));
+        let partial_file = exports_dir.join(format!("{base_name}_edit_{ts}_{unique}.partial.mp4"));
+
+        let encoder = if hw_encoders.iter().any(|e| e == "h264_nvenc") {
+            "h264_nvenc"
+        } else if hw_encoders.iter().any(|e| e == "h264_amf") {
+            "h264_amf"
+        } else if hw_encoders.iter().any(|e| e == "h264_qsv") {
+            "h264_qsv"
+        } else {
+            "libx264"
+        };
+
+        {
+            let mut g = self.status.lock().map_err(|_| "导出状态锁异常".to_string())?;
+            self.cancel_flag.store(false, Ordering::SeqCst);
+            *g = PurifyExportStatus {
+                running: true,
+                state: "running".into(),
+                pipeline: format!("授权区域编辑（8-bit H.264 有损输出，{encoder}）"),
+                progress_pct: 2.0,
+                message: "正在准备授权媒体导出…".into(),
+                output_path: out_file.to_string_lossy().to_string(),
+                output_dir: exports_dir.to_string_lossy().to_string(),
+                elapsed_ms: 0,
+                output_codec: "h264".into(),
+                output_pixel_format: "yuv420p".into(),
+                output_bit_depth: 8,
+                lossless: false,
+                output_verified: false,
+                error: None,
+            };
+        }
 
         // Locate cached P1 RGBA matte PNG (RGB=W, A=alpha) and stroke mask PNG if available
         let (cached_matte_path, cached_mask_path, matte_stem) = if !req.cache_key.trim().is_empty()
@@ -1113,54 +1219,41 @@ impl PurifyExportManager {
         let mut temp_planes: Option<(PathBuf, PathBuf, (u32, u32))> = None;
         if let Some(matte_p) = cached_matte_path.as_ref() {
             let dir = mattes_cache_dir(&data_dir);
-            let aw16_p = dir.join(format!("tmp_{ts}_{matte_stem}_aw16.png"));
-            let inv_a16_p = dir.join(format!("tmp_{ts}_{matte_stem}_inv_a16.png"));
+            let aw16_p = dir.join(format!("tmp_{unique}_{matte_stem}_aw16.png"));
+            let inv_a16_p = dir.join(format!("tmp_{unique}_{matte_stem}_inv_a16.png"));
             if let Ok(Some(dims)) = generate_deblend_16bit_planes(matte_p, &aw16_p, &inv_a16_p) {
                 temp_planes = Some((aw16_p, inv_a16_p, dims));
+            } else {
+                // These paths are unique to this job; a partially prepared file is
+                // not shared with any other operation or user media.
+                let _ = std::fs::remove_file(&aw16_p);
+                let _ = std::fs::remove_file(&inv_a16_p);
             }
         }
 
-        let encoder = if hw_encoders.iter().any(|e| e == "h264_nvenc") {
-            "h264_nvenc"
-        } else if hw_encoders.iter().any(|e| e == "h264_amf") {
-            "h264_amf"
-        } else if hw_encoders.iter().any(|e| e == "h264_qsv") {
-            "h264_qsv"
-        } else {
-            "libx264"
-        };
-
         let pipeline_label = if temp_planes.is_some() {
-            format!("P1 16-bit 物理逆向 Alpha 去混合 + ROI 局部无损导出 ({encoder})")
-        } else if cached_mask_path.is_some() {
-            format!("FFmpeg 笔画掩码局部净化导出 ({encoder})")
+            format!("授权区域编辑（16-bit 中间处理，8-bit H.264 有损输出，{encoder}）")
         } else {
-            format!("FFmpeg 区域无痕净化导出 ({encoder})")
+            format!("授权区域编辑（8-bit H.264 有损输出，{encoder}）")
         };
 
-        self.cancel_flag.store(false, Ordering::SeqCst);
         {
             let mut g = self.status.lock().map_err(|_| "导出状态锁异常".to_string())?;
-            *g = PurifyExportStatus {
-                running: true,
-                state: "running".into(),
-                pipeline: pipeline_label.clone(),
-                progress_pct: 2.0,
-                message: "正在初始化无痕净化导出管线…".into(),
-                output_path: out_file.to_string_lossy().to_string(),
-                output_dir: exports_dir.to_string_lossy().to_string(),
-                elapsed_ms: 0,
-                error: None,
-            };
+            g.pipeline = pipeline_label;
+            if !self.cancel_flag.load(Ordering::SeqCst) {
+                g.message = "正在初始化授权媒体导出…".into();
+            }
         }
 
         let status_arc = self.status.clone();
         let cancel_arc = self.cancel_flag.clone();
         let out_file_clone = out_file.clone();
+        let partial = partial_file.clone();
         let roi = req.roi.unwrap_or([0.52, 0.62, 0.99, 0.96]);
         let encoder_str = encoder.to_string();
 
         tokio::task::spawn_blocking(move || {
+            let _admission = admission;
             let started = Instant::now();
             let cleanup_temp_planes = |planes: &Option<(PathBuf, PathBuf, (u32, u32))>| {
                 if let Some((aw_p, inv_p, _)) = planes {
@@ -1169,8 +1262,18 @@ impl PurifyExportManager {
                 }
             };
 
+            if cancel_arc.load(Ordering::SeqCst) {
+                cleanup_temp_planes(&temp_planes);
+                if let Ok(mut g) = status_arc.lock() {
+                    g.running = false;
+                    g.state = "cancelled".into();
+                    g.message = "已取消授权媒体导出".into();
+                    g.elapsed_ms = started.elapsed().as_millis() as u64;
+                }
+                return;
+            }
             let mut cmd = Command::new(&ffmpeg_path);
-            cmd.arg("-y")
+            cmd.arg("-n")
                 .arg("-hide_banner")
                 .arg("-loglevel")
                 .arg("warning")
@@ -1212,7 +1315,7 @@ impl PurifyExportManager {
                 cmd.args(["-preset", "medium", "-crf", "18"]);
             }
             cmd.args(["-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart"]);
-            cmd.arg(&out_file_clone);
+            cmd.arg(&partial);
             cmd.stdout(Stdio::piped()).stderr(Stdio::null());
 
             #[cfg(target_os = "windows")]
@@ -1254,7 +1357,7 @@ impl PurifyExportManager {
                             g.message = "已取消离线无痕导出".into();
                             g.elapsed_ms = started.elapsed().as_millis() as u64;
                         }
-                        let _ = std::fs::remove_file(&out_file_clone);
+                        let _ = std::fs::remove_file(&partial);
                         return;
                     }
                     if let Some(us_str) = line.strip_prefix("out_time_us=") {
@@ -1281,17 +1384,41 @@ impl PurifyExportManager {
                 g.running = false;
                 g.elapsed_ms = elapsed;
                 match exit {
-                    Ok(st) if st.success() => {
-                        g.state = "done".into();
-                        g.progress_pct = 100.0;
-                        g.message = format!("无痕成片已导出 ({:.1}s)", elapsed as f64 / 1000.0);
+                    Ok(st) if st.success() && std::fs::metadata(&partial).is_ok_and(|m| m.is_file() && m.len() > 0)
+                        && !cancel_arc.load(Ordering::SeqCst) => {
+                        // Publish only the completed artifact and never overwrite the input/existing output.
+                        let probe = verify_export_output(&ffmpeg_path, &partial);
+                        if let Err(err) = probe.as_ref() {
+                            let _ = std::fs::remove_file(&partial);
+                            g.state = "error".into();
+                            g.error = Some(err.clone());
+                            g.message = "导出格式验证失败，未发布不合格文件".into();
+                        } else if out_file_clone.exists() {
+                            let _ = std::fs::remove_file(&partial);
+                            g.state = "error".into();
+                            g.error = Some("目标文件已存在".into());
+                        } else if let Err(e) = std::fs::rename(&partial, &out_file_clone) {
+                            g.state = "error".into();
+                            g.error = Some(format!("无法发布已导出的文件: {e}"));
+                        } else {
+                            g.output_verified = probe.unwrap_or(false);
+                            g.state = "done".into();
+                            g.progress_pct = 100.0;
+                            g.message = if g.output_verified {
+                                format!("授权编辑文件已导出并核验为 8-bit H.264 ({:.1}s)", elapsed as f64 / 1000.0)
+                            } else {
+                                format!("授权编辑文件已导出；未找到独立格式核验工具 ({:.1}s)", elapsed as f64 / 1000.0)
+                            };
+                        }
                     }
                     Ok(st) => {
-                        g.state = "error".into();
+                        let _ = std::fs::remove_file(&partial);
+                        g.state = if cancel_arc.load(Ordering::SeqCst) { "cancelled".into() } else { "error".into() };
                         g.error = Some(format!("FFmpeg 退出码: {:?}", st.code()));
                         g.message = "导出中断，请检查流地址或网络连接".into();
                     }
                     Err(e) => {
+                        let _ = std::fs::remove_file(&partial);
                         g.state = "error".into();
                         g.error = Some(e.to_string());
                         g.message = format!("导出等待失败: {e}");
@@ -1307,6 +1434,84 @@ impl PurifyExportManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_admission_is_exclusive_under_parallel_starts() {
+        use std::sync::Barrier;
+        let manager = PurifyExportManager::new();
+        let first = Arc::new(Barrier::new(9));
+        let second = Arc::new(Barrier::new(9));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let m = manager.clone();
+            let a = first.clone();
+            let b = second.clone();
+            threads.push(std::thread::spawn(move || {
+                a.wait();
+                let reservation = m.try_admit();
+                let won = reservation.is_ok();
+                // Hold the successful reservation until all other attempts have completed.
+                b.wait();
+                drop(reservation);
+                won
+            }));
+        }
+        first.wait(); second.wait();
+        assert_eq!(threads.into_iter().map(|t| t.join().unwrap()).filter(|won| *won).count(), 1);
+        // No media was touched. The next reservation after release must succeed.
+        assert!(manager.try_admit().is_ok());
+    }
+
+    #[tokio::test]
+    async fn export_admission_cancel_and_failed_worker_release_without_media() {
+        let manager = PurifyExportManager::new();
+        manager.cancel(); // idle cancel does not poison the next job
+        assert!(!manager.cancel_flag.load(Ordering::SeqCst));
+        // Model a worker cancelled during preparation before any subprocess exists.
+        let reservation=manager.try_admit().unwrap();
+        manager.status.lock().unwrap().running=true;
+        assert!(manager.cancel().running);
+        assert!(manager.cancel_flag.load(Ordering::SeqCst));
+        drop(reservation);
+        assert!(!manager.busy.load(Ordering::Acquire));
+        assert_eq!(manager.get_status().state,"cancelled");
+        let req: PurifyExportRequest = serde_json::from_str(r#"{ "stream_url":"fixture-no-media",
+            "authorized_media": true, "roi":[0.1,0.1,0.3,0.3],"title":"fixture-export" }"#).unwrap();
+        let root = std::env::temp_dir().join(format!("biro-export-admission-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let unavailable = root.join("does-not-exist-ffmpeg");
+        {
+            let reservation=manager.try_admit().unwrap();
+            let error=manager.start_export(root.clone(),unavailable.clone(),Vec::new(),None,req.clone()).unwrap_err();
+            assert!(error.contains("已有"));
+            drop(reservation);
+        }
+        // A real manager attempt reaches the missing executable (never a media file).
+        // Failure releases reservation; a second attempt can start with a unique path.
+        let mut first_path=String::new();
+        for i in 0..2 {
+            let result=manager.start_export(root.clone(),unavailable.clone(),Vec::new(),None,req.clone()).unwrap();
+            if i==0{first_path=result.output_path.clone();}else{assert_ne!(first_path,result.output_path);}
+            let deadline=std::time::Instant::now()+std::time::Duration::from_secs(3);
+            while manager.busy.load(Ordering::Acquire) && std::time::Instant::now()<deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(!manager.busy.load(Ordering::Acquire));
+            assert_eq!(manager.get_status().state,"error");
+            assert!(!manager.get_status().running);
+            assert!(!std::path::Path::new(&manager.get_status().output_path).exists());
+        }
+        let _=std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_requires_explicit_authorization() {
+        let req: PurifyExportRequest = serde_json::from_str(r#"{"stream_url":"offline-test"}"#).unwrap();
+        assert!(!req.authorized_media);
+        let manager = PurifyExportManager::new();
+        let err = manager.start_export(PathBuf::new(), PathBuf::new(), Vec::new(), None, req).unwrap_err();
+        assert!(err.contains("授权"));
+    }
     use image::Rgb;
 
     #[test]

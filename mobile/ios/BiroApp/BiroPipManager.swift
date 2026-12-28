@@ -17,7 +17,11 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
     private var readyObservation: NSKeyValueObservation?
     private var possibleObservation: NSKeyValueObservation?
     private var pendingStart = false
+    private var confirmedStart = false
+    private var didSeek = false
+    private var handoff: (Double, Bool) = (0, false)
     private var sessionToken: Int = 0
+    private var owner: UUID?
     private var onStateChanged: ((Bool, Double, Bool) -> Void)?
 
     private override init() {
@@ -28,17 +32,24 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
         AVPictureInPictureController.isPictureInPictureSupported()
     }
 
+    func isActive(owner token: UUID?) -> Bool {
+        token != nil && owner == token && pipController?.isPictureInPictureActive == true
+    }
+
     func start(
+        owner requestOwner: UUID,
         streamUrl: URL,
         startSec: Double,
         rate: Float,
+        wasPlaying: Bool,
         in containerView: UIView,
         onStateChanged: @escaping (Bool, Double, Bool) -> Void
     ) -> Bool {
-        guard isSupported else { return false }
-
-        stopInternal(notify: false)
+        // One AVKit controller owns the session until it has actually stopped.
+        guard isSupported, owner == nil, pipController == nil, containerView.window != nil || containerView is UIWindow else { return false }
+        owner = requestOwner
         self.onStateChanged = onStateChanged
+        handoff = (startSec.isFinite ? max(0, startSec) : 0, wasPlaying)
 
         // Ensure playback audio session is active (mandatory for iOS PiP)
         do {
@@ -67,11 +78,14 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
 
         guard let pip = AVPictureInPictureController(playerLayer: layer) else {
             host.removeFromSuperview()
+            self.onStateChanged = nil
+            owner = nil
             return false
         }
         pip.delegate = self
         if #available(iOS 14.2, *) {
-            pip.canStartPictureInPictureAutomaticallyFromInline = true
+            // The hidden AVPlayer is used only to service an explicit bridge request.
+            pip.canStartPictureInPictureAutomaticallyFromInline = false
         }
 
         self.player = avPlayer
@@ -82,14 +96,21 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
         self.sessionToken += 1
         let token = self.sessionToken
 
-        if startSec > 0.5 {
-            let target = CMTime(seconds: startSec, preferredTimescale: 600)
-            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        let targetRate = rate.isFinite && rate >= 0.25 && rate <= 4.0 ? rate : 1.0
+        let afterSeek: (Bool) -> Void = { [weak self] finished in
+            DispatchQueue.main.async {
+                guard let self = self, self.sessionToken == token else { return }
+                guard finished else { self.stopInternal(notify: true); return }
+                self.didSeek = true
+                if wasPlaying { avPlayer.playImmediately(atRate: targetRate) }
+                self.tryStartIfReady(token: token)
+            }
         }
-        avPlayer.play()
-        if rate > 0.2 && abs(rate - 1.0) > 0.02 {
-            avPlayer.rate = rate
-        }
+        // Keep a paused inline video paused; do not briefly play the beginning of a seeked stream.
+        if handoff.0 > 0 {
+            let target = CMTime(seconds: handoff.0, preferredTimescale: 600)
+            avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero, completionHandler: afterSeek)
+        } else { afterSeek(true) }
 
         // Observe BOTH player item readiness and AVPictureInPictureController availability
         readyObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] playerItem, _ in
@@ -112,7 +133,7 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
 
         // Safety timeout: if slow HLS stream fails to become PiP-ready within 9s, clean up cleanly
         DispatchQueue.main.asyncAfter(deadline: .now() + 9.0) { [weak self] in
-            guard let self = self, self.sessionToken == token, self.pendingStart else { return }
+            guard let self = self, self.sessionToken == token, !self.confirmedStart else { return }
             self.pendingStart = false
             self.stopInternal(notify: true)
         }
@@ -131,7 +152,7 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
             stopInternal(notify: true)
             return
         }
-        guard pip.isPictureInPicturePossible && itemStatus != .failed else { return }
+        guard didSeek, pip.isPictureInPicturePossible, itemStatus == .readyToPlay else { return }
         pendingStart = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self = self, self.sessionToken == token else { return }
@@ -139,7 +160,13 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
         }
     }
 
-    func stop() {
+    func cancel(owner token: UUID) {
+        guard owner == token else { return }
+        stopInternal(notify: false)
+    }
+
+    func stop(owner token: UUID) {
+        guard owner == token else { return }
         if let pip = pipController, pip.isPictureInPictureActive {
             pendingStart = false
             pip.stopPictureInPicture()
@@ -150,10 +177,10 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
     }
 
     private func currentPlaybackSnapshot() -> (Double, Bool) {
-        guard let p = player else { return (0, false) }
+        guard confirmedStart, let p = player else { return handoff }
         let sec = p.currentTime().seconds
-        let safeSec = sec.isFinite && sec >= 0 ? sec : 0
-        let playing = p.rate > 0.01
+        let safeSec = sec.isFinite && sec >= 0 ? sec : handoff.0
+        let playing = p.timeControlStatus != .paused
         return (safeSec, playing)
     }
 
@@ -167,7 +194,14 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
         possibleObservation?.invalidate()
         possibleObservation = nil
         pendingStart = false
+        confirmedStart = false
+        didSeek = false
 
+        // Retire the delegate before teardown so delayed AVKit events cannot reach another session.
+        let retired = pipController
+        retired?.delegate = nil
+        if retired?.isPictureInPictureActive == true { retired?.stopPictureInPicture() }
+        player?.currentItem?.cancelPendingSeeks()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         player = nil
@@ -175,8 +209,8 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
         playerLayer = nil
         hostView?.removeFromSuperview()
         hostView = nil
-        pipController?.delegate = nil
         pipController = nil
+        owner = nil
         onStateChanged = nil
 
         if notify {
@@ -187,6 +221,8 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
     // MARK: - AVPictureInPictureControllerDelegate
 
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        guard pipController === pictureInPictureController else { return }
+        confirmedStart = true
         let (sec, playing) = currentPlaybackSnapshot()
         onStateChanged?(true, sec, playing)
     }
@@ -195,6 +231,7 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
         _ pictureInPictureController: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
+        guard pipController === pictureInPictureController else { return }
         stopInternal(notify: true)
     }
 
@@ -202,10 +239,12 @@ final class BiroNativePipManager: NSObject, AVPictureInPictureControllerDelegate
         _ pictureInPictureController: AVPictureInPictureController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
-        completionHandler(true)
+        guard pipController === pictureInPictureController else { completionHandler(false); return }
+        completionHandler(hostView?.window != nil)
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        guard pipController === pictureInPictureController else { return }
         stopInternal(notify: true)
     }
 }

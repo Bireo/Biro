@@ -318,12 +318,12 @@ body.biro-mobile .search-trigger svg {
 /* ---------- 2. Authentic Apple iOS 26 Liquid Glass Floating Dock (Rock-Steady Shell + Unified Optical Coupling) ---------- */
 body.biro-mobile .mobile-tab-bar {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   align-items: center;
   position: fixed;
   left: 50%;
-  width: min(calc(100vw - 44px), 332px);
-  max-width: 332px;
+  width: min(calc(100vw - 32px), 368px);
+  max-width: 368px;
   transform: translate3d(-50%, 0, 0);
   bottom: calc(10px + var(--m-safe-bot));
   height: 54px;
@@ -2780,3 +2780,63 @@ body.biro-mobile .hub-modal-backdrop,
 body.biro-ipad .hub-modal-backdrop {
   padding: calc(16px + var(--m-safe-top)) max(12px, var(--m-safe-right)) calc(16px + var(--m-safe-bot)) max(12px, var(--m-safe-left)) !important;
 }
+
+/* Runtime disclosure scoped to the existing mobile quality popover. */
+.m-runtime-evidence{margin-top:8px;border-top:.5px solid var(--hairline);padding-top:6px;}
+.m-runtime-evidence summary{cursor:pointer;font-size:12px;font-weight:550;color:var(--text-secondary);}
+.m-runtime-evidence dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:5px 8px;font-size:12px;line-height:1.45;margin:8px 0 0;}
+.m-runtime-evidence dd{margin:0;overflow-wrap:anywhere;}
+.m-runtime-evidence dt{color:var(--text-secondary);}
+
+/* Loading placeholders follow actual mobile/iPad poster, hero and search layout.
+   Scope only to skeleton DOM; hydrated screens keep existing design. */
+body.biro-mobile .poster-grid > .skel-poster-card,
+body.biro-ipad .poster-grid > .skel-poster-card { flex: unset; width: 100%; max-width: 100%; min-width: 0; }
+body.biro-mobile .poster-grid > .skel-poster-card { gap: 6px; }
+body.biro-mobile .poster-grid > .skel-poster-card > .skel-poster-box { width: 100%; height: auto; aspect-ratio: 2 / 3; border-radius: 9px; }
+body.biro-mobile .skel-home-hero {
+  height: 53dvh; min-height: 364px; max-height: 452px; margin-bottom: 4px;
+  padding: 0 max(14px,var(--m-safe-right,0px)) max(32px,var(--m-safe-bot,0px)) max(14px,var(--m-safe-left,0px));
+  gap: 9px;
+}
+body.biro-mobile .skel-home-hero > .skel:first-child { height: 32px !important; }
+body.biro-mobile .skel-home-hero > div:not(.skel) { width: 100%; gap: 7px !important; flex-wrap: nowrap; }
+body.biro-mobile .skel-home-hero > div:not(.skel) > .skel { flex: 1 1 auto; min-width: 0; height: 36px !important; }
+body.biro-mobile .skel-home-hero ~ div:not(.skel-rail) { padding-left: max(14px,var(--m-safe-left,0px)) !important; padding-right: max(14px,var(--m-safe-right,0px)) !important; }
+body.biro-mobile .skel-rail { padding: 2px max(14px,var(--m-safe-right,0px)) 8px max(14px,var(--m-safe-left,0px)); gap: 8px; }
+body.biro-mobile .skel-rail > .skel-poster-card,
+body.biro-mobile .rail-track > .skel-poster-card { flex: 0 0 98px; width: 98px; min-width: 0; max-width: 98px; gap: 6px; }
+body.biro-mobile .skel-rail .skel-poster-box,
+body.biro-mobile .rail-track .skel-poster-box { width: 100%; height: auto; aspect-ratio: 2 / 3; border-radius: 9px; }
+body.biro-mobile .skel-search-grid { grid-template-columns: minmax(0,1fr); }
+body.biro-mobile .skel-search-card { height: 110px; padding: 9px 10px; gap: 11px; border-radius: 13px; }
+body.biro-mobile .skel-thumb { flex-basis: 60px; width: 60px; height: 90px; border-radius: 8px; }
+body.biro-mobile .skel-lines { gap: 8px; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:not(.skel) { gap: 7px !important; min-width: 0; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:not(.skel) > .skel { min-width: 0; max-width: 100%; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:nth-last-child(2) {
+  width: 100%; flex-wrap: nowrap; align-items: center; gap: 6px !important; margin-bottom: 8px !important;
+}
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:nth-last-child(2) > .skel {
+  flex: 1 1 0; width: auto !important; height: 18px !important;
+}
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:last-child { flex-wrap: wrap; margin-bottom: 0 !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:last-child > .skel { flex: 0 1 auto; height: 36px !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:last-child > .skel:nth-child(1) { width: 108px !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:last-child > .skel:nth-child(2) { width: 64px !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:last-child > .skel:nth-child(3) { width: 48px !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-full-body > .skel + div {
+  display: grid !important; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px !important;
+}
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-full-body > .skel + div > .skel { width: 100% !important; height: 34px !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .ep-tile-grid > .skel { height: 34px !important; border-radius: 8px !important; }
+body.biro-ipad .skel-home-hero {
+  height: 64dvh; min-height: 460px; max-height: 680px;
+  padding: 0 max(26px,var(--m-safe-right,0px)) max(84px,var(--m-safe-bot,0px)) max(26px,var(--m-safe-left,0px)); gap: 12px;
+}
+body.biro-ipad .skel-home-hero ~ div:not(.skel-rail) { padding-left: max(26px,var(--m-safe-left,0px)) !important; padding-right: max(26px,var(--m-safe-right,0px)) !important; }
+body.biro-ipad .skel-rail { padding: 6px max(26px,var(--m-safe-right,0px)) 16px max(26px,var(--m-safe-left,0px)); }
+body.biro-ipad .skel-rail > .skel-poster-card,
+body.biro-ipad .rail-track > .skel-poster-card { flex: 0 0 122px; width: 122px; min-width: 0; max-width: 122px; }
+body.biro-ipad .skel-rail .skel-poster-box,
+body.biro-ipad .rail-track .skel-poster-box { width: 100%; height: auto; aspect-ratio: 2 / 3; }

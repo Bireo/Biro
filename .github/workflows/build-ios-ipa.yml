@@ -1,36 +1,95 @@
-name: Biro Release Installers (Android APK + iOS/iPadOS IPA)
+name: Biro Test Build Artifacts (Windows, Android, iOS/iPadOS)
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Full semantic version (e.g. 1.0.5)"
+        description: "Test build version matching checked-out source (no release)"
         required: true
-        default: "1.0.5"
+        default: "1.0.16"
       platform:
-        description: "Target platform (all / android / ios)"
-        required: false
-        default: "all"
+        description: "Target build platform"
         type: choice
-        options:
-          - all
-          - android
-          - ios
+        required: true
+        default: all
+        options: [all, windows, android, ios]
       macos_runner:
-        description: "macOS 26 runner (both include Xcode 26+ / iOS 26 Liquid Glass SDK)"
-        required: false
-        default: "macos-26-intel"
+        description: "Runner with Xcode 26+"
         type: choice
-        options:
-          - macos-26-intel
-          - macos-latest
+        required: true
+        default: macos-26-intel
+        options: [macos-26-intel, macos-26]
+      simulator_install:
+        description: "Also compile and install into iPhone/iPad simulators (do not launch/network)"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  BIRO_VERSION: ${{ inputs.version }}
 
 jobs:
-  android-apk:
-    if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'android' }}
-    runs-on: ubuntu-latest
+  windows-installer:
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'windows' }}
+    runs-on: windows-2025
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify source and lock version
+        shell: pwsh
+        run: python scripts/verify-build-version.py "$env:BIRO_VERSION"
+      - name: Verify targeted native and web regression tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p cinema-server --lib ai_short
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p cinema-server --lib episode_identity
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test scripts/test_platform_runtime.mjs scripts/test_ai_short_native_nav.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install NSIS when absent
+        shell: pwsh
+        run: |
+          $paths = @("${env:ProgramFiles(x86)}\NSIS\makensis.exe","$env:ProgramFiles\NSIS\makensis.exe")
+          if (-not ($paths | Where-Object { Test-Path -LiteralPath $_ })) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Package Windows installer (do not install or launch)
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'biro-cargo-target'
+          ./scripts/package-windows-installer.ps1 -Version "$env:BIRO_VERSION" -WorkRoot "$env:RUNNER_TEMP"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $file = "dist-release/$env:BIRO_VERSION/Biro_${env:BIRO_VERSION}_x64-setup.exe"
+          Get-FileHash -LiteralPath $file -Algorithm SHA256
+          "Windows installer: artifact only, unsigned unless verifiable signing is present." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Biro-Windows-x64-${{ inputs.version }}-test-installer
+          path: dist-release/${{ inputs.version }}/Biro_${{ inputs.version }}_x64-setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  android-apk:
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'android' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
@@ -41,92 +100,132 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.11.1
-      - name: Configure Android SDK, NDK & cargo-ndk
+      - name: Verify source and lock version
+        run: python3 scripts/verify-build-version.py "$BIRO_VERSION"
+      - name: Configure Android SDK, NDK and cargo-ndk
         run: |
           SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | head -n 1)"
           yes | "$SDKMGR" --licenses >/dev/null || true
           "$SDKMGR" "ndk;26.3.11579264" "platforms;android-35" "build-tools;35.0.0"
-          echo "ANDROID_HOME=$SDK_ROOT" >> $GITHUB_ENV
-          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/26.3.11579264" >> $GITHUB_ENV
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked
-      - name: Compile Rust Core (libbiro_mobile_ffi.so arm64-v8a with 16KB page alignment)
+      - name: Compile Rust ARM64 core with 16KB alignment
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
           mkdir -p mobile/android/app/src/main/jniLibs/arm64-v8a
-          cargo ndk -t arm64-v8a -o mobile/android/app/src/main/jniLibs build --release -p biro-mobile-ffi
-          ls -lh mobile/android/app/src/main/jniLibs/arm64-v8a/libbiro_mobile_ffi.so
-      - name: Stage Web UI & Shaders into Android Assets
+          cargo ndk -t arm64-v8a -o mobile/android/app/src/main/jniLibs build --locked --release -p biro-mobile-ffi
+          test -s mobile/android/app/src/main/jniLibs/arm64-v8a/libbiro_mobile_ffi.so
+      - name: Stage web UI and shaders
         run: |
           mkdir -p mobile/android/app/src/main/assets/web mobile/android/app/src/main/assets/shaders
           cp -r apps/cinema_web/* mobile/android/app/src/main/assets/web/
           cp assets/shaders/*.glsl mobile/android/app/src/main/assets/shaders/
-      - name: Build Clean Release Android APK
+      - name: Build release variant signed with runner debug key
         working-directory: mobile/android
         run: |
-          VER="${{ inputs.version }}"
           gradle assembleRelease --no-daemon
-          mkdir -p "../../dist-release/${VER}"
-          cp app/build/outputs/apk/release/app-release.apk "../../dist-release/${VER}/Biro-Android-${VER}.apk"
-          ls -lh "../../dist-release/${VER}/Biro-Android-${VER}.apk"
+          out="../../dist-release/$BIRO_VERSION"
+          mkdir -p "$out"
+          apk="$out/Biro-Android-$BIRO_VERSION-debug-signed-arm64.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          sha256sum "$apk"
+          echo "Android: ARM64 release variant signed by a runner debug key; not Play/production signing. Cannot replace an installation with a different certificate." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: Biro-Android-${{ inputs.version }}
-          path: dist-release/${{ inputs.version }}/Biro-Android-${{ inputs.version }}.apk
+          name: Biro-Android-arm64-${{ inputs.version }}-debug-signed
+          path: dist-release/${{ inputs.version }}/Biro-Android-${{ inputs.version }}-debug-signed-arm64.apk
+          if-no-files-found: error
+          retention-days: 7
 
   ios-ipa:
-    if: ${{ inputs.platform == '' || inputs.platform == 'all' || inputs.platform == 'ios' }}
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'ios' }}
     runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
-      - name: Verify Xcode 26+ & Swift 6.2+ (Native iOS 26 Liquid Glass SDK Guard)
+      - name: Verify source and lock version
+        run: python3 scripts/verify-build-version.py "$BIRO_VERSION"
+      - name: Verify Xcode 26+ and Apple SDK
         run: |
-          BEST_XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$BEST_XCODE" ]; then
-            sudo xcode-select -s "$BEST_XCODE/Contents/Developer"
-          fi
           xcodebuild -version
           swift --version
           XCODE_MAJOR="$(xcodebuild -version | awk '/^Xcode /{split($2,a,"."); print a[1]}')"
-          if [ -z "$XCODE_MAJOR" ] || [ "$XCODE_MAJOR" -lt 26 ]; then
-            echo "ERROR: Native iOS 26 Liquid Glass requires Xcode 26+, found: $XCODE_MAJOR"
-            exit 1
-          fi
+          test "$XCODE_MAJOR" -ge 26
       - name: Install XcodeGen
         run: brew install xcodegen
-      - name: Compile Rust Core for iOS/iPadOS (aarch64-apple-ios)
+      - name: Compile Rust core for physical iPhone/iPad ARM64
         run: |
-          cargo build --release --target aarch64-apple-ios -p biro-mobile-ffi
+          cargo build --locked --release --target aarch64-apple-ios -p biro-mobile-ffi
           mkdir -p mobile/ios/libs mobile/ios/BiroCore
           cp target/aarch64-apple-ios/release/libbiro_mobile_ffi.a mobile/ios/libs/
           cp crates/biro-mobile-ffi/include/biro_mobile.h mobile/ios/BiroCore/
           cp crates/biro-mobile-ffi/include/module.modulemap mobile/ios/BiroCore/
-      - name: Stage Web UI & Shaders into iOS Bundle Resources
+      - name: Stage web UI and shaders
         run: |
           mkdir -p mobile/ios/Resources/web mobile/ios/Resources/shaders
           cp -r apps/cinema_web/* mobile/ios/Resources/web/
           cp assets/shaders/*.glsl mobile/ios/Resources/shaders/
-      - name: Generate Universal iOS/iPadOS Xcode Project & Build Clean Unsigned IPA
+      - name: Build universal iOS/iPadOS unsigned IPA
         working-directory: mobile/ios
         run: |
-          VER="${{ inputs.version }}"
           xcodegen generate
           xcodebuild -project Biro.xcodeproj -scheme Biro -sdk iphoneos -configuration Release \
-            -derivedDataPath build \
-            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
-            build
+            -derivedDataPath build-device CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
           mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/Biro.app Payload/
+          cp -R build-device/Build/Products/Release-iphoneos/Biro.app Payload/
           file Payload/Biro.app/Biro
-          plutil -p Payload/Biro.app/Info.plist | grep -E "CFBundleShortVersionString|CFBundleDisplayName|CFBundleIdentifier"
-          mkdir -p "../../dist-release/${VER}"
-          zip -r -9 "../../dist-release/${VER}/Biro-iOS-${VER}.ipa" Payload
-          ls -lh "../../dist-release/${VER}/Biro-iOS-${VER}.ipa"
+          plutil -p Payload/Biro.app/Info.plist | grep -E 'CFBundleShortVersionString|CFBundleIdentifier|UIDeviceFamily'
+          out="../../dist-release/$BIRO_VERSION"
+          mkdir -p "$out"
+          zip -r -9 "$out/Biro-iOS-iPadOS-$BIRO_VERSION-unsigned.ipa" Payload
+          shasum -a 256 "$out/Biro-iOS-iPadOS-$BIRO_VERSION-unsigned.ipa"
+          echo "Unsigned universal iPhone/iPad device package; requires Apple-authorized signing/provisioning for device installation." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: Biro-iOS-${{ inputs.version }}
-          path: dist-release/${{ inputs.version }}/Biro-iOS-${{ inputs.version }}.ipa
+          name: Biro-iOS-iPadOS-${{ inputs.version }}-unsigned
+          path: dist-release/${{ inputs.version }}/Biro-iOS-iPadOS-${{ inputs.version }}-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+      - name: Compile simulator build for runner architecture
+        if: ${{ inputs.simulator_install }}
+        run: |
+          arch="$(uname -m)"
+          if [ "$arch" = "arm64" ]; then target=aarch64-apple-ios-sim; else target=x86_64-apple-ios; fi
+          rustup target add "$target"
+          cargo build --locked --release --target "$target" -p biro-mobile-ffi
+          cp "target/$target/release/libbiro_mobile_ffi.a" mobile/ios/libs/
+          cd mobile/ios
+          xcodebuild -project Biro.xcodeproj -scheme Biro -sdk iphonesimulator -configuration Release \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build-simulator \
+            ARCHS="$arch" ONLY_ACTIVE_ARCH=YES CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+      - name: Install but do not launch on available iPhone and iPad simulators
+        if: ${{ inputs.simulator_install }}
+        working-directory: mobile/ios
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          devices=json.loads(subprocess.check_output(["xcrun","simctl","list","devices","available","-j"], text=True))["devices"]
+          for family in ("iPhone","iPad"):
+              choices=[d for ds in devices.values() for d in ds if d.get("isAvailable",True) and d.get("name","").startswith(family)]
+              if not choices: raise SystemExit("No available "+family+" simulator")
+              d=choices[-1]; udid=d["udid"]
+              try:
+                  if d.get("state")!="Booted": subprocess.run(["xcrun","simctl","boot",udid],check=True,timeout=120)
+                  subprocess.run(["xcrun","simctl","bootstatus",udid,"-b"],check=True,timeout=240)
+                  subprocess.run(["xcrun","simctl","install",udid,"build-simulator/Build/Products/Release-iphonesimulator/Biro.app"],check=True,timeout=60)
+                  subprocess.run(["xcrun","simctl","get_app_container",udid,"io.biro.cinema","app"],check=True,timeout=30)
+                  print(f"{family}: simulator package installation verified (not launched)")
+              finally:
+                  subprocess.run(["xcrun","simctl","shutdown",udid],check=False,timeout=30)
+          PY
+          echo "iPhone/iPad simulator installation checked; app deliberately not launched and no real device/signing test claimed." >> "$GITHUB_STEP_SUMMARY"

@@ -177,6 +177,10 @@ struct BiroNativeLiquidTabShell: UIViewControllerRepresentable {
         return tabController
     }
 
+    static func dismantleUIViewController(_ uiViewController: UITabBarController, coordinator: Coordinator) {
+        coordinator.webCoordinator.detachPlatformSignals()
+    }
+
     func updateUIViewController(_ uiViewController: UITabBarController, context: Context) {
         guard let host = uiViewController as? BiroPersistentWebTabController else { return }
         host.applyTheme(isDark: bridgeState.isDarkTheme)
@@ -189,6 +193,7 @@ struct BiroNativeLiquidTabShell: UIViewControllerRepresentable {
             context.coordinator.suppressNextDelegate = false
         }
         host.reparentWebView(to: host.selectedViewController)
+        context.coordinator.webCoordinator.refreshPlatformSignals()
     }
 
     final class Coordinator: NSObject, UITabBarControllerDelegate {
@@ -381,6 +386,7 @@ struct BiroIpadLiquidGlassNavPill: View {
     private let items: [(key: String, title: String)] = [
         ("home", "发现"),
         ("all", "全部"),
+        ("ai_short_drama", "AI短剧"),
         ("movie", "电影"),
         ("series", "剧集"),
         ("anime", "动漫"),
@@ -393,9 +399,8 @@ struct BiroIpadLiquidGlassNavPill: View {
         items.contains(where: { $0.key == activeView }) ? activeView : "home"
     }
 
-    var body: some View {
-        BiroGlassContainer(spacing: 6) {
-            HStack(spacing: 2) {
+    private var navButtons: some View {
+        HStack(spacing: 2) {
                 ForEach(items, id: \.key) { item in
                     let selected = activeKey == item.key
                     Button {
@@ -420,7 +425,23 @@ struct BiroIpadLiquidGlassNavPill: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(BiroJellyButtonStyle())
+                    .accessibilityLabel(item.title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    var body: some View {
+        BiroGlassContainer(spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                navButtons
+                // Compact iPad split view: preserve every first-level destination without clipping.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    navButtons
+                }
+                .frame(height: 36)
+                .accessibilityLabel("浏览分类")
             }
             .padding(4)
             .biroLiquidGlass(in: Capsule(), isDark: isDark, interactive: true)
@@ -441,8 +462,8 @@ struct BiroJellyButtonStyle: ButtonStyle {
     }
 }
 
-/// Smooth Linear-Scrubbing Floating Glass Tab Bar Fallback for iOS 16–18
-/// (On iOS 26+, `BiroNativeLiquidTabShell` mounts Apple's genuine system `UITabBarController` Liquid Glass!).
+/// Six-destination linear-scrubbing glass tab bar. The existing material uses
+/// Apple's system glassEffect on iOS 26+ and the established material fallback on older iOS.
 struct BiroLiquidGlassTabBar: View {
     let activeTab: String
     let isDark: Bool
@@ -456,6 +477,7 @@ struct BiroLiquidGlassTabBar: View {
     private let items: [(key: String, title: String, icon: String, iconFill: String)] = [
         ("home", "发现", "sparkles", "sparkles"),
         ("all", "分类", "square.grid.2x2", "square.grid.2x2.fill"),
+        ("ai_short_drama", "AI短剧", "film", "film.fill"),
         ("calendar", "新番", "calendar", "calendar"),
         ("library", "片库", "film.stack", "film.stack.fill"),
         ("profile", "我的", "person", "person.fill")
@@ -514,6 +536,8 @@ struct BiroLiquidGlassTabBar: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(item.title)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
             }
@@ -546,7 +570,7 @@ struct BiroLiquidGlassTabBar: View {
                     }
             )
         }
-        .frame(maxWidth: 344, maxHeight: 58)
+        .frame(maxWidth: 378, maxHeight: 58)
         .frame(height: 58)
         .biroLiquidGlass(in: Capsule(), isDark: isDark, interactive: true)
         .padding(.horizontal, 18)

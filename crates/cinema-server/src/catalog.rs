@@ -5,6 +5,7 @@
 //! - Strict low-quality/camrip/NSFW rejection + cross-source title dedup + exact-title playback matching
 
 use crate::vod::{self, AggregatedVodItem, SearchFilterStats, VodSourceConfig};
+use crate::search_suggest::{ItemScope, SearchScope, SuggestEntry, SuggestError, SuggestIndex, SuggestResult};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -104,6 +105,9 @@ pub struct DiscoverPayload {
     pub variety: Vec<WebMediaCard>,
     pub calendar: Vec<CalendarDayDto>,
     pub quality_stats: SearchFilterStats,
+    #[serde(default)] pub stale: bool,
+    #[serde(default)] pub source_status: String,
+    #[serde(default)] pub source_revision: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,6 +128,10 @@ pub struct CatalogPageResponse {
     pub has_more: bool,
     pub filtered_low_quality: usize,
     pub sources_queried: usize,
+    #[serde(default)] pub sources_succeeded: usize,
+    #[serde(default)] pub stale: bool,
+    #[serde(default)] pub source_status: String,
+    #[serde(default)] pub source_revision: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -150,15 +158,70 @@ pub struct RecommendResponse {
 #[derive(Clone)]
 pub struct LiveCatalogCache {
     http: Client,
+    ai_short: crate::ai_short_catalog::AiShortCatalog,
     vod_sources: Arc<RwLock<Vec<VodSourceConfig>>>,
-    discover_cache: Arc<RwLock<Option<(Instant, DiscoverPayload)>>>,
+    discover_cache: Arc<RwLock<Option<(Instant, bool, DiscoverPayload)>>>,
     catalog_page_cache: Arc<RwLock<HashMap<String, (Instant, CatalogPageResponse)>>>,
     vod_index: Arc<RwLock<HashMap<String, AggregatedVodItem>>>,
-    item_index: Arc<RwLock<HashMap<String, WebMediaCard>>>,
+    item_index: Arc<RwLock<CatalogItemIndex>>,
     poster_fallbacks: Arc<RwLock<HashMap<String, Vec<String>>>>,
     enriched_vod_ids: Arc<RwLock<HashMap<String, Instant>>>,
     enriching_inflight: Arc<RwLock<HashSet<String>>>,
     source_health: Arc<RwLock<HashMap<String, vod::SourceHealthRecord>>>,
+}
+
+/// Keep a bounded, pre-normalized title index beside the pre-existing detail cache.
+#[derive(Default)]
+struct CatalogItemIndex {
+    cards: HashMap<String, WebMediaCard>,
+    suggestions: SuggestIndex,
+    generation: u64,
+}
+impl CatalogItemIndex {
+    fn values(&self) -> std::collections::hash_map::Values<'_, String, WebMediaCard> { self.cards.values() }
+    fn get(&self, id: &str) -> Option<&WebMediaCard> { self.cards.get(id) }
+    fn invalidate_suggestions(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.suggestions.clear();
+    }
+    fn insert_at(&mut self, generation: u64, card: WebMediaCard, low_quality: Option<bool>) {
+        // In-flight requests from removed/changed source configs may finish late. Never
+        // repopulate suggestions from an old generation.
+        if generation != self.generation { return; }
+        upsert_suggestion_card(&mut self.suggestions, &card, ItemScope::Catalog, low_quality);
+        self.cards.insert(card.id.clone(), card);
+    }
+}
+
+fn all_lines_low_quality(agg: &AggregatedVodItem) -> bool {
+    !agg.lines.is_empty() && agg.lines.iter().all(|l| {
+        vod::is_low_quality_release(&l.remarks, &agg.card.title)
+            || vod::is_low_quality_release(&l.quality, &agg.card.title)
+    })
+}
+
+fn upsert_suggestion_card(index: &mut SuggestIndex, card: &WebMediaCard, scope: ItemScope, explicit_low_quality: Option<bool>) {
+    let category = card.sub_category.as_deref().unwrap_or("");
+    // Preserve catalog gate and never expose local filesystem or account-only metadata
+    // through a new ambient partial-query endpoint. Existing explicit library search is unchanged.
+    // Ordinary VOD forbids short dramas; dedicated AI cards already pass the separate admission gate.
+    if card.local_path.is_some() || (scope == ItemScope::Catalog && vod::is_blocked_category(category, &card.title)) {
+        index.remove(scope, &card.kind, &card.id);
+        return;
+    }
+    let low_quality = vod::is_low_quality_release("", &card.title)
+        || explicit_low_quality.unwrap_or_else(|| {
+            card.badges.iter().take(8).any(|b| vod::is_low_quality_release(b, &card.title))
+                || card.runtime.as_deref().is_some_and(|r| vod::is_low_quality_release(r, &card.title))
+        });
+    let entry = SuggestEntry {
+        id: card.id.clone(), kind: card.kind.clone(), scope, title: card.title.clone(),
+        year: card.year.clone(), sub_category: card.sub_category.clone(),
+        aliases: card.original_title.iter().cloned().collect(),
+        trusted_pinyin: Vec::new(), canonical_identity: None,
+        heat: card.heat_score, low_quality,
+    };
+    if !index.upsert(entry) { index.remove(scope, &card.kind, &card.id); }
 }
 
 fn record_agg_fallbacks(map: &mut HashMap<String, Vec<String>>, agg: &AggregatedVodItem) {
@@ -206,11 +269,12 @@ impl LiveCatalogCache {
             .unwrap_or_else(vod::default_vod_sources);
         Self {
             http,
+            ai_short: crate::ai_short_catalog::AiShortCatalog::default(),
             vod_sources: Arc::new(RwLock::new(sources)),
             discover_cache: Arc::new(RwLock::new(None)),
             catalog_page_cache: Arc::new(RwLock::new(HashMap::new())),
             vod_index: Arc::new(RwLock::new(HashMap::new())),
-            item_index: Arc::new(RwLock::new(HashMap::new())),
+            item_index: Arc::new(RwLock::new(CatalogItemIndex::default())),
             poster_fallbacks: Arc::new(RwLock::new(HashMap::new())),
             enriched_vod_ids: Arc::new(RwLock::new(HashMap::new())),
             enriching_inflight: Arc::new(RwLock::new(HashSet::new())),
@@ -339,12 +403,64 @@ impl LiveCatalogCache {
         best.map(|(_, c)| c.clone())
     }
 
+    pub async fn browse_ai_shorts(&self, q: &crate::ai_short_catalog::AiShortQuery) -> serde_json::Value {
+        // Preserve source eligibility for the entire snapshot and prevent disabled-source results
+        // from being introduced during concurrent config updates.
+        let sources = self.vod_sources.read().await;
+        self.ai_short.browse(&sources, q).await
+    }
+
+    pub async fn ai_short_detail(&self, id: &str) -> Option<(WebDetailResponse, serde_json::Value)> {
+        let sources = self.vod_sources.read().await;
+        self.ai_short.detail(&sources, id).await
+    }
+
+    pub async fn ai_short_provider_capabilities(&self) -> Vec<serde_json::Value> {
+        let sources=self.vod_sources.read().await;
+        self.ai_short.provider_capabilities(&sources).await
+    }
+
+    pub async fn ai_short_cached_cards(&self) -> Vec<WebMediaCard> {
+        self.ai_short.cached_cards().await
+    }
+
+    pub async fn get_ai_short_grants(&self) -> Vec<crate::ai_short_catalog::AiShortGrant> {
+        self.ai_short.grants().await
+    }
+
+    pub async fn set_ai_short_grants(&self, grants: Vec<crate::ai_short_catalog::AiShortGrant>) -> Result<(), String> {
+        let sources = self.vod_sources.read().await;
+        self.ai_short.set_grants(grants, &sources).await
+    }
+
+    /// Zero external I/O: only ordinary catalog titles previously admitted by successful
+    /// discovery/browse/explicit search, or AI titles from the current admitted non-expired cache.
+    pub async fn suggest_catalog(
+        &self, raw: &str, scope: SearchScope, limit: usize, offset: usize, filter_low_quality: bool,
+    ) -> Result<SuggestResult, SuggestError> {
+        if scope == SearchScope::AiShortDrama {
+            let mut suggestions = SuggestIndex::default();
+            for card in self.ai_short_cached_cards().await {
+                upsert_suggestion_card(&mut suggestions, &card, ItemScope::AiShortDrama, None);
+            }
+            return suggestions.search(raw, scope, limit, offset, filter_low_quality);
+        }
+        self.item_index.read().await.suggestions.search(raw, scope, limit, offset, filter_low_quality)
+    }
+
     pub async fn list_vod_sources(&self) -> Vec<VodSourceConfig> {
         self.vod_sources.read().await.clone()
     }
 
     pub async fn set_vod_sources(&self, next: Vec<VodSourceConfig>) {
-        *self.vod_sources.write().await = next;
+        {
+            let mut current = self.vod_sources.write().await;
+            *current = next;
+            // Source changes invalidate AI index before another request can see the new configuration.
+            self.ai_short.invalidate().await;
+            // Ignore late title-index writes from the removed source generation.
+            self.item_index.write().await.invalidate_suggestions();
+        }
         *self.discover_cache.write().await = None;
         self.catalog_page_cache.write().await.clear();
     }
@@ -355,6 +471,7 @@ impl LiveCatalogCache {
         if !added.is_empty() {
             let mut guard = self.vod_sources.write().await;
             guard.extend(added.clone());
+            self.ai_short.invalidate().await;
             *self.discover_cache.write().await = None;
             self.catalog_page_cache.write().await.clear();
         }
@@ -366,8 +483,10 @@ impl LiveCatalogCache {
         force_refresh: bool,
         filter_low_quality: bool,
     ) -> DiscoverPayload {
+        let suggestion_generation = self.item_index.read().await.generation;
+        let previous=self.discover_cache.read().await.as_ref().filter(|(ts,policy,_)|*policy==filter_low_quality&&ts.elapsed()<Duration::from_secs(1800)).cloned();
         if !force_refresh {
-            if let Some((ts, cached)) = self.discover_cache.read().await.as_ref() {
+            if let Some((ts, _, cached)) = &previous {
                 if ts.elapsed() < Duration::from_secs(600) {
                     return cached.clone();
                 }
@@ -379,7 +498,7 @@ impl LiveCatalogCache {
             .read()
             .await
             .iter()
-            .filter(|s| s.enabled)
+            .filter(|s| s.enabled && vod::is_maccms_source(s))
             .cloned()
             .collect();
 
@@ -453,14 +572,16 @@ impl LiveCatalogCache {
             self.fetch_douban_hot("tv", "日本动画", "anime", Some("日漫"), Some("日本"), 20),
             self.fetch_douban_hot("tv", "综艺", "variety", Some("大陆综艺"), Some("中国大陆"), 20),
             self.fetch_bangumi_calendar(),
-            self.build_verified_hero(&enabled, filter_low_quality),
+            self.build_verified_hero(&enabled, filter_low_quality, suggestion_generation),
         );
 
         let mut raw_all = Vec::new();
         let mut total_filtered = 0usize;
         let mut latencies: HashMap<String, u32> = HashMap::new();
+        let mut failed_vod=false;
 
         for (sid, items, filt, lat) in vod_batches {
+            failed_vod|=lat.is_none();
             raw_all.extend(items);
             total_filtered += filt;
             if let Some(ms) = lat {
@@ -515,7 +636,7 @@ impl LiveCatalogCache {
             for agg in &merged {
                 record_agg_fallbacks(&mut fb, agg);
                 vidx.insert(agg.card.id.clone(), agg.clone());
-                cidx.insert(agg.card.id.clone(), agg.card.clone());
+                cidx.insert_at(suggestion_generation, agg.card.clone(), Some(all_lines_low_quality(&agg)));
             }
             for c in movies
                 .iter()
@@ -523,7 +644,7 @@ impl LiveCatalogCache {
                 .chain(jp_anime.iter())
                 .chain(variety.iter())
             {
-                cidx.insert(c.id.clone(), c.clone());
+                cidx.insert_at(suggestion_generation, c.clone(), None);
             }
         }
 
@@ -594,11 +715,11 @@ impl LiveCatalogCache {
             let mut cidx = self.item_index.write().await;
             for day in &calendar {
                 for item in &day.items {
-                    cidx.insert(item.id.clone(), item.clone());
+                    cidx.insert_at(suggestion_generation, item.clone(), None);
                 }
             }
             for item in cn_anime.iter().chain(anime.iter()) {
-                cidx.insert(item.id.clone(), item.clone());
+                cidx.insert_at(suggestion_generation, item.clone(), None);
             }
         }
 
@@ -608,7 +729,7 @@ impl LiveCatalogCache {
             movies.iter().take(5).cloned().collect()
         };
 
-        let payload = DiscoverPayload {
+        let mut payload = DiscoverPayload {
             updated_at: chrono::Utc::now().to_rfc3339(),
             hero,
             hot_all,
@@ -625,15 +746,46 @@ impl LiveCatalogCache {
                 filtered_low_quality: total_filtered,
                 sources_queried: enabled.len(),
             },
+            stale:false,
+            source_status:if failed_vod{"partial".into()}else{"ready".into()},
+            source_revision:suggestion_generation.to_string(),
         };
 
-        *self.discover_cache.write().await = Some((Instant::now(), payload.clone()));
+        let same_revision=self.item_index.read().await.generation==suggestion_generation;
+        if failed_vod&&same_revision{
+            if let Some((_,_,old))=&previous{
+                fn restore_cards(now:&mut Vec<WebMediaCard>,before:&[WebMediaCard])->bool{
+                    let mut seen=now.iter().map(|c|c.id.clone()).collect::<HashSet<_>>();
+                    let start=now.len();now.extend(before.iter().filter(|c|seen.insert(c.id.clone())).cloned());now.len()>start
+                }
+                payload.stale=restore_cards(&mut payload.hero,&old.hero)
+                    | restore_cards(&mut payload.hot_all,&old.hot_all)
+                    | restore_cards(&mut payload.movies,&old.movies)
+                    | restore_cards(&mut payload.series,&old.series)
+                    | restore_cards(&mut payload.cn_anime,&old.cn_anime)
+                    | restore_cards(&mut payload.jp_anime,&old.jp_anime)
+                    | restore_cards(&mut payload.anime,&old.anime)
+                    | restore_cards(&mut payload.variety,&old.variety);
+                if payload.calendar.is_empty()&&!old.calendar.is_empty(){payload.calendar=old.calendar.clone();payload.stale=true;}
+            }
+        }
+        if payload.hot_all.is_empty()&&payload.movies.is_empty()&&payload.series.is_empty()&&payload.anime.is_empty()&&payload.variety.is_empty(){
+            payload.source_status=if failed_vod{"unavailable".into()}else{"empty".into()};
+        }
+        // Never refresh the age of stale data; a later successful refresh remains necessary.
+        if !payload.stale {
+            let idx = self.item_index.read().await;
+            if idx.generation == suggestion_generation {
+                *self.discover_cache.write().await = Some((Instant::now(),filter_low_quality,payload.clone()));
+            }
+        }
         payload
     }
 
     /// Real paginated multi-source faceted catalog endpoint (`/api/catalog`):
     /// Lets users browse HUNDREDS/THOUSANDS of titles across ALL sources with fine-grained sub-categories!
     pub async fn browse_catalog(&self, params: &CatalogQueryParams) -> CatalogPageResponse {
+        let suggestion_generation = self.item_index.read().await.generation;
         let kind = params.kind.as_deref().unwrap_or("all");
         let sub = params.sub.as_deref().unwrap_or("全部");
         let region = params.region.as_deref().unwrap_or("全部");
@@ -643,10 +795,9 @@ impl LiveCatalogCache {
         let filter_lq = params.filter_low_quality.unwrap_or(true);
 
         let cache_key = format!("{kind}|{sub}|{region}|{year}|{sort}|{page}|{filter_lq}");
-        if let Some((ts, cached)) = self.catalog_page_cache.read().await.get(&cache_key) {
-            if ts.elapsed() < Duration::from_secs(300) {
-                return cached.clone();
-            }
+        let previous=self.catalog_page_cache.read().await.get(&cache_key).filter(|(ts,_)|ts.elapsed()<Duration::from_secs(1800)).cloned();
+        if let Some((ts,cached))=&previous {
+            if ts.elapsed()<Duration::from_secs(300){return cached.clone();}
         }
 
         let enabled_raw: Vec<VodSourceConfig> = self
@@ -654,7 +805,7 @@ impl LiveCatalogCache {
             .read()
             .await
             .iter()
-            .filter(|s| s.enabled)
+            .filter(|s| s.enabled && vod::is_maccms_source(s))
             .cloned()
             .collect();
         // Skip circuit-broken dead stations & prioritize highest-trust, lowest-latency stations first
@@ -693,6 +844,7 @@ impl LiveCatalogCache {
             tasks.push((src, format!("ac=detail&pg={page}")));
         }
 
+        let expected_tasks=tasks.len();
         let vod_fut = async {
             let sem = Arc::new(tokio::sync::Semaphore::new(20));
             let mut futs = futures_util::stream::FuturesUnordered::new();
@@ -702,8 +854,8 @@ impl LiveCatalogCache {
                 futs.push(async move {
                     let _permit = sem.acquire_owned().await.ok();
                     let sid = s.id.clone();
-                    let (items, filt, lat) = vod::fetch_vod_query(&http, &s, &q, filter_lq).await;
-                    (sid, items, filt, lat)
+                    let (items, filt, lat, more) = vod::fetch_vod_query_page(&http, &s, &q, filter_lq).await;
+                    (sid, items, filt, lat, more)
                 });
             }
             let mut out = Vec::new();
@@ -758,15 +910,19 @@ impl LiveCatalogCache {
 
         let mut raw_all = Vec::new();
         let mut filtered_total = 0usize;
-        for (sid, items, filt, lat) in batches {
+        let mut failed=batches.len()<expected_tasks;
+        let mut successful=HashSet::new();
+        let mut upstream_more=false;
+        for (sid, items, filt, lat, more) in batches {
             let ok = lat.is_some();
             self.record_source_health(&sid, ok, lat).await;
+            if ok{successful.insert(sid);upstream_more|=more==Some(true);}else{failed=true;}
             raw_all.extend(items);
             filtered_total += filt;
         }
 
         let merged = vod::dedup_and_merge(raw_all);
-        let has_more = page < 100 && merged.len() >= 10;
+        let mut has_more = page < 100 && upstream_more;
 
         // Index newly discovered VOD items so clicking ANY page-2/3/4 item plays immediately!
         {
@@ -776,10 +932,10 @@ impl LiveCatalogCache {
             for agg in &merged {
                 record_agg_fallbacks(&mut fb, agg);
                 vidx.insert(agg.card.id.clone(), agg.clone());
-                cidx.insert(agg.card.id.clone(), agg.card.clone());
+                cidx.insert_at(suggestion_generation, agg.card.clone(), Some(all_lines_low_quality(&agg)));
             }
             for c in &db_cards {
-                cidx.insert(c.id.clone(), c.clone());
+                cidx.insert_at(suggestion_generation, c.clone(), None);
             }
         }
 
@@ -792,9 +948,6 @@ impl LiveCatalogCache {
             }
         }
         for agg in merged {
-            if agg.card.poster_url.is_none() {
-                continue;
-            }
             let k = format!("{}:{}", agg.card.kind, vod::normalize_dedup_title(&agg.card.title));
             if seen.insert(k) {
                 cards.push(agg.card);
@@ -805,7 +958,7 @@ impl LiveCatalogCache {
         // transiently rate-limit or return sparse results on page 1 (eliminates empty "0 items" screen!).
         if page == 1 && cards.len() < 12 {
             let mut pool: Vec<WebMediaCard> = Vec::new();
-            if let Some((_, disc)) = self.discover_cache.read().await.as_ref() {
+            if let Some((_,_,disc)) = self.discover_cache.read().await.as_ref().filter(|(_,policy,_)|*policy==filter_lq) {
                 pool.extend(disc.hot_all.iter().cloned());
                 pool.extend(disc.movies.iter().cloned());
                 pool.extend(disc.series.iter().cloned());
@@ -816,9 +969,6 @@ impl LiveCatalogCache {
                 pool.extend(self.item_index.read().await.values().cloned());
             }
             for c in pool {
-                if c.poster_url.is_none() {
-                    continue;
-                }
                 let k = format!("{}:{}", c.kind, vod::normalize_dedup_title(&c.title));
                 if seen.insert(k) {
                     cards.push(c);
@@ -876,19 +1026,37 @@ impl LiveCatalogCache {
             }),
         }
 
+        let mut stale=false;
+        if failed&&self.item_index.read().await.generation==suggestion_generation {
+            if let Some((_,old))=&previous{
+                let mut ids=cards.iter().map(|c|c.id.clone()).collect::<HashSet<_>>();
+                let before=cards.len();
+                cards.extend(old.items.iter().filter(|c|ids.insert(c.id.clone())).cloned());
+                stale=cards.len()>before || old.has_more&&!has_more;
+                has_more|=page<100&&old.has_more;
+            }
+        }
+        let source_status=if failed&&cards.is_empty(){"unavailable"}else if failed{"partial"}else if cards.is_empty(){"empty"}else{"ready"};
         let resp = CatalogPageResponse {
             items: cards,
             page,
             has_more,
             filtered_low_quality: filtered_total,
-            sources_queried: queried_sources.len().max(1),
+            sources_queried: queried_sources.len(),
+            sources_succeeded: successful.len(),
+            stale,
+            source_status:source_status.into(),
+            source_revision:suggestion_generation.to_string(),
         };
         // Never cache empty transient responses for 300s (prevents sticky "0 items" after upstream hiccups!)
-        if !resp.items.is_empty() {
-            self.catalog_page_cache
-                .write()
-                .await
-                .insert(cache_key, (Instant::now(), resp.clone()));
+        if !resp.items.is_empty() && !resp.stale {
+            let idx = self.item_index.read().await;
+            if idx.generation == suggestion_generation {
+                self.catalog_page_cache
+                    .write()
+                    .await
+                    .insert(cache_key, (Instant::now(), resp.clone()));
+            }
         }
         resp
     }
@@ -1032,6 +1200,7 @@ impl LiveCatalogCache {
         &self,
         sources: &[VodSourceConfig],
         filter_low_quality: bool,
+        suggestion_generation: u64,
     ) -> Vec<WebMediaCard> {
         // Balanced: Chinese animated blockbuster + Top Chinese drama + Top 国漫 + Global Sci-Fi epics!
         let spotlights: &[(&str, &str, &str, &str, &str, Option<&str>)] = &[
@@ -1132,7 +1301,7 @@ impl LiveCatalogCache {
         for agg in resolved {
             record_agg_fallbacks(&mut fb, &agg);
             cards.push(agg.card.clone());
-            cidx.insert(agg.card.id.clone(), agg.card.clone());
+            cidx.insert_at(suggestion_generation, agg.card.clone(), Some(all_lines_low_quality(&agg)));
             vidx.insert(agg.card.id.clone(), agg);
         }
         cards
@@ -1152,6 +1321,7 @@ impl LiveCatalogCache {
         filter_low_quality: bool,
         include_cooled_down: bool,
     ) -> (Vec<WebMediaCard>, SearchFilterStats) {
+        let suggestion_generation = self.item_index.read().await.generation;
         let q = query.trim();
         if q.is_empty() {
             return (
@@ -1170,7 +1340,7 @@ impl LiveCatalogCache {
             .read()
             .await
             .iter()
-            .filter(|s| s.enabled)
+            .filter(|s| s.enabled && vod::is_maccms_source(s))
             .cloned()
             .collect();
         // Skip circuit-broken stations unless running a deep rescue pass!
@@ -1262,7 +1432,7 @@ impl LiveCatalogCache {
             for agg in merged.into_iter().take(48) {
                 record_agg_fallbacks(&mut fb, &agg);
                 results.push(agg.card.clone());
-                cidx.insert(agg.card.id.clone(), agg.card.clone());
+                cidx.insert_at(suggestion_generation, agg.card.clone(), Some(all_lines_low_quality(&agg)));
                 vidx.insert(agg.card.id.clone(), agg);
             }
         }
@@ -1295,7 +1465,7 @@ impl LiveCatalogCache {
             .read()
             .await
             .iter()
-            .filter(|s| s.enabled && !existing_base_ids.contains(&s.id))
+            .filter(|s| s.enabled && vod::is_maccms_source(s) && !existing_base_ids.contains(&s.id))
             .cloned()
             .collect();
         if enabled_raw.is_empty() {
@@ -1400,6 +1570,9 @@ impl LiveCatalogCache {
         id: &str,
         title_hint: Option<&str>,
     ) -> Option<WebDetailResponse> {
+        if crate::ai_short_catalog::is_ai_short_id(id) {
+            return if kind == "series" { self.ai_short_detail(id).await.map(|(d,_)|d) } else { None };
+        }
         self.enriched_vod_ids.write().await.remove(id);
         // Drop vod_index read guard BEFORE awaiting enrichment (prevents RwLock self-deadlock!)
         let existing_agg = { self.vod_index.read().await.get(id).cloned() };
@@ -1444,6 +1617,9 @@ impl LiveCatalogCache {
         title_hint: Option<&str>,
         deep_rescue: bool,
     ) -> Option<WebDetailResponse> {
+        if crate::ai_short_catalog::is_ai_short_id(id) {
+            return if kind == "series" { self.ai_short_detail(id).await.map(|(d,_)|d) } else { None };
+        }
         // CRITICAL: Always clone & drop the RwLockReadGuard BEFORE any .await or write()!
         let existing_agg = { self.vod_index.read().await.get(id).cloned() };
         if let Some(mut agg) = existing_agg {
@@ -2100,6 +2276,52 @@ mod tests {
             lines,
             poster_fallbacks: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn search_suggest_uses_only_current_indexed_metadata() {
+        let cache = LiveCatalogCache::new(None);
+        let mut card = sample_agg("suggest-a", 1).card;
+        card.id = "suggest-a".into();
+        card.title = "凡人修仙传".into();
+        card.original_title = Some("Fixture title".into());
+        card.local_path = None;
+        {
+            let mut idx = cache.item_index.write().await;
+            let generation = idx.generation;
+            idx.insert_at(generation, card.clone(), Some(false));
+        }
+        let result = cache.suggest_catalog("凡", SearchScope::All, 8, 0, true).await.unwrap();
+        assert_eq!(result.items[0].id, "suggest-a");
+        let alias = cache.suggest_catalog("fixture title", SearchScope::All, 8, 0, true).await.unwrap();
+        assert_eq!(alias.items[0].match_reason, crate::search_suggest::MatchReason::ExactAlias);
+        assert!(cache.suggest_catalog("凡", SearchScope::AiShortDrama, 8, 0, true).await.unwrap().items.is_empty());
+        // A real admitted AI short-drama card must not be rejected by the old ordinary
+        // VOD short-drama exclusion. The dedicated cache remains the sole AI entry point.
+        let mut admitted = card.clone();
+        admitted.id = "ai-short:fixture".into();
+        admitted.kind = "series".into();
+        admitted.sub_category = Some("AI短剧".into());
+        let mut ai_index = SuggestIndex::default();
+        upsert_suggestion_card(&mut ai_index, &admitted, ItemScope::AiShortDrama, Some(false));
+        assert_eq!(ai_index.search("凡", SearchScope::AiShortDrama, 8, 0, true).unwrap().items[0].id, "ai-short:fixture");
+        let mut ordinary_index = SuggestIndex::default();
+        upsert_suggestion_card(&mut ordinary_index, &admitted, ItemScope::Catalog, Some(false));
+        assert!(ordinary_index.search("凡", SearchScope::All, 8, 0, true).unwrap().items.is_empty());
+        {
+            let mut idx = cache.item_index.write().await;
+            let old = idx.generation;
+            idx.invalidate_suggestions();
+            idx.insert_at(old, card.clone(), Some(false));
+        }
+        assert!(cache.suggest_catalog("凡", SearchScope::All, 8, 0, true).await.unwrap().items.is_empty());
+        {
+            let mut idx = cache.item_index.write().await;
+            let generation = idx.generation;
+            card.local_path = Some("fixture-private-only".into());
+            idx.insert_at(generation, card, Some(false));
+        }
+        assert!(cache.suggest_catalog("凡", SearchScope::All, 8, 0, true).await.unwrap().items.is_empty());
     }
 
     #[tokio::test]

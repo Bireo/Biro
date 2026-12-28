@@ -1,0 +1,913 @@
+//! Dedicated authorized AI short-drama adapter. It never consults ordinary title search, premium hubs,
+//! global VOD dedup, or unrelated sources. All network access is deferred until an explicit feature request.
+use crate::{
+    ai_short_core::{self as core, Candidate, CardGroup, Category, Decision, Filters, Narrative, Production, ProviderKey, Sort, SourceStatus, Status},
+    catalog::{WebDetailResponse, WebEpisode, WebMediaCard, WebPlayableStream},
+    episode_identity::{self, EpisodeInput, LineRef},
+    vod::{self, VodSourceConfig},
+};
+use futures_util::stream::{self, StreamExt};
+use reqwest::{Client, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
+use tokio::sync::{Mutex, RwLock};
+
+const MAX_SOURCES: usize = 10;
+const MAX_PROBE_SOURCES: usize = 32;
+const CAPABILITY_TTL: Duration = Duration::from_secs(1800);
+const CAPABILITY_ERROR_TTL: Duration = Duration::from_secs(60);
+const MAX_CATEGORIES: usize = 4;
+const MAX_PAGES_PER_CATEGORY: u32 = 4;
+const MAX_RECORDS_PER_PAGE: usize = 100;
+const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_EPISODES_PER_RECORD: usize = 400;
+const MAX_STREAMS_PER_RECORD: usize = 800;
+const MAX_RECORDS_PER_SOURCE: usize = 120;
+const MAX_LINES_PER_RECORD: usize = 16;
+const LIVE_TTL: Duration = Duration::from_secs(180);
+const PAGE_LEASE: Duration = Duration::from_secs(1800);
+
+fn true_default() -> bool { true }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiShortGrant {
+    pub source_id: String,
+    #[serde(default = "true_default")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub category_id: Option<String>,
+    #[serde(default)]
+    pub category_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AiShortQuery {
+    pub category: Option<String>,
+    pub q: Option<String>,
+    pub status: Option<String>,
+    pub source: Option<String>,
+    pub sort: Option<String>,
+    pub year: Option<String>,
+    pub region: Option<String>,
+    pub page: Option<u32>,
+    pub page_size: Option<u32>,
+    pub snapshot_id: Option<String>,
+    pub filter_low_quality: Option<bool>,
+}
+
+#[derive(Clone)]
+struct SourceRecord {
+    candidate: Candidate,
+    card: WebMediaCard,
+    streams: Vec<(EpisodeInput, WebPlayableStream)>,
+    official: Option<crate::official_ai_catalog::OfficialAiSeries>,
+    fetched_at: Instant,
+    stale: bool,
+    type_id: Option<String>,
+}
+#[derive(Clone)]
+struct Snapshot {
+    id: String,
+    created: Instant,
+    epoch: u64,
+    filter_low_quality: bool,
+    groups: Vec<CardGroup>,
+    records: BTreeMap<ProviderKey, SourceRecord>,
+    queried: usize,
+    succeeded: usize,
+    capable: usize,
+    truncated: bool,
+    partial: bool,
+    source_options: Vec<Value>,
+    stale_sources: Vec<String>,
+}
+
+#[derive(Clone)]
+struct SourceCapability {
+    source_id: String,
+    categories: Vec<(String,String)>,
+    checked: Instant,
+    checked_unix_ms: u64,
+    latency_ms: u64,
+    failed: bool,
+    official: bool,
+}
+impl SourceCapability {
+    fn valid(&self) -> bool {
+        self.checked.elapsed() < if self.failed {CAPABILITY_ERROR_TTL}else{CAPABILITY_TTL}
+    }
+    fn exact_count(&self) -> usize {self.categories.iter().filter(|(_,name)|core::explicit_ai_drama(name).is_some()).count()}
+    fn json(&self)->Value{
+        json!({"source_id":self.source_id,"provider_kind":if self.official{"official_catalog"}else{"maccms"},
+            "state":if self.failed{"error"}else if self.exact_count()>0{"supported"}else if !self.categories.is_empty(){"unknown"}else{"unsupported"},
+            "metadata_only":true,"official_watch":self.official,"last_checked_unix_ms":self.checked_unix_ms,"latency_ms":self.latency_ms,
+            "categories":self.categories.iter().map(|(id,name)|json!({"id":id,"label":name,"category":core::explicit_ai_drama(name).unwrap_or(Category::Unknown).as_str(),
+            "explicit_ai":core::explicit_ai_drama(name).is_some()})).collect::<Vec<_>>()})
+    }
+}
+
+#[derive(Clone)]
+pub struct AiShortCatalog {
+    client: Client,
+    grants: Arc<RwLock<Vec<AiShortGrant>>>,
+    capabilities: Arc<RwLock<BTreeMap<String, SourceCapability>>>,
+    metadata: Arc<RwLock<BTreeMap<ProviderKey, MetadataCache>>>,
+    snapshot: Arc<RwLock<Option<Arc<Snapshot>>>>,
+    refresh: Arc<Mutex<()>>,
+    epoch: Arc<AtomicU64>,
+    revision_salt: Arc<String>,
+}
+
+impl Default for AiShortCatalog {
+    fn default() -> Self {
+        Self {
+            // Unlike the historical general catalog client, AI source metadata requires valid TLS.
+            client: Client::builder().connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(5)).redirect(reqwest::redirect::Policy::none())
+                .user_agent("Biro AI Short Drama Catalog/1")
+                .build().expect("AI short catalog client"),
+            grants: Arc::default(),
+            capabilities: Arc::default(),
+            metadata: Arc::default(),
+            snapshot: Arc::default(),
+            refresh: Arc::default(),
+            epoch: Arc::new(AtomicU64::new(0)),
+            revision_salt: Arc::new(uuid::Uuid::new_v4().simple().to_string()),
+        }
+    }
+}
+
+fn id_value(v: &Value) -> Option<String> {
+    let id = match v {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Number(n) => n.to_string(),
+        _ => return None,
+    };
+    (!id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)).then_some(id)
+}
+fn type_id_valid(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 10 && id.bytes().all(|v|v.is_ascii_digit())
+}
+fn field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("").trim()
+}
+fn limited(s: &str, max: usize) -> String { s.chars().take(max).collect() }
+fn is_http(s: &str) -> bool {
+    Url::parse(s).ok().is_some_and(|u| matches!(u.scheme(),"http"|"https") && u.host().is_some() && u.username().is_empty() && u.password().is_none())
+}
+fn hex(s: &str) -> String { hex::encode(s.as_bytes()) }
+fn decode_id(s: &str) -> Option<String> {
+    if s.is_empty() || s.len() > 256 { return None; }
+    let id = String::from_utf8(hex::decode(s).ok()?).ok()?;
+    id_value(&Value::String(id))
+}
+pub fn provider_from_card_id(id: &str) -> Option<ProviderKey> {
+    if id.len()>240{return None;}
+    let (a,b) = id.strip_prefix("ai-short:p:")?.split_once(':')?;
+    let source_id=decode_id(a)?;
+    let provider_series_id=decode_id(b)?;
+    let stable=|s:&str|!s.is_empty()&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b':'|b'.'));
+    if !stable(&source_id)||!stable(&provider_series_id)||source_id.len()+provider_series_id.len()>104{return None;}
+    Some(ProviderKey{source_id,provider_series_id})
+}
+pub fn is_ai_short_id(id: &str) -> bool { id.starts_with("ai-short:") }
+
+/// Unified registry: an enabled source participates automatically. Legacy explicit opt-outs and
+/// optional category mappings remain effective; absence of a sidecar never blocks a configured source.
+fn eligible(s: &VodSourceConfig, grants: &[AiShortGrant]) -> bool {
+    s.enabled && !grants.iter().any(|g|g.source_id==s.id&&!g.enabled)
+}
+fn validate_grants(grants: &[AiShortGrant], sources: &[VodSourceConfig]) -> Result<(),String> {
+    if grants.len()>128 { return Err("AI短剧来源授权过多".into()); }
+    for g in grants {
+        if !sources.iter().any(|s|s.id==g.source_id) {return Err("仅可配置已有片源".into());}
+        match (&g.category_id,&g.category_name) {
+            (None,None)=>{},
+            (Some(id),Some(name)) if type_id_valid(id) && core::explicit_ai_drama(name).is_some()=>{},
+            _=>return Err("必须提供明确AI短剧分类ID与名称，或均留空以自动识别分类".into()),
+        }
+    }
+    Ok(())
+}
+
+/// Existing source configuration only. Replaces reserved protocol query pairs, preserves other
+/// configured pairs without exposing them to the response, and never follows a foreign redirect.
+fn request_url(source: &VodSourceConfig, pairs: &[(&str,&str)]) -> Option<Url> {
+    let mut url=Url::parse(&source.api_url).ok()?;
+    if !matches!(url.scheme(),"http"|"https") || url.host().is_none() || !url.username().is_empty() || url.password().is_some() {return None;}
+    let keep=url.query_pairs().filter(|(k,_)|!matches!(k.as_ref(),"ac"|"t"|"pg"|"wd"|"ids"|"pagesize")).map(|(k,v)|(k.into_owned(),v.into_owned())).collect::<Vec<_>>();
+    url.set_query(None);
+    {let mut q=url.query_pairs_mut();q.extend_pairs(keep);q.extend_pairs(pairs.iter().copied());}
+    Some(url)
+}
+async fn get_body(client: &Client, source: &VodSourceConfig, pairs: &[(&str,&str)]) -> Option<Vec<u8>> {
+    let url=request_url(source,pairs)?;
+    let mut resp=client.get(url).send().await.ok()?.error_for_status().ok()?;
+    if resp.content_length().is_some_and(|n|n>MAX_JSON_BYTES as u64){return None;}
+    let mut data=Vec::new();
+    while let Some(chunk)=resp.chunk().await.ok()? {
+        if data.len().saturating_add(chunk.len())>MAX_JSON_BYTES {return None;}
+        data.extend_from_slice(&chunk);
+    }
+    Some(data)
+}
+
+#[derive(Clone,Debug)]
+struct PublicOverlay { poster:Option<String>, year:Option<String>, remarks:Option<String> }
+#[derive(Clone)]
+struct MetadataCache { overlay:Option<PublicOverlay>, fetched:Instant, epoch:u64 }
+impl MetadataCache {
+    fn valid(&self,epoch:u64)->bool {
+        self.epoch==epoch && self.fetched.elapsed()<if self.overlay.as_ref().is_some_and(|o|o.poster.is_some()){CAPABILITY_TTL}else{CAPABILITY_ERROR_TTL}
+    }
+}
+#[derive(Clone)]
+struct ExpectedMetadata { key:ProviderKey,title:String,type_id:String,raw_category:String }
+/// This dedicated envelope deliberately ignores all non-metadata fields, including vod_play_*
+/// no stream parsing, caching, logging, return, or request to a stream URL.
+#[derive(Deserialize)]
+struct PublicMetadataEnvelope { #[serde(default)] list:Vec<PublicMetadataRow> }
+#[derive(Deserialize)]
+struct PublicMetadataRow {
+    #[serde(default)] vod_id:Value,
+    #[serde(default)] type_id:Value,
+    #[serde(default)] type_name:Option<String>,
+    #[serde(default)] vod_name:Option<String>,
+    #[serde(default)] vod_pic:Option<String>,
+    #[serde(default)] vod_year:Value,
+    #[serde(default)] vod_remarks:Option<String>,
+}
+fn public_raster(s:&str)->Option<String>{
+    if s.len()>2048||!is_http(s)||!crate::media_security::safe_http_url(s,false){return None;}
+    let url=Url::parse(s).ok()?;
+    if url.fragment().is_some(){return None;}
+    let path=url.path().to_ascii_lowercase();
+    if ![".jpg",".jpeg",".png",".webp",".avif",".gif",".bmp"].iter().any(|ext|path.ends_with(ext)){return None;}
+    if let url::Host::Domain(d)=url.host()?{
+        let d=d.trim_end_matches('.').to_ascii_lowercase();
+        if !d.contains('.')||[".local",".localhost",".internal",".lan",".home",".test",".invalid",".example",".onion"].iter().any(|suffix|d.ends_with(suffix)){return None;}
+    }
+    Some(url.to_string())
+}
+/// Verify origins appearing in already accepted catalog cover metadata. Use exactly the same
+/// public image resolver/trust registry as /api/img; do not resolve media streams or retain fake IPs.
+async fn verified_cover_origins<'a>(urls:impl Iterator<Item=&'a str>,budget:Duration)->BTreeMap<String,bool>{
+    let origins=urls.filter_map(|raw|Url::parse(&public_raster(raw)?).ok())
+        .map(|url|(url.origin().ascii_serialization(),url)).collect::<BTreeMap<_,_>>();
+    let jobs=stream::iter(origins).map(|(origin,url)|async move{
+        let allowed=crate::media_security::verified_public_catalog_image(&url).await;
+        (origin,allowed)
+    }).buffer_unordered(4);
+    tokio::pin!(jobs);
+    let deadline=tokio::time::Instant::now()+budget;
+    let mut checked=BTreeMap::new();
+    while let Ok(Some((origin,allowed)))=tokio::time::timeout_at(deadline,jobs.next()).await{
+        checked.insert(origin,allowed);
+    }
+    checked
+}
+fn cover_origin_approved(raw:&str,verified:&BTreeMap<String,bool>)->bool{
+    Url::parse(raw).ok().is_some_and(|url|verified.get(&url.origin().ascii_serialization())==Some(&true))
+}
+fn apply_public_overlay(card:&mut WebMediaCard,overlay:&PublicOverlay){
+    if card.poster_url.is_none(){card.poster_url=overlay.poster.clone();card.backdrop_url=card.poster_url.clone();}
+    if card.year.is_none(){card.year=overlay.year.clone();}
+    if card.runtime.is_none(){card.runtime=overlay.remarks.clone();}
+}
+async fn hydrate_batch(client:&Client,source:&VodSourceConfig,expected:Vec<ExpectedMetadata>)->Vec<(ProviderKey,Option<PublicOverlay>)>{
+    let ids=expected.iter().map(|r|r.key.provider_series_id.as_str()).collect::<Vec<_>>().join(",");
+    let body=tokio::time::timeout(Duration::from_millis(2700),get_body(client,source,&[("ac","detail"),("ids",&ids)])).await.ok().flatten();
+    let envelope=body.as_deref().and_then(|b|serde_json::from_slice::<PublicMetadataEnvelope>(b).ok());
+    let mut by_id=BTreeMap::<String,PublicMetadataRow>::new();
+    if let Some(envelope)=envelope{
+        for row in envelope.list {
+            if let Some(id)=id_value(&row.vod_id){by_id.entry(id).or_insert(row);}
+        }
+    }
+    let mut result=expected.into_iter().map(|e|{
+        let overlay=(||{
+            let row=by_id.get(&e.key.provider_series_id)?;
+            if id_value(&row.type_id).as_deref()!=Some(e.type_id.as_str())||row.vod_name.as_deref().map(|v|limited(v.trim(),300)).as_deref()!=Some(e.title.as_str()){return None;}
+            if let Some(actual)=row.type_name.as_deref().map(str::trim).filter(|s|!s.is_empty()){
+                let a=core::explicit_ai_drama(actual);let b=core::explicit_ai_drama(&e.raw_category);
+                if a.is_none()!=b.is_none(){return None;}
+                if let (Some(x),Some(y))=(a,b){if x!=Category::Unknown&&y!=Category::Unknown&&x!=y{return None;}}
+                if a.is_none()&&!core::explicit_short_drama(actual){return None;}
+            }
+            let year=id_value(&row.vod_year).and_then(|s|s.get(..4)?.parse::<u16>().ok()).filter(|y|(1900..=2100).contains(y)).map(|y|y.to_string());
+            Some(PublicOverlay{poster:row.vod_pic.as_deref().and_then(public_raster),year,remarks:row.vod_remarks.as_deref().map(str::trim).filter(|s|!s.is_empty()).map(|s|limited(s,80))})
+        })();
+        (e.key,overlay)
+    }).collect::<Vec<_>>();
+    // Only these exact-ID/class/title matched records can register potential public image
+    // origins. Shared /api/img policy validates real global addresses and the original TLS host.
+    let checked=verified_cover_origins(result.iter().filter_map(|(_,o)|o.as_ref()?.poster.as_deref()),Duration::from_millis(2300)).await;
+    for (_,overlay) in &mut result{
+        if let Some(o)=overlay{
+            if o.poster.as_deref().is_some_and(|raw|!cover_origin_approved(raw,&checked)){o.poster=None;}
+        }
+    }
+    result
+}
+async fn get_json(client:&Client,source:&VodSourceConfig,pairs:&[(&str,&str)])->Option<Value>{
+    serde_json::from_slice(&get_body(client,source,pairs).await?).ok()
+}
+async fn source_categories(client:&Client,source:&VodSourceConfig,grants:&[AiShortGrant])->Option<Vec<(String,String)>> {
+    let granted:Vec<_>=grants.iter().filter(|g|g.enabled&&g.source_id==source.id)
+        .filter_map(|g|Some((g.category_id.clone()?,g.category_name.clone()?))).collect();
+    let candidates=if granted.is_empty(){
+        let raw=get_json(client,source,&[("ac","list"),("pg","1"),("pagesize","1")]).await?;
+        raw.get("class")?.as_array()?.iter().filter_map(|row|Some((id_value(row.get("type_id")?)?,field(row,"type_name").to_owned()))).collect::<Vec<_>>()
+    }else{granted};
+    let mut candidates=candidates;
+    candidates.sort_by_key(|(_,name)|core::explicit_ai_drama(name).is_none());
+    let mut seen=BTreeSet::new();
+    Some(candidates.into_iter().filter(|(id,name)|type_id_valid(id)&&(core::explicit_ai_drama(name).is_some()||core::explicit_short_drama(name))&&seen.insert(id.clone())).take(MAX_CATEGORIES).collect())
+}
+fn now_millis()->u64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_millis().min(u64::MAX as u128) as u64).unwrap_or(0)}
+async fn probe_capability(client:&Client,source:&VodSourceConfig,grants:&[AiShortGrant])->SourceCapability{
+    let start=Instant::now();
+    let observed=source_categories(client,source,grants).await;
+    SourceCapability{source_id:source.id.clone(),checked:Instant::now(),checked_unix_ms:now_millis(),latency_ms:start.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        failed:observed.is_none(),categories:observed.unwrap_or_default(),official:false}
+}
+
+fn parse_source_record(raw:&Value,source:&VodSourceConfig,categories:&[(String,String)],filter_lq:bool)->Option<SourceRecord> {
+    parse_record(raw,source,categories,filter_lq,true)
+}
+fn parse_public_record(raw:&Value,source:&VodSourceConfig,categories:&[(String,String)],filter_lq:bool)->Option<SourceRecord>{
+    parse_record(raw,source,categories,filter_lq,false)
+}
+fn parse_record(raw:&Value,source:&VodSourceConfig,categories:&[(String,String)],filter_lq:bool,resolve_streams:bool)->Option<SourceRecord> {
+    let provider=ProviderKey{source_id:source.id.clone(),provider_series_id:id_value(raw.get("vod_id")?)?};
+    let type_id=id_value(raw.get("type_id")?)?;
+    let declared=categories.iter().find(|(id,_)|id==&type_id)?.1.as_str();
+    let actual=field(raw,"type_name");
+    // A category-filter result can be mislabeled by the origin. A present contradictory category
+    // never inherits approval from the request; only a missing name may use the exact class mapping.
+    let raw_category=if actual.is_empty(){declared}else{actual};
+    let declared_style=core::explicit_ai_drama(declared);
+    let actual_style=core::explicit_ai_drama(raw_category);
+    if declared_style.is_some()&&actual_style.is_none(){return None;}
+    if declared_style.is_none()&&!core::explicit_short_drama(raw_category)&&actual_style.is_none(){return None;}
+    if let (Some(a),Some(b))=(declared_style,actual_style){if a!=Category::Unknown&&b!=Category::Unknown&&a!=b{return None;}}
+    let style=actual_style.filter(|c|*c!=Category::Unknown).or(declared_style).unwrap_or(Category::Unknown);
+    let title=limited(field(raw,"vod_name"),300);
+    let remarks=field(raw,"vod_remarks");
+    if filter_lq&&vod::is_low_quality_release(remarks,&title){return None;}
+    let tags=field(raw,"vod_class").split([',','，','/','、',';','；','|']).map(str::trim).filter(|s|!s.is_empty()).take(24).map(|s|limited(s,100)).collect::<Vec<_>>();
+    let year=id_value(raw.get("vod_year").unwrap_or(&Value::Null)).and_then(|s|s.get(..4)?.parse::<u16>().ok()).filter(|v|(1900..=2100).contains(v));
+    // No arbitrary source JSON "verified" flag is trusted. Current MacCMS adapter only asserts source declaration.
+    let c=Candidate{provider:provider.clone(),authorized:true,authority:None,title:title.clone(),raw_category:raw_category.into(),structured_tags:tags.clone(),narrative:Narrative::Unknown,production:Production::Unknown,style,year,heat:raw.get("vod_hits").and_then(|v|id_value(v)?.parse::<u32>().ok()).unwrap_or(0).min(1_000_000)};
+    let Decision::Include(class)=core::classify(&c) else{return None;};
+    let poster=public_raster(field(raw,"vod_pic"));
+    let mut by_ref=Vec::new();
+    if resolve_streams {
+    // The regular VOD parser sorts lines by quality and silently skips duplicate first URLs.
+    // Keep source-declared line identity instead, and let episode_identity reject ambiguous labels.
+    let group_names=field(raw,"vod_play_from").split("$$$").collect::<Vec<_>>();
+    let raw_lines=field(raw,"vod_play_url").split("$$$").take(MAX_LINES_PER_RECORD).collect::<Vec<_>>();
+    let mut line_counts=BTreeMap::<String,usize>::new();
+    for name in &group_names {
+        if !name.trim().is_empty(){*line_counts.entry(name.trim().into()).or_default()+=1;}
+    }
+    let mut line_names=BTreeSet::new();
+    for (line_no,raw_line) in raw_lines.iter().enumerate(){
+        let group=group_names.get(line_no).copied().unwrap_or("").trim();
+        // A named group must be unique to permit stable special-episode IDs. Unnamed groups use
+        // deterministic content-derived identity from label set, not source array position.
+        let labels=raw_line.split('#').take(MAX_EPISODES_PER_RECORD).filter_map(|s|s.split_once('$').map(|(l,_)|l.trim())).collect::<BTreeSet<_>>();
+        if !group.is_empty()&&line_counts.get(group).copied().unwrap_or(0)>1{continue;}
+        let group_material=if group.is_empty(){
+            let label_key=labels.into_iter().collect::<Vec<_>>().join("|");
+            let hosts=raw_line.split('#').take(MAX_EPISODES_PER_RECORD)
+                .filter_map(|s|Url::parse(s.split_once('$').map(|(_,u)|u.trim()).unwrap_or(s.trim())).ok())
+                .filter_map(|u|u.host_str().map(str::to_owned)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("|");
+            format!("labels:{label_key}|hosts:{hosts}")
+        }else{format!("named:{group}")};
+        let group_key=format!("{:x}",Sha256::digest(group_material.as_bytes()));
+        // Identical unnamed line signatures cannot establish alternate identity; one actual line remains.
+        if !line_names.insert(group_key.clone()){continue;}
+        let line=LineRef{provider:provider.clone(),line_id:group_key.clone()};
+        for segment in raw_line.split('#').take(MAX_EPISODES_PER_RECORD){
+            if by_ref.len()>=MAX_STREAMS_PER_RECORD{break;}
+            let (label,url)=segment.split_once('$').map(|(l,u)|(l.trim(),u.trim())).unwrap_or(("正片",segment.trim()));
+            let low=url.to_ascii_lowercase();
+            if !is_http(url)||!(low.contains(".mp4")||low.contains(".m3u8"))||url.len()>8192{continue;}
+            let label=if label.is_empty(){"正片"}else{label};
+            let opaque=format!("{}:{}",hex(&group_key),by_ref.len());
+            let stream_id=format!("{}:g{}:ep{}",source.id,hex(&group_key),hex(label));
+            by_ref.push((EpisodeInput{line:line.clone(),label:limited(label,200),verified:None,provider_episode_id:None,stream_ref:opaque},WebPlayableStream{
+                id:stream_id,label:if group.is_empty(){source.name.clone()}else{format!("{} ({})",source.name,limited(group,80))},quality:"片源原画".into(),
+                url:url.to_owned(),format:if low.contains(".mp4"){"mp4".into()}else{"hls".into()},
+                specs:vec![],bitrate_label:"片源直连".into(),source_kind:"vod".into(),note:"AI短剧专区 · 原片源线路（制作方式由片源声明）".into()
+            }));
+        }
+    }
+    // An ambiguous or missing line remains metadata-only, not imaginary playback.
+    if !by_ref.is_empty(){
+        let admitted=core::group_candidates(vec![c.clone()]).into_iter().next()?;
+        if episode_identity::group_episodes(&admitted,by_ref.iter().map(|(ep,_)|ep.clone()).collect()).is_empty(){by_ref.clear();}
+    }
+    }
+    let mut genres=vec![raw_category.to_owned()];genres.extend(tags.into_iter().filter(|s|s!=raw_category));
+    let area=field(raw,"vod_area");
+    let region=(!area.is_empty()).then(||vod::normalize_region(area,raw_category));
+    let rating=raw.get("vod_score").and_then(|v|v.as_f64().or_else(||v.as_str()?.trim().parse::<f64>().ok())).filter(|v|(0.5..=10.0).contains(v)).map(|v|v as f32);
+    let alias=field(raw,"vod_sub");
+    let original_title=(!alias.is_empty()&&alias!=title).then(||limited(alias,300));
+    let card=WebMediaCard{id:String::new(),kind:"series".into(),sub_category:Some("AI短剧".into()),region,heat_score:c.heat as f32,title,original_title,year:year.map(|y|y.to_string()),rating,
+        overview:vod::clean_html(&limited(field(raw,"vod_content"),2000)),genres,poster_url:poster.clone(),backdrop_url:poster,clear_logo_url:None,runtime:if remarks.is_empty(){None}else{Some(limited(remarks,80))},
+        cast:vec![],director:vec![],awards:None,badges:vec!["AI短剧".into(),"来源声明".into()],source_label:source.name.clone(),local_path:None};
+    let _=class;
+    Some(SourceRecord{candidate:c,card,streams:by_ref,official:None,fetched_at:Instant::now(),stale:false,type_id:Some(type_id)})
+}
+
+#[derive(Default)]
+struct ScanResult {
+    source_id:String, records:Vec<SourceRecord>, checked:bool, capable:bool, succeeded:bool, truncated:bool, partial:bool,
+}
+async fn scan_source(client:&Client,source:&VodSourceConfig,cats:&[(String,String)],filter_lq:bool)->ScanResult{
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(5);
+    let mut out=ScanResult{source_id:source.id.clone(),checked:true,capable:!cats.is_empty(),..Default::default()};
+    for (category_id,name) in cats{
+        let limit=if core::explicit_ai_drama(name).is_some(){MAX_PAGES_PER_CATEGORY}else{1};
+        for page in 1..=limit{
+            let page_str=page.to_string();
+            let Some(raw)=tokio::time::timeout_at(deadline,get_json(client,source,&[("ac","list"),("t",category_id),("pg",&page_str),("pagesize","30")])).await.ok().flatten() else{out.partial=true;break;};
+            let Some(list)=raw.get("list").and_then(Value::as_array) else{out.partial=true;break;};
+            out.succeeded=true;
+            if list.len()>MAX_RECORDS_PER_PAGE{out.truncated=true;}
+            let remaining=MAX_RECORDS_PER_SOURCE.saturating_sub(out.records.len());
+            let admitted=list.iter().take(MAX_RECORDS_PER_PAGE).filter_map(|row|parse_public_record(row,source,cats,filter_lq)).take(remaining.saturating_add(1)).collect::<Vec<_>>();
+            if admitted.len()>remaining {out.truncated=true;}
+            out.records.extend(admitted.into_iter().take(remaining));
+            if out.records.len()>=MAX_RECORDS_PER_SOURCE {out.truncated=true;return out;}
+            let page_count=raw.get("pagecount").and_then(id_value).and_then(|s|s.parse::<u32>().ok());
+            if list.is_empty()||page_count.is_some_and(|p|page>=p){break;}
+            // No pagecount: don't infer "no more" from the number of accepted records.
+            if page==limit{out.truncated=true;}
+        }
+    }
+    out
+}
+fn official_record(series:crate::official_ai_catalog::OfficialAiSeries,source:&VodSourceConfig)->Option<SourceRecord>{
+    let candidate=Candidate{provider:ProviderKey{source_id:source.id.clone(),provider_series_id:series.id.clone()},authorized:true,authority:None,
+        title:series.title.clone(),raw_category:"AI短剧".into(),structured_tags:vec![],narrative:Narrative::ShortDrama,production:Production::SourceDeclaresGenerated,style:Category::Unknown,year:None,heat:0};
+    if !matches!(core::classify(&candidate),Decision::Include(_)){return None;}
+    let mut badges=vec!["官方AI目录".into(),"原站观看".into()];
+    if !series.language.is_empty(){badges.push(series.language.clone());}
+    let card=WebMediaCard{id:String::new(),kind:"series".into(),sub_category:Some("AI短剧".into()),region:None,heat_score:0.0,title:series.title.clone(),original_title:None,year:None,rating:None,overview:String::new(),
+        genres:series.genres.clone(),poster_url:None,backdrop_url:None,clear_logo_url:None,runtime:Some(format!("{} 集 · 官方目录",series.episodes.len())),
+        cast:vec![],director:vec![],awards:None,badges,source_label:source.name.clone(),local_path:None};
+    Some(SourceRecord{candidate,card,streams:vec![],official:Some(series),fetched_at:Instant::now(),stale:false,type_id:None})
+}
+fn official_episode_id(group:&CardGroup,episode_id:&str)->String{
+    format!("ai-short:official:ep:{:x}",Sha256::digest(format!("{}\0{}",group.id,episode_id).as_bytes()))
+}
+fn meta(group:&CardGroup,records:&BTreeMap<ProviderKey,SourceRecord>)->Value{
+    let record=records.get(&group.representative.provider);
+    let mut value=json!({"status":group.classification.status.as_str(),"category":group.classification.category.as_str(),
+        "source_count":group.source_count(),"confidence":group.classification.confidence.as_str(),"stale":record.is_some_and(|r|r.stale),
+        "availability":if record.is_some_and(|r|r.official.is_some()){"official_watch"}else if record.is_some_and(|r|!r.streams.is_empty()){"native_source"}else{"metadata_only"},
+        "rights_note":if record.is_some_and(|r|r.official.is_some()){"官方目录；仅原站观看入口"}else{"片源分类声明；实际播放权限及版权归属未独立核验"},
+        "evidence":group.classification.evidence.iter().map(|e|json!({"kind":e.kind,"source_id":e.source_id,"label":e.label})).collect::<Vec<_>>()});
+    if let Some(official)=record.and_then(|r|r.official.as_ref()){
+        value["official_watch_url"]=json!(official.official_watch_url);
+        value["official_episode_links"]=json!(official.episodes.iter().map(|e|json!({"episode_id":official_episode_id(group,&e.id),"number":e.number,"title":e.title,"runtime_minutes":e.runtime_minutes,"official_watch_url":e.official_watch_url})).collect::<Vec<_>>());
+        value["numbering_ambiguous"]=json!(official.numbering_ambiguous);
+        value["declared_episode_count"]=json!(official.declared_episode_count);
+        value["missing_episode_numbers"]=json!(official.missing_episode_numbers);
+        value["creator"]=json!(official.creator);
+        value["creator_url"]=json!(official.creator_url);
+        value["language"]=json!(official.language);
+    }
+    value
+}
+fn card_for(group:&CardGroup,records:&BTreeMap<ProviderKey,SourceRecord>)->Option<WebMediaCard>{
+    let mut c=records.get(&group.representative.provider)?.card.clone();
+    c.id=group.id.clone();
+    c.kind="series".into();
+    if group.source_count()>1 {c.source_label=format!("{} 个已验证同一作品的来源",group.source_count());}
+    Some(c)
+}
+fn detail_for(group:&CardGroup,records:&BTreeMap<ProviderKey,SourceRecord>)->Option<(WebDetailResponse,Value)> {
+    let card=card_for(group,records)?;
+    if let Some(series)=records.get(&group.representative.provider)?.official.as_ref(){
+        let episodes=series.episodes.iter().map(|e|WebEpisode{id:official_episode_id(group,&e.id),season:0,episode:e.number,
+            title:e.title.clone(),overview:String::new(),thumbnail:None,released:None,streams:vec![]}).collect();
+        return Some((WebDetailResponse{item:card,episodes,streams:vec![],danmaku_samples:vec![]},meta(group,records)));
+    }
+    let mut inputs=Vec::new();
+    let mut streams=BTreeMap::new();
+    for key in &group.providers{
+        if let Some(record)=records.get(key){
+            for (ep,s) in &record.streams{
+                let mut ep=ep.clone();
+                ep.stream_ref=format!("{}:{}:{}",hex(&key.source_id),hex(&key.provider_series_id),ep.stream_ref);
+                streams.insert(ep.stream_ref.clone(),s.clone());
+                inputs.push(ep);
+            }
+        }
+    }
+    let eps=episode_identity::group_episodes(group,inputs);
+    let episodes=eps.into_iter().filter_map(|ep|{
+        let available=ep.streams.iter().filter_map(|s|streams.get(&s.stream_ref).cloned()).collect::<Vec<_>>();
+        if available.is_empty(){return None;}
+        Some(WebEpisode{id:ep.id,season:ep.number.as_ref().map(|n|n.season).unwrap_or(1),episode:ep.number.as_ref().map(|n|n.episode).unwrap_or(0),title:ep.label,
+            overview:String::new(),thumbnail:card.poster_url.clone(),released:card.year.clone(),streams:available})
+    }).collect::<Vec<_>>();
+    let first=episodes.first().map(|e|e.streams.clone()).unwrap_or_default();
+    Some((WebDetailResponse{item:card,episodes,streams:first,danmaku_samples:vec![]},meta(group,records)))
+}
+fn filters(q:&AiShortQuery)->Result<Filters,&'static str>{
+    let category=match q.category.as_deref().unwrap_or("all"){"all"=>None,"live_action"=>Some(Category::LiveAction),"comic"=>Some(Category::Comic),"animation"=>Some(Category::Animation),"unknown"=>Some(Category::Unknown),_=>return Err("未知AI短剧分类")};
+    let status=match q.status.as_deref().unwrap_or("all"){"all"=>None,"source_declared"=>Some(Status::SourceDeclared),"confirmed"=>Some(Status::Confirmed),_=>return Err("未知证据状态")};
+    let sort=match q.sort.as_deref().unwrap_or("hot"){"hot"|"rating"=>Sort::Hot,"newest"=>Sort::Newest,"title"=>Sort::Title,_=>return Err("未知排序方式")};
+    Ok(Filters{category,status,source:q.source.as_ref().filter(|v|v.as_str()!="all"&&!v.is_empty()).cloned(),query:q.q.clone().unwrap_or_default(),sort,page:q.page.unwrap_or(1).max(1),page_size:q.page_size.unwrap_or(24).clamp(1,60)})
+}
+fn year_bucket(year:u16)->String{
+    if year>=2023{year.to_string()}else if year>=2020{"2020-2022".into()}else{"更早".into()}
+}
+fn matches_year(year:Option<&str>,filter:&str)->bool{
+    if filter=="全部"||filter=="all"{return true;}
+    let Some(y)=year.and_then(|s|s.parse::<u16>().ok())else{return false;};
+    match filter{"2020-2022"=>(2020..=2022).contains(&y),"更早"=>y<2020,_=>filter.parse::<u16>().ok()==Some(y)}
+}
+fn error_json(code:&str,msg:&str)->Value{json!({"ok":false,"error":msg,"error_code":code,"items":[],"has_more":false,"source_status":"unavailable"})}
+
+impl AiShortCatalog {
+    pub async fn invalidate(&self){
+        self.epoch.fetch_add(1,Ordering::AcqRel);
+        *self.snapshot.write().await=None;
+        self.capabilities.write().await.clear();
+        self.metadata.write().await.clear();
+    }
+    pub async fn grants(&self)->Vec<AiShortGrant>{self.grants.read().await.clone()}
+    pub async fn set_grants(&self,grants:Vec<AiShortGrant>,sources:&[VodSourceConfig])->Result<(),String>{
+        validate_grants(&grants,sources)?;
+        *self.grants.write().await=grants;
+        self.invalidate().await;
+        Ok(())
+    }
+    async fn hydrate_visible(&self,sources:&[VodSourceConfig],snapshot:&Snapshot,visible:&[CardGroup],verified_originals:&BTreeMap<String,bool>)->BTreeMap<ProviderKey,PublicOverlay>{
+        let epoch=snapshot.epoch;
+        let grants=self.grants.read().await.clone();
+        {
+            let mut cache=self.metadata.write().await;
+            cache.retain(|_,v|v.valid(epoch));
+        }
+        let cached=self.metadata.read().await.clone();
+        let mut pending=BTreeMap::<String,Vec<ExpectedMetadata>>::new();
+        let keys=visible.iter().take(24).filter_map(|g|{
+            let r=snapshot.records.get(&g.representative.provider)?;
+            if r.official.is_some()||r.card.poster_url.as_deref().is_some_and(|raw|cover_origin_approved(raw,verified_originals)){return None;}
+            Some((r.candidate.provider.clone(),r))
+        }).collect::<Vec<_>>();
+        let mut seen=BTreeSet::new();
+        for (key,record) in &keys{
+            if !seen.insert(key.clone())||cached.contains_key(key){continue;}
+            let Some(type_id)=record.type_id.as_ref()else{continue;};
+            if !sources.iter().any(|s|s.id==key.source_id&&eligible(s,&grants)&&vod::is_maccms_source(s)){continue;}
+            pending.entry(key.source_id.clone()).or_default().push(ExpectedMetadata{key:key.clone(),title:record.candidate.title.clone(),type_id:type_id.clone(),raw_category:record.candidate.raw_category.clone()});
+        }
+        let mut jobs=Vec::new();
+        let mut waiting=BTreeSet::new();
+        for (source_id,expected) in pending{
+            let Some(source)=sources.iter().find(|s|s.id==source_id).cloned()else{continue;};
+            for batch in expected.chunks(8){
+                waiting.extend(batch.iter().map(|e|e.key.clone()));
+                jobs.push((source.clone(),batch.to_vec()));
+            }
+        }
+        if !jobs.is_empty(){
+            let client=self.client.clone();
+            let task=stream::iter(jobs.into_iter().map(move |(source,batch)|{let c=client.clone();async move{hydrate_batch(&c,&source,batch).await}})).buffer_unordered(4);
+            tokio::pin!(task);
+            let deadline=tokio::time::Instant::now()+Duration::from_millis(3500);
+            let mut results=Vec::new();
+            while let Ok(Some(batch))=tokio::time::timeout_at(deadline,task.next()).await{
+                for (k,value) in batch{waiting.remove(&k);results.push((k,value));}
+            }
+            results.extend(waiting.into_iter().map(|k|(k,None)));
+            if self.epoch.load(Ordering::Acquire)==epoch{
+                let mut cache=self.metadata.write().await;
+                if self.epoch.load(Ordering::Acquire)==epoch{
+                    for (k,overlay) in results{cache.insert(k,MetadataCache{overlay,fetched:Instant::now(),epoch});}
+                    if cache.len()>2048{
+                        let mut oldest=cache.iter().map(|(k,v)|(v.fetched,k.clone())).collect::<Vec<_>>();
+                        oldest.sort();
+                        for (_,k) in oldest.into_iter().take(cache.len()-2048){cache.remove(&k);}
+                    }
+                }
+            }
+        }
+        if self.epoch.load(Ordering::Acquire)!=epoch{return BTreeMap::new();}
+        let live=self.metadata.read().await;
+        keys.into_iter().filter_map(|(k,_)|Some((k.clone(),live.get(&k)?.overlay.clone()?))).collect()
+    }
+    pub async fn provider_capabilities(&self,sources:&[VodSourceConfig])->Vec<Value>{
+        let cache=self.capabilities.read().await;
+        let grants=self.grants.read().await;
+        sources.iter().map(|s|{
+            let enabled=eligible(s,&grants);
+            if enabled {
+                if let Some(cap)=cache.get(&s.id).filter(|v|v.valid()){return cap.json();}
+            }
+            json!({"source_id":s.id,"provider_kind":vod::provider_kind(s),
+                "state":if enabled{"unknown"}else{"disabled"},"metadata_only":true,
+                "official_watch":s.id==crate::official_ai_catalog::HOLLYWOOD_SOURCE_ID||s.id==crate::official_ai_catalog::CCTV_SOURCE_ID,"categories":[]})
+        }).collect()
+    }
+    async fn cached_capability(&self,source:&VodSourceConfig,grants:&[AiShortGrant],epoch:u64)->SourceCapability{
+        if let Some(v)=self.capabilities.read().await.get(&source.id).filter(|c|c.valid()).cloned(){return v;}
+        let result=probe_capability(&self.client,source,grants).await;
+        let mut caps=self.capabilities.write().await;
+        if self.epoch.load(Ordering::Acquire)==epoch {caps.insert(source.id.clone(),result.clone());}
+        result
+    }
+    async fn refresh_snapshot(&self,sources:&[VodSourceConfig],filter_lq:bool)->Option<Arc<Snapshot>>{
+        let _lock=self.refresh.lock().await;
+        let epoch=self.epoch.load(Ordering::Acquire);
+        if let Some(cached)=self.snapshot.read().await.clone().filter(|v|v.epoch==epoch&&v.filter_low_quality==filter_lq&&v.created.elapsed()<LIVE_TTL){return Some(cached);}
+        let previous=self.snapshot.read().await.clone().filter(|v|v.epoch==epoch&&v.filter_low_quality==filter_lq&&v.created.elapsed()<PAGE_LEASE);
+        let grants=self.grants.read().await.clone();
+        let mut enabled=sources.iter().filter(|s|eligible(s,&grants)).cloned().collect::<Vec<_>>();
+        enabled.sort_by(|a,b|a.priority.cmp(&b.priority).then_with(||a.id.cmp(&b.id)));
+        let mut distinct=BTreeSet::new();enabled.retain(|s|distinct.insert(s.id.clone()));
+        let eligible_ids=enabled.iter().map(|s|s.id.clone()).collect::<BTreeSet<_>>();
+        let official=enabled.iter().filter(|s|s.id==crate::official_ai_catalog::HOLLYWOOD_SOURCE_ID&&s.api_url==crate::official_ai_catalog::HOLLYWOOD_API_URL
+            ||s.id==crate::official_ai_catalog::CCTV_SOURCE_ID&&s.api_url==crate::official_ai_catalog::CCTV_CATALOG_URL).cloned().collect::<Vec<_>>();
+        let mut source_pool=enabled.into_iter().filter(vod::is_maccms_source).collect::<Vec<_>>();
+        let mut truncated=source_pool.len()>MAX_PROBE_SOURCES;
+        source_pool.truncate(MAX_PROBE_SOURCES);
+        let count=source_pool.len()+official.len();
+        let mut candidates=Vec::<(VodSourceConfig,SourceCapability)>::new();
+        let mut partial=false;
+        let mut scanned=0;
+        let mut healthy_without_category=BTreeSet::new();
+        // The category capability is discovered independently of priority, so a source late in the
+        // ordinary cinematic priority list can still contribute thousands of AI-labelled titles.
+        {
+            let catalog=self.clone();let probe_grants=grants.clone();
+            let jobs=stream::iter(source_pool.into_iter().map(move |source|{
+                let catalog=catalog.clone();let grants=probe_grants.clone();
+                async move {let cap=catalog.cached_capability(&source,&grants,epoch).await;(source,cap)}
+            })).buffer_unordered(8);
+            tokio::pin!(jobs);
+            let deadline=tokio::time::Instant::now()+Duration::from_secs(6);
+            while let Ok(Some((source,cap)))=tokio::time::timeout_at(deadline,jobs.next()).await{
+                scanned+=1;
+                partial|=cap.failed;
+                if !cap.categories.is_empty()&&!cap.failed {candidates.push((source,cap));}
+                else if !cap.failed{healthy_without_category.insert(source.id);}
+            }
+        }
+        if scanned < count-official.len(){partial=true;truncated=true;}
+        // Exact AI categories first, then a bounded metadata-only short-drama tag check.
+        candidates.sort_by(|(a,ca),(b,cb)| (cb.exact_count()>0).cmp(&(ca.exact_count()>0))
+            .then_with(||a.priority.cmp(&b.priority)).then_with(||ca.latency_ms.cmp(&cb.latency_ms)).then_with(||a.id.cmp(&b.id)));
+        let mut generic_count=0;
+        candidates.retain(|(_,c)|{
+            if c.exact_count()>0{return true;}
+            if generic_count>=2{truncated=true;return false;}
+            generic_count+=1;true
+        });
+        if candidates.len()>MAX_SOURCES{truncated=true;candidates.truncate(MAX_SOURCES);}
+        let mut source_options=candidates.iter().map(|(s,_)|json!({"id":s.id,"label":s.name,"provider_kind":"maccms"})).collect::<Vec<_>>();
+        for source in &official{source_options.push(json!({"id":source.id,"label":source.name,"provider_kind":"official_catalog"}));}
+        let mut all_candidates=Vec::new();
+        let mut records=BTreeMap::<ProviderKey,SourceRecord>::new();
+        let mut fresh_sources=healthy_without_category;
+        let mut ingest=|result:ScanResult|{
+            partial|=result.partial;truncated|=result.truncated;
+            if result.succeeded&&!result.partial{fresh_sources.insert(result.source_id.clone());}
+            for r in result.records{
+                all_candidates.push(r.candidate.clone());
+                let key=r.candidate.provider.clone();
+                match records.get(&key){
+                    Some(old) if old.streams.len()>=r.streams.len()=>{},
+                    _=>{records.insert(key,r);}
+                }
+            }
+            (usize::from(result.succeeded),usize::from(result.capable))
+        };
+        let total_scans=candidates.len()+official.len();
+        let (mut done,mut succeeded,mut capable)=(0,0,0);
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(11);
+        // Official metadata retrieval is a separate branch: no MacCMS parameters, redirects or media fetch.
+        let official_task=async{
+            let tasks=stream::iter(official.into_iter().map(|source|async move{
+                let started=Instant::now();
+                let response=if source.id==crate::official_ai_catalog::CCTV_SOURCE_ID{crate::official_ai_catalog::fetch_cctv_ai().await}else{crate::official_ai_catalog::fetch_hollywood_ai().await};
+                (source,started,response)
+            })).buffer_unordered(2);
+            tokio::pin!(tasks);
+            let mut results=Vec::new();
+            while let Ok(Some((source,started,response)))=tokio::time::timeout_at(deadline,tasks.next()).await{
+            let failed=response.is_err();
+            let cap=SourceCapability{source_id:source.id.clone(),categories:if failed{vec![]}else{vec![("series".into(),"AI短剧".into())]},checked:Instant::now(),checked_unix_ms:now_millis(),
+                latency_ms:started.elapsed().as_millis().min(u64::MAX as u128) as u64,failed,official:true};
+            if self.epoch.load(Ordering::Acquire)==epoch{
+                let mut caps=self.capabilities.write().await;
+                if self.epoch.load(Ordering::Acquire)==epoch{caps.insert(source.id.clone(),cap);}
+            }
+            let result=match response{
+                Ok(catalog)=>ScanResult{source_id:source.id.clone(),records:catalog.series.into_iter().filter_map(|r|official_record(r,&source)).collect(),checked:true,capable:true,succeeded:true,truncated:catalog.truncated,partial:false},
+                Err(_)=>ScanResult{source_id:source.id.clone(),partial:true,..Default::default()},
+            };
+            results.push(result);
+            }
+            results
+        };
+        let maccms_task=async{
+            let client=self.client.clone();
+            let jobs=stream::iter(candidates.into_iter().map(move |(source,cap)|{
+                let client=client.clone();
+                async move{scan_source(&client,&source,&cap.categories,filter_lq).await}
+            })).buffer_unordered(6);
+            tokio::pin!(jobs);
+            let mut results=Vec::new();
+            while let Ok(Some(result))=tokio::time::timeout_at(deadline,jobs.next()).await{results.push(result);}
+            results
+        };
+        let (results,official_results)=tokio::join!(maccms_task, official_task);
+        for result in results.into_iter().chain(official_results){
+            done+=1;let (a,b)=ingest(result);succeeded+=a;capable+=b;
+        }
+        drop(ingest);
+        if done<total_scans {partial=true;truncated=true;}
+        let mut stale_sources=BTreeSet::new();
+        if let Some(old)=previous {
+            for (key,old_record) in &old.records {
+                if !fresh_sources.contains(&key.source_id)&&eligible_ids.contains(&key.source_id)&&old_record.fetched_at.elapsed()<PAGE_LEASE&&!records.contains_key(key){
+                    let mut record=old_record.clone();record.stale=true;
+                    all_candidates.push(record.candidate.clone());records.insert(key.clone(),record);stale_sources.insert(key.source_id.clone());
+                }
+            }
+        }
+        let stale_sources=stale_sources.into_iter().collect::<Vec<_>>();
+        if !stale_sources.is_empty(){partial=true;}
+        for id in &stale_sources{if !source_options.iter().any(|o|o["id"].as_str()==Some(id)){if let Some(s)=sources.iter().find(|s|&s.id==id){source_options.push(json!({"id":s.id,"label":s.name,"provider_kind":vod::provider_kind(s)}));}}}
+        if self.epoch.load(Ordering::Acquire)!=epoch{return None;}
+        // Cached metadata becomes part of the next immutable snapshot; don't shift a live page
+        // ordering mid-session when visual enrichment finishes.
+        let cache=self.metadata.read().await;
+        for (key,r) in records.iter_mut(){
+            if let Some(overlay)=cache.get(key).filter(|v|v.valid(epoch)).and_then(|v|v.overlay.as_ref()){
+                apply_public_overlay(&mut r.card,overlay);
+                if r.candidate.year.is_none(){r.candidate.year=r.card.year.as_deref().and_then(|y|y.parse().ok());}
+            }
+        }
+        for c in &mut all_candidates{
+            if c.year.is_none(){c.year=records.get(&c.provider).and_then(|r|r.candidate.year);}
+        }
+        drop(cache);
+        let groups=core::group_candidates(all_candidates);
+        let snapshot=Arc::new(Snapshot{id:uuid::Uuid::new_v4().simple().to_string(),created:Instant::now(),epoch,filter_low_quality:filter_lq,groups,records,queried:count,succeeded,capable,truncated,partial,source_options,stale_sources});
+        let mut slot=self.snapshot.write().await;
+        if self.epoch.load(Ordering::Acquire)!=epoch{return None;}
+        *slot=Some(snapshot.clone());
+        Some(snapshot)
+    }
+    pub async fn browse(&self,sources:&[VodSourceConfig],q:&AiShortQuery)->Value{
+        let f=match filters(q){Ok(f)=>f,Err(msg)=>return error_json("bad_request",msg)};
+        let filter_lq=q.filter_low_quality.unwrap_or(true);
+        let epoch=self.epoch.load(Ordering::Acquire);
+        let existing=self.snapshot.read().await.clone().filter(|v|v.epoch==epoch&&v.filter_low_quality==filter_lq&&v.created.elapsed()<PAGE_LEASE);
+        let snapshot=if let Some(expected)=&q.snapshot_id{
+            match existing.filter(|v|v.id==*expected){Some(v)=>v,None=>return error_json("snapshot_expired","AI短剧目录已刷新，请从第一页重新加载")}
+        }else if let Some(v)=existing.filter(|v|f.page>1||v.created.elapsed()<LIVE_TTL){v}
+        else{match self.refresh_snapshot(sources,filter_lq).await{Some(v)=>v,None=>return error_json("snapshot_changed","片源配置已改变，请重新加载AI短剧")}};
+        if self.epoch.load(Ordering::Acquire)!=snapshot.epoch{return error_json("snapshot_changed","片源配置已改变，请重新加载AI短剧");}
+        let year=q.year.as_deref().unwrap_or("全部");let region=q.region.as_deref().unwrap_or("全部");
+        if !(matches!(year,"all"|"全部"|"2020-2022"|"更早")||year.parse::<u16>().is_ok_and(|y|(1900..=2100).contains(&y))){
+            return error_json("bad_request","未知年份筛选");
+        }
+        if !matches!(region,"all"|"全部"|"中国大陆"|"中国港台"|"日本"|"韩国"|"欧美"|"其他"){return error_json("bad_request","未知地区筛选");}
+        let all_cards=snapshot.groups.iter().filter_map(|g|card_for(g,&snapshot.records)).collect::<Vec<_>>();
+        let available_years=all_cards.iter().filter_map(|c|c.year.as_deref()?.parse::<u16>().ok().map(year_bucket)).collect::<BTreeSet<_>>();
+        let available_regions=all_cards.iter().filter_map(|c|c.region.clone()).collect::<BTreeSet<_>>();
+        let has_ratings=all_cards.iter().any(|c|c.rating.is_some());
+        let filtered=snapshot.groups.iter().filter(|g|{
+            let Some(record)=snapshot.records.get(&g.representative.provider)else{return false;};
+            matches_year(record.card.year.as_deref(),year)&&(matches!(region,"all"|"全部")||record.card.region.as_deref()==Some(region))
+        }).cloned().collect::<Vec<_>>();
+        let mut rows=core::select_groups(&filtered,&f);
+        if q.sort.as_deref()==Some("rating"){
+            let rating=|g:&CardGroup|snapshot.records.get(&g.representative.provider).and_then(|r|r.card.rating);
+            // Stable sort preserves the deterministic hot-tie source diversity when real ratings tie or are missing.
+            rows.sort_by(|a,b|rating(b).partial_cmp(&rating(a)).unwrap_or(std::cmp::Ordering::Equal));
+        }
+        let page=core::page_selected(rows,snapshot.groups.len(),f.page,f.page_size);
+        // Metadata list responses sometimes contain covers already. Verify their actual public
+        // origin before exposing them, and let a failed original attempt exact-ID public metadata
+        // hydration rather than circumvent the shared image connector's checks.
+        let original_origins=verified_cover_origins(page.items.iter().filter_map(|g|
+            snapshot.records.get(&g.representative.provider)?.card.poster_url.as_deref()),
+            Duration::from_millis(2300)).await;
+        if self.epoch.load(Ordering::Acquire)!=snapshot.epoch{return error_json("snapshot_changed","片源配置已改变，请重新加载AI短剧");}
+        let overlays=self.hydrate_visible(sources,&snapshot,&page.items,&original_origins).await;
+        if self.epoch.load(Ordering::Acquire)!=snapshot.epoch{return error_json("snapshot_changed","片源配置已改变，请重新加载AI短剧");}
+        let items=page.items.iter().filter_map(|g|{
+            let mut card=card_for(g,&snapshot.records)?;
+            if card.poster_url.as_deref().is_some_and(|raw|!cover_origin_approved(raw,&original_origins)){
+                card.poster_url=None;card.backdrop_url=None;
+            }
+            if let Some(meta)=overlays.get(&g.representative.provider){apply_public_overlay(&mut card,meta);}
+            let mut value=serde_json::to_value(card).ok()?;
+            value.as_object_mut()?.insert("ai_short".into(),meta(g,&snapshot.records));Some(value)
+        }).collect::<Vec<_>>();
+        let source_status=if !snapshot.stale_sources.is_empty(){SourceStatus::Partial}
+            else if snapshot.succeeded==0||snapshot.capable==0{SourceStatus::Unavailable}
+            else if snapshot.partial{SourceStatus::Partial}
+            else if page.total==0{SourceStatus::Empty}else{SourceStatus::Ready};
+        json!({"ok":true,"items":items,"page":page.page,"page_size":page.page_size,"total":page.total,"has_more":page.has_more,
+            "source_status":source_status.as_str(),"sources_queried":snapshot.queried,"classified_count":page.classified_count,
+            "source_options":snapshot.source_options,"snapshot_id":snapshot.id,"scan_truncated":snapshot.truncated,"sources_succeeded":snapshot.succeeded,
+            "available_years":available_years,"available_regions":available_regions,"has_ratings":has_ratings,
+            "source_revision":format!("{}:{}",self.revision_salt,snapshot.epoch),"stale":!snapshot.stale_sources.is_empty(),"stale_sources":snapshot.stale_sources})
+    }
+    pub async fn cached_cards(&self)->Vec<WebMediaCard>{
+        let epoch=self.epoch.load(Ordering::Acquire);
+        let snapshot=self.snapshot.read().await.clone().filter(|s|s.epoch==epoch&&s.created.elapsed()<PAGE_LEASE);
+        let cards=snapshot.map(|s|s.groups.iter().filter_map(|g|card_for(g,&s.records)).collect()).unwrap_or_default();
+        if self.epoch.load(Ordering::Acquire)==epoch {cards}else{vec![]}
+    }
+    pub async fn detail(&self,sources:&[VodSourceConfig],id:&str)->Option<(WebDetailResponse,Value)>{
+        let epoch=self.epoch.load(Ordering::Acquire);
+        let snapshot=self.snapshot.read().await.clone().filter(|s|s.epoch==epoch&&s.created.elapsed()<PAGE_LEASE);
+        if let Some(s)=snapshot{
+            if let Some(g)=s.groups.iter().find(|g|g.id==id){
+                if s.records.get(&g.representative.provider).is_some_and(|r|r.official.is_some()||!r.streams.is_empty()){
+                    let detail=detail_for(g,&s.records);
+                    return (self.epoch.load(Ordering::Acquire)==epoch).then_some(detail).flatten();
+                }
+            }
+        }
+        // Restart/cached favorite recovery uses only the exact source ID + provider's stable record ID.
+        // Never infer from title, never query other providers, and never accept a response with a different record ID.
+        let key=provider_from_card_id(id)?;
+        let grants=self.grants.read().await.clone();
+        let source=sources.iter().find(|s|s.id==key.source_id&&eligible(s,&grants))?;
+        if source.id==crate::official_ai_catalog::HOLLYWOOD_SOURCE_ID||source.id==crate::official_ai_catalog::CCTV_SOURCE_ID{
+            let result=if source.id==crate::official_ai_catalog::CCTV_SOURCE_ID&&source.api_url==crate::official_ai_catalog::CCTV_CATALOG_URL{
+                crate::official_ai_catalog::fetch_cctv_ai().await
+            }else if source.id==crate::official_ai_catalog::HOLLYWOOD_SOURCE_ID&&source.api_url==crate::official_ai_catalog::HOLLYWOOD_API_URL{
+                crate::official_ai_catalog::fetch_hollywood_ai().await
+            }else{return None;};
+            let series=result.ok()?.series.into_iter().find(|s|s.id==key.provider_series_id)?;
+            let record=official_record(series,source)?;
+            let group=core::group_candidates(vec![record.candidate.clone()]).into_iter().find(|g|g.id==id)?;
+            if self.epoch.load(Ordering::Acquire)!=epoch{return None;}
+            return detail_for(&group,&BTreeMap::from([(key,record)]));
+        }
+        if !vod::is_maccms_source(source){return None;}
+        let categories=self.cached_capability(source,&grants,epoch).await.categories;
+        if categories.is_empty(){return None;}
+        let raw=get_json(&self.client,source,&[("ac","detail"),("ids",&key.provider_series_id)]).await?;
+        let row=raw.get("list")?.as_array()?.iter().find(|r|id_value(r.get("vod_id").unwrap_or(&Value::Null)).as_deref()==Some(key.provider_series_id.as_str()))?;
+        let record=parse_source_record(row,source,&categories,true)?;
+        let group=core::group_candidates(vec![record.candidate.clone()]).into_iter().find(|g|g.id==id)?;
+        let records=BTreeMap::from([(key,record)]);
+        if self.epoch.load(Ordering::Acquire)!=epoch{return None;}
+        detail_for(&group,&records)
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn fixture_source()->VodSourceConfig{VodSourceConfig{id:"vod:custom:synthetic".into(),name:"合成来源".into(),api_url:"http://127.0.0.1:9".into(),enabled:true,ad_free:false,priority:1,last_latency_ms:None,status:"fixture".into()}}
+    fn raw(id:u32,cat:u32,name:&str)->Value{json!({"vod_id":id,"type_id":cat,"type_name":name,"vod_name":"合成短篇","vod_year":"2026","vod_class":"悬疑","vod_play_from":"fixture","vod_play_url":"第02集$http://127.0.0.1:9/b.mp4#第03集$http://127.0.0.1:9/c.mp4"})}
+    #[test]fn strict_category_and_provider_id(){
+        let s=fixture_source();let cats=vec![("7".into(),"AI漫剧".into())];
+        let record=parse_source_record(&raw(42,7,"AI漫剧"),&s,&cats,true).unwrap();
+        assert!(parse_source_record(&raw(42,7,"普通短剧"),&s,&cats,true).is_none());
+        assert!(parse_source_record(&raw(42,8,"AI漫剧"),&s,&cats,true).is_none());
+        let g=core::group_candidates(vec![record.candidate.clone()]).remove(0);
+        assert_eq!(provider_from_card_id(&g.id),Some(record.candidate.provider.clone()));
+        let r=BTreeMap::from([(record.candidate.provider.clone(),record)]);
+        let (d,proof)=detail_for(&g,&r).unwrap();assert_eq!(d.item.id,g.id);assert_eq!(d.item.kind,"series");
+        assert_eq!(d.episodes[0].episode,2);assert_eq!(d.episodes[0].streams[0].url,"http://127.0.0.1:9/b.mp4");assert_eq!(proof["status"],"source_declared");
+    }
+    #[test]fn public_metadata_cover_is_raster_and_typed(){
+        for bad in ["file:///tmp/poster.png","http://127.0.0.1/poster.png","http://192.168.1.2/a.png","https://bad.local/a.jpg","https://x.example/a.svg","https://user:pass@images.site/a.jpg","https://images.site/a.mp4"]{assert!(public_raster(bad).is_none());}
+        assert!(public_raster("https://cdn.public-site.com/p.jpg?size=320").is_some());
+        let vetted=BTreeMap::from([("https://cdn.public-site.com".to_owned(),true)]);
+        assert!(cover_origin_approved("https://cdn.public-site.com/other.jpg",&vetted));
+        assert!(!cover_origin_approved("http://cdn.public-site.com/other.jpg",&vetted));
+        assert!(!cover_origin_approved("https://other.public-site.com/other.jpg",&vetted));
+        let env:PublicMetadataEnvelope=serde_json::from_value(json!({"list":[{"vod_id":42,"type_id":7,"type_name":"AI漫剧","vod_name":"样片","vod_pic":"https://cdn.public-site.com/p.jpg","vod_play_url":{"arbitrary":"ignored"}}]})).unwrap();
+        assert_eq!(env.list[0].vod_id,42);
+        assert_eq!(env.list[0].vod_pic.as_deref(),Some("https://cdn.public-site.com/p.jpg"));
+    }
+    #[test]fn source_permission_and_encoded_request(){
+        let mut s=fixture_source();s.api_url="http://127.0.0.1:9/vod?token=fixture&wd=old".into();
+        assert!(eligible(&s,&[]));let q=request_url(&s,&[("ac","detail"),("ids","9&wd=not-another-param")]).unwrap();
+        assert_eq!(q.query_pairs().find(|(k,_)|k=="ids").unwrap().1,"9&wd=not-another-param");assert!(!q.query_pairs().any(|(k,_)|k=="wd"));
+        s.id="vod:builtin".into();assert!(eligible(&s,&[]));
+        let grant=AiShortGrant{source_id:s.id.clone(),enabled:true,category_id:None,category_name:None};assert!(eligible(&s,&[grant.clone()]));assert!(validate_grants(&[grant],&[s]).is_ok());
+    }
+}

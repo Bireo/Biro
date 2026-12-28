@@ -124,6 +124,12 @@ pub fn build_mpv_plan(
     }
     if cfg.purify.watermark_mode == WatermarkPurifyMode::AutoTemporal {
         push_shader(&mut glsl_shaders, &assets.shaders_dir, "marquee_temporal_purify.glsl");
+    } else if cfg.purify.watermark_mode == WatermarkPurifyMode::AlphaDeblend {
+        // This plan lacks a verified/authorized explicit matte payload; selecting the mode
+        // is not permission to run a transformation. The native execution adapter handles
+        // the actual opt-in parameters and reports their status.
+        warnings.push("物理逆混合等待已授权的显式遮罩参数；未自动启用旧时域滤镜".into());
+        cfg.purify.watermark_mode = WatermarkPurifyMode::Off;
     }
 
     // 2. Super-Resolution & RTX VSR (strictly mutually exclusive with GLSL upscalers)
@@ -134,6 +140,9 @@ pub fn build_mpv_plan(
             SuperResMode::Off => {}
             SuperResMode::CasLight => {
                 push_shader(&mut glsl_shaders, &assets.shaders_dir, "cas.glsl");
+            }
+            SuperResMode::FsrEasu => {
+                push_shader(&mut glsl_shaders, &assets.shaders_dir, "FSR.glsl");
             }
             SuperResMode::Anime4kSmall => {
                 push_shader(&mut glsl_shaders, &assets.shaders_dir, "Anime4K_Clamp_Highlights.glsl");

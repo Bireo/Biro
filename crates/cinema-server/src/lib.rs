@@ -6454,8 +6454,15 @@ async fn api_updater_cancel(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "ok": true, "state": state.updater.cancel_download() }))
 }
 
-async fn api_updater_install(State(state): State<AppState>) -> Json<Value> {
-    Json(state.updater.trigger_install())
+#[derive(Deserialize,Default)]
+struct UpdaterInstallReq{
+    #[serde(default)] confirmed:bool,
+    version:Option<String>,
+    sha256:Option<String>,
+}
+async fn api_updater_install(State(state):State<AppState>,req:Option<Json<UpdaterInstallReq>>)->Json<Value>{
+    let body=req.map(|Json(v)|v).unwrap_or_default();
+    Json(state.updater.trigger_install(body.confirmed,body.version,body.sha256).await)
 }
 
 fn media_item_to_card(m: core_domain::MediaItem) -> WebMediaCard {

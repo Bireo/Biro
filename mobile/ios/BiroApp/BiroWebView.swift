@@ -73,7 +73,7 @@ enum BiroWebViewFactory {
         config.allowsAirPlayForMediaPlayback = true
 
         let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        let liquidGlass = osMajor >= 26
+        let liquidGlass = BiroLiquidGlassCapabilities.systemGlassAvailable
         let platformName = isIpad ? "ipados" : "ios"
         let nativeTabBar = !isIpad
         let nativeIpadNav = liquidGlass && isIpad

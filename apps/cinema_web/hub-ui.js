@@ -223,40 +223,10 @@ function classifyUrlPlatform(url, hint = '') {
   return '';
 }
 
-function resolveUpdaterUrls(u) {
-  const out = { windows: '', android: '', ios: '', primary: '', release: u.release_url || u.web_url || '' };
-  const assign = (url, hint) => {
-    const clean = String(url || '').trim();
-    if (!clean) return;
-    if (!out.primary) out.primary = clean;
-    const plat = classifyUrlPlatform(clean, hint);
-    if (plat && !out[plat]) out[plat] = clean;
-  };
-  const visit = (val, hint = '') => {
-    if (!val) return;
-    if (typeof val === 'string') return assign(val, hint);
-    if (Array.isArray(val)) {
-      val.forEach((item) => visit(item, hint));
-      return;
-    }
-    if (typeof val === 'object') {
-      if (val.url || val.download_url || val.href) {
-        assign(val.url || val.download_url || val.href, val.platform || val.kind || val.filename || val.name || hint);
-      }
-      for (const key of ['windows', 'win', 'android', 'apk', 'ios', 'ipad', 'ipa']) {
-        if (val[key]) visit(val[key], key);
-      }
-    }
-  };
-  visit(u.mirrors_resolved);
-  visit(u.platforms);
-  visit(u.asset, u.platform);
-  visit(u.assets);
-  if (u.download_url) assign(u.download_url, u.platform);
-  if (u.platform === 'windows' && out.windows) out.primary = out.windows;
-  else if (u.platform === 'android' && out.android) out.primary = out.android;
-  else if ((u.platform === 'ios' || u.platform === 'ipad') && out.ios) out.primary = out.ios;
-  return out;
+function resolveUpdaterUrls(u){
+  const page=String(u.release_url||'');
+  const release=/^https:\/\/github\.com\/Bireo\/Biro\/releases(?:\/tag\/v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))?$/.test(page)?page:'https://github.com/Bireo/Biro/releases';
+  return {release,windows:release,android:release,ios:release,primary:release};
 }
 
 function getUpdaterCardSig(u) {
@@ -297,7 +267,7 @@ function renderUpdaterMirrorLabel(u) {
     downloading: '正在高速下载',
     verifying: '正在校验安装包',
     ready: '安装包已就绪',
-    installing: '正在无感升级并重启',
+    installing: '等待系统确认',
   };
   const base = stageLabels[u.stage] || '国内加速节点';
   return u.active_mirror ? `${base} · ${u.active_mirror}` : base;
@@ -314,7 +284,7 @@ function renderUpdaterCardInnerHtml(u) {
   const urls = resolveUpdaterUrls(u);
   const plat = u.platform || 'web';
 
-  let statusPill = `<span class="meta-pill ok">已是最新</span>`;
+  let statusPill=u.trusted_release?`<span class="meta-pill ok">已核对官方版本</span>`:`<span class="meta-pill">版本未验证</span>`;
   if (checking) {
     statusPill = `<span class="meta-pill">检查中…</span>`;
   } else if (u.has_update && u.latest_version) {
@@ -326,12 +296,12 @@ function renderUpdaterCardInnerHtml(u) {
     if (isDownloading) {
       actionsHtml = `<button class="action-btn outline" id="btnCancelAppUpdate" type="button">取消下载</button>`;
     } else if (stage === 'ready') {
-      actionsHtml = `<button class="action-btn" id="btnInstallAppUpdate" type="button">立即重启完成更新</button>`;
+      actionsHtml = `<button class="action-btn" id="btnInstallAppUpdate" type="button">查看已核验安装包</button>`;
     } else if (stage === 'installing') {
-      actionsHtml = `<button class="action-btn" type="button" disabled>正在无感升级…</button>`;
-    } else if (u.has_update) {
+      actionsHtml = `<button class="action-btn" type="button" disabled>等待确认…</button>`;
+    } else if (u.has_update&&u.download_allowed) {
       actionsHtml = `
-        <button class="action-btn" id="btnStartAppUpdate" type="button">一键无感更新</button>
+        <button class="action-btn" id="btnStartAppUpdate" type="button">下载并校验</button>
         ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">发布说明 ↗</button>` : ''}
       `;
     }
@@ -340,34 +310,17 @@ function renderUpdaterCardInnerHtml(u) {
       actionsHtml = `<button class="action-btn outline" id="btnCancelAppUpdate" type="button">取消下载</button>`;
     } else if (stage === 'ready') {
       actionsHtml = `<button class="action-btn" id="btnInstallAppUpdate" type="button">安装更新</button>`;
-    } else if (u.has_update) {
+    } else if (u.has_update&&u.download_allowed) {
       actionsHtml = `
-        <button class="action-btn" id="btnStartAppUpdate" type="button">下载并无损升级 APK</button>
+        <button class="action-btn" id="btnStartAppUpdate" type="button">下载并校验 APK</button>
         ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">发布说明 ↗</button>` : ''}
       `;
     }
-  } else if (plat === 'ios' || plat === 'ipad') {
-    const ipaUrl = urls.ios || urls.primary || urls.release;
-    const altUrl = ipaUrl ? `altstore://install?url=${encodeURIComponent(ipaUrl)}` : '';
-    actionsHtml = `
-      <button class="action-btn" data-updater-open="${esc(ipaUrl)}" type="button" ${ipaUrl ? '' : 'disabled'}>高速下载 IPA</button>
-      <button class="action-btn outline" data-updater-open="${esc(altUrl)}" type="button" ${altUrl ? '' : 'disabled'}>AltStore 导入</button>
-      <button class="action-btn outline" data-updater-copy="${esc(ipaUrl)}" type="button" ${ipaUrl ? '' : 'disabled'}>复制国内加速链接</button>
-    `;
   } else {
-    const winUrl = urls.windows || urls.release;
-    const apkUrl = urls.android || urls.release;
-    const ipaUrl = urls.ios || urls.release;
-    actionsHtml = `
-      <div class="update-web-caption">下载桌面 / 移动端客户端</div>
-      <div class="update-actions-row">
-        <button class="action-btn" data-updater-open="${esc(winUrl)}" type="button" ${winUrl ? '' : 'disabled'}>Windows (.exe)</button>
-        <button class="action-btn outline" data-updater-open="${esc(apkUrl)}" type="button" ${apkUrl ? '' : 'disabled'}>Android (.apk)</button>
-        <button class="action-btn outline" data-updater-open="${esc(ipaUrl)}" type="button" ${ipaUrl ? '' : 'disabled'}>iOS / iPadOS (.ipa)</button>
-        ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">GitHub Release ↗</button>` : ''}
-      </div>
-    `;
+    actionsHtml=`<div class="update-web-caption">请从 Biro 官方发布页获取适合平台的安装包</div>
+      <button class="action-btn" data-updater-open="${esc(urls.release)}" type="button">前往官方发布页 ↗</button>`;
   }
+  if(!actionsHtml){actionsHtml=`<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">官方发布页 ↗</button>`;}
 
   const pct = Math.max(0, Math.min(100, Number(u.percent) || 0));
 

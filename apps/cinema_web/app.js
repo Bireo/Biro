@@ -18800,17 +18800,20 @@ function detectPlatformCapabilities() {
   let isAndroid = false;
   let isPhone = false;
   let iosMajor = 0;
+  // Native glass capability comes from the bundled Swift bridge only.
+  // Modern CSS theme preview is independent and never claims native material.
   let liquidGlass = false;
+  let modernGlassStyle = false;
 
-  if (forced) {
+  if (forced && !(native && native.platform)) {
     if (forced === 'ios26' || forced === 'iphone26' || forced === 'ios27' || forced === 'iphone27') {
-      isIos = true; iosMajor = forced.includes('27') ? 27 : 26; liquidGlass = true;
+      isIos = true; iosMajor = forced.includes('27') ? 27 : 26; modernGlassStyle = true;
     } else if (forced === 'ios18' || forced === 'ios' || forced === 'iphone') {
-      isIos = true; iosMajor = 18; liquidGlass = false;
+      isIos = true; iosMajor = 18; modernGlassStyle = false;
     } else if (forced === 'ipad26' || forced === 'ipad27') {
-      isIos = true; isIpad = true; iosMajor = forced.includes('27') ? 27 : 26; liquidGlass = true;
+      isIos = true; isIpad = true; iosMajor = forced.includes('27') ? 27 : 26; modernGlassStyle = true;
     } else if (forced === 'ipad18' || forced === 'ipad') {
-      isIos = true; isIpad = true; iosMajor = 18; liquidGlass = false;
+      isIos = true; isIpad = true; iosMajor = 18; modernGlassStyle = false;
     } else if (forced === 'android') {
       isAndroid = true;
     }
@@ -18822,7 +18825,8 @@ function detectPlatformCapabilities() {
     isAndroid = np === 'android';
     isPhone = !isIpad && (isIos || isAndroid);
     iosMajor = Number(native.iosVersion || 0);
-    liquidGlass = Boolean(native.liquidGlass || (isIos && iosMajor >= 26));
+    liquidGlass = isIos && iosMajor >= 26 && native.liquidGlass === true;
+    modernGlassStyle = liquidGlass;
   } else {
     // Strictly isolate Windows / Linux / Desktop browsers from Mobile & iPad modes
     // Orientation-invariant detection using shortSide so landscape phones NEVER drop biro-mobile!
@@ -18840,7 +18844,7 @@ function detectPlatformCapabilities() {
     if (isIos) {
       const m = ua.match(/OS (\d+)[._]/i) || ua.match(/Version\/(\d+)[._]/i);
       iosMajor = m ? Number(m[1]) : 0;
-      liquidGlass = iosMajor >= 26;
+      modernGlassStyle = iosMajor >= 26; // Browser-only optical style, not a SwiftUI capability.
     }
     isPhone =
       !isWindowsDesktop() &&
@@ -18857,6 +18861,7 @@ function detectPlatformCapabilities() {
     isPhone,
     iosMajor,
     liquidGlass,
+    modernGlassStyle,
     hasNativeTabBar: Boolean(native?.nativeTabBar),
   };
 }
@@ -18867,8 +18872,9 @@ function applyPlatformClasses() {
   const b = document.body.classList;
   const isMobilePhone = cap.isPhone;
   const isTabletIpad = !isMobilePhone && cap.isIpad;
-  const isNativeLiquidGlass = (isMobilePhone || isTabletIpad) && cap.liquidGlass;
-  const isImitationGlass = (isMobilePhone || isTabletIpad) && !isNativeLiquidGlass;
+  const modernGlassStyle = (isMobilePhone || isTabletIpad) && cap.modernGlassStyle;
+  const nativeLiquidGlass = (isMobilePhone || isTabletIpad) && cap.liquidGlass;
+  const isImitationGlass = (isMobilePhone || isTabletIpad) && !modernGlassStyle;
   const isLandscape = (window.innerWidth || 0) > (window.innerHeight || 0);
 
   // Strictly isolated UI mode classes — PC Desktop gets NONE of these!
@@ -18881,9 +18887,10 @@ function applyPlatformClasses() {
   b.toggle('is-landscape', isLandscape);
   b.toggle('is-portrait', !isLandscape);
   b.toggle('ios-26', cap.isIos && cap.iosMajor >= 26);
-  b.toggle('liquid-glass', isNativeLiquidGlass);
+  b.toggle('liquid-glass', modernGlassStyle); // existing CSS route only
+  b.toggle('native-liquid-glass', nativeLiquidGlass);
   b.toggle('imitation-glass', isImitationGlass);
-  b.toggle('ios-legacy-glass', cap.isIos && !cap.liquidGlass);
+  b.toggle('ios-legacy-glass', cap.isIos && !cap.modernGlassStyle);
   b.toggle('has-native-tabbar', cap.hasNativeTabBar);
   b.toggle('has-native-detail-back', Boolean(window.__BIRO_NATIVE__?.nativeDetailBack));
   b.toggle('has-native-search-btn', Boolean(window.__BIRO_NATIVE__?.nativeSearchBtn));

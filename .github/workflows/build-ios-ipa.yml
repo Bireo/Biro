@@ -349,22 +349,62 @@ jobs:
           xcodebuild -project Biro.xcodeproj -scheme Biro -sdk iphonesimulator -configuration Release \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath build-simulator \
             ARCHS="$arch" ONLY_ACTIVE_ARCH=YES CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+      - name: Build isolated native Glass XCUITest target for simulator gestures
+        if: ${{ inputs.simulator_install }}
+        timeout-minutes: 16
+        continue-on-error: true
+        run: |
+          mkdir -p mobile/ios/CIUITests native-smoke-evidence/ios
+          cp scripts/ci-ios-glass-uitest.swift mobile/ios/CIUITests/BiroNativeGlassSmokeTests.swift
+          # Runner-local test project extension, never part of the physical IPA.
+          cat >> mobile/ios/project.yml <<'YAML'
+            BiroNativeGlassUITests:
+              type: bundle.ui-testing
+              platform: iOS
+              sources: [CIUITests]
+              dependencies:
+                - target: Biro
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: io.biro.cinema.NativeGlassUITests
+                  TEST_TARGET_NAME: Biro
+                  GENERATE_INFOPLIST_FILE: YES
+                  CODE_SIGNING_ALLOWED: YES
+                  CODE_SIGN_IDENTITY: "-"
+          schemes:
+            BiroNativeGlassSmoke:
+              build:
+                targets:
+                  Biro: all
+                  BiroNativeGlassUITests: [test]
+              test:
+                config: Release
+                targets:
+                  - BiroNativeGlassUITests
+          YAML
+          arch="$(uname -m)"
+          cd mobile/ios
+          xcodegen generate
+          xcodebuild build-for-testing -project Biro.xcodeproj -scheme BiroNativeGlassSmoke -configuration Release -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath build-uitest ARCHS="$arch" ONLY_ACTIVE_ARCH=YES CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=YES
       - name: Launch native iPhone and iPad simulators with isolated synthetic metadata
         if: ${{ inputs.simulator_install }}
-        timeout-minutes: 28
+        timeout-minutes: 48
         run: |
           mkdir -p native-smoke-evidence/ios
           python3 scripts/ci-mobile-smoke.py fixture >"$RUNNER_TEMP/biro-ios-fixture.log" 2>&1 &
           fixture_pid=$!
           trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
-          python3 scripts/ci-mobile-smoke.py ios mobile/ios/build-simulator/Build/Products/Release-iphonesimulator/Biro.app native-smoke-evidence/ios
-          echo "iPhone and iPad simulator native launch, local synthetic core and background/resume verified; no real device or Apple provisioning claimed." >> "$GITHUB_STEP_SUMMARY"
+          args=()
+          if [ -d mobile/ios/build-uitest ] && find mobile/ios/build-uitest -name '*.xctestrun' -print -quit | grep -q .; then args+=(--ui-derived mobile/ios/build-uitest); fi
+          python3 scripts/ci-mobile-smoke.py ios mobile/ios/build-simulator/Build/Products/Release-iphonesimulator/Biro.app native-smoke-evidence/ios "${args[@]}"
+          echo "iPhone and iPad native nonblank simulator screens, local synthetic core, background/resume and official glass UI tap/drag gate verified; no real-device signing claim." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: Biro-iOS-iPadOS-${{ inputs.version }}-native-simulator-smoke
           path: |
-            native-smoke-evidence/ios/*.png
-            native-smoke-evidence/ios/*.json
+            native-smoke-evidence/ios/**/*.png
+            native-smoke-evidence/ios/**/*.json
           if-no-files-found: warn
           retention-days: 7

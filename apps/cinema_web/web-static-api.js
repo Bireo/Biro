@@ -4,7 +4,8 @@ import { CatalogSuggestionIndex, catalogSuggestionEntry, staticSuggestionRespons
 
 const SETTINGS_KEY = 'biro_static_settings_v1';
 const PROGRESS_KEY = 'biro_static_progress_v1';
-const FALLBACK_MANIFEST_URL = 'https://cdn.jsdelivr.net/gh/Bireo/Biro@main/docs/update.json';
+const OFFICIAL_RELEASES_PAGE='https://github.com/Bireo/Biro/releases';
+const OFFICIAL_RELEASE_API='https://api.github.com/repos/Bireo/Biro/releases/latest';
 
 const CURATED_VOD_SOURCES = [
   { id: 'jyzy', name: '金鹰高清', api_url: 'https://jyzyapi.com/provide/vod/', enabled: true, ad_free: true, readonly: true },
@@ -21,46 +22,18 @@ const LQ_RE = /(TC|TS|CAM|HDTC|HDTS|抢版|枪版|预告|先导|片花|解说|�
 // independently of the optional low-quality filter.
 const SUGGEST_BLOCKED = /(伦理|福利|成人|里番|写真|三级|情色|色情|午夜|美女|热舞|短剧|爽文|女频|反转|有声|解说|预告|花絮|体育|足球|篮球|赛事)/u;
 
-const DEFAULT_MANIFEST = {
-  version: '1.0.7',
-  tag: 'v1.0.7',
-  released_at: '2026-12-26T08:15:00Z',
-  repo: 'Bireo/Biro',
-  release_url: 'https://github.com/Bireo/Biro/releases/tag/v1.0.7',
-  web_url: 'https://bireo.github.io/Biro/',
-  notes: [
-    '新增全端自动更新系统：支持国内多镜像测速免梯子高速拉取与 SHA-256 校验，Windows 无感静默升级并自动重启，Android 无损覆盖安装，iOS/iPadOS 国内加速直链与 AltStore 导入',
-    '修复桌面端内嵌原生 mpv 播放时底层页面透底与置顶 Z 序问题',
-    '新增 GitHub Pages 在线影院站点，打开浏览器即可免费在线观看并一键下载全端客户端',
-  ],
-  mirrors: [
-    { id: 'gh_proxy_com', label: '国内加速节点 1 (gh-proxy.com)', prefix: 'https://gh-proxy.com/' },
-    { id: 'gh_proxy_org', label: '国内加速节点 2 (gh-proxy.org)', prefix: 'https://gh-proxy.org/' },
-    { id: 'hk_gh_proxy', label: '香港加速节点 (hk.gh-proxy.org)', prefix: 'https://hk.gh-proxy.org/' },
-    { id: 'moeyy', label: '国内加速节点 3 (moeyy)', prefix: 'https://github.moeyy.xyz/' },
-    { id: 'official', label: 'GitHub 官方直连', prefix: '' },
-  ],
-  platforms: {
-    windows: {
-      filename: 'Biro_1.0.7_x64-setup.exe',
-      url: 'https://github.com/Bireo/Biro/releases/download/v1.0.7/Biro_1.0.7_x64-setup.exe',
-      size: 0,
-      sha256: '',
-    },
-    android: {
-      filename: 'Biro-Android-1.0.7.apk',
-      url: 'https://github.com/Bireo/Biro/releases/download/v1.0.7/Biro-Android-1.0.7.apk',
-      size: 0,
-      sha256: '',
-    },
-    ios: {
-      filename: 'Biro-iOS-1.0.7.ipa',
-      url: 'https://github.com/Bireo/Biro/releases/download/v1.0.7/Biro-iOS-1.0.7.ipa',
-      size: 0,
-      sha256: '',
-    },
-  },
+const DEFAULT_MANIFEST={
+  version:null,tag:null,released_at:null,repo:'Bireo/Biro',release_url:OFFICIAL_RELEASES_PAGE,web_url:OFFICIAL_RELEASES_PAGE,
+  notes:['请从 Biro 官方发布页选择安装包；网页不会绕过摘要或代码签名校验。'],mirrors:[],platforms:{},trusted_release:false,
 };
+function officialStaticMetadata(body){
+  const tag=String(body?.tag_name||'');
+  if(!/^[v](?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(tag)||body?.draft!==false||body?.prerelease!==false||
+    !Number.isSafeInteger(body?.id)||body.id<=0||body.html_url!==OFFICIAL_RELEASES_PAGE+'/tag/'+tag||
+    body.url!=='https://api.github.com/repos/Bireo/Biro/releases/'+body.id)return null;
+  return {...DEFAULT_MANIFEST,trusted_release:true,tag,version:tag.slice(1),release_url:OFFICIAL_RELEASES_PAGE+'/tag/'+tag,
+    released_at:typeof body.published_at==='string'?body.published_at:null};
+}
 
 function readStorage(key, fallback) {
   try {
@@ -426,13 +399,24 @@ export function createStaticWebApi() {
     await suggestCatalogLoad;
   }
 
-  async function loadUpdateManifest() {
-    if (!manifestCache) {
-      let data = await fetchJsonSafe('./update.json', null);
-      if (!data) data = await fetchJsonSafe(FALLBACK_MANIFEST_URL, null);
-      manifestCache = data && typeof data === 'object' ? { ...DEFAULT_MANIFEST, ...data } : { ...DEFAULT_MANIFEST };
-    }
-    return manifestCache;
+  async function loadUpdateManifest(){
+    if(manifestCache?.trusted_release)return manifestCache;
+    const ctrl=new AbortController();
+    const timer=setTimeout(()=>ctrl.abort(),6000);
+    try{
+      const res=await fetch(OFFICIAL_RELEASE_API,{redirect:'error',cache:'no-store',credentials:'omit',signal:ctrl.signal,headers:{Accept:'application/vnd.github+json'}});
+      if(!res.ok||res.url!==OFFICIAL_RELEASE_API)throw Error('Official release unavailable');
+      const declared=Number(res.headers.get('content-length')||0);if(declared>2*1024*1024)throw Error('Release metadata too large');
+      const reader=res.body?.getReader();if(!reader)throw Error('Missing response');
+      let size=0;
+      const parts=[];
+      try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>2*1024*1024){await reader.cancel();throw Error('Release metadata too large');}parts.push(value);}}
+      finally{reader.releaseLock();}
+      const bytes=new Uint8Array(size);let offset=0;for(const part of parts){bytes.set(part,offset);offset+=part.byteLength;}
+      const data=officialStaticMetadata(JSON.parse(new TextDecoder().decode(bytes)));
+      if(data)manifestCache=data;
+    }catch{}finally{clearTimeout(timer);}
+    return manifestCache?.trusted_release?manifestCache:{...DEFAULT_MANIFEST};
   }
 
   function getLocalContinueWatching() {
@@ -851,62 +835,14 @@ export function createStaticWebApi() {
     }
 
     // 13. Updater check / status
-    if (pathname === '/api/updater/check' || pathname === '/api/updater/status') {
-      const manifest = await loadUpdateManifest();
-      const platform = String(qs.get('platform') || 'web').trim().toLowerCase() || 'web';
-      const version = manifest.version || DEFAULT_MANIFEST.version;
-      const notes = Array.isArray(manifest.notes)
-        ? manifest.notes
-        : manifest.notes
-          ? [String(manifest.notes)]
-          : DEFAULT_MANIFEST.notes;
-      const rawPlatforms = manifest.platforms || DEFAULT_MANIFEST.platforms;
-      const platforms = {};
-      for (const [k, p] of Object.entries(rawPlatforms)) {
-        if (!p || typeof p !== 'object') continue;
-        platforms[k] = {
-          ...p,
-          filename: p.filename || p.file || '',
-          url: p.url || '',
-          size: Number(p.size) || 0,
-          sha256: p.sha256 || '',
-        };
-      }
-      const rawMirrors =
-        Array.isArray(manifest.mirrors) && manifest.mirrors.length
-          ? manifest.mirrors
-          : DEFAULT_MANIFEST.mirrors;
-      const mirrors = rawMirrors.map((mir, idx) => ({
-        id: mir.id || `mirror_${idx + 1}`,
-        label: mir.label || mir.name || mir.id || `节点 ${idx + 1}`,
-        prefix: mir.prefix || '',
-      }));
-      const targetAsset = platforms[platform] || platforms.windows || null;
-      const mirrors_resolved = targetAsset?.url
-        ? mirrors.map((mir) => ({
-            id: mir.id,
-            label: mir.label,
-            url: buildMirrorUrl(targetAsset.url, mir.prefix),
-          }))
-        : [];
-      return {
-        ok: true,
-        has_update: false,
-        stage: 'idle',
-        platform,
-        current_version: version,
-        latest_version: version,
-        tag: manifest.tag || `v${version}`,
-        released_at: manifest.released_at || DEFAULT_MANIFEST.released_at,
-        notes,
-        release_url: manifest.release_url || DEFAULT_MANIFEST.release_url,
-        web_url: manifest.web_url || DEFAULT_MANIFEST.web_url,
-        asset: targetAsset,
-        platforms,
-        mirrors,
-        mirrors_resolved,
-        checked_at: Date.now(),
-      };
+    if(pathname==='/api/updater/check'||pathname==='/api/updater/status'){
+      const manifest=await loadUpdateManifest();
+      return {ok:true,has_update:false,trusted_release:manifest.trusted_release===true,download_allowed:false,
+        stage:'idle',platform:'web',current_version:'Web',latest_version:manifest.version,tag:manifest.tag,released_at:manifest.released_at,
+        notes:manifest.notes,release_url:manifest.release_url,web_url:OFFICIAL_RELEASES_PAGE,asset:null,platforms:{},mirrors:[],mirrors_resolved:[],checked_at:Date.now()};
+    }
+    if(pathname==='/api/updater/download'||pathname==='/api/updater/install'){
+      return {ok:false,error:'网页仅提供官方发布页，无法校验或启动本地安装程序',release_url:OFFICIAL_RELEASES_PAGE};
     }
 
     // 14. Personalized recommendations (on-device over catalog)
@@ -1161,131 +1097,14 @@ function ensureDownloadModalStyles() {
  * Injects a compact "下载客户端" pill into `#topNav .nav-right` ONLY when running in static GitHub Pages mode,
  * opening a sleek glass modal with one-click China-accelerated download links for Windows / Android / iOS.
  */
-export function mountStaticWebClientDownloadButton(updateManifest) {
-  if (!isStaticWebRuntime() || typeof document === 'undefined') return null;
-  if (document.getElementById('biroClientDownloadBtn')) return document.getElementById('biroClientDownloadBtn');
-
-  const navRight = document.querySelector('#topNav .nav-right');
-  if (!navRight) return null;
-
+export function mountStaticWebClientDownloadButton(_updateManifest){
+  if(!isStaticWebRuntime()||typeof document==='undefined')return null;
+  if(document.getElementById('biroClientDownloadBtn'))return document.getElementById('biroClientDownloadBtn');
+  const navRight=document.querySelector('#topNav .nav-right');if(!navRight)return null;
   ensureDownloadModalStyles();
-
-  const manifest = { ...DEFAULT_MANIFEST, ...(updateManifest || {}) };
-  const mirrors = Array.isArray(manifest.mirrors) && manifest.mirrors.length ? manifest.mirrors : DEFAULT_MANIFEST.mirrors;
-  const platforms = manifest.platforms || DEFAULT_MANIFEST.platforms;
-  let activeMirrorIdx = 0;
-
-  const btn = document.createElement('button');
-  btn.id = 'biroClientDownloadBtn';
-  btn.type = 'button';
-  btn.className = 'biro-dl-pill frosted';
-  btn.title = `下载 Biro 客户端 (${manifest.tag || `v${manifest.version || '1.0.7'}`})`;
-  btn.setAttribute('aria-label', '下载客户端');
-  btn.innerHTML = `
-    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M12 3v12"></path>
-      <path d="m7 10 5 5 5-5"></path>
-      <path d="M5 20h14"></path>
-    </svg>
-    <span>下载客户端</span>
-  `;
-
-  const profileBtn = navRight.querySelector('#openProfileBtn');
-  if (profileBtn) navRight.insertBefore(btn, profileBtn);
-  else navRight.appendChild(btn);
-
-  const backdrop = document.createElement('div');
-  backdrop.id = 'biroClientDownloadModal';
-  backdrop.className = 'biro-dl-backdrop hidden';
-  backdrop.setAttribute('role', 'dialog');
-  backdrop.setAttribute('aria-modal', 'true');
-  backdrop.setAttribute('aria-label', '下载 Biro 客户端');
-
-  const platformOrder = [
-    ['windows', 'Windows 桌面版'],
-    ['android', 'Android 移动版'],
-    ['ios', 'iOS / iPadOS 版'],
-  ];
-
-  const renderModal = () => {
-    const mirror = mirrors[activeMirrorIdx] || mirrors[0] || { prefix: '' };
-    const cardsHtml = platformOrder
-      .map(([key, fallbackLabel]) => {
-        const p = platforms[key];
-        if (!p || !p.url) return '';
-        const href = buildMirrorUrl(p.url, mirror.prefix || '');
-        const fname = p.filename || p.file || '';
-        return `
-          <a class="biro-dl-card" href="${escHtml(href)}" target="_blank" rel="noopener noreferrer" download>
-            <div>
-              <div class="biro-dl-card-name">${escHtml(p.label || fallbackLabel)}</div>
-              <div class="biro-dl-card-file">${escHtml(fname)}</div>
-            </div>
-            <span class="biro-dl-card-cta">立即下载</span>
-          </a>
-        `;
-      })
-      .join('');
-
-    const mirrorsHtml = mirrors
-      .map(
-        (m, idx) =>
-          `<button type="button" class="biro-dl-mirror-chip ${idx === activeMirrorIdx ? 'active' : ''}" data-mirror-idx="${idx}">${escHtml(m.label || m.name || m.id || `线路 ${idx + 1}`)}</button>`
-      )
-      .join('');
-
-    const noteLine = Array.isArray(manifest.notes)
-      ? manifest.notes[0] || DEFAULT_MANIFEST.notes[0]
-      : manifest.notes || DEFAULT_MANIFEST.notes[0];
-
-    backdrop.innerHTML = `
-      <div class="biro-dl-modal">
-        <div class="biro-dl-head">
-          <div>
-            <h3 class="biro-dl-title">
-              <span>下载 Biro 客户端</span>
-              <span class="biro-dl-ver">${escHtml(manifest.tag || `v${manifest.version || '1.0.7'}`)}</span>
-            </h3>
-            <p class="biro-dl-notes">${escHtml(noteLine)}</p>
-          </div>
-          <button type="button" class="biro-dl-close" id="biroDlCloseBtn" aria-label="关闭">✕</button>
-        </div>
-        <div class="biro-dl-mirrors" role="tablist" aria-label="下载加速线路">
-          ${mirrorsHtml}
-        </div>
-        <div class="biro-dl-cards">
-          ${cardsHtml}
-        </div>
-        <div class="biro-dl-foot">
-          <span>选择国内加速节点可大幅提升下载速度</span>
-          <a href="${escHtml(manifest.release_url || DEFAULT_MANIFEST.release_url)}" target="_blank" rel="noopener noreferrer">GitHub Releases ›</a>
-        </div>
-      </div>
-    `;
-  };
-
-  const closeModal = () => backdrop.classList.add('hidden');
-  const openModal = () => {
-    renderModal();
-    backdrop.classList.remove('hidden');
-  };
-
-  btn.addEventListener('click', openModal);
-  backdrop.addEventListener('click', (e) => {
-    if (e.target === backdrop || e.target.closest('#biroDlCloseBtn')) {
-      closeModal();
-      return;
-    }
-    const chip = e.target.closest('[data-mirror-idx]');
-    if (chip) {
-      activeMirrorIdx = Number(chip.dataset.mirrorIdx) || 0;
-      renderModal();
-    }
-  });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !backdrop.classList.contains('hidden')) closeModal();
-  });
-
-  document.body.appendChild(backdrop);
-  return btn;
+  const link=document.createElement('a');link.id='biroClientDownloadBtn';link.className='biro-dl-pill frosted';link.href=OFFICIAL_RELEASES_PAGE;
+  link.target='_blank';link.rel='noopener noreferrer';link.title='前往 Biro 官方发布页';link.setAttribute('aria-label','Biro 官方客户端发布页');
+  link.innerHTML='<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"></path><path d="m7 10 5 5 5-5"></path><path d="M5 20h14"></path></svg><span>下载客户端</span>';
+  const profileBtn=navRight.querySelector('#openProfileBtn');if(profileBtn)navRight.insertBefore(link,profileBtn);else navRight.appendChild(link);
+  return link;
 }

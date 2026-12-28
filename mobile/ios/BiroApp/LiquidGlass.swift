@@ -2,6 +2,18 @@ import SwiftUI
 import UIKit
 import WebKit
 
+/// A single source of truth for a build that can actually call the public
+/// iOS 26 system Liquid Glass API. OS version alone is not enough when an app
+/// was built by an older compiler/SDK.
+enum BiroLiquidGlassCapabilities {
+    static var systemGlassAvailable: Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return true }
+        #endif
+        return false
+    }
+}
+
 /// Authentic iOS 26+ Liquid Glass modifier using Apple's official `.glassEffect` API
 /// on Xcode 26 / iOS 26+ with optical Q-bounce specular `.ultraThinMaterial` fallback on iOS 16–18.
 struct BiroLiquidGlassModifier<S: InsettableShape>: ViewModifier {
@@ -473,6 +485,10 @@ struct BiroLiquidGlassTabBar: View {
     @State private var dragHoverIndex: Int? = nil
     @State private var dragStretch: CGFloat = 1.0
     @State private var lastDragX: CGFloat? = nil
+    @Namespace private var nativeGlassNS
+    @GestureState private var nativeTouchX: CGFloat? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private let items: [(key: String, title: String, icon: String, iconFill: String)] = [
         ("home", "发现", "sparkles", "sparkles"),
@@ -489,7 +505,132 @@ struct BiroLiquidGlassTabBar: View {
         return items.firstIndex(where: { $0.key == normalized }) ?? 0
     }
 
-    var body: some View {
+    // iOS 26+ uses one official, interactive glass plane. In steady state the
+    // whole bar retains the system material; a touch lifts that same plane
+    // into a moving selection lens. A thin ordinary fill keeps the base
+    // readable while the lens is active. No glass-on-glass or CSS lens.
+    // Legacy body below remains unchanged.
+    @ViewBuilder var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            nativeGlassBody
+        } else {
+            legacyBody
+        }
+        #else
+        legacyBody
+        #endif
+    }
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    private var nativeGlassBody: some View {
+        GlassEffectContainer(spacing: 0) {
+            GeometryReader { geo in
+                let inset: CGFloat = 4
+                let innerW = max(1, geo.size.width - inset * 2)
+                let itemW = innerW / CGFloat(items.count)
+                let thumbH = max(1, geo.size.height - inset * 2)
+                let maxThumbX = max(0, innerW - itemW)
+                let restingIndex = activeIndex
+                let touching = nativeTouchX != nil
+                let rawX = nativeTouchX.map { $0 - inset - itemW * 0.5 }
+                    ?? CGFloat(restingIndex) * itemW
+                let currentX = max(0, min(maxThumbX, rawX))
+                let selectedIndex = touching
+                    ? max(0, min(items.count - 1, Int(round(currentX / max(1, itemW)))))
+                    : restingIndex
+
+                ZStack(alignment: .leading) {
+                    if touching {
+                        Capsule()
+                            .fill(isDark
+                                ? Color(red: 0.08, green: 0.10, blue: 0.14).opacity(reduceTransparency ? 1 : 0.70)
+                                : Color.white.opacity(reduceTransparency ? 1 : 0.76))
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .accessibilityHidden(true)
+                            .allowsHitTesting(false)
+                    }
+
+                    // Exactly one Apple glass effect: same stable identity and
+                    // real geometry at rest/while tracking the finger.
+                    Color.clear
+                        .frame(width: touching ? itemW : geo.size.width,
+                               height: touching ? thumbH : geo.size.height)
+                        .contentShape(Capsule())
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .glassEffectID("biro-bottom-navigation-plane", in: nativeGlassNS)
+                        .offset(x: touching ? inset + currentX : 0)
+                        .accessibilityHidden(true)
+
+                    if !touching {
+                        // Apple recommends a thin fill rather than stacking
+                        // another Liquid Glass element upon an existing one.
+                        Capsule()
+                            .fill(isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.08))
+                            .frame(width: itemW, height: thumbH)
+                            .offset(x: inset + currentX)
+                            .accessibilityHidden(true)
+                            .allowsHitTesting(false)
+                    }
+
+                    HStack(spacing: 0) {
+                        ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                            let selected = selectedIndex == idx
+                            Button {
+                                onSelect(item.key)
+                            } label: {
+                                VStack(spacing: 2.5) {
+                                    Image(systemName: selected ? item.iconFill : item.icon)
+                                        .font(.system(size: 18, weight: selected ? .semibold : .medium))
+                                    Text(item.title)
+                                        .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                                }
+                                .foregroundStyle(
+                                    selected
+                                        ? (isDark ? Color(red: 0.25, green: 0.65, blue: 1.0) : Color(red: 0.0, green: 0.48, blue: 1.0))
+                                        : (isDark ? Color.white.opacity(0.74) : Color(red: 0.06, green: 0.07, blue: 0.10))
+                                )
+                                .frame(width: itemW, height: thumbH)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(item.title)
+                            .accessibilityIdentifier("biro.native.tab.\(item.key)")
+                            .accessibilityAddTraits(restingIndex == idx ? .isSelected : [])
+                        }
+                    }
+                    .padding(.horizontal, inset)
+                }
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+                .contentShape(Capsule())
+                // A single native gesture owns physical touch from down to up:
+                // tap and drag share one exact index calculation. GestureState
+                // resets on cancellation; VoiceOver/keyboard retain Buttons.
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 0)
+                        .updating($nativeTouchX) { value, state, transaction in
+                            state = value.location.x
+                            // No synthetic spring lag while moving the native lens.
+                            transaction.animation = nil
+                        }
+                        .onEnded { value in
+                            let x = max(0, min(maxThumbX, value.location.x - inset - itemW * 0.5))
+                            let idx = max(0, min(items.count - 1, Int(round(x / max(1, itemW)))))
+                            onSelect(items[idx].key)
+                        }
+                )
+                .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84), value: touching)
+                .animation(reduceMotion || touching ? nil : .spring(response: 0.34, dampingFraction: 0.76), value: restingIndex)
+            }
+            .frame(maxWidth: 378, maxHeight: 58)
+            .frame(height: 58)
+        }
+        .padding(.horizontal, 18)
+    }
+    #endif
+
+    private var legacyBody: some View {
         GeometryReader { geo in
             let inset: CGFloat = 4
             let innerW = max(1, geo.size.width - inset * 2)

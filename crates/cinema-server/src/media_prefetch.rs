@@ -1280,6 +1280,7 @@ mod tests {
         range_get_count: Arc<AtomicUsize>,
         chunk_hits: Arc<Mutex<HashMap<u64, usize>>>,
         delay_ms: u64,
+        held_chunk1: Arc<Mutex<Option<Arc<Semaphore>>>>,
     }
 
     async fn mock_large_range(
@@ -1310,6 +1311,14 @@ mod tests {
         {
             let mut map = st.chunk_hits.lock().unwrap();
             *map.entry(s / CHUNK_SIZE).or_insert(0) += 1;
+        }
+        // Optional deterministic barrier: the GET is observed before bytes are
+        // released, so tests can distinguish pending lookahead from RAM hits.
+        if s / CHUNK_SIZE == 1 {
+            let gate = st.held_chunk1.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await.unwrap();
+            }
         }
         let body = deterministic_slice(s, e);
         Response::builder()
@@ -1407,6 +1416,7 @@ mod tests {
             range_get_count: Arc::new(AtomicUsize::new(0)),
             chunk_hits: Arc::new(Mutex::new(HashMap::new())),
             delay_ms,
+            held_chunk1: Arc::new(Mutex::new(None)),
         };
         let app = Router::new()
             .route("/large.mp4", get(mock_large_range).head(mock_large_range))
@@ -1538,6 +1548,8 @@ mod tests {
     #[tokio::test]
     async fn cache_hit_on_repeat_read_and_single_flight_dedup() {
         let (base, st) = spawn_mock_server(40).await;
+        let chunk1_gate = Arc::new(Semaphore::new(0));
+        *st.held_chunk1.lock().unwrap() = Some(chunk1_gate.clone());
         let engine = MediaPrefetchEngine::new_allowing_loopback_for_test();
         let client = Client::builder().no_proxy().build().unwrap();
         let url = format!("{base}/large.mp4");
@@ -1565,11 +1577,20 @@ mod tests {
             "single-flight must deduplicate concurrent chunk 0 fetches"
         );
 
-        // Wait for lookahead chunk 1 to settle in RAM cache.
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let gets_before = st.range_get_count.load(Ordering::SeqCst);
+        // Wait for the real speculative GET, not an assumed wall-clock time.
+        // Its data is held by the mock barrier and therefore cannot be a hit.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if *st.chunk_hits.lock().unwrap().get(&1).unwrap_or(&0) > 0 { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("lookahead must request chunk 1 without a demand read");
+        assert_eq!(*st.chunk_hits.lock().unwrap().get(&1).unwrap_or(&0), 1);
+        let version_key = "tok-hit\n\"biro-test-v1\"";
+        assert!(!engine.inner.chunk_cache.lock().unwrap().contains_fresh(version_key, 1));
 
-        // Repeat read inside chunk 0 AND read inside lookahead-prefetched chunk 1.
+        // Already completed chunk 0 must be a real hit even while the next
+        // speculative request is held back.
         let mut h_repeat = HeaderMap::new();
         h_repeat.insert(header::RANGE, "bytes=4096-16383".parse().unwrap());
         let resp_repeat = engine
@@ -1589,15 +1610,33 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        let resp_c1 = engine
-            .serve_range("tok-hit", &client, &url, &HashMap::new(), &h_chunk1)
-            .await
-            .unwrap();
-        assert_eq!(resp_c1.headers().get("X-Biro-Prefetch").unwrap(), "hit");
-        assert_eq!(
-            collect_response_bytes(resp_c1).await,
-            deterministic_slice(CHUNK_SIZE, CHUNK_SIZE + 8191)
+        let misses_before = engine.stats_json("tok-hit").await["cache_misses"].as_u64().unwrap();
+        let (joined, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(6), engine.serve_range("tok-hit", &client, &url, &empty_headers, &h_chunk1)),
+            async {
+                // The demand request must first observe the pending flight as
+                // a miss, without starting another upstream GET. After that
+                // observation the fixture releases the speculative bytes.
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if engine.stats_json("tok-hit").await["cache_misses"].as_u64().unwrap() > misses_before { break; }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.expect("pending lookahead read must join as a miss");
+                chunk1_gate.add_permits(1);
+            },
         );
+        let pending = joined.expect("joined flight timed out").expect("joined flight must serve bytes");
+        assert_eq!(pending.headers().get("X-Biro-Prefetch").unwrap(), "miss");
+        assert_eq!(collect_response_bytes(pending).await, deterministic_slice(CHUNK_SIZE, CHUNK_SIZE + 8191));
+        assert!(engine.inner.chunk_cache.lock().unwrap().contains_fresh(version_key, 1), "completed validated flight must be RAM-cached");
+        let gets_before = st.range_get_count.load(Ordering::SeqCst);
+
+        // Now chunk 1 is genuinely cached. The same bytes must use the hit
+        // path and never re-fetch or confuse an in-flight join with a hit.
+        let resp_c1 = engine.serve_range("tok-hit", &client, &url, &empty_headers, &h_chunk1).await.unwrap();
+        assert_eq!(resp_c1.headers().get("X-Biro-Prefetch").unwrap(), "hit");
+        assert_eq!(collect_response_bytes(resp_c1).await, deterministic_slice(CHUNK_SIZE, CHUNK_SIZE + 8191));
 
         // Chunk 0 & chunk 1 should still have only 1 upstream fetch each.
         let map = st.chunk_hits.lock().unwrap();

@@ -95,7 +95,7 @@ struct BiroRootView: View {
     private let isIpad = UIDevice.current.userInterfaceIdiom == .pad
 
     private var isLiquidGlassOS: Bool {
-        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+        BiroLiquidGlassCapabilities.systemGlassAvailable
     }
 
     private var showNativeTabBar: Bool {

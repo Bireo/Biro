@@ -143,21 +143,38 @@ def android(apk:pathlib.Path,evidence:pathlib.Path):
 def ios(app:pathlib.Path,evidence:pathlib.Path):
     evidence.mkdir(parents=True,exist_ok=True)
     info=plistlib.loads((app/"Info.plist").read_bytes());assert info["CFBundleIdentifier"]==BUNDLE and set(info["UIDeviceFamily"])=={1,2}
+    swift=run(["swift","--version"]).stdout.splitlines()[0]
+    xcode=run(["xcodebuild","-version"]).stdout.splitlines()
+    native_source=(ROOT/"mobile/ios/BiroApp/LiquidGlass.swift").read_text("utf-8")
+    root_source=(ROOT/"mobile/ios/BiroApp/BiroApp.swift").read_text("utf-8")
+    source_guard=all(marker in native_source for marker in ("#if compiler(>=6.2)","#available(iOS 26.0, *)",".glassEffect(","GlassEffectContainer(")) and all(marker in root_source for marker in ("BiroLiquidGlassTabBar(","BiroIpadLiquidGlassNavPill("))
+    assert source_guard,"Official native SwiftUI glass source guard/path missing"
+    # Undefined SwiftUI imports in the compiled native app prove the compiler did
+    # not discard #if compiler(>=6.2) and fall back to only Web CSS/material.
+    nm=run(["xcrun","nm","-u",str(app/info["CFBundleExecutable"])],60,False)
+    demangled=subprocess.run(["xcrun","swift-demangle","--compact"],input=nm.stdout,text=True,capture_output=True,timeout=60)
+    glass_symbols=sorted(set(x.strip() for x in (nm.stdout+"\n"+demangled.stdout).splitlines() if "glasseffect" in x.lower()))[:20]
+    glass_api_compiled=bool(glass_symbols)
+    print("Native compiled Liquid Glass import observed:",glass_api_compiled)
     devices=json.loads(run(["xcrun","simctl","list","devices","available","-j"]).stdout)["devices"]
     def runtime_key(runtime):
         return tuple(int(x) for x in re.findall(r"\d+",runtime))
     reports=[]
     for family in ("iPhone","iPad"):
-        row={"family":family,"native_backend":False,"real_device":False,"actual_media_playback":False}
-        candidates=[(runtime_key(rt),d) for rt,ds in devices.items() for d in ds if d.get("isAvailable",True) and d.get("name","").startswith(family)]
-        candidates.sort(key=lambda v:(v[0],v[1].get("state")=="Booted",v[1].get("name","")),reverse=True)
-        chosen=candidates[0][1] if candidates else None
-        if not chosen:row["error"]="No available "+family+" simulator";reports.append(row);continue
-        udid=chosen["udid"];row["model"]=chosen["name"]
+        row={"family":family,"native_backend":False,"real_device":False,"actual_media_playback":False,
+             "swift_compiler":swift,"xcode":xcode,"official_glass_api_source_guard":source_guard,
+             "native_compiled_glass_import":glass_api_compiled,"native_compiled_glass_symbols":glass_symbols,
+             "native_navigation_path":"SwiftUI BiroLiquidGlassTabBar / bottom native capsule" if family=="iPhone" else "SwiftUI BiroIpadLiquidGlassNavPill / top native pill"}
+        candidates=[(runtime_key(rt),rt,d) for rt,ds in devices.items() for d in ds if runtime_key(rt) and runtime_key(rt)[0]>=26 and d.get("isAvailable",True) and d.get("name","").startswith(family)]
+        candidates.sort(key=lambda v:(v[0],v[2].get("state")=="Booted",v[2].get("name","")),reverse=True)
+        chosen=candidates[0][2] if candidates else None
+        if not chosen:row["error"]="No available iOS 26+ "+family+" simulator";reports.append(row);continue
+        udid=chosen["udid"];row["model"]=chosen["name"];row["runtime_identifier"]=candidates[0][1];row["runtime_version"]=".".join(map(str,candidates[0][0]))
         try:
             if chosen.get("state")!="Booted":run(["xcrun","simctl","boot",udid],180)
             # Latest preinstalled runtime + Apple Silicon; bounded boot migration.
             run(["xcrun","simctl","bootstatus",udid,"-b"],420)
+            row["boot_completed"]=True
             run(["xcrun","simctl","install",udid,str(app)],90)
             container=pathlib.Path(run(["xcrun","simctl","get_app_container",udid,BUNDLE,"data"],30).stdout.strip())
             seed(container/"Library"/"Application Support"/"Biro"/"cinema.db")
@@ -166,11 +183,12 @@ def ios(app:pathlib.Path,evidence:pathlib.Path):
             cmd=["xcrun","simctl","launch",udid,BUNDLE]
             launch=run(cmd,60,env=env).stdout;assert BUNDLE in launch
             row.update(core_probe())
-            time.sleep(3);path=evidence/f"{family}-native-start.png";run(["xcrun","simctl","io",udid,"screenshot",str(path)],60);verify_png(path)
+            time.sleep(3);path=evidence/f"{family}-native-start.png";run(["xcrun","simctl","io",udid,"screenshot",str(path)],60);verify_png(path);row["native_navigation_screenshot"]=path.name
             run(["xcrun","simctl","launch",udid,"com.apple.Preferences"],45)
             time.sleep(2);run(cmd,60,env=env);wait_core()
             path=evidence/f"{family}-native-resume.png";run(["xcrun","simctl","io",udid,"screenshot",str(path)],60);verify_png(path)
-            row.update({"native_install":True,"native_launch":True,"native_background_resume":True,"bundle_assets":True})
+            row.update({"native_install":True,"native_launch":True,"native_background_resume":True,"bundle_assets":True,
+                        "native_navigation_tap_automated":False,"native_screenshot_visual_review_required":True})
         except Exception as exc:
             row["error"]=f"{type(exc).__name__}: {str(exc)[:240]}"
             print(f"::warning::{family} simulator smoke failed: {row['error']}")
@@ -181,7 +199,8 @@ def ios(app:pathlib.Path,evidence:pathlib.Path):
             except Exception:pass
             reports.append(row)
             (evidence/"ios-native-smoke.json").write_text(json.dumps(reports,indent=2),encoding="utf-8")
-    if not all(row.get("native_background_resume") for row in reports):raise SystemExit("One or both simulator launch/lifecycle gates unverified; physical unsigned IPA remains separate.")
+    if not all(row.get("native_background_resume") and row.get("boot_completed") and row.get("native_compiled_glass_import") for row in reports):
+        raise SystemExit("One or both simulator launch/lifecycle or compiled native glass import gates unverified; physical unsigned IPA remains separate.")
 if __name__=="__main__":
     parser=argparse.ArgumentParser();sub=parser.add_subparsers(dest="command",required=True)
     sub.add_parser("fixture")

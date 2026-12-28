@@ -18,7 +18,7 @@ on:
         type: choice
         required: true
         default: macos-26
-        options: [macos-26-intel, macos-26]
+        options: [macos-26-intel, macos-26, macos-15]
       simulator_install:
         description: "Also compile and launch native iPhone/iPad simulators with synthetic localhost metadata"
         type: boolean
@@ -250,12 +250,42 @@ jobs:
           targets: aarch64-apple-ios
       - name: Verify source and lock version
         run: python3 scripts/verify-build-version.py "$BIRO_VERSION"
-      - name: Verify Xcode 26+ and Apple SDK
+      - name: Select and verify actual Xcode 26, Swift 6.2+, Apple device and iOS 26 simulator SDK
         run: |
+          if [ "${{ inputs.macos_runner }}" = "macos-15" ]; then
+            # macos-15 defaults to Xcode 16.4. Choose an installed Xcode 26 toolchain,
+            # preferring 26.3, never silently compile the fallback material.
+            DEVELOPER_DIR="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          apps=[p for p in Path("/Applications").glob("Xcode_26.*.app") if (p/"Contents/Developer").is_dir()]
+          assert apps,"No installed Xcode 26 toolchain"
+          apps.sort(key=lambda p: tuple(int(x) for x in re.findall(r"\d+",p.name)))
+          preferred=Path("/Applications/Xcode_26.3.app")
+          print((preferred if preferred in apps else apps[-1])/"Contents/Developer")
+          PY
+            )"
+            export DEVELOPER_DIR
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
           xcodebuild -version
           swift --version
-          XCODE_MAJOR="$(xcodebuild -version | awk '/^Xcode /{split($2,a,"."); print a[1]}')"
-          test "$XCODE_MAJOR" -ge 26
+          xcodebuild -showsdks
+          python3 - <<'PY'
+          import json,re,subprocess
+          xcode=subprocess.check_output(["xcodebuild","-version"],text=True)
+          swift=subprocess.check_output(["swift","--version"],text=True)
+          sdks=subprocess.check_output(["xcodebuild","-showsdks"],text=True)
+          x=re.search(r"Xcode\s+(\d+)",xcode);s=re.search(r"Swift version\s+(\d+)\.(\d+)",swift)
+          assert x and int(x.group(1))>=26
+          assert s and tuple(int(v) for v in s.groups())>=(6,2),"Native glass compiler guard unavailable"
+          assert re.search(r"iphoneos26\.",sdks) and re.search(r"iphonesimulator26\.",sdks),"iOS 26 SDK unavailable"
+          runtimes=json.loads(subprocess.check_output(["xcrun","simctl","list","runtimes","-j"],text=True))["runtimes"]
+          available=[r for r in runtimes if r.get("isAvailable") and str(r.get("version","")).startswith("26.")]
+          assert available,"No installed iOS 26 simulator runtime"
+          print("Verified native glass toolchain:",xcode.strip(),swift.splitlines()[0])
+          print("Available native iOS 26 simulator runtimes:",[r["version"] for r in available])
+          PY
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Compile Rust core for physical iPhone/iPad ARM64

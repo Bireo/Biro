@@ -14,5 +14,14 @@ object BiroNative {
     ): Int
 
     @JvmStatic
+    external fun nativeStartServerWithMigrationNonce(
+        dataDir: String,
+        webRoot: String,
+        preferredPort: Int,
+        deviceName: String,
+        migrationNonce: String,
+    ): Int
+
+    @JvmStatic
     external fun nativeStopServer()
 }

@@ -238,6 +238,8 @@ function getUpdaterCardSig(u) {
     u.error || '',
     (u.notes || []).length,
     u.platform || '',
+    u.android_mobile_channel ? '1' : '0',
+    u.download_allowed ? '1' : '0',
   ].join('|');
 }
 
@@ -279,7 +281,7 @@ function renderUpdaterCardInnerHtml(u) {
   const checking = stage === 'checking';
   const isDownloading = stage === 'downloading' || stage === 'verifying';
   const showProgress = isDownloading || stage === 'ready' || stage === 'installing';
-  const showDetails = Boolean(u.has_update) || showProgress || Boolean(u.error);
+  const showDetails = Boolean(u.has_update) || showProgress || Boolean(u.error) || u.platform==='android';
   const autoCheck = isAutoCheckUpdateEnabled();
   const urls = resolveUpdaterUrls(u);
   const plat = u.platform || 'web';
@@ -305,7 +307,7 @@ function renderUpdaterCardInnerHtml(u) {
         ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">发布说明 ↗</button>` : ''}
       `;
     }
-  } else if (plat === 'android') {
+  } else if (plat === 'android' && u.android_mobile_channel) {
     if (isDownloading) {
       actionsHtml = `<button class="action-btn outline" id="btnCancelAppUpdate" type="button">取消下载</button>`;
     } else if (stage === 'ready') {
@@ -332,10 +334,17 @@ function renderUpdaterCardInnerHtml(u) {
       </div>
       <button class="action-btn outline" id="btnCheckAppUpdate" type="button" ${checking || isDownloading ? 'disabled' : ''}>${checking ? '检查中…' : '检查更新'}</button>
     </div>
+    ${plat==='android'?`<div class="setting-row">
+      <div>
+        <div class="setting-row-label">${u.android_mobile_channel?'新版 Android · 独立更新频道':'旧版 Android · 独立保留'}</div>
+        <div class="setting-row-desc">${u.android_mobile_channel?'新版与旧版并行，只更新已核验的 Mobile-arm64 安装包。旧版数据需通过备份迁移。':'新版不会覆盖旧版应用；请从官方发布页安装新版，并保留旧版用于导出备份。'}</div>
+      </div>
+      ${u.android_mobile_channel?'<button class="action-btn outline" id="btnOpenAndroidMigration" type="button">迁移旧版数据</button>':''}
+    </div>`:''}
     <div class="setting-row">
       <div>
         <div class="setting-row-label">启动时自动检测更新</div>
-        <div class="setting-row-desc">后台静默检查国内镜像新版本，不打断观影</div>
+        <div class="setting-row-desc">后台静默核对官方发布版本，不会自动安装</div>
       </div>
       <label class="ios-switch sm"><input type="checkbox" id="chkAutoCheckUpdate" ${autoCheck ? 'checked' : ''} /><i></i></label>
     </div>
@@ -2191,6 +2200,7 @@ export function renderRevampedSettingsPage(ctx) {
             <input type="file" id="inputImportBackup" accept="application/json,.json" style="display:none" />
           </div>
         </div>
+        ${ctx.parallelMigrationMarkup?.() || ''}
         <details class="settings-fold">
           <summary>免费 WebDAV 多端同步与局域网发现</summary>
           <div class="settings-fold-body">
@@ -2236,6 +2246,7 @@ export function renderRevampedSettingsPage(ctx) {
   };
 
   const bindPanelEvents = (root) => {
+    ctx.mountParallelMigration?.(root);
     $$('[data-set-theme]', root).forEach((btn) => {
       btn.addEventListener('click', async () => {
         const row = btn.closest('.seg-row');
@@ -2621,6 +2632,10 @@ export function renderRevampedSettingsPage(ctx) {
       });
       $('#btnInstallAppUpdate', cardEl)?.addEventListener('click', () => {
         installDownloadedUpdate();
+      });
+      $('#btnOpenAndroidMigration', cardEl)?.addEventListener('click', async () => {
+        await ctx.openSettingsPage?.('system');
+        requestAnimationFrame(()=>document.getElementById('parallelMigrationPanel')?.scrollIntoView({block:'start'}));
       });
       $$('[data-updater-open]', cardEl).forEach((btn) => {
         btn.addEventListener('click', () => {

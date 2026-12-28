@@ -312,6 +312,26 @@ impl LocalDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_position_write_preserves_tracks_without_cross_episode_projection() {
+        let db=LocalDatabase::open_in_memory().unwrap();
+        let first=core_domain::WatchProgress{media_id:"series-self-made".into(),position_ms:5_000,duration_ms:100_000,completed:false,
+            selected_audio_track:Some("legacy-audio".into()),selected_subtitle_track:Some("legacy-subtitle".into()),updated_at:Utc::now()};
+        db.upsert_watch_progress(&first).unwrap();
+        let mut ep1=input("ep1","s1",1,10_000);ep1.selected_audio_track=Some("remux:2".into());ep1.selected_subtitle_track=Some("embedded:4".into());ep1.timeline_revision=Some(format!("source-v2:{}","a".repeat(64)));
+        let mut ep2=input("ep2","s2",1,20_000);ep2.selected_audio_track=Some("remux:1".into());ep2.selected_subtitle_track=Some("embedded:3".into());ep2.timeline_revision=Some(format!("source-v2:{}","b".repeat(64)));
+        let r1=db.save_episode_progress(ep1,"device-a").unwrap();let r2=db.save_episode_progress(ep2,"device-a").unwrap();
+        let mut update=first.clone();update.position_ms=33_000;update.selected_audio_track=None;update.selected_subtitle_track=None;
+        db.upsert_legacy_watch_position(&update).unwrap();
+        let stored=db.get_watch_progress("series-self-made").unwrap().unwrap();assert_eq!(stored.position_ms,33_000);assert_eq!(stored.selected_audio_track,first.selected_audio_track);assert_eq!(stored.selected_subtitle_track,first.selected_subtitle_track);
+        assert_eq!(db.get_episode_progress("series-self-made","ep1").unwrap(),Some(r1));
+        assert_eq!(db.get_episode_progress("series-self-made","ep2").unwrap(),Some(r2));
+        // A new legacy row cannot borrow tracks from any episode (or from a
+        // caller-supplied track without source identity).
+        update.media_id="different-media".into();update.selected_audio_track=Some("unscoped".into());
+        db.upsert_legacy_watch_position(&update).unwrap();let empty=db.get_watch_progress("different-media").unwrap().unwrap();assert!(empty.selected_audio_track.is_none()&&empty.selected_subtitle_track.is_none());
+    }
+
     fn input(ep: &str, session: &str, seq: u64, pos: u64) -> EpisodeProgressInput {
         EpisodeProgressInput { media_id: "series-self-made".into(), episode_id: ep.into(),
             episode_index: None, position_ms: pos, duration_ms: 100_000, session_id: session.into(),

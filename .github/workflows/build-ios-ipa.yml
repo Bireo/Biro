@@ -123,25 +123,35 @@ jobs:
           mkdir -p mobile/android/app/src/main/assets/web mobile/android/app/src/main/assets/shaders
           cp -r apps/cinema_web/* mobile/android/app/src/main/assets/web/
           cp assets/shaders/*.glsl mobile/android/app/src/main/assets/shaders/
-      - name: Build release variant signed with runner debug key
+      - name: Build new parallel Android ARM64 test APK with isolated ephemeral TEST signing
         working-directory: mobile/android
         run: |
           gradle assembleRelease --no-daemon
           out="../../dist-release/$BIRO_VERSION"
           mkdir -p "$out"
-          apk="$out/Biro-Android-$BIRO_VERSION-debug-signed-arm64.apk"
-          cp app/build/outputs/apk/release/app-release.apk "$apk"
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
-          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          unsigned="app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -s "$unsigned"
+          testkey="$RUNNER_TEMP/biro-mobile-tests-only.jks"
+          test ! -e "$testkey"
+          keytool -genkeypair -v -keystore "$testkey" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 30 -dname "CN=Biro CI TEST ONLY,O=Android,L=Test,C=US"
+          aligned="$RUNNER_TEMP/biro-mobile-test-aligned.apk"
+          apk="$out/Biro-Android-Mobile-$BIRO_VERSION-test-debug-signed-arm64.apk"
+          "$tools/zipalign" -P 16 -f 4 "$unsigned" "$aligned"
+          "$tools/apksigner" sign --ks "$testkey" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out "$apk" "$aligned"
+          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          "$tools/zipalign" -c -P 16 -v 4 "$apk"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/biro-mobile-apk-metadata.txt"
+          grep -F "package: name='io.biro.cinema.mobile' versionCode='11600' versionName='$BIRO_VERSION'" "$RUNNER_TEMP/biro-mobile-apk-metadata.txt"
+          grep -Fx "native-code: 'arm64-v8a'" "$RUNNER_TEMP/biro-mobile-apk-metadata.txt"
           sha256sum "$apk"
-          echo "Android: ARM64 release variant signed by a runner debug key; not Play/production signing. Cannot replace an installation with a different certificate." >> "$GITHUB_STEP_SUMMARY"
+          echo "Android: new parallel app ID io.biro.cinema.mobile; runner TEST signature only. Neither the old app nor a future persistent production-signed app can be updated by this test APK." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: Biro-Android-arm64-${{ inputs.version }}-debug-signed
-          path: dist-release/${{ inputs.version }}/Biro-Android-${{ inputs.version }}-debug-signed-arm64.apk
+          name: Biro-Android-Mobile-arm64-${{ inputs.version }}-test-debug-signed
+          path: dist-release/${{ inputs.version }}/Biro-Android-Mobile-${{ inputs.version }}-test-debug-signed-arm64.apk
           if-no-files-found: error
           retention-days: 7
-
 
   android-native-smoke:
     if: ${{ inputs.platform == 'all' || inputs.platform == 'android' || inputs.platform == 'android-smoke' }}
@@ -195,8 +205,8 @@ jobs:
           cp -r apps/cinema_web/* mobile/android/app/src/main/assets/web/
           cp assets/shaders/*.glsl mobile/android/app/src/main/assets/shaders/
           (cd mobile/android && gradle assembleDebug --no-daemon)
-      - name: Boot emulator and verify actual native app lifecycle against localhost synthetic metadata
-        timeout-minutes: 14
+      - name: Boot emulator and verify actual nonblank native UI, real AI tap, SAF import/rollback and lifecycle
+        timeout-minutes: 24
         run: |
           mkdir -p native-smoke-evidence/android
           SDK_ROOT="$ANDROID_HOME"
@@ -241,7 +251,7 @@ jobs:
           adb shell settings put global animator_duration_scale 0
           adb shell input keyevent 82
           python3 scripts/ci-mobile-smoke.py android mobile/android/app/build/outputs/apk/debug/app-debug.apk native-smoke-evidence/android
-          echo "Android x86_64 test-emulator native launch, local synthetic core and background/resume; independent ARM64 APK unchanged." >> "$GITHUB_STEP_SUMMARY"
+          echo "Android x86_64 real native nonblank UI, synthetic exact AI, actual touch, SAF preview/import/rollback and background/resume verified; independent ARM64 test APK unchanged." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -3352,7 +3352,8 @@ body.theme-light .ios-switch i { background: rgba(17, 19, 24, 0.18); }
   height: 100%;
 }
 #cinemaVideo { object-fit: contain; background: #000; }
-.webgl-canvas { pointer-events: none; opacity: 0; transition: opacity 0.16s ease; z-index: 2; }
+/* Media surfaces switch atomically; fading a cleared/lost WebGL buffer flashes black/white over valid video. */
+.webgl-canvas { pointer-events: none; opacity: 0; transition: none; z-index: 2; }
 .danmaku-canvas { pointer-events: none; z-index: 5; }
 
 /* Split Compare Layer */

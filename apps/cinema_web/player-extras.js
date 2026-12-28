@@ -244,6 +244,7 @@ export class SubtitleController {
     this.apiGet = opts.apiGet || defaultApiGet;
     this.apiPost = opts.apiPost || defaultApiPost;
     this.onChange = typeof opts.onChange === 'function' ? opts.onChange : null;
+    this.getPlaybackTime = typeof opts.getPlaybackTime === 'function' ? opts.getPlaybackTime : null;
 
     this.prefs = this._loadPrefs();
     this.tracks = [];
@@ -309,6 +310,19 @@ export class SubtitleController {
     }
   }
 
+  _currentVideoTime() {
+    const sourceTime = this.getPlaybackTime?.();
+    return Number.isFinite(sourceTime) ? Math.max(0, sourceTime) : (this.videoEl?.currentTime ?? Math.max(0, this._lastVideoTime));
+  }
+
+  snapshotReloadSelection() {
+    if (!this.prefs.enabled || this.activeTrackId === 'off') return null;
+    const track = this.tracks.find(t => t.id === this.activeTrackId);
+    if (!track) return null;
+    if (track.kind === 'local' && typeof track.vtt === 'string') return { ...track, tokenPrefix: null };
+    return { id: track.id, kind: track.kind, streamIndex: track.streamIndex };
+  }
+
   attachVideo(videoEl) {
     this.detachVideo();
     this.videoEl = videoEl || null;
@@ -316,18 +330,18 @@ export class SubtitleController {
 
     this._onTimeUpdate = () => {
       if (!this.videoEl) return;
-      this.sync(this.videoEl.currentTime || 0, false);
+      this.sync(this._currentVideoTime(), false);
     };
     this._onSeeked = () => {
       if (!this.videoEl) return;
-      this.sync(this.videoEl.currentTime || 0, true);
+      this.sync(this._currentVideoTime(), true);
     };
     this.videoEl.addEventListener('timeupdate', this._onTimeUpdate);
     this.videoEl.addEventListener('seeked', this._onSeeked);
 
     const loop = () => {
       if (this.videoEl && !this.videoEl.paused && this.prefs.enabled && this.cues.length) {
-        this.sync(this.videoEl.currentTime || 0, false);
+        this.sync(this._currentVideoTime(), false);
       }
       this._rafId = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(loop) : null;
     };
@@ -534,7 +548,7 @@ export class SubtitleController {
     this.prefs.enabled = true;
     this._savePrefs();
     this._lastRenderedKey = '';
-    this.sync(this.videoEl?.currentTime ?? Math.max(0, this._lastVideoTime), true);
+    this.sync(this._currentVideoTime(), true);
     this._emitChange();
     return track;
   }
@@ -546,7 +560,7 @@ export class SubtitleController {
     if (partial.delaySec !== undefined) this.prefs.delaySec = clampSubDelay(partial.delaySec);
     this._savePrefs();
     this._lastRenderedKey = '';
-    this.sync(this.videoEl?.currentTime ?? Math.max(0, this._lastVideoTime), true);
+    this.sync(this._currentVideoTime(), true);
     this._emitChange();
     return { ...this.prefs };
   }
@@ -703,7 +717,7 @@ export class AudioTrackController {
     }
   }
 
-  async probeForStream(proxyUrl, hls = null, videoEl = null) {
+  async probeForStream(proxyUrl, hls = null, videoEl = null, { confirmedRemuxAudioIdx = null } = {}) {
     const generation = ++this._probeGeneration;
     const tokenPrefix = extractMediaTokenPrefix(proxyUrl);
 
@@ -817,8 +831,13 @@ export class AudioTrackController {
     }
 
     this.subtitleTracks = probedSubs;
-    const currentActive = this.audioTracks.find((t) => t.active) || this.audioTracks[0] || null;
+    // A new probe invalidates the old command generation. Only an actual loaded remux/transcode
+    // route matching the current source may override its original-container default metadata.
+    const confirmedRemux = Number.isInteger(confirmedRemuxAudioIdx) ?
+      this.audioTracks.find(t => t.kind === 'remux' && Number(t.streamIndex) === confirmedRemuxAudioIdx) : null;
+    const currentActive = confirmedRemux || this.audioTracks.find((t) => t.active) || this.audioTracks[0] || null;
     this.activeAudioId = currentActive ? currentActive.id : null;
+    this.audioTracks = this.audioTracks.map(t => ({ ...t, active: t.id === this.activeAudioId }));
     this._emitChange();
 
     return {
@@ -904,6 +923,15 @@ export class AudioTrackController {
     }
 
     throw new Error('当前播放通路不支持直接切换该音轨');
+  }
+
+  confirmRemuxAudioTrack(streamIndex, tokenPrefix) {
+    const expected = extractMediaTokenPrefix(tokenPrefix);
+    if (!expected || expected !== this.tokenPrefix || !Number.isInteger(streamIndex)) return false;
+    const matching = this.audioTracks.filter(t => t.kind === 'remux' && Number(t.streamIndex) === streamIndex);
+    if (matching.length !== 1) return false;
+    this._markActive(matching[0].id);
+    return true;
   }
 
   _markActive(trackId) {

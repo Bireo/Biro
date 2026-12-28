@@ -1,4 +1,5 @@
 import { renderPlaybackEvidence, whisperPresentation, purifyExportPresentation, resetSingleOperationConsent } from './player-runtime-ui.js';
+import { parallelMigrationMarkup, mountParallelMigration, isImportedMigrationHistory, legacyMigrationWorkMatches, resolveLegacyMigrationResume, keepMigrationHistory } from './migration-ui.js';
 import { WebGLCinemaPipeline } from './player-webgl.js';
 import { CinemaAudioDsp } from './player-audio.js';
 import { DanmakuOverlay } from './player-danmaku.js';
@@ -1055,6 +1056,7 @@ function initWindowsDesktopBridge() {
             manualLine: Boolean(p.manualLine),
             preferredStreamKey: p.preferredStreamKey || '',
             resumeAt: p.resumeAt,
+            migrationResumeConfirmed: p.migrationResumeConfirmed === true,
           });
         }
       });
@@ -1355,7 +1357,7 @@ function schedulePersistUserState(immediate = false, replace = false) {
     try {
       await apiPost('/api/user-state', {
         replace_continue_watching: replace === 'cw',
-        continueWatching: (state.continueWatching || []).slice(0, 60),
+        continueWatching: keepMigrationHistory(state.continueWatching,60),
         taste: state.taste || {},
       });
     } catch {
@@ -1379,9 +1381,8 @@ function mergeContinueWatching(dbState, localCw) {
       cwMap.set(item.id, item);
     }
   }
-  const continueWatching = [...cwMap.values()]
-    .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
-    .slice(0, 60);
+  const continueWatching = keepMigrationHistory([...cwMap.values()]
+    .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0)),60);
   return continueWatching;
 }
 
@@ -1792,7 +1793,7 @@ function getSavedEpisodeProgressEntry(mediaId, epIdx) {
     return isResumableProgress(pos, dur) ? { pos, dur } : null;
   }
   if (ep === 0) {
-    const found = state.continueWatching.find((x) => x.id === mediaId);
+    const found = state.continueWatching.find((x) => x.id === mediaId && !isImportedMigrationHistory(x));
     if (found && (found.episodeIdx == null || Number(found.episodeIdx) === 0)) {
       const pos = Number(found.positionSec) || 0;
       const dur = Number(found.durationSec) || 0;
@@ -1812,7 +1813,7 @@ function getStableLocalEpisodeProgress(mediaId, episodeId) {
   const store = loadLocalJson(EP_PROGRESS_STORAGE_KEY, {});
   const rec = ownProgressRecord(store,mediaId);
   const saved = rec?.stableEpisodes && Object.hasOwn(rec.stableEpisodes, key) ? rec.stableEpisodes[key] : null;
-  const cw = (state.continueWatching || []).find(c => c.id === mediaId && String(c.episodeId || '') === key);
+  const cw = (state.continueWatching || []).find(c => c.id === mediaId && !isImportedMigrationHistory(c) && String(c.episodeId || '') === key);
   const entry = saved || (cw ? { pos: cw.positionSec, dur: cw.durationSec, updatedAt: cw.updatedAt } : null);
   if (!entry) return null;
   const pos = Number(entry.pos) || 0, dur = Number(entry.dur) || 0;
@@ -1824,7 +1825,7 @@ function stableEpisodeId(detail,idx){
 function hasStableLocalProgress(mediaId,episodeId){
   const rec=ownProgressRecord(loadLocalJson(EP_PROGRESS_STORAGE_KEY,{}),mediaId);
   return Boolean(rec?.stableEpisodes&&Object.hasOwn(rec.stableEpisodes,String(episodeId)))||
-    (state.continueWatching||[]).some(c=>c.id===mediaId&&String(c.episodeId||'')===String(episodeId));
+    (state.continueWatching||[]).some(c=>c.id===mediaId&&!isImportedMigrationHistory(c)&&String(c.episodeId||'')===String(episodeId));
 }
 function episodeDisplayLabel(ep){
   if(!ep)return '';
@@ -1835,7 +1836,7 @@ function legacyEpisodeResume(detail,idx){
   if(isAiShortId(detail?.item?.id)||isAiShortItem(detail?.item))return null;
   const ep=detail?.episodes?.[idx],id=stableEpisodeId(detail,idx);
   if(!id||hasStableLocalProgress(detail.item.id,id)||!(Number(ep.season)===1&&Number(ep.episode)>0))return null;
-  const cw=(state.continueWatching||[]).find(c=>c.id===detail.item.id&&!c.episodeId);
+  const cw=(state.continueWatching||[]).find(c=>c.id===detail.item.id&&!isImportedMigrationHistory(c)&&!c.episodeId);
   const label=String(cw?.episodeLabel||'').trim().match(/^第\s*(\d+)\s*集$/);
   if(!label||Number(label[1])!==Number(ep.episode)||detail.episodes.filter(e=>Number(e.season)===1&&Number(e.episode)===Number(ep.episode)).length!==1)return null;
   const pos=Number(cw.positionSec)||0,dur=Number(cw.durationSec)||0;
@@ -1844,7 +1845,7 @@ function legacyEpisodeResume(detail,idx){
 function resolveAiShortLocalResume(detail) {
   const episodes = detail?.episodes || [], mediaId = detail?.item?.id;
   const rec = ownProgressRecord(loadLocalJson(EP_PROGRESS_STORAGE_KEY,{}),mediaId);
-  const cw = (state.continueWatching || []).find(c => c.id === mediaId);
+  const cw = (state.continueWatching || []).find(c => c.id === mediaId && !isImportedMigrationHistory(c));
   const localTime = Math.max(Number(rec?.updatedAt)||0, Number(cw?.updatedAt)||0);
   const episodeId = Number(rec?.updatedAt || 0) >= Number(cw?.updatedAt || 0) ? rec?.lastEpisodeId : cw?.episodeId;
   const idx = episodeId == null ? -1 : episodes.findIndex(ep => String(ep.id) === String(episodeId));
@@ -1895,7 +1896,7 @@ function getLastWatchedEpisode(mediaId) {
     }
     return null;
   }
-  const found = state.continueWatching.find((x) => x.id === mediaId);
+  const found = state.continueWatching.find((x) => x.id === mediaId && !isImportedMigrationHistory(x));
   if (found) {
     const pos = Number(found.positionSec) || 0;
     const dur = Number(found.durationSec) || 0;
@@ -2192,10 +2193,10 @@ function recordLocalContinueWatching(item, positionSec, durationSec, episodeIdx 
     pct: Number(pct.toFixed(1)),
     updatedAt: Date.now(),
   };
-  state.continueWatching = [
+  state.continueWatching = keepMigrationHistory([
     entry,
     ...state.continueWatching.filter((x) => x.id !== item.id),
-  ].slice(0, 20);
+  ],20);
   saveLocalJson('cinema_cw_v2', state.continueWatching);
   return schedulePersistUserState(flush);
 }
@@ -2426,10 +2427,10 @@ function renderContinueWatchingRail(items, { showClear = false } = {}) {
               const isSyntheticHub = /^(pansou|magnet|hub|emby):/i.test(String(c.id || ''));
               const detailId = !isSyntheticHub ? c.id : (c.matchedCardId || '');
               const detailBtnHtml = detailId
-                ? `<button class="cw-detail-btn" data-cw-detail="${esc(detailId)}" data-kind="${esc(c.kind || 'movie')}" title="查看影片详情" aria-label="影片详情">详情</button>`
+                ? `<button class="cw-detail-btn" data-cw-detail="${esc(detailId)}" ${isImportedMigrationHistory(c) ? `data-migration-review-id="${esc(c.id)}"` : ''} data-kind="${esc(c.kind || 'movie')}" title="查看影片详情" aria-label="影片详情">详情</button>`
                 : '';
               return `
-                <article class="cw-card" data-quick-play="${esc(c.id)}" data-kind="${esc(c.kind || 'movie')}" title="点击续播 ${esc(c.title)}">
+                <article class="cw-card" data-quick-play="${esc(c.id)}" data-kind="${esc(c.kind || 'movie')}" title="${isImportedMigrationHistory(c) ? '旧版记录需核对' : '点击续播'} ${esc(c.title)}">
                   <div class="cw-frame">
                     <div class="poster-fallback-art"><div class="poster-fallback-title" style="font-size:12px">${esc(c.title)}</div></div>
                     ${bgSrc ? `<img class="poster-img" src="${esc(bgSrc)}"${fbSrc ? ` data-fallback-src="${esc(fbSrc)}"` : ''} data-cw-cover-id="${esc(c.id)}" alt="${esc(c.title)}" loading="lazy" />` : ''}
@@ -2439,7 +2440,7 @@ function renderContinueWatchingRail(items, { showClear = false } = {}) {
                     <button class="cw-remove-btn" data-remove-cw="${esc(c.id)}" title="移除记录" aria-label="移除">✕</button>
                     <div class="cw-info-overlay">
                       <div class="cw-title">${esc(c.title)}</div>
-                      <div class="cw-time">${c.episodeLabel ? `${esc(c.episodeLabel)} · ` : ''}看到 ${formatTime(c.positionSec || 0)}</div>
+                      <div class="cw-time">${isImportedMigrationHistory(c) ? '旧版待核对 · ' : ''}${c.episodeLabel ? `${esc(c.episodeLabel)} · ` : ''}看到 ${formatTime(c.positionSec || 0)}</div>
                     </div>
                     <div class="cw-play-mini">${SVG_PLAY}</div>
                     <div class="poster-progress"><span style="width:${pct}%"></span></div>
@@ -4941,7 +4942,14 @@ function prewarmDetailVodStreams(_detail) {
   // Only an explicit playback attempt races exact server-admitted sources.
 }
 
-async function openDetail(kind, id, { fromSearch = false, pushNav = true, exactRequested = false } = {}) {
+function pendingMigrationReview(id) {
+  const cw=(state.continueWatching||[]).find(c=>c.id===id);
+  if(cw)return isImportedMigrationHistory(cw)?cw:null;
+  return (state.favorites||[]).find(c=>c.id===id&&isImportedMigrationHistory(c))||null;
+}
+
+async function openDetail(kind, id, { fromSearch = false, pushNav = true, exactRequested = false, migrationReview = null } = {}) {
+  migrationReview = isImportedMigrationHistory(migrationReview) ? migrationReview : pendingMigrationReview(id);
   if (pushNav) {
     pushNavSnapshot({ fromSearch });
   }
@@ -4951,9 +4959,9 @@ async function openDetail(kind, id, { fromSearch = false, pushNav = true, exactR
   }
   state.detailReqSeq = (state.detailReqSeq || 0) + 1;
   const reqSeq = state.detailReqSeq;
-  state.lastDetailTarget = { kind: kind || 'movie', id, fromSearch, exactRequested };
+  state.lastDetailTarget = { kind: kind || 'movie', id, fromSearch, exactRequested, migrationReview };
   state.detailLoading = true;
-  state.detailLoadingCard = cardCache.get(id) || null;
+  state.detailLoadingCard = migrationReview || cardCache.get(id) || null;
   state.detailError = '';
   state.activeDetail = null;
   state.detailPansouHits = [];
@@ -4977,6 +4985,11 @@ async function openDetail(kind, id, { fromSearch = false, pushNav = true, exactR
     );
     if (reqSeq !== state.detailReqSeq) return;
     const detail = exactAiShort ? exactAiShortDetail(res, id) : (res.detail || res);
+    if (detail?.item && migrationReview) {
+      if (!legacyMigrationWorkMatches(migrationReview,detail.item))
+        throw new Error('无法确认旧版记录对应的真实作品，请按片名和年份手动重新选择。旧记录已保留。');
+      detail._migrationReview=migrationReview;
+    }
     if (!detail?.item) throw new Error(res.error || '未找到影片详情');
     if (exactAiShort) {
       detail._aiShortResumeFetchedAt = Date.now();
@@ -5112,7 +5125,7 @@ function renderDetailPage() {
     `;
     $('#detailErrRetry')?.addEventListener('click', () => {
       const t = state.lastDetailTarget;
-      if (t?.id) openDetail(t.kind, t.id, { fromSearch: t.fromSearch, pushNav: false, exactRequested: t.exactRequested });
+      if (t?.id) openDetail(t.kind, t.id, { fromSearch: t.fromSearch, pushNav: false, exactRequested: t.exactRequested, migrationReview:t.migrationReview });
       else navigateBack();
     });
     $('#detailErrBack')?.addEventListener('click', () => navigateBack());
@@ -5121,6 +5134,8 @@ function renderDetailPage() {
 
   const data = state.activeDetail;
   const item = data.item;
+  const migrationReview=data._migrationReview;
+  const migrationResume=resolveLegacyMigrationResume(migrationReview,data);
   const exactAiShort = data._aiShortExact || isAiShortItem(item) || isAiShortId(item.id);
   const officialWatchUrl=exactAiShort&&item.ai_short?.availability==='official_watch'?validOfficialWatchUrl(item.ai_short.official_watch_url):null;
   const officialEpisodeUrl=ep=>officialWatchUrl?validOfficialWatchUrl(item.ai_short.official_episode_links?.find(e=>String(e.episode_id)===String(ep?.id))?.official_watch_url):null;
@@ -5220,6 +5235,11 @@ function renderDetailPage() {
       </section>
 
       <div class="detail-full-body">
+        ${migrationReview ? `<section class="settings-group" style="margin-bottom:18px">
+          <div class="setting-row-label">旧版记录：${esc(migrationReview.title)} · ${esc(migrationReview.year || '年份未知')}</div>
+          <p class="setting-row-desc">${migrationResume ? `已核对作品和确切分集：${esc(migrationResume.episodeLabel)}，旧位置 ${formatTime(migrationResume.positionSec)}。请确认后恢复。` : '旧版记录已保留，但无法确认旧分集或位置；请手动选集，从新记录开始。'}</p>
+          ${migrationResume && !officialWatchUrl && getUnifiedEpisodeStreams(data,migrationResume.episodeIndex).length ? '<button type="button" class="action-btn outline" id="migrationResumeConfirmed">确认从旧位置续播</button>' : ''}
+        </section>` : ''}
         <!-- Unified Compact Line Switcher (VOD + 4K PanSou + 4K Magnet + Emby in ONE clean bar, zero duplicate panels!) -->
         ${(() => {
           if (!streams.length) {
@@ -5391,6 +5411,12 @@ function renderDetailPage() {
     saveUiPrefs({ detailLineFilter: nextFilter });
     renderDetailPage();
   });
+  $('#migrationResumeConfirmed')?.addEventListener('click', () => {
+    const verified=resolveLegacyMigrationResume(data._migrationReview,data);
+    if(!verified||officialWatchUrl||!getUnifiedEpisodeStreams(data,verified.episodeIndex).length)return;
+    if(!window.confirm(`确认 ${data.item.title} (${data.item.year}) ${verified.episodeLabel}，从旧版 ${formatTime(verified.positionSec)} 续播？不同剪辑版本的时长可能不同。`))return;
+    launchPlayer(data,0,verified.episodeIndex,{manualLine:true,resumeAt:verified.positionSec,migrationResumeConfirmed:true});
+  });
   $('#detailPlayPrimary')?.addEventListener('click', () => {
     if(officialWatchUrl){openExternalLink(officialWatchUrl);return;}
     if (exactAiShort && !hasStreams) return;
@@ -5556,6 +5582,12 @@ async function runInPlayerDeepEnrich({ kind, id, title, seq = null, loadId = nul
 }
 
 async function quickPlay(kind, id, { fromContinueWatching = false } = {}) {
+  const migrationReview=pendingMigrationReview(id);
+  if(migrationReview){
+    const matched=migrationReview.matchedCardId;
+    const target=/^(pansou|magnet|hub|emby):/i.test(String(id))&&matched?matched:id;
+    return openDetail(kind||migrationReview.kind,target,{migrationReview});
+  }
   const exactAiShort = isAiShortId(id);
   const marker = cardCache.get(id)?.ai_short || state.continueWatching.find(c=>c.id===id)?.ai_short || state.favorites.find(c=>c.id===id)?.ai_short;
   if(exactAiShort&&!isPlayerWindow()&&marker?.availability!=='native_source'){
@@ -6127,6 +6159,13 @@ function buildHubUiContext() {
     apiPost,
     syncWebdavLibrary,
     refreshFavorites,
+    parallelMigrationMarkup,
+    mountParallelMigration:root=>mountParallelMigration(root,{
+      showToast,parallelMigrationRefresh:async()=>{
+        await loadPersistedSettings();
+        await loadPersistedUserState({rerender:false,authoritative:true});
+      },
+    }),
     showToast,
     setTopLoading,
     setView,
@@ -7531,6 +7570,7 @@ function markBrowserPlaybackReady(generation, frameReceived = false) {
   state.player._stallActive = false;
   if (state.player._browserFirstFrameGeneration !== generation) {
     state.player._browserFirstFrameGeneration = generation;
+    confirmTrackRouteOnFirstFrame(generation);
     const active=currentActiveSource(generation);
     const elapsed=active?performance.now()-active.startedAt:null;
     reportSourceHealth(active?.stream,true,elapsed);
@@ -8186,6 +8226,7 @@ function syncTracksUi() {
 const subtitleCtrl = new SubtitleController({
   apiGet,
   apiPost,
+  getPlaybackTime: () => getActivePlaybackTime(),
   onChange: () => syncTracksUi(),
 });
 
@@ -8432,6 +8473,7 @@ function bindPlayerExtrasControls() {
     e.stopPropagation();
     const id = btn.dataset.subTrack;
     const normId = id === '-1' ? 'off' : id;
+    clearTrackSubtitleRestore();
     subtitleCtrl.selectTrack(normId, activeStreamProxyTokenPrefix);
     if (mpvRemote.isActive()) {
       mpvRemote.setSubtitleTrack(normId === 'off' ? 'no' : Number(normId) || 'auto');
@@ -8498,14 +8540,7 @@ function bindPlayerExtrasControls() {
       videoEl,
       isNativeMpv: mpvRemote.isActive(),
       nativeMpvRemote: mpvRemote,
-      onNeedRemuxAudioIdx: async (streamIndex) => {
-        state.player.selectedAudioIdx = streamIndex;
-        if (state.player.decodeRoute !== 'ffmpeg_transcode') {
-          state.player.decodeRoute = 'remux_aac';
-        }
-        showGestureToast('✦ 正在通过无损 Remux 切换音轨…', 1800);
-        await loadActiveStream(getActivePlaybackTime(), { manualLine: true });
-      },
+      onNeedRemuxAudioIdx: requestRemuxAudioTrack,
     });
     syncTracksUi();
     resetPopoverIdleTimer();
@@ -10474,6 +10509,7 @@ function normalizeDecodeRouteKey(val) {
 
 function syncDecodeRouteUi() {
   syncVideoFitUi();
+  syncPlayerBrightnessUi();
   const route = normalizeDecodeRouteKey(state.player.decodeRoute || 'auto');
   const active = normalizeDecodeRouteKey(state.player.activeDecodeBackend || route);
   const ai = state.aiStatus || {};
@@ -12651,7 +12687,8 @@ function applyEnhancementPipeline() {
 
   pushConfigToWebgl(enh);
   const useGl = webgl.active && webgl.needsWebGL();
-  webglCanvas.style.opacity = useGl ? '1' : '0';
+  // Renderer owns reveal after a fresh successful final draw; the app may only hide.
+  if (!useGl) webglCanvas.style.opacity = '0';
   // Keep lightweight RAF/detector alive whenever letterbox/OCR/manual purification is enabled (canvas stays opacity:0 when idle!)
   const pur = enh.purify || {};
   const hasPurifyWatch =
@@ -12818,7 +12855,13 @@ function updateLiveTelemetryUi() {
   ].join('');
 }
 
-async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine = false, preferredStreamKey = '', resumeAt = null } = {}) {
+async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine = false, preferredStreamKey = '', resumeAt = null, migrationResumeConfirmed = false } = {}) {
+  if(detail?._migrationReview && resumeAt!=null){
+    const checked=resolveLegacyMigrationResume(detail._migrationReview,detail);
+    if(!migrationResumeConfirmed||!checked||checked.episodeIndex!==Number(episodeIdx)||checked.positionSec!==Number(resumeAt)){
+      showToast('旧版续播位置需要在详情页明确核对。');return;
+    }
+  }
   if((isAiShortItem(detail?.item)||isAiShortId(detail?.item?.id))&&['official_watch','metadata_only'].includes(detail.item.ai_short?.availability)){
     showToast('此条目没有可用内置播放线路');return;
   }
@@ -12833,6 +12876,7 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
         manualLine: Boolean(manualLine),
         preferredStreamKey: preferredStreamKey || '',
         resumeAt,
+        migrationResumeConfirmed,
       }),
     });
     if (sent) return;
@@ -13426,6 +13470,107 @@ function destroyHls() {
   stopPurifyExportPoller();
 }
 
+// A remux reload is a new playback/probe generation, not a new work or track identity.
+function playbackTrackScope(stream = null) {
+  const identity = episodeProgressKey();
+  const streams = getActiveEpisodeStreams();
+  const selected = stream || streams[state.player.streamIdx] || streams[0];
+  const line = getCanonicalStreamKey(selected);
+  return identity && line ? JSON.stringify([identity.media_id, identity.episode_id, line]) : null;
+}
+function preparePlaybackTrackReload() {
+  const scope = playbackTrackScope();
+  if (!scope || state.player.trackSelectionScope !== scope) {
+    state.player.selectedAudioIdx = null;
+    state.player.trackSubtitleRestore = null;
+  } else {
+    const selected = subtitleCtrl.snapshotReloadSelection();
+    if (selected) state.player.trackSubtitleRestore = { scope, track: selected };
+    // If an earlier identical-source reload has not reached its current probe yet, retain its request.
+  }
+  state.player.trackSelectionScope = scope;
+  state.player.confirmedRemuxTrack = null;
+  audioTrackCtrl.clear(); // never leave an earlier source marked active while a new load is unresolved
+}
+function checkPlaybackTrackScope(stream) {
+  const scope = playbackTrackScope(stream);
+  if (!scope || state.player.trackSelectionScope !== scope) {
+    state.player.selectedAudioIdx = null;
+    state.player.trackSubtitleRestore = null;
+  }
+  state.player.trackSelectionScope = scope;
+}
+function clearTrackSubtitleRestore() { state.player.trackSubtitleRestore = null; }
+// The resolved request and actual media URI must match, and the current generation must
+// have presented a frame. Keep this proof even if the asynchronous track probe arrives later.
+function confirmedRemuxTrackIndex(generation) {
+  const want = state.player.selectedAudioIdx;
+  if (!currentPlayback(generation) || !Number.isInteger(want) || want < 0 || videoEl?.readyState < 2 ||
+      playbackTrackScope() !== state.player.trackSelectionScope || !activeStreamProxyTokenPrefix) return null;
+  try {
+    const actual = new URL(videoEl.currentSrc, location.href);
+    const expected = new URL(state.player.activeStreamUrl, location.href);
+    if (actual.origin !== location.origin || expected.origin !== actual.origin ||
+        actual.pathname !== expected.pathname ||
+        !/^\/api\/media\/[^/]+\/(remux|transcode)$/.test(actual.pathname) ||
+        actual.searchParams.get('audio_idx') !== String(want) ||
+        expected.searchParams.get('audio_idx') !== String(want)) return null;
+    return want;
+  } catch { return null; }
+}
+function confirmTrackRouteOnFirstFrame(generation) {
+  if (!currentPlayback(generation)) return;
+  const intended = state.player.selectedAudioIdx;
+  const actual = confirmedRemuxTrackIndex(generation);
+  if (actual != null) {
+    const proof = { generation, scope: state.player.trackSelectionScope, index: actual, tokenPrefix: activeStreamProxyTokenPrefix };
+    state.player.confirmedRemuxTrack = proof;
+    audioTrackCtrl.confirmRemuxAudioTrack(proof.index, proof.tokenPrefix);
+  } else if (Number.isInteger(intended)) {
+    // The frame belongs to a different (fallback/raw) route, not the requested track.
+    state.player.selectedAudioIdx = null;
+    state.player.confirmedRemuxTrack = null;
+    showToast('请求音轨尚未确认，保留实际可用音轨');
+  }
+}
+function applyProbeRemuxConfirmation(generation) {
+  const proof = state.player.confirmedRemuxTrack;
+  if (!currentPlayback(generation) || proof?.generation !== generation ||
+      proof.scope !== state.player.trackSelectionScope ||
+      confirmedRemuxTrackIndex(generation) !== proof.index) return false;
+  return audioTrackCtrl.confirmRemuxAudioTrack(proof.index, proof.tokenPrefix);
+}
+async function requestRemuxAudioTrack(streamIndex) {
+  if (!Number.isInteger(streamIndex) || streamIndex < 0 || !state.player.open ||
+      playbackTrackScope() !== state.player.trackSelectionScope) return { ok: false };
+  state.player.selectedAudioIdx = streamIndex;
+  if (state.player.decodeRoute !== 'ffmpeg_transcode') state.player.decodeRoute = 'remux_aac';
+  showGestureToast('✦ 正在通过无损 Remux 切换音轨…', 1800);
+  await loadActiveStream(getActivePlaybackTime(), { manualLine: true });
+  // The old controller command is deliberately not treated as successful: the new actual
+  // media route's probe, guarded by generation and scope, is the single confirmation point.
+  return { pending: true };
+}
+async function restoreSameScopeSubtitle(probed, generation) {
+  if (!currentPlayback(generation) || !probed) return;
+  const restore = state.player.trackSubtitleRestore;
+  const scope = state.player.trackSelectionScope;
+  const wanted = restore?.scope === scope ? restore.track : null;
+  const options = { tokenPrefix: probed.tokenPrefix, preserveLocal: false };
+  const tracks = [...(probed.subtitleTracks || [])];
+  if (wanted?.kind === 'local' && typeof wanted.vtt === 'string') tracks.push(wanted);
+  subtitleCtrl.setTracks(tracks, options);
+  if (wanted) {
+    const matching = tracks.find(t => t.id === wanted.id && t.kind === wanted.kind &&
+      (wanted.kind === 'local' || t.streamIndex === wanted.streamIndex));
+    if (matching) {
+      try { await subtitleCtrl.selectTrack(matching.id, probed.tokenPrefix); } catch { /* an unconfirmed subtitle stays off */ }
+    }
+    if (currentPlayback(generation) && state.player.trackSubtitleRestore === restore) clearTrackSubtitleRestore();
+  }
+  if (currentPlayback(generation)) syncTracksUi();
+}
+
 async function loadActiveStream(
   seekToSec = 0,
   { manualLine = false, forceRaw = false, savedDur = 0, showResumeToast = false, forcedEngine = null, autoplay = true } = {}
@@ -13459,6 +13604,8 @@ async function loadActiveStream(
     state.player.failedStreamKeys.clear();
   }
 
+  // Preserve only the canonical same-line selected-track intent before clearing its old decoder.
+  preparePlaybackTrackReload();
   // Always wipe previous video/WebGL/WebCodecs frame synchronously BEFORE any async resolve/fetch!
   resetPlayerVisualStage();
   const dmKey = state.player.detail?.item?.id + ':' + state.player.episodeIdx;
@@ -13520,6 +13667,7 @@ async function loadActiveStream(
   syncPurifyUi();
 
   let stream=streams[state.player.streamIdx]||streams[0];
+  checkPlaybackTrackScope(stream);
   rememberActiveSource(myLoadId,stream);
   let proxyUrl=stream.url;
   let isHls = stream.format === 'hls' || stream.url.toLowerCase().includes('.m3u8');
@@ -14271,12 +14419,11 @@ async function loadActiveStream(
           activeEngine: state.player.activeDecodeBackend,
           is4k: profile.is4k || (Number(videoEl?.videoWidth) || 0) >= 2560,
         });
-        audioTrackCtrl.probeForStream(activeStreamProxyTokenPrefix || proxyUrl, state.player.hls, videoEl).then((probed) => {
-          if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
-          if (probed?.subtitleTracks?.length) {
-            subtitleCtrl.setTracks(probed.subtitleTracks, { tokenPrefix: probed.tokenPrefix, preserveLocal: true });
-          }
-          syncTracksUi();
+        audioTrackCtrl.probeForStream(activeStreamProxyTokenPrefix || proxyUrl, state.player.hls, videoEl)
+          .then(async (probed) => {
+          if (!currentPlayback(myLoadId) || !probed) return;
+          applyProbeRemuxConfirmation(myLoadId);
+          await restoreSameScopeSubtitle(probed, myLoadId);
         }).catch(() => {});
         setTimeout(async () => {
           if (myLoadId !== state.player.streamLoadId || !state.player.open || videoEl.paused) return;
@@ -14502,11 +14649,20 @@ function queueEpisodeProgress(pos, dur, completed = false) {
   const positionMs = Math.max(0, Math.floor(pos * 1000));
   const durationMs = Number.isFinite(dur) && dur > 0 ? Math.max(positionMs, Math.floor(dur * 1000)) : 0;
   const safeTrack = v => v == null || String(v).includes('://') ? null : String(v).slice(0,256);
+  // Capture the exact active line before queuing. Persist only a cryptographic binding, never the raw URL/key.
+  const hasActiveFrame = state.player._browserFirstFrameGeneration === state.player.streamLoadId ||
+    ((isEmbeddedNativeActive() || isWebCodecsActive()) && playbackSession.phase === 'playing');
+  const sourceKey = hasActiveFrame ? currentActiveSource()?.key : null;
+  const sourceRevision = sourceKey && globalThis.crypto?.subtle ?
+    globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(sourceKey))
+      .then(hash => 'source-v2:' + Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, '0')).join(''))
+      .catch(() => 'source-v1') : Promise.resolve('source-v1');
   const snapshot = { ...session.identity, session_id: session.session_id, position_ms: positionMs, duration_ms: durationMs,
     completed, selected_audio_track: safeTrack(mpvRemote.isActive() ? mpvRemote.activeAid : audioTrackCtrl.getState()?.activeAudioId),
     selected_subtitle_track: safeTrack(mpvRemote.isActive() ? mpvRemote.activeSid : subtitleCtrl.getState()?.activeTrackId),
     timeline_revision: 'source-v1' };
   progressWriteQueue = progressWriteQueue.catch(() => {}).then(async () => {
+    snapshot.timeline_revision = await sourceRevision;
     // Serialize retries and writes. A first event must arrive before later
     // events; retry the same pending event rather than skipping its sequence.
     const tryPending = async () => {
@@ -15249,6 +15405,9 @@ async function closePlayer({ fromHostWindow = false } = {}) {
   audioTrackCtrl.clear();
   autoPilot.stop();
   state.player.selectedAudioIdx = null;
+  state.player.trackSelectionScope = null;
+  state.player.confirmedRemuxTrack = null;
+  clearTrackSubtitleRestore();
   activeStreamProxyTokenPrefix = '';
 
   closeAllPopovers();
@@ -15286,6 +15445,7 @@ async function closePlayer({ fromHostWindow = false } = {}) {
   }
   if (videoEl) videoEl.style.filter = '';
   if (webglCanvas) webglCanvas.style.filter = '';
+  if (webcodecsCanvas) webcodecsCanvas.style.filter = '';
   resetMobilePlayerState();
   syncNativeShellState();
   cleanupHubOnPlayerClose(apiPost).catch(() => {});
@@ -16015,14 +16175,40 @@ function setPlayerSleepTimer(mode) {
   syncMoreToolsUi();
 }
 
+function clampPlayerBrightness(pct) {
+  const n=Number(pct ?? 100);
+  return Math.max(50, Math.min(130, Number.isFinite(n) ? Math.round(n) : 100));
+}
+
+function softwarePlayerBrightnessAvailable() {
+  // Native mpv uses its own color/LUT/EQ. CSS does not affect its surface;
+  // do not claim the software brightness control changed native rendering.
+  return !mpvRemote.isActive();
+}
+
+function syncPlayerBrightnessUi() {
+  const pct=clampPlayerBrightness(state.player.brightnessPct);
+  const supported=softwarePlayerBrightnessAvailable();
+  const range=$('#moreBrightnessRange'), label=$('#moreBrightnessVal');
+  if(range){
+    range.value=String(pct);range.disabled=!supported;
+    range.setAttribute('aria-disabled',String(!supported));
+    range.title=supported?'软件画面亮度（不改变系统亮度）':'当前原生播放器不支持此软件亮度调节';
+  }
+  if(label)label.textContent=supported?`${pct}%`:'原生不可调';
+}
+
 function applyPlayerBrightness(pct) {
-  const clamped = Math.max(50, Math.min(130, Math.round(Number(pct) || 100)));
-  state.player.brightnessPct = clamped;
-  const f = clamped === 100 ? '' : `brightness(${(clamped / 100).toFixed(2)})`;
-  if (videoEl) videoEl.style.filter = f;
-  if (webglCanvas) webglCanvas.style.filter = f;
-  if ($('#moreBrightnessRange')) $('#moreBrightnessRange').value = String(clamped);
-  if ($('#moreBrightnessVal')) $('#moreBrightnessVal').textContent = `${clamped}%`;
+  const clamped=clampPlayerBrightness(pct);
+  state.player.brightnessPct=clamped;
+  const f=clamped===100?'':`brightness(${(clamped/100).toFixed(2)})`;
+  // One state for native HTML video, WebGL and WebCodecs software surfaces.
+  // Apply even to hidden software layers so an engine switch preserves it.
+  for(const el of [videoEl,webglCanvas,webcodecsCanvas]){
+    if(el&&el.style.filter!==f)el.style.filter=f;
+  }
+  syncPlayerBrightnessUi();
+  return clamped;
 }
 
 function syncMoreToolsUi() {
@@ -16032,9 +16218,7 @@ function syncMoreToolsUi() {
   if ($('#moreSleepStatus')) $('#moreSleepStatus').textContent = lbl;
   const boostOn = Boolean(state.player.volumeBoostOn);
   if ($('#toggleVolumeBoost')) $('#toggleVolumeBoost').checked = boostOn;
-  const bPct = state.player.brightnessPct || 100;
-  if ($('#moreBrightnessRange')) $('#moreBrightnessRange').value = String(bPct);
-  if ($('#moreBrightnessVal')) $('#moreBrightnessVal').textContent = `${bPct}%`;
+  syncPlayerBrightnessUi();
   if ($('#moreDecodeSummary')) {
     $('#moreDecodeSummary').textContent = `${DECODE_ROUTE_LABELS[state.player.decodeRoute || 'auto'] || '智能最优'} ›`;
   }
@@ -16051,6 +16235,7 @@ function bindMoreToolsPopover() {
     });
   });
   $('#moreBrightnessRange')?.addEventListener('input', (e) => {
+    if(!softwarePlayerBrightnessAvailable()){syncPlayerBrightnessUi();return;}
     applyPlayerBrightness(Number(e.target.value));
     resetPopoverIdleTimer();
   });
@@ -17512,15 +17697,14 @@ function bindPlayerControls() {
   let lastTouchTapTs = 0;
   let lastTouchTapX = 0;
   let singleTapTimer = null;
-  let brightnessVal = 1.0;
   let brightnessOsdTimer = null;
 
   const showBrightnessOsd = (val) => {
-    const pct = Math.round(val * 100);
+    const pct = clampPlayerBrightness(val);
     const osd = $('#brightnessOsd');
     const fill = $('#brightnessOsdFill');
     const lbl = $('#brightnessOsdPct');
-    if (fill) fill.style.width = `${pct}%`;
+    if (fill) fill.style.width = `${((pct-50)/80)*100}%`;
     if (lbl) lbl.textContent = `${pct}%`;
     if (osd) osd.classList.add('is-visible');
     clearTimeout(brightnessOsdTimer);
@@ -17555,7 +17739,7 @@ function bindPlayerControls() {
         mode: null, // 'seek' | 'vol' | 'bright' | 'ignore'
         startTime: videoEl.currentTime || 0,
         startVol: videoEl.volume ?? 0.85,
-        startBright: brightnessVal,
+        startBright: clampPlayerBrightness(state.player.brightnessPct),
         wasHudHidden: stage.classList.contains('hud-hidden'),
         moved: false,
         targetSec: videoEl.currentTime || 0,
@@ -17630,10 +17814,15 @@ function bindPlayerControls() {
       videoEl.muted = nextVol === 0;
       syncVolumeIcons({ showOsd: true });
     } else if (touchGesture.mode === 'bright') {
-      brightnessVal = Math.max(0.35, Math.min(1.25, touchGesture.startBright - dy / Math.max(180, rect.height * 0.55)));
-      videoEl.style.filter = brightnessVal === 1.0 ? '' : `brightness(${brightnessVal.toFixed(2)})`;
-      if (webglCanvas) webglCanvas.style.filter = videoEl.style.filter;
-      showBrightnessOsd((brightnessVal - 0.35) / 0.90);
+      if(!softwarePlayerBrightnessAvailable()){
+        if(!touchGesture.brightnessUnavailableNotified){
+          touchGesture.brightnessUnavailableNotified=true;
+          showGestureToast('当前原生播放器不支持软件亮度调节',1200);
+        }
+        return;
+      }
+      const pct=applyPlayerBrightness(touchGesture.startBright - 100*dy/Math.max(180, rect.height*0.55));
+      showBrightnessOsd(pct);
     }
   });
 
@@ -18116,7 +18305,8 @@ function bindGlobalEvents() {
     const cwDetail = e.target.closest('[data-cw-detail]');
     if (cwDetail) {
       e.stopPropagation();
-      openDetail(cwDetail.dataset.kind, cwDetail.dataset.cwDetail);
+      const migrationReview=(state.continueWatching||[]).find(c=>c.id===cwDetail.dataset.migrationReviewId&&isImportedMigrationHistory(c));
+      openDetail(cwDetail.dataset.kind, cwDetail.dataset.cwDetail,{migrationReview});
       return;
     }
     const quick = e.target.closest('[data-quick-play]');
@@ -19077,7 +19267,7 @@ function initPlatformBridge() {
           audioHint: aud.audioTracks?.length ? `${aud.audioTracks.length} 条音轨` : '默认音轨',
         };
       },
-      selectSubtitle: (id) => subtitleCtrl.selectTrack(id === '-1' ? 'off' : String(id), activeStreamProxyTokenPrefix),
+      selectSubtitle: (id) => { clearTrackSubtitleRestore(); return subtitleCtrl.selectTrack(id === '-1' ? 'off' : String(id), activeStreamProxyTokenPrefix); },
       setSubSize: (size) => subtitleCtrl.setPrefs({ size }),
       adjustSubDelay: (delta) => {
         const cur = Number(subtitleCtrl.getState().delaySec || 0);
@@ -19088,11 +19278,7 @@ function initPlatformBridge() {
         audioTrackCtrl.selectAudioTrack(id, {
           hls: state.player.hls,
           videoEl,
-          onNeedRemuxAudioIdx: async (streamIndex) => {
-            state.player.selectedAudioIdx = streamIndex;
-            state.player.decodeRoute = 'remux_aac';
-            await loadActiveStream(getActivePlaybackTime(), { manualLine: true });
-          },
+          onNeedRemuxAudioIdx: requestRemuxAudioTrack,
         }),
     },
     seekBy: (sec) => seekBy(sec),

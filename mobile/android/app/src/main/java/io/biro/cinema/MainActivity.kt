@@ -5,6 +5,9 @@ import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -13,18 +16,29 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
 import android.util.Rational
+import android.util.Log
 import android.view.HapticFeedbackConstants
+import android.view.Gravity
 import android.view.View
 import android.webkit.JavascriptInterface
+import android.webkit.ConsoleMessage
+import android.webkit.WebResourceError
+import android.webkit.WebResourceResponse
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Button
+import android.widget.ProgressBar
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
@@ -32,19 +46,38 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.Proxy
+import java.net.URL
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var rootContainer: FrameLayout
+    private lateinit var startupOverlay: LinearLayout
+    private lateinit var startupText: TextView
+    private lateinit var startupProgress: ProgressBar
+    private lateinit var startupRetry: Button
+    private var startupGeneration: Long = 0
+    private var startupReady = false
+    private var startupFailed = false
+    private var rendererTerminated = false
+    private lateinit var migrationDocuments: MigrationDocuments
+    private val debugApp: Boolean get() =
+        (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val ocrExecutor = Executors.newSingleThreadExecutor()
     private var textRecognizerInitialized = false
@@ -59,7 +92,7 @@ class MainActivity : AppCompatActivity() {
     private var backendPort = 0
     private fun isBackendPage(url: String?): Boolean {
         val u = url?.let { Uri.parse(it) } ?: return false
-        return backendPort > 0 && u.scheme == "http" && u.host == "127.0.0.1" && u.port == backendPort
+        return backendPort == MIGRATION_BACKEND_PORT && u.scheme == "http" && u.host == "127.0.0.1" && u.userInfo == null && u.port == MIGRATION_BACKEND_PORT
     }
     private var isDarkTheme: Boolean = true
     private var pipAspectW: Int = 16
@@ -67,12 +100,21 @@ class MainActivity : AppCompatActivity() {
     private var multicastLock: WifiManager.MulticastLock? = null
 
     companion object {
-        private const val ASSET_VERSION = "1.0.16-r1"
+        private const val ASSET_VERSION = "1.0.16-migration-r1"
+        private const val MIGRATION_BACKEND_PORT = 18790
+        // Unpredictable per app process/backend lifetime. Not logged, persisted,
+        // returned by public GET, or injected into non-owned-origin frames.
+        private val migrationNonce: String by lazy {
+            val bytes = ByteArray(32)
+            SecureRandom().nextBytes(bytes)
+            Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        migrationDocuments = MigrationDocuments(this) // Register SAF callbacks before STARTED.
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = Color.TRANSPARENT
@@ -86,6 +128,7 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#050608"))
         }
 
+        WebView.setWebContentsDebuggingEnabled(debugApp)
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#050608"))
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -113,6 +156,7 @@ class MainActivity : AppCompatActivity() {
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    if (isBackendPage(url)) beginStartupAttempt()
                     // A new page cannot inherit the previous HTML player's PiP intent.
                     isPlayerOpen = false
                     playbackRunning = false
@@ -122,9 +166,40 @@ class MainActivity : AppCompatActivity() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (!isBackendPage(url)) return
+                    startupLog("page-finished")
                     injectNativeBootstrap()
                     platformMonitor.publish(force = true)
                     pushSafeAreaInsets()
+                    verifyStartupDom(startupGeneration, SystemClock.elapsedRealtime() + 12000)
+                }
+
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    super.onPageCommitVisible(view, url)
+                    if (isBackendPage(url)) startupLog("page-commit-visible")
+                }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    if (request.isForMainFrame && isBackendPage(request.url.toString())) {
+                        startupLog("main-frame-network-error code=${error.errorCode}")
+                        showStartupFailure("本机界面加载失败，请重试。")
+                    }
+                }
+
+                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                    if (request.isForMainFrame && isBackendPage(request.url.toString())) {
+                        startupLog("main-frame-http-error code=${response.statusCode}")
+                        showStartupFailure("本机界面资源不可用，请重试。")
+                    }
+                }
+
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    rendererTerminated = true
+                    startupLog("renderer-gone")
+                    if (::migrationDocuments.isInitialized) runCatching { migrationDocuments.close(view) }
+                    rootContainer.removeView(view)
+                    view.destroy()
+                    showStartupFailure("界面渲染进程已停止，请重新打开界面。")
+                    return true
                 }
 
                 override fun shouldOverrideUrlLoading(
@@ -134,7 +209,19 @@ class MainActivity : AppCompatActivity() {
                     return !isBackendPage(request?.url?.toString())
                 }
             }
-            webChromeClient = WebChromeClient()
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(message: ConsoleMessage?): Boolean {
+                    if (debugApp && message != null && (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR ||
+                        message.messageLevel() == ConsoleMessage.MessageLevel.WARNING)) {
+                        // Debug only: log level/line and controlled marker, not arbitrary
+                        // URLs, accounts, titles, console payloads or nonce values.
+                        val marker = BiroStartupGestureProbe.allowedConsoleMarker(debugApp, message.message()) ?: "js-console"
+                        startupLog("$marker level=${message.messageLevel()} line=${message.lineNumber()}")
+                    }
+                    // Never let the default WebView logger echo arbitrary JS payloads.
+                    return message != null
+                }
+            }
         }
 
         rootContainer.addView(
@@ -144,7 +231,24 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        attachStartupOverlay()
         setContentView(rootContainer)
+        if (::migrationDocuments.isInitialized && packageName == "io.biro.cinema.mobile") {
+            val migrationBridgeReady = runCatching { migrationDocuments.install(webView) }.getOrDefault(false)
+            startupLog(if (migrationBridgeReady) "migration-documents-installed" else "migration-documents-unsupported")
+        }
+        // Official document-start API (AndroidX WebKit 1.9+, runtime feature guard).
+        // Bootstrap only the exact new app origin and the top-level frame.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            try {
+                WebViewCompat.addDocumentStartJavaScript(
+                    webView, nativeBootstrapScript(), setOf("http://127.0.0.1:$MIGRATION_BACKEND_PORT"),
+                )
+                startupLog("document-start-bridge-installed")
+            } catch (_: Throwable) {
+                startupLog("document-start-fallback")
+            }
+        } else startupLog("document-start-unsupported")
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, insets ->
             pushSafeAreaInsets(insets)
@@ -155,6 +259,7 @@ class MainActivity : AppCompatActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (rendererTerminated || !startupReady) { finish(); return }
                     webView.evaluateJavascript(
                         "(function(){return Boolean(window.__biroHandleBack && window.__biroHandleBack());})()",
                     ) { result ->
@@ -176,11 +281,18 @@ class MainActivity : AppCompatActivity() {
         )
 
         platformMonitor = BiroPlatformMonitor(this) { payload ->
-            if (isBackendPage(webView.url)) {
+            if (!rendererTerminated && isBackendPage(webView.url)) {
                 webView.evaluateJavascript("window.__BIRO_PLATFORM_SNAPSHOT__=$payload;window.dispatchEvent(new CustomEvent('biro-platform-snapshot',{detail:window.__BIRO_PLATFORM_SNAPSHOT__}));", null)
             }
         }
         platformMonitor.start()
+        val coreStartupGeneration=++startupGeneration
+        webView.postDelayed({
+            if (startupGeneration==coreStartupGeneration && !startupReady && !startupFailed && backendPort==0) {
+                startupLog("embedded-start-timeout")
+                showStartupFailure("内置核心启动超过预期，请重新打开。")
+            }
+        },30000)
         bootRustServer()
         acquireMulticastLock()
     }
@@ -213,6 +325,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        startupGeneration++
+        if (::migrationDocuments.isInitialized && ::webView.isInitialized && !rendererTerminated)
+            runCatching { migrationDocuments.close(webView) }
         if (::platformMonitor.isInitialized) platformMonitor.close()
         ioExecutor.shutdown()
         try {
@@ -310,42 +425,154 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun startupLog(event: String) {
+        if (debugApp) Log.d("BiroStartup", event)
+    }
+
+    private fun attachStartupOverlay() {
+        startupOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#050608"))
+            val pad = (24 * resources.displayMetrics.density).toInt()
+            setPadding(pad, pad, pad, pad)
+        }
+        startupProgress = ProgressBar(this)
+        startupText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            gravity = Gravity.CENTER
+            text = "正在启动 Biro…"
+        }
+        startupRetry = Button(this).apply {
+            text = "重新打开"
+            visibility = View.GONE
+            setOnClickListener { recreate() }
+        }
+        startupOverlay.addView(startupProgress)
+        startupOverlay.addView(startupText)
+        startupOverlay.addView(startupRetry)
+        rootContainer.addView(startupOverlay, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+    }
+
+    private fun beginStartupAttempt() {
+        if (rendererTerminated || isFinishing || isDestroyed) return
+        val generation = ++startupGeneration
+        startupReady = false
+        startupFailed = false
+        startupOverlay.visibility = View.VISIBLE
+        startupProgress.visibility = View.VISIBLE
+        startupRetry.visibility = View.GONE
+        startupText.text = "正在加载 Biro 界面…"
+        startupLog("startup-attempt")
+        webView.postDelayed({
+            if (startupGeneration == generation && !startupReady && !startupFailed && !rendererTerminated) {
+                startupLog("visible-shell-timeout")
+                showStartupFailure("界面尚未成功绘制，请重新打开。")
+            }
+        }, 15000)
+    }
+
+    private fun showStartupFailure(message: String) {
+        if (isFinishing || isDestroyed || !::startupOverlay.isInitialized) return
+        startupGeneration++
+        startupReady = false
+        startupFailed = true
+        startupOverlay.visibility = View.VISIBLE
+        startupProgress.visibility = View.GONE
+        startupText.text = message
+        startupRetry.visibility = View.VISIBLE
+    }
+
+    private fun verifyStartupDom(generation: Long, deadlineMs: Long) {
+        if (generation != startupGeneration || rendererTerminated || startupFailed ||
+            isFinishing || isDestroyed || !isBackendPage(webView.url)) return
+        // Only bounded booleans and shell child count in production. The
+        // optional true-touch fixture probe exists in the debug source set.
+        val gestureFields = BiroStartupGestureProbe.domFields(debugApp)
+        val js = """
+            (function(){
+              const main=document.getElementById('appMain');
+              const nav=document.getElementById('mobileTabBar');
+              const visible=x=>!!x && getComputedStyle(x).display!=='none' && getComputedStyle(x).visibility!=='hidden' && x.getBoundingClientRect().width>0 && x.getBoundingClientRect().height>0;
+              const bridge=window.__BIRO_NATIVE__ && window.__BIRO_NATIVE__.platform==='android';
+              const status={ready:document.readyState==='complete',body:!!document.body,main:!!main,children:main?main.childElementCount:0,nav:visible(nav),bridge:!!bridge,viewport:innerWidth>0&&innerHeight>0};
+              $gestureFields
+              return JSON.stringify(status);
+            })()
+        """.trimIndent()
+        webView.evaluateJavascript(js) { raw ->
+            if (generation != startupGeneration || rendererTerminated || startupFailed || isFinishing || isDestroyed) return@evaluateJavascript
+            val result = try {
+                (JSONTokener(raw ?: "null").nextValue() as? String)?.let { JSONObject(it) }
+            } catch (_: Throwable) { null }
+            val domReady = result?.let { it.optBoolean("ready") && it.optBoolean("body") &&
+                it.optBoolean("main") && it.optInt("children") > 0 && it.optBoolean("nav") &&
+                it.optBoolean("bridge") && it.optBoolean("viewport") } ?: false
+            if (domReady) {
+                startupLog("BIRO_STARTUP_DOM_READY")
+                BiroStartupGestureProbe.touchTargetMarker(debugApp, result, webView)?.let(::startupLog)
+                webView.postVisualStateCallback(generation, object : WebView.VisualStateCallback() {
+                    override fun onComplete(requestId: Long) {
+                        if (requestId == startupGeneration && !rendererTerminated && !startupFailed && !isFinishing && !isDestroyed) {
+                            startupReady = true
+                            startupOverlay.visibility = View.GONE
+                            startupLog("BIRO_STARTUP_VISUAL_READY")
+                        }
+                    }
+                })
+            } else if (SystemClock.elapsedRealtime() < deadlineMs) {
+                webView.postDelayed({ verifyStartupDom(generation, deadlineMs) }, 250)
+            } else {
+                startupLog("dom-ready-timeout")
+                showStartupFailure("界面资源未成功初始化，请重新打开。")
+            }
+        }
+    }
+
     private fun bootRustServer() {
         ioExecutor.execute {
-            val dataDir = File(filesDir, "biro_data").apply { mkdirs() }
-            val webDir = File(filesDir, "biro_web")
-            val shadersDir = File(dataDir, "shaders")
-            val versionMarker = File(webDir, ".biro_ver")
-            val currentMarker = if (versionMarker.exists()) versionMarker.readText().trim() else ""
-
-            if (currentMarker != ASSET_VERSION) {
-                webDir.deleteRecursively()
-                copyAssetDir("web", webDir)
-                copyAssetDir("shaders", shadersDir)
-                versionMarker.writeText(ASSET_VERSION)
-            }
-
-            val port = BiroNative.nativeStartServer(
-                dataDir.absolutePath,
-                webDir.absolutePath,
-                18789,
-                "Biro-Android-${Build.MODEL}",
-            )
-
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                if (port > 0) {
-                    backendPort = port
-                    webView.loadUrl("http://127.0.0.1:$port/")
-                } else {
-                    webView.loadDataWithBaseURL(
-                        null,
-                        "<html><body style='background:#050608;color:#fff;font-family:sans-serif;padding:48px 24px;text-align:center'><h2>Biro 核心启动失败</h2><p>请重启应用重试</p></body></html>",
-                        "text/html",
-                        "utf-8",
-                        null,
-                    )
+            try {
+                val dataDir = File(filesDir, "biro_data").apply { mkdirs() }
+                val webDir = File(filesDir, "biro_web")
+                val shadersDir = File(dataDir, "shaders")
+                val versionMarker = File(webDir, ".biro_ver")
+                fun hasBundle(): Boolean = File(webDir, "index.html").isFile &&
+                    File(webDir, "app.js").isFile && File(webDir, "styles.css").isFile &&
+                    File(webDir, "mobile.css").isFile
+                val currentMarker = if (versionMarker.exists()) versionMarker.readText().trim() else ""
+                if (currentMarker != ASSET_VERSION || !hasBundle()) {
+                    // This app-private directory contains packaged web assets only, not user/library data.
+                    if (webDir.exists() && !webDir.deleteRecursively()) throw IllegalStateException("asset cache replacement failed")
+                    copyAssetDir("web", webDir)
+                    copyAssetDir("shaders", shadersDir)
+                    if (!hasBundle()) throw IllegalStateException("bundled UI incomplete")
+                    versionMarker.writeText(ASSET_VERSION)
                 }
+                startupLog("bundled-ui-validated")
+                if (packageName != "io.biro.cinema.mobile") throw IllegalStateException("wrong migration application identity")
+                val port = BiroNative.nativeStartServerWithMigrationNonce(
+                    dataDir.absolutePath, webDir.absolutePath, MIGRATION_BACKEND_PORT,
+                    "Biro-Android-Migration-${Build.MODEL}", migrationNonce,
+                )
+                if (port > 0 && port != MIGRATION_BACKEND_PORT) BiroNative.nativeStopServer()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (port == MIGRATION_BACKEND_PORT) {
+                        backendPort = MIGRATION_BACKEND_PORT
+                        startupLog("embedded-bound-fixed-origin")
+                        beginStartupAttempt()
+                        webView.loadUrl("http://127.0.0.1:$MIGRATION_BACKEND_PORT/")
+                    } else {
+                        backendPort = 0
+                        startupLog("embedded-start-failed")
+                        showStartupFailure("新版固定本机服务端口不可用；不会连接旧版。请重试。")
+                    }
+                }
+            } catch (error: Throwable) {
+                startupLog("asset-or-core-start-failure type=${error.javaClass.simpleName}")
+                runOnUiThread { showStartupFailure("内置界面或核心启动失败，请重新打开。") }
             }
         }
     }
@@ -370,10 +597,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun injectNativeBootstrap() {
+    private fun nativeBootstrapScript(): String {
         val isTablet = resources.configuration.smallestScreenWidthDp >= 600
-        val js = """
+        val startupJsHooks = BiroStartupGestureProbe.nativeJavascript(debugApp)
+        return """
             (function(){
+              if (window.top !== window) return;
+              if (window.__BIRO_ANDROID_BOOTSTRAPPED__) {
+                if (window.__biroRefreshPlatform) window.__biroRefreshPlatform();
+                return;
+              }
+              $startupJsHooks
               const pendingOcr = new Map();
               let ocrSeq = 1;
               window.__biroNativeOcrResolve = function(id, lines) {
@@ -385,6 +619,10 @@ class MainActivity : AppCompatActivity() {
               };
               window.__BIRO_NATIVE__ = {
                 platform: 'android',
+                applicationId: ${JSONObject.quote(packageName)},
+                updateChannel: 'android-mobile-v2',
+                legacyApplicationId: 'io.biro.cinema',
+                migrationNonce: ${JSONObject.quote(migrationNonce)},
                 isIpad: false,
                 isTablet: ${if (isTablet) "true" else "false"},
                 iosVersion: 0,
@@ -411,8 +649,8 @@ class MainActivity : AppCompatActivity() {
                 openSystemCast: function() {
                   try { return Boolean(BiroAndroidBridge.openSystemCast()); } catch (e) { return false; }
                 },
-                installApk: function(localPath) {
-                  try { return Boolean(BiroAndroidBridge.installApk(String(localPath || ''))); } catch (e) { return false; }
+                installApk: function(localPath, digest, version) {
+                  try { return Boolean(BiroAndroidBridge.installApk(String(localPath || ''),String(digest || ''),String(version || ''))); } catch (e) { return false; }
                 },
                 openExternalUrl: function(url) {
                   try { BiroAndroidBridge.openExternalUrl(String(url || '')); } catch (e) {}
@@ -450,15 +688,19 @@ class MainActivity : AppCompatActivity() {
                 window.__biroPipPlaybackObserver = true;
                 syncPlaying();
               }
+              window.__BIRO_ANDROID_BOOTSTRAPPED__ = true;
               if (window.__biroRefreshPlatform) window.__biroRefreshPlatform();
             })();
         """.trimIndent()
-        webView.evaluateJavascript(js, null)
+    }
+
+    private fun injectNativeBootstrap() {
+        if (!rendererTerminated && isBackendPage(webView.url)) webView.evaluateJavascript(nativeBootstrapScript(), null)
     }
 
     private fun resolveOcr(reqId: Int, jsonArrayStr: String) {
         runOnUiThread {
-            if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+            if (!isFinishing && !isDestroyed && !rendererTerminated && ::webView.isInitialized) {
                 webView.evaluateJavascript(
                     "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve($reqId, $jsonArrayStr);",
                     null,
@@ -468,6 +710,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pushSafeAreaInsets(insetsOpt: WindowInsetsCompat? = null) {
+        if (rendererTerminated) return
         val insets = insetsOpt ?: ViewCompat.getRootWindowInsets(rootContainer) ?: return
         val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
@@ -726,20 +969,88 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        @JavascriptInterface
-        fun installApk(localPath: String): Boolean {
-            val apkFile = File(localPath)
-            if (!apkFile.exists() || !apkFile.isFile) {
-                runOnUiThread {
-                    webView.evaluateJavascript(
-                        "window.dispatchEvent(new CustomEvent('biro-toast',{detail:'未找到已下载的 APK 安装包'}));",
-                        null,
-                    )
-                }
-                return false
+        private fun installRejected(): Boolean {
+            runOnUiThread {
+                webView.evaluateJavascript(
+                    "window.dispatchEvent(new CustomEvent('biro-toast',{detail:'APK 官方摘要、包名、版本或签名校验失败；请查看官方发布页。'}));",
+                    null,
+                )
             }
+            return false
+        }
+
+        private fun sha256File(file: File): String {
+            val digest=MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { stream ->
+                val buffer=ByteArray(65536)
+                while(true){val n=stream.read(buffer);if(n<0)break;digest.update(buffer,0,n)}
+            }
+            return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        }
+
+        @Suppress("DEPRECATION")
+        private fun verifiedSignerSet(info: PackageInfo): Set<String> {
+            val signatures=if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.P)info.signingInfo?.apkContentsSigners else info.signatures
+            return signatures?.map { sig ->
+                MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+                    .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            }?.toSet() ?: emptySet()
+        }
+
+        // A bridge caller cannot validate an arbitrary private file by
+        // supplying its own digest: the in-process official updater must
+        // confirm the exact currently ready package, version and path.
+        private fun officialApkHandoff(path: File, digest: String, version: String): Boolean {
+            if(backendPort!=MIGRATION_BACKEND_PORT||packageName!="io.biro.cinema.mobile")return false
+            val connection=(URL("http://127.0.0.1:$backendPort/api/updater/install").openConnection(Proxy.NO_PROXY) as HttpURLConnection)
+            return try{
+                connection.requestMethod="POST"
+                connection.instanceFollowRedirects=false
+                connection.connectTimeout=3000
+                connection.readTimeout=20000
+                connection.doOutput=true
+                connection.setRequestProperty("Content-Type","application/json")
+                val body=JSONObject().put("confirmed",true).put("version",version).put("sha256",digest).toString().toByteArray(Charsets.UTF_8)
+                connection.setFixedLengthStreamingMode(body.size)
+                connection.outputStream.use{it.write(body)}
+                if(connection.responseCode!=200)return false
+                val bytes=connection.inputStream.use{input->
+                    val output=java.io.ByteArrayOutputStream()
+                    val buffer=ByteArray(4096)
+                    while(true){val n=input.read(buffer);if(n<0)break;if(output.size()+n>65536)return false;output.write(buffer,0,n)}
+                    output.toByteArray()
+                }
+                val reply=JSONObject(String(bytes,Charsets.UTF_8))
+                reply.optBoolean("ok")&&reply.optString("action")=="android_apk_intent"&&
+                    reply.optString("application_id")=="io.biro.cinema.mobile"&&reply.optString("update_channel")=="android-mobile-v2"&&
+                    reply.optString("version")==version&&reply.optString("sha256").equals(digest,true)&&
+                    File(reply.optString("local_path")).canonicalFile==path
+            }catch(_:Throwable){false}finally{connection.disconnect()}
+        }
+
+        @Suppress("DEPRECATION")
+        @JavascriptInterface
+        fun installApk(localPath: String, expectedSha256: String, expectedVersion: String): Boolean {
+            val apkFile=try{
+                val root=File(filesDir,"biro_data/updates").canonicalFile
+                val file=File(localPath).canonicalFile
+                if(!expectedSha256.matches(Regex("[0-9a-fA-F]{64}"))||
+                    !expectedVersion.matches(Regex("(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)"))||
+                    file.parentFile!=root||file.name!="Biro-Android-Mobile-$expectedVersion-arm64.apk"||!file.isFile)return installRejected()
+                if(!officialApkHandoff(file,expectedSha256,expectedVersion)||!sha256File(file).equals(expectedSha256,true))return installRejected()
+                val flags=if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.P)PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+                val existing=packageManager.getPackageInfo(packageName,flags)
+                val archive=packageManager.getPackageArchiveInfo(file.path,flags)?:return installRejected()
+                val existingCode=if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.P)existing.longVersionCode else existing.versionCode.toLong()
+                val archiveCode=if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.P)archive.longVersionCode else archive.versionCode.toLong()
+                val expectedSigners=verifiedSignerSet(existing)
+                if(packageName!="io.biro.cinema.mobile"||archive.packageName!=packageName||archive.versionName!=expectedVersion||archiveCode<=existingCode||
+                    expectedSigners.isEmpty()||verifiedSignerSet(archive)!=expectedSigners)return installRejected()
+                file
+            }catch(_:Throwable){return installRejected()}
             runOnUiThread {
                 try {
+                    if(rendererTerminated||!isBackendPage(webView.url))return@runOnUiThread
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
                         val permIntent = Intent(
                             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,

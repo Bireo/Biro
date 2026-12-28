@@ -30,6 +30,16 @@ export function detectUpdaterPlatform() {
   return 'web';
 }
 
+export function isAndroidMobileUpdateChannel(){
+  const native=window.__BIRO_NATIVE__;
+  return native?.applicationId==='io.biro.cinema.mobile'&&native?.updateChannel==='android-mobile-v2';
+}
+function androidMobileAssetMatches(data){
+  const version=String(data.latest_version||'');
+  return isAndroidMobileUpdateChannel()&&/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(version)&&
+    data.asset?.filename===`Biro-Android-Mobile-${version}-arm64.apk`;
+}
+
 function normalizeNotes(raw) {
   if (Array.isArray(raw)) {
     return raw.map((x) => String(x ?? '').replace(/^\s*[-*•]\s*/, '').trim()).filter(Boolean);
@@ -128,6 +138,7 @@ function toast(msg, ms) {
 export function getUpdaterState() {
   return {
     ...state,
+    android_mobile_channel: isAndroidMobileUpdateChannel(),
     notes: Array.isArray(state.notes) ? state.notes.slice() : [],
   };
 }
@@ -195,6 +206,10 @@ function mergePayload(rawData, { preserveActiveDownload = false } = {}) {
     if (Number.isFinite(Number(data.downloaded_bytes))) next.downloaded_bytes = Math.max(0, Number(data.downloaded_bytes));
     if (Number.isFinite(Number(data.total_bytes))) next.total_bytes = Math.max(0, Number(data.total_bytes));
     if (data.error !== undefined) next.error = String(data.error || '');
+  }
+  if(next.platform==='android'&&!androidMobileAssetMatches(next)){
+    next.download_allowed=false;next.has_update=false;next.asset=null;next.local_path='';
+    if(['ready','downloading','verifying'].includes(next.stage))next.stage='idle';
   }
   state = next;
 }
@@ -316,6 +331,12 @@ export function openExternalLink(url) {
 
 export async function checkForUpdates({ force = false, silent = true } = {}) {
   const platform = detectUpdaterPlatform();
+  if(platform==='android'&&!isAndroidMobileUpdateChannel()){
+    stopPolling();state={...state,platform,stage:'idle',has_update:false,trusted_release:false,download_allowed:false,asset:null,
+      local_path:'',latest_version:'',release_url:OFFICIAL_RELEASES,error:''};notify();
+    if(!silent)toast('旧版 Android 与新版分开安装，不通过原应用覆盖升级。请查看官方发布页及备份迁移说明。');
+    return getUpdaterState();
+  }
   const wasBusy = state.stage === 'downloading' || state.stage === 'verifying';
   state = {
     ...state,
@@ -357,6 +378,8 @@ export async function checkForUpdates({ force = false, silent = true } = {}) {
         toast(`发现官方版本 v${state.latest_version}，请查看发布页或下载校验`);
       } else if (state.error) {
         toast(`检查更新失败：${state.error}`);
+      } else if(platform==='android'&&state.trusted_release&&!state.asset){
+        toast('官方当前未提供可核验的新版 Android 频道安装包');
       } else {
         toast(state.trusted_release?`当前 v${state.current_version} 已是最新版本`:'当前无法确认官方版本');
       }
@@ -398,7 +421,7 @@ async function pollDownloadStatus() {
 export async function startAppUpdateDownload(mirror = 'auto') {
   const platform = state.platform || detectUpdaterPlatform();
   if(!['windows','android'].includes(platform)||!state.trusted_release||!state.download_allowed||
-      !/^[a-f0-9]{64}$/i.test(state.asset?.sha256||'')){
+      (platform==='android'&&!androidMobileAssetMatches(state))||!(/^[a-f0-9]{64}$/i.test(state.asset?.sha256||''))){
     toast('未有可验证的官方安装包，请查看官方发布页');return getUpdaterState();
   }
   stopPolling();
@@ -479,6 +502,7 @@ export async function installDownloadedUpdate(){
     return {ok:true,action:'official_release_page'};
   }
   const version=state.latest_version,sha=state.asset?.sha256;
+  if(platform==='android'&&!androidMobileAssetMatches(state)){toast('安装包不属于当前新版 Android 并行频道');return {ok:false,error:'android_channel_mismatch'};}
   if(state.stage!=='ready'||!state.trusted_release||!version||!(/^[a-f0-9]{64}$/i.test(sha||''))){
     toast('安装包尚未通过官方摘要验证');return {ok:false,error:'not_verified'};
   }

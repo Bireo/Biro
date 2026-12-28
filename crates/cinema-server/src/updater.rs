@@ -196,7 +196,7 @@ fn stable_tag(raw:&str)->Option<&str>{
 fn platform_filename(platform:&str,version:&str)->Option<String>{
     match platform{
         "windows"=>Some(format!("Biro_{version}_x64-setup.exe")),
-        "android"=>Some(format!("Biro-Android-{version}.apk")),
+        "android"=>Some(format!("Biro-Android-Mobile-{version}-arm64.apk")),
         "ios"=>Some(format!("Biro-iOS-{version}.ipa")),
         _=>None,
     }
@@ -486,8 +486,10 @@ impl UpdateManager {
     }
 
     fn apply_manifest_to_state(&self, manifest: &UpdateManifest, platform: &str) -> UpdateState {
-        let has_update = is_newer_version(&manifest.version, APP_VERSION);
         let asset=manifest.platforms.get(platform).filter(|a|trusted_asset(manifest,platform,a)).cloned();
+        // The parallel Android package is its own channel. Other platforms or
+        // the old APK cannot be advertised as an Android update.
+        let has_update = is_newer_version(&manifest.version, APP_VERSION) && (platform!="android" || asset.is_some());
         let mirrors_resolved = asset
             .as_ref()
             .map(|a| resolve_mirrors_for_asset(&a.url, &manifest.mirrors, None))
@@ -1083,7 +1085,7 @@ impl UpdateManager {
         {json!({"ok":true,"action":"windows_verified_file","local_path":path.to_string_lossy(),"version":official.version,"sha256":asset.sha256,
             "signature_verified":false,"message":"已验证 GitHub 官方摘要；Biro 未验证 Authenticode 签名，不运行安装器。请核对系统发布者后手动决定。","release_url":official.release_url})}
         #[cfg(target_os="android")]
-        {json!({"ok":true,"action":"android_apk_intent","local_path":path.to_string_lossy(),"version":official.version,"sha256":asset.sha256,
+        {json!({"ok":true,"action":"android_apk_intent","application_id":"io.biro.cinema.mobile","update_channel":"android-mobile-v2","local_path":path.to_string_lossy(),"version":official.version,"sha256":asset.sha256,
             "message":"需要系统及原生包签名确认"})}
         #[cfg(not(any(target_os="windows",target_os="android")))]
         {json!({"ok":true,"action":"official_release_page","release_url":OFFICIAL_RELEASES_PAGE})}
@@ -1180,6 +1182,26 @@ mod tests {
         }
         let mut duplicate=body.clone();duplicate["assets"].as_array_mut().unwrap().push(body["assets"][0].clone());
         assert!(parse_official_release(&duplicate).unwrap().platforms.is_empty());
+    }
+    #[test]
+    fn android_parallel_channel_never_adopts_legacy_apk(){
+        let mut release=fixture_release();
+        let android_asset=|id:u64,name:&str|json!({"id":id,"url":format!("https://api.github.com/repos/Bireo/Biro/releases/assets/{id}"),
+            "browser_download_url":format!("https://github.com/Bireo/Biro/releases/download/v1.2.3/{name}"),
+            "state":"uploaded","name":name,"size":4,"digest":format!("sha256:{}",hex::encode(Sha256::digest(b"test")))});
+        let legacy="Biro-Android-1.2.3.apk";
+        let mobile="Biro-Android-Mobile-1.2.3-arm64.apk";
+        release["assets"].as_array_mut().unwrap().push(android_asset(201,legacy));
+        let legacy_only=parse_official_release(&release).unwrap();
+        assert!(!legacy_only.platforms.contains_key("android"));
+        assert_eq!(canonical_asset_platform(&format!("https://github.com/Bireo/Biro/releases/download/v1.2.3/{legacy}")),None);
+        release["assets"].as_array_mut().unwrap().push(android_asset(202,mobile));
+        let both=parse_official_release(&release).unwrap();
+        assert_eq!(both.platforms["android"].filename,mobile);
+        assert!(trusted_asset(&both,"android",&both.platforms["android"]));
+        let mut wrong_arch=fixture_release();
+        wrong_arch["assets"].as_array_mut().unwrap().push(android_asset(203,"Biro-Android-Mobile-1.2.3-x86_64.apk"));
+        assert!(!parse_official_release(&wrong_arch).unwrap().platforms.contains_key("android"));
     }
     #[test]
     fn mirror_urls_only_transfer_canonical_assets_and_fixed_destinations(){

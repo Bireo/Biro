@@ -138,50 +138,289 @@ def verify_png(path):
     metrics=png_metrics(path)
     assert metrics["visibly_nonuniform"],f"native screenshot central content blank: {metrics}"
     return metrics
+class DebugWebViewProbe:
+    """Read-only CDP introspection of the fresh debug emulator's own local page.
+    All selection/navigation/scroll/confirmation events are real ADB input."""
+    def __init__(self,bundle):
+        import socket,base64,hashlib
+        self.socket=None;self.buffer=b"";self.seq=0;self.port=18891
+        pid=run(["adb","shell","pidof",bundle],10).stdout.strip().split()
+        assert len(pid)==1 and pid[0].isdigit(),"exact WebView test process unavailable"
+        run(["adb","forward",f"tcp:{self.port}",f"localabstract:webview_devtools_remote_{pid[0]}"],15)
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        end=time.monotonic()+12
+        target=None
+        while time.monotonic()<end and target is None:
+            try:
+                with opener.open(f"http://127.0.0.1:{self.port}/json/list",timeout=2) as r:
+                    tabs=json.loads(r.read(1024*1024))
+                target=next((x for x in tabs if x.get("type")=="page" and urllib.parse.urlsplit(x.get("url","")).netloc=="127.0.0.1:18790"),None)
+            except Exception:pass
+            if target is None:time.sleep(.4)
+        assert target,"no exact local WebView debug target"
+        dest=urllib.parse.urlsplit(target["webSocketDebuggerUrl"])
+        assert dest.scheme=="ws" and dest.hostname in ("127.0.0.1","localhost") and dest.port==self.port and re.fullmatch(r"/devtools/page/[A-Za-z0-9_-]+",dest.path)
+        ws=socket.create_connection(("127.0.0.1",self.port),timeout=6);self.socket=ws
+        key=base64.b64encode(os.urandom(16)).decode("ascii")
+        ws.sendall((f"GET {dest.path} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode("ascii"))
+        while b"\r\n\r\n" not in self.buffer:
+            chunk=ws.recv(4096);assert chunk,"debugger handshake closed";self.buffer+=chunk;assert len(self.buffer)<65536
+        response,self.buffer=self.buffer.split(b"\r\n\r\n",1)
+        accept=base64.b64encode(hashlib.sha1((key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest())
+        assert b" 101 " in response.split(b"\r\n")[0] and accept in response
+    def take(self,n):
+        assert 0<=n<=1024*1024
+        while len(self.buffer)<n:
+            chunk=self.socket.recv(min(65536,n-len(self.buffer)));assert chunk,"WebView debug socket closed"
+            self.buffer+=chunk
+        data,self.buffer=self.buffer[:n],self.buffer[n:];return data
+    def send(self,data,opcode=1):
+        import struct
+        mask=os.urandom(4);n=len(data);assert n<=65535
+        size=bytes([128+n]) if n<126 else bytes([128+126])+struct.pack(">H",n)
+        self.socket.sendall(bytes([128+opcode])+size+mask+bytes(v^mask[i%4] for i,v in enumerate(data)))
+    def call(self,expression):
+        import struct
+        self.seq+=1
+        self.send(json.dumps({"id":self.seq,"method":"Runtime.evaluate","params":{"expression":expression,"returnByValue":True,"silent":True}}).encode("utf8"))
+        parts=b"";end=time.monotonic()+8
+        while time.monotonic()<end:
+            a,b=self.take(2);op=a&15;n=b&127
+            assert (b&128)==0,"unexpected masked debugger server frame"
+            if n==126:n=struct.unpack(">H",self.take(2))[0]
+            elif n==127:n=struct.unpack(">Q",self.take(8))[0]
+            data=self.take(n)
+            if op==9:self.send(data,10);continue
+            if op==8:raise RuntimeError("debugger closed")
+            if op in (0,1):parts+=data;assert len(parts)<=1024*1024
+            if not (a&128):continue
+            if not parts:continue
+            message=json.loads(parts);parts=b""
+            if message.get("id")!=self.seq:continue
+            assert "error" not in message and "exceptionDetails" not in message.get("result",{}),"read-only WebView probe failed"
+            return message["result"]["result"].get("value")
+        raise RuntimeError("read-only WebView query timeout")
+    def rect(self,selector):
+        # Return only geometric and interaction booleans, never page data or nonce.
+        sel=json.dumps(selector)
+        return self.call("(function(){const e=document.querySelector("+sel+");if(!e)return null;const r=e.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2,h=document.elementFromPoint(x,y);return {x,y,w:r.width,h:r.height,vw:innerWidth,vh:innerHeight,dpr:devicePixelRatio||1,hit:!!(h&&(h===e||e.contains(h))),enabled:!e.disabled};})()")
+    def close(self):
+        if self.socket:self.socket.close()
+        run(["adb","forward","--remove",f"tcp:{self.port}"],10,False)
+
+def android_migration_smoke(bundle,evidence,result,flush,shot,initial_ai_target,logs):
+    """Real native SAF + user-confirmed import and rollback of an owned synthetic
+    v1 JSON in disposable emulator storage. No actual user library/old app."""
+    assert "migration-documents-installed" in logs(),"exact-origin native SAF bridge unavailable"
+    result["migration_native_document_bridge"]=True
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for headers in ({"Content-Type":"application/json","Origin":"http://127.0.0.1:18790"},{"Content-Type":"application/json","Origin":"http://127.0.0.1:18790","X-Biro-Migration-Nonce":"A"*43}):
+        req=urllib.request.Request("http://127.0.0.1:18790/api/migration/receipts",data=b"{}",headers=headers,method="POST")
+        try:opener.open(req,timeout=5);raise AssertionError("unauthenticated migration unexpectedly available")
+        except urllib.error.HTTPError as e:assert e.code==403
+    result["migration_nonce_denies_missing_or_forged"]=True;flush()
+    fav_id="vod:series:biro-ci-legacy-favorite"
+    fake="CI_SYNTHETIC_PRIVATE_VALUE_NOT_TO_IMPORT"
+    fixture={"app":"Biro","version":1,"favorites":[{"id":fav_id,"title":"Biro CI Synthetic Legacy Favorite","kind":"series","year":"2026"}],"continueWatching":[],"settings":{},"sync_config":{"password":fake}}
+    def favorite_present():
+        backup=json.loads(local_get("/api/user-state/export",10))["backup"]
+        assert fake not in json.dumps(backup.get("sync_config",{})), "legacy private marker escaped migration"
+        return any(x.get("id")==fav_id for x in backup.get("favorites",[]))
+    assert not favorite_present(),"fixture favorite already present before preview"
+    filename="Biro-CI-Legacy-Fixture.json"
+    fixture_file=evidence/filename
+    fixture_file.write_text(json.dumps(fixture),encoding="utf8")
+    try:
+        run(["adb","shell","mkdir","-p","/sdcard/Download"],10)
+        run(["adb","push",str(fixture_file),"/sdcard/Download/"+filename],20)
+    finally:fixture_file.unlink(missing_ok=True)
+    probe=None
+    try:
+        probe=DebugWebViewProbe(bundle)
+        ai=probe.rect('[data-mtab="ai_short_drama"]')
+        assert ai and ai["w"]>0 and ai["h"]>0
+        offset=(initial_ai_target[0]-ai["x"]*ai["dpr"],initial_ai_target[1]-ai["y"]*ai["dpr"])
+        def display_point(x,y,dpr):
+            return int(offset[0]+x*dpr),int(offset[1]+y*dpr)
+        def tap(selector,attempts=11):
+            for _ in range(attempts):
+                r=probe.rect(selector)
+                if not r or r["w"]<=0 or r["h"]<=0:time.sleep(.4);continue
+                if r["hit"] and r["enabled"] and 0<=r["x"]<r["vw"] and 0<=r["y"]<r["vh"]:
+                    x,y=display_point(r["x"],r["y"],r["dpr"]);run(["adb","shell","input","tap",str(x),str(y)],10);time.sleep(.5);return
+                if not r["enabled"]:time.sleep(.5);continue
+                # Physical scroll only: vertically for ordinary panels, horizontally
+                # for the existing settings tab strip; never JS scroll/click.
+                if r["x"]>=r["vw"] or r["x"]<0:
+                    y=max(10,min(r["vh"]-10,r["y"]));a,b=(r["vw"]*.8,r["vw"]*.25) if r["x"]>=r["vw"] else (r["vw"]*.25,r["vw"]*.8)
+                    p1,p2=display_point(a,y,r["dpr"]),display_point(b,y,r["dpr"])
+                elif r["y"]>=r["vh"] or r["y"]<0:
+                    a,b=(r["vh"]*.72,r["vh"]*.27) if r["y"]>=r["vh"] else (r["vh"]*.27,r["vh"]*.72)
+                    p1,p2=display_point(r["vw"]*.5,a,r["dpr"]),display_point(r["vw"]*.5,b,r["dpr"])
+                else:time.sleep(.5);continue
+                run(["adb","shell","input","swipe",str(p1[0]),str(p1[1]),str(p2[0]),str(p2[1]),"350"],10);time.sleep(.4)
+            raise RuntimeError("actual on-screen migration target unavailable: "+selector)
+        def xml_tap(labels,attempts=5):
+            remote="/data/local/tmp/biro-ci-migration-window.xml"
+            for _ in range(attempts):
+                q=run(["adb","shell","uiautomator","dump",remote],25,False)
+                if q.returncode:continue
+                raw=run(["adb","shell","cat",remote],10,False)
+                if raw.returncode:continue
+                try:nodes=list(ET.fromstring(raw.stdout).iter("node"))
+                except ET.ParseError:continue
+                for node in nodes:
+                    label=(node.get("text","")+" "+node.get("content-desc","")+" "+node.get("resource-id","")).strip()
+                    if not any(word.lower() in label.lower() for word in labels):continue
+                    c=re.findall(r"\d+",node.get("bounds",""))
+                    if len(c)==4:
+                        x1,y1,x2,y2=map(int,c)
+                        if x2>x1 and y2>y1:
+                            run(["adb","shell","input","tap",str((x1+x2)//2),str((y1+y2)//2)],10);time.sleep(.5);return True
+                time.sleep(.4)
+            return False
+        tap('[data-mtab="profile"]');tap("#profOpenSettingsBtn");tap('[data-set-tab="system"]')
+        tap('[data-migration="pick"]')
+        rows=run(["adb","shell","dumpsys","activity","activities"],15).stdout.splitlines()
+        top=" ".join(x for x in rows if "ResumedActivity" in x or "topResumedActivity" in x).lower()
+        assert "documentsui" in top,"real Android SAF picker did not become foreground"
+        result["migration_native_saf_picker_open"]=True;shot("migration-picker");flush()
+        if not xml_tap([filename],2):
+            # DocumentsUI Recent may not yet index a freshly pushed file.
+            xml_tap(["show roots","open navigation drawer","显示根目录","打开导航抽屉"],2)
+            assert xml_tap(["Downloads","下载"],3),"native Downloads folder not accessible"
+            assert xml_tap([filename],4),"native synthetic backup file not selected"
+        tap('[data-migration="preview"]')
+        # Existing controller enables apply only after actual native-selected bytes
+        # and successful gated backend preview; this is a read-only state check.
+        end=time.monotonic()+12
+        while time.monotonic()<end:
+            r=probe.rect('[data-migration="apply"]')
+            if r and r["enabled"]:break
+            time.sleep(.3)
+        else:raise RuntimeError("actual native-selected backup preview not completed")
+        assert not favorite_present(),"migration preview wrote the library"
+        result["migration_native_preview_no_write"]=True;shot("migration-preview");flush()
+        tap('[data-migration="apply"]')
+        assert xml_tap(["确定","确认","OK","android:id/button1"],3),"actual explicit migration confirmation dialog unavailable"
+        end=time.monotonic()+12
+        while time.monotonic()<end and not favorite_present():time.sleep(.4)
+        assert favorite_present(),"actual native migration did not import synthetic favorite"
+        result["migration_native_import_verified"]=True;shot("migration-import");flush()
+        tap('[data-migration="receipts"]')
+        tap('[data-migration-receipt-list] button')
+        assert xml_tap(["确定","确认","OK","android:id/button1"],3),"actual explicit rollback dialog unavailable"
+        end=time.monotonic()+12
+        while time.monotonic()<end and favorite_present():time.sleep(.4)
+        assert not favorite_present(),"actual native rollback did not restore synthetic library"
+        result["migration_native_rollback_verified"]=True;shot("migration-rollback");flush()
+    finally:
+        if probe:probe.close()
+        run(["adb","shell","rm","-f","/sdcard/Download/"+filename],10,False)
+
 def android(apk:pathlib.Path,evidence:pathlib.Path):
+    global CORE_PORT
+    CORE_PORT=18790
+    bundle="io.biro.cinema.mobile"
+    activity=bundle+"/io.biro.cinema.MainActivity"
     evidence.mkdir(parents=True,exist_ok=True)
-    run(["adb","install","-t",str(apk)],120)
-    run(["adb","reverse",f"tcp:{FIXTURE_PORT}",f"tcp:{FIXTURE_PORT}"])
-    run(["adb","forward",f"tcp:{CORE_PORT}",f"tcp:{CORE_PORT}"])
-    # Fresh emulator only. Disable all guest radio routes; ADB reverse preserves localhost fixture.
-    run(["adb","shell","cmd","connectivity","airplane-mode","enable"])
-    run(["adb","shell","svc","wifi","disable"]);run(["adb","shell","svc","data","disable"])
-    assert run(["adb","shell","settings","get","global","airplane_mode_on"]).stdout.strip()=="1"
-    db=evidence/"seed-fixture.sqlite";seed(db)
-    run(["adb","shell","run-as",BUNDLE,"mkdir","-p","files/biro_data"])
-    with db.open("rb") as fp:subprocess.run(["adb","shell","-T",f"run-as {BUNDLE} sh -c 'cat > files/biro_data/cinema.db'"],stdin=fp,check=True,timeout=30)
-    db.unlink()  # Never upload DBs, even synthetic ones.
-    activity=f"{BUNDLE}/.MainActivity"
-    run(["adb","shell","am","start","-W","-n",activity],60)
-    result=core_probe()
-    time.sleep(2)
-    resumed=run(["adb","shell","dumpsys","activity","activities"]).stdout
-    assert BUNDLE in "\n".join(x for x in resumed.splitlines() if "ResumedActivity" in x or "topResumedActivity" in x)
-    png(evidence/"android-native-start.png",["adb","exec-out","screencap","-p"])
-    nav=False
-    for _ in range(3):
-        dumped=run(["adb","shell","uiautomator","dump","/sdcard/biro-ci-window.xml"],30,False)
-        if dumped.returncode:continue
-        xml=run(["adb","shell","cat","/sdcard/biro-ci-window.xml"],15).stdout
-        try:nodes=list(ET.fromstring(xml).iter("node"))
-        except ET.ParseError:continue
-        assert any(x.get("class")=="android.webkit.WebView" or x.get("package")==BUNDLE for x in nodes),"native hierarchy lacked Biro/WebView"
-        for node in nodes:
-            label=(node.get("text","")+" "+node.get("content-desc","")).replace(" ","")
-            if "AI短剧" not in label:continue
-            coords=re.findall(r"\d+",node.get("bounds",""))
-            if len(coords)!=4:continue
-            x1,y1,x2,y2=map(int,coords)
-            if x2<=x1 or y2<=y1:continue
-            run(["adb","shell","input","tap",str((x1+x2)//2),str((y1+y2)//2)])
-            time.sleep(3);png(evidence/"android-ai-tab.png",["adb","exec-out","screencap","-p"]);nav=True;break
-        break
-    run(["adb","shell","input","keyevent","KEYCODE_HOME"])
-    time.sleep(1);run(["adb","shell","am","start","-W","-n",activity],60);wait_core()
-    png(evidence/"android-native-resume.png",["adb","exec-out","screencap","-p"])
-    result.update({"foreground":True,"native_background_resume":True,"ai_tab_tapped":nav,"actual_media_playback":False,"real_device":False,"abi":"x86_64 emulator smoke only"})
-    (evidence/"android-native-smoke.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
-    if not nav:print("::warning::AI tab accessibility tap not verified; see native screenshot and exact API evidence")
+    result={"application_id":bundle,"new_parallel_channel":"android-mobile-v2","backend_port":CORE_PORT,"native_backend":False,"foreground":False,"startup_dom_ready":False,"startup_visual_ready":False,"ai_tab_tapped":False,"ai_view_confirmed":False,"native_background_resume":False,"actual_media_playback":False,"real_device":False,"abi":"x86_64 emulator smoke only"}
+    def flush():
+        (evidence/"android-native-smoke.json").write_text(json.dumps(result,indent=2),encoding="utf-8")
+    def logs():
+        return run(["adb","logcat","-d","-s","BiroStartup:D","*:S"],15,False).stdout
+    def marker(value,timeout=25):
+        deadline=time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            if value in logs():return True
+            time.sleep(.4)
+        return False
+    def foreground():
+        rows=run(["adb","shell","dumpsys","activity","activities"],15).stdout.splitlines()
+        return bundle in "\n".join(x for x in rows if "ResumedActivity" in x or "topResumedActivity" in x)
+    def shot(stage):
+        path=evidence/f"android-native-{stage}.png"
+        with path.open("wb") as fp:subprocess.run(["adb","exec-out","screencap","-p"],check=True,timeout=30,stdout=fp,stderr=subprocess.DEVNULL)
+        result[stage+"_visual_metrics"]=png_metrics(path);flush()
+        return result[stage+"_visual_metrics"]["visibly_nonuniform"]
+    def coords():
+        # Debug-only native coordinates computed from exact-origin web shell.
+        # No synthetic JS click or tab-state mutation.
+        matches=re.findall(r"BIRO_STARTUP_AI_TAP_TARGET x=(\d+) y=(\d+)",logs())
+        if matches:return tuple(map(int,matches[-1]))
+        remote="/data/local/tmp/biro-ci-window.xml"
+        for _ in range(2):
+            dumped=run(["adb","shell","uiautomator","dump",remote],25,False)
+            if dumped.returncode:continue
+            read=run(["adb","shell","cat",remote],10,False)
+            if read.returncode:continue
+            try:nodes=list(ET.fromstring(read.stdout).iter("node"))
+            except ET.ParseError:continue
+            result["native_hierarchy_webview"]=any(x.get("class")=="android.webkit.WebView" or x.get("package")==bundle for x in nodes)
+            for node in nodes:
+                label=(node.get("text","")+" "+node.get("content-desc","")).replace(" ","")
+                if "AI短剧" not in label:continue
+                c=re.findall(r"\d+",node.get("bounds",""))
+                if len(c)==4:
+                    x1,y1,x2,y2=map(int,c)
+                    if x2>x1 and y2>y1:return ((x1+x2)//2,(y1+y2)//2)
+        return None
+    flush()
+    try:
+        run(["adb","install","-t",str(apk)],120);result["apk_install"]=True;flush()
+        assert run(["adb","shell","pm","path",bundle]).stdout.startswith("package:"),"wrong installed application ID"
+        run(["adb","reverse",f"tcp:{FIXTURE_PORT}",f"tcp:{FIXTURE_PORT}"])
+        run(["adb","forward",f"tcp:{CORE_PORT}",f"tcp:{CORE_PORT}"])
+        run(["adb","shell","cmd","connectivity","airplane-mode","enable"])
+        run(["adb","shell","svc","wifi","disable"]);run(["adb","shell","svc","data","disable"])
+        assert run(["adb","shell","settings","get","global","airplane_mode_on"]).stdout.strip()=="1"
+        db=evidence/"seed-fixture.sqlite";seed(db)
+        try:
+            run(["adb","shell","run-as",bundle,"mkdir","-p","files/biro_data"])
+            with db.open("rb") as fp:subprocess.run(["adb","shell","-T",f"run-as {bundle} sh -c 'cat > files/biro_data/cinema.db'"],stdin=fp,check=True,timeout=30)
+        finally:db.unlink(missing_ok=True)
+        run(["adb","logcat","-c"],15)
+        boot=run(["adb","shell","am","start","-W","-n",activity],60)
+        assert "Status: ok" in boot.stdout and "Error" not in boot.stdout
+        result["actual_native_activity_started"]=True;flush()
+        result.update(core_probe());flush()
+        result["foreground"]=foreground();assert result["foreground"],"native Activity not foreground"
+        result["startup_dom_ready"]=marker("BIRO_STARTUP_DOM_READY",30);flush()
+        result["startup_visual_ready"]=marker("BIRO_STARTUP_VISUAL_READY",15);flush()
+        visual=shot("start")
+        assert result["startup_dom_ready"] and result["startup_visual_ready"] and visual,"actual native UI startup/visibility gate failed"
+        target=coords();assert target,"no verified native AI navigation target (no guessed tap)"
+        w=result["start_visual_metrics"]["width"];h=result["start_visual_metrics"]["height"]
+        assert 0<=target[0]<w and 0<=target[1]<h,"tap outside actual device screenshot"
+        run(["adb","shell","input","tap",str(target[0]),str(target[1])])
+        result["ai_tab_tapped"]=True;flush()
+        result["real_ai_tap_event"]=marker("BIRO_STARTUP_JS_AI_TAP",8);flush()
+        result["ai_view_confirmed"]=marker("BIRO_STARTUP_JS_AI_VIEW",12);flush()
+        ai_visible=shot("ai-tab")
+        assert result["real_ai_tap_event"] and result["ai_view_confirmed"] and ai_visible,"real AI tab interaction failed"
+        android_migration_smoke(bundle,evidence,result,flush,shot,target,logs)
+        run(["adb","shell","input","keyevent","KEYCODE_HOME"]);time.sleep(1)
+        result["home_background_verified"]=not foreground();flush()
+        assert result["home_background_verified"],"actual Activity did not leave foreground"
+        run(["adb","shell","am","start","-W","-n",activity],60);wait_core()
+        result["foreground_after_resume"]=foreground()
+        result["native_background_resume"]=result["foreground_after_resume"] and shot("resume")
+        assert result["native_background_resume"],"actual native background/resume visual gate failed"
+        result["all_native_ui_gates_passed"]=True
+    except Exception as exc:
+        result["failure_type"]=type(exc).__name__
+        result["failure_phase"]=[k for k,v in result.items() if isinstance(v,bool) and v]
+        raise
+    finally:
+        # Only controlled startup markers; no arbitrary URLs, data, nonce, logcat or SQLite upload.
+        try:
+            safe=[]
+            for line in logs().splitlines():
+                if re.search(r"BIRO_STARTUP_[A-Z_]+(?: x=\d+ y=\d+)?|page-finished|page-commit-visible|document-start|dom-ready-timeout|embedded-bound-fixed-origin|main-frame-network-error|renderer",line):
+                    safe.append(line[:240])
+            result["startup_controlled_markers"]=safe[-100:]
+        except Exception:pass
+        flush()
 def ios(app:pathlib.Path,evidence:pathlib.Path,ui_derived:pathlib.Path|None=None):
     evidence.mkdir(parents=True,exist_ok=True);app=app.resolve()
     info=plistlib.loads((app/"Info.plist").read_bytes());assert info["CFBundleIdentifier"]==BUNDLE and set(info["UIDeviceFamily"])=={1,2}

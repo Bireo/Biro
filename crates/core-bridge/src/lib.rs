@@ -303,6 +303,15 @@ impl CinemaCore {
 
     pub fn record_watch_progress(&self, progress: WatchProgress) -> Result<(), BridgeError> {
         self.db.upsert_watch_progress(&progress)?;
+        self.append_watch_position_oplog(&progress)
+    }
+
+    pub fn record_legacy_watch_progress(&self, progress: WatchProgress) -> Result<(), BridgeError> {
+        self.db.upsert_legacy_watch_position(&progress)?;
+        self.append_watch_position_oplog(&progress)
+    }
+
+    fn append_watch_position_oplog(&self, progress: &WatchProgress) -> Result<(), BridgeError> {
         let hlc = {
             let mut last = self.last_hlc.lock().map_err(|_| BridgeError::LockPoisoned)?;
             let next = HlcTimestamp::now(&self.device_id, last.as_ref());
@@ -364,6 +373,18 @@ impl CinemaCore {
 
     pub fn set_setting(&self, key: &str, val: &serde_json::Value) -> Result<(), BridgeError> {
         Ok(self.db.set_setting(key, val)?)
+    }
+
+    pub fn import_parallel_migration(&self, package: &[u8], replace_preferences: bool) -> Result<core_storage::migration_core::Plan, BridgeError> {
+        Ok(self.db.import_parallel_migration(package, replace_preferences)?)
+    }
+
+    pub fn rollback_parallel_migration(&self, digest: &str) -> Result<(), BridgeError> {
+        Ok(self.db.rollback_parallel_migration(digest)?)
+    }
+
+    pub fn list_parallel_migration_receipts(&self) -> Result<Vec<serde_json::Value>, BridgeError> {
+        Ok(self.db.list_parallel_migration_receipts()?)
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<serde_json::Value>, BridgeError> {

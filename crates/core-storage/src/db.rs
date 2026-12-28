@@ -244,6 +244,29 @@ impl LocalDatabase {
         })
     }
 
+    /// Compatibility progress has only a media-level identity. Never infer a
+    /// source/episode track selection from a position-only legacy write.
+    /// SQLite preserves existing track columns atomically on conflict.
+    pub fn upsert_legacy_watch_position(&self, progress: &WatchProgress) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO watch_progress(media_id, position_ms, duration_ms, completed,
+                    selected_audio_track, selected_subtitle_track, updated_at)
+                VALUES(?1, ?2, ?3, ?4, NULL, NULL, ?5)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    position_ms=excluded.position_ms,
+                    duration_ms=excluded.duration_ms,
+                    completed=excluded.completed,
+                    updated_at=excluded.updated_at
+                "#,
+                params![progress.media_id, progress.position_ms as i64, progress.duration_ms as i64,
+                    if progress.completed { 1i64 } else { 0i64 }, progress.updated_at.to_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn get_watch_progress(&self, media_id: &str) -> Result<Option<WatchProgress>, StorageError> {
         self.with_conn(|conn| {
             conn.query_row(

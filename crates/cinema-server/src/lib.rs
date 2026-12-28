@@ -14,6 +14,7 @@ mod danmaku;
 mod favorites;
 mod media_prefetch;
 mod media_security;
+mod migration_http;
 mod native_mpv;
 mod ocr_purify;
 mod packs;
@@ -154,6 +155,7 @@ struct AppState {
     updater: updater::UpdateManager,
     /// Bound HTTP port of this embedded server (for passing local proxied streams to native mpv).
     server_port: u16,
+    android_migration_nonce: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -239,6 +241,26 @@ pub async fn start_embedded_server(
     port: u16,
     device_id: &str,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), String> {
+    start_embedded_server_inner(data_dir,web_root,port,device_id,None).await
+}
+
+/// The parallel Android app owns strict loopback 18790 and supplies a new random
+/// per-start nonce from its native bootstrap. Legacy apps and ordinary hosts never
+/// receive a migration session; no implicit alternate endpoint is allowed.
+pub async fn start_embedded_server_with_migration_nonce(
+    data_dir:PathBuf,web_root:PathBuf,port:u16,device_id:&str,nonce:String,
+)->Result<(SocketAddr,tokio::task::JoinHandle<()>),String>{
+    if port!=18790 || !(43..=128).contains(&nonce.len()) ||
+        !nonce.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){
+        return Err("invalid parallel migration server identity".into());
+    }
+    start_embedded_server_inner(data_dir,web_root,port,device_id,Some(Arc::<str>::from(nonce))).await
+}
+
+async fn start_embedded_server_inner(
+    data_dir:PathBuf,web_root:PathBuf,port:u16,device_id:&str,
+    android_migration_nonce:Option<Arc<str>>,
+)->Result<(SocketAddr,tokio::task::JoinHandle<()>),String>{
     let _ = std::fs::create_dir_all(&data_dir);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr)
@@ -467,6 +489,7 @@ pub async fn start_embedded_server(
         active_data_root: data_dir,
         storage_cfg: Arc::new(RwLock::new(storage_cfg_initial)),
         server_port: bound_addr.port(),
+        android_migration_nonce,
     };
     if let Some(saved) = state.core.get_setting("ai_short_sources_v1").ok().flatten() {
         let sources = state.catalog.list_vod_sources().await;
@@ -691,6 +714,10 @@ pub async fn start_embedded_server(
         )
         .route("/api/user-state/export", get(api_export_user_state))
         .route("/api/user-state/import", post(api_import_user_state))
+        .route("/api/migration/preview", post(migration_http::preview).layer(axum::extract::DefaultBodyLimit::max(6*1024*1024)))
+        .route("/api/migration/apply", post(migration_http::apply).layer(axum::extract::DefaultBodyLimit::max(6*1024*1024)))
+        .route("/api/migration/rollback", post(migration_http::rollback).layer(axum::extract::DefaultBodyLimit::max(16*1024)))
+        .route("/api/migration/receipts", post(migration_http::receipts).layer(axum::extract::DefaultBodyLimit::max(16*1024)))
         .route(
             "/api/sync/config",
             get(api_get_sync_config).post(api_save_sync_config),
@@ -4260,13 +4287,20 @@ struct SaveProgressReq {
     media_id: String,
     position_ms: u64,
     duration_ms: u64,
+    // Old callers can include unknown fields; this endpoint is position-only.
+    #[serde(flatten)]
+    extra: HashMap<String, Value>,
 }
 
 async fn api_save_progress(
     State(state): State<AppState>,
     Json(req): Json<SaveProgressReq>,
 ) -> Json<Value> {
-    let completed = req.duration_ms > 0 && req.position_ms * 100 >= req.duration_ms * 92;
+    if req.position_ms > i64::MAX as u64 || req.duration_ms > i64::MAX as u64 {
+        return Json(json!({"ok":false,"error":"legacy progress position outside storage bounds"}));
+    }
+    let tracks_ignored = req.extra.contains_key("selected_audio_track") || req.extra.contains_key("selected_subtitle_track");
+    let completed = req.duration_ms > 0 && (req.position_ms as u128) * 100 >= (req.duration_ms as u128) * 92;
     let wp = WatchProgress {
         media_id: req.media_id,
         position_ms: req.position_ms,
@@ -4276,8 +4310,8 @@ async fn api_save_progress(
         selected_subtitle_track: None,
         updated_at: Utc::now(),
     };
-    match state.core.record_watch_progress(wp) {
-        Ok(()) => Json(json!({ "ok": true })),
+    match state.core.record_legacy_watch_progress(wp) {
+        Ok(()) => Json(json!({ "ok": true, "track_updates_ignored":tracks_ignored, "track_authority":"/api/episode-progress" })),
         Err(e) => Json(json!({ "ok": false, "error": e.to_string() })),
     }
 }
@@ -4375,7 +4409,12 @@ fn merge_user_library_states(base: &Value, incoming: &Value) -> Value {
         let tb = b.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
         tb.cmp(&ta)
     });
-    continue_watching.truncate(100);
+    // Keep old-app pending review records until explicit user recheck/removal.
+    // Ordinary recent-history retention is unchanged.
+    let mut ordinary=0usize;
+    continue_watching.retain(|row|row["migrationNeedsRecheck"].as_bool()==Some(true)||{
+        ordinary+=1;ordinary<=100
+    });
 
     let taste = incoming
         .get("taste")

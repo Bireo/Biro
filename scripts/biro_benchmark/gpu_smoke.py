@@ -14,7 +14,7 @@ def main():
     a=p.parse_args()
     if a.out and a.out.exists():p.error('New output file required')
     w=ROOT/'apps/cinema_web'
-    modules={n:(w/n).read_bytes() for n in ['player-webgl.js','player-neural-sr.js','gpu-frame-scheduler.js']}
+    modules={n:(w/n).read_bytes() for n in ['player-webgl.js','player-neural-sr.js','gpu-frame-scheduler.js','player-aspect.js']}
     r={'timestamp_utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),'module_sha256':{k:digest(v) for k,v in modules.items()},'trials':[],
        'measurement':'Real headless WebGL2 product framebuffer smoke. Not screen scanout, true hardware VSR, Film IQ score or throughput.'}
     with tempfile.TemporaryDirectory(prefix='biro-gpu-') as d:

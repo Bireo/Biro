@@ -165,7 +165,7 @@
 
   <!-- Flagship Apple TV+ / Infuse Cinema Player -->
   <div class="player-overlay hidden" id="playerOverlay" role="dialog" aria-modal="true" aria-label="影院播放器">
-    <div class="player-stage" id="playerStage">
+    <div class="player-stage" id="playerStage" data-video-fit="contain">
       <video id="cinemaVideo" playsinline webkit-playsinline="true" x5-playsinline="true" crossorigin="anonymous"></video>
       <video id="previewVideo" class="hidden-preview-video" muted playsinline preload="metadata" crossorigin="anonymous" aria-hidden="true"></video>
       <video id="purifyScanVideo" class="hidden-preview-video" muted playsinline preload="metadata" crossorigin="anonymous" aria-hidden="true"></video>
@@ -335,19 +335,21 @@
       </div>
 
       <!-- Ultra-Quiet 3-Dot Cinema Buffering Indicator -->
-      <div class="player-loader hidden" id="playerLoader">
+      <div class="player-loader hidden" id="playerLoader" role="group" aria-label="播放加载" aria-hidden="true">
         <div class="pulse-dots" aria-hidden="true"><span></span><span></span><span></span></div>
-        <div class="loader-text" id="loaderText">正在缓冲高清画面…</div>
+        <div class="loader-text" id="loaderText" role="status" aria-live="polite">正在加载视频…</div>
+        <button class="player-loader-cancel-btn" id="playerLoaderCancelBtn" type="button" aria-label="取消并返回">取消</button>
       </div>
 
       <!-- In-Player Deep Search / No-Source Rescue Overlay -->
-      <div class="player-empty-overlay hidden" id="playerEmptyState">
+      <div class="player-empty-overlay hidden" id="playerEmptyState" role="region" aria-labelledby="playerEmptyTitle" aria-describedby="playerEmptyDesc" aria-hidden="true">
         <div class="player-empty-card frosted-deep">
-          <div class="player-empty-title" id="playerEmptyTitle">暂未找到该片可用片源</div>
-          <div class="player-empty-desc" id="playerEmptyDesc">已完成全站采集源、网盘与磁力通道检索，可点击重试或切换全网搜索。</div>
+          <div class="player-empty-title" id="playerEmptyTitle" role="status" aria-live="polite">暂无可用片源</div>
+          <div class="player-empty-desc" id="playerEmptyDesc">请重试或返回。</div>
           <div class="player-empty-actions">
-            <button class="btn-primary-cinema" id="playerEmptyRetryBtn" type="button">重新深度检索</button>
-            <button class="btn-secondary-cinema frosted" id="playerEmptySearchBtn" type="button">搜网盘 / 磁力</button>
+            <button class="btn-primary-cinema" id="playerEmptyRetryBtn" type="button">重试</button>
+            <button class="btn-secondary-cinema frosted hidden" id="playerEmptySwitchBtn" type="button">切换线路</button>
+            <button class="btn-secondary-cinema frosted hidden" id="playerEmptySearchBtn" type="button">搜索片源</button>
             <button class="btn-secondary-cinema frosted" id="playerEmptyBackBtn" type="button">返回</button>
           </div>
         </div>
@@ -530,6 +532,15 @@
             <button class="seg-btn active" data-val="native">原声</button>
             <button class="seg-btn" data-val="spatial_hrtf">环绕</button>
             <button class="seg-btn" data-val="night_dialogue_boost">人声</button>
+          </div>
+        </div>
+
+        <div class="pop-section" id="videoFitSection" style="margin-top:12px;margin-bottom:0">
+          <div class="pop-label"><span>画面比例</span><span class="pop-hint-val" id="videoFitStatus" role="status"></span></div>
+          <div class="seg-row" id="videoFitRow" role="group" aria-label="画面比例">
+            <button class="seg-btn active" data-player-fit="contain" type="button" aria-pressed="true" aria-label="适应：等比完整" title="适应：等比完整">适应</button>
+            <button class="seg-btn" data-player-fit="cover" type="button" aria-pressed="false" aria-label="填充：等比裁切" title="填充：等比裁切">填充</button>
+            <button class="seg-btn" data-player-fit="fill" type="button" aria-pressed="false" aria-label="铺满：拉伸画面" title="铺满：拉伸画面">铺满</button>
           </div>
         </div>
 

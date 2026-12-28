@@ -15,6 +15,8 @@ import {
 import { WebCodecsPlayer, probeWebCodecs4kSupport } from './player-webcodecs.js';
 import { DecodeArbiter, buildOptimalDecodeLadder } from './decode-arbiter.js';
 import { PlaybackSession } from './playback-session.js';
+import { createPlayerLoadingUi } from './player-loading-ui.js';
+import { sourceHealthPresentation, formatSourceQuality, classifyResourceEvidence } from './source-evidence-ui.js';
 import { normalizeAiShortPage, mergeAiShortItems, normalizeAiShortItem, validOfficialWatchUrl } from './ai-short-drama-ui.js';
 import { createSearchSuggest } from './search-suggest-ui.js';
 import { getPlatformRuntime, subscribePlatformRuntime } from './platform-runtime.js';
@@ -241,9 +243,9 @@ const CATALOG_SORTS = [
 ];
 const CATALOG_SOURCE_FILTERS = [
   ['all', '全部片源'],
-  ['hd_clean', '纯净高清'],
+  ['hd_clean', '标称高清'],
   ['high_score', '高分佳作'],
-  ['completed', '完结全集'],
+  ['completed', '完结'],
 ];
 
 const HOME_HOT_TABS = [
@@ -275,6 +277,7 @@ const DEFAULT_UI_PREFS = {
   volume: 0.85,
   muted: false,
   playbackRate: 1.0,
+  videoFitMode: 'contain',
   srStrength: 1.0,
   watermarkMode: 'off',
   manualPresenceGate: true,
@@ -456,6 +459,7 @@ const state = {
     episodeIdx: 0,
     epPage: 0,
     epReverse: false,
+    videoFitMode: normalizeVideoFitMode(uiPrefs.videoFitMode),
     enhancement: {
       super_res: 'off',
       sr_strength: 1.0,
@@ -738,13 +742,19 @@ async function probeServerHealth(timeoutMs = 2200) {
   }
 }
 
-async function apiGet(path, { timeoutMs = 16000, retries = 2 } = {}) {
+async function apiGet(path, { timeoutMs = 16000, retries = 2, signal = null } = {}) {
+  if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
   if (isStaticWebRuntime() && String(path).startsWith('/api/')) {
-    return await getStaticWebApi().get(path);
+    const result = await getStaticWebApi().get(path);
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    return result;
   }
   let lastErr = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const parentAbort = () => ctrl?.abort();
+    signal?.addEventListener('abort', parentAbort, { once: true });
     const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
     try {
       const res = await fetch(path, { signal: ctrl?.signal });
@@ -759,6 +769,7 @@ async function apiGet(path, { timeoutMs = 16000, retries = 2 } = {}) {
       }
       return await res.json();
     } catch (err) {
+      if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
       const isAbort = err?.name === 'AbortError';
       lastErr = isAbort ? new Error('请求超时，服务响应过慢') : err;
       const isNetwork = isAbort || err instanceof TypeError || /Failed to fetch|NetworkError/i.test(String(err?.message || ''));
@@ -769,15 +780,19 @@ async function apiGet(path, { timeoutMs = 16000, retries = 2 } = {}) {
       }
       throw lastErr;
     } finally {
+      signal?.removeEventListener('abort', parentAbort);
       if (timer) clearTimeout(timer);
     }
   }
   throw lastErr || new Error('网络请求失败');
 }
 
-async function apiPost(path, body, { timeoutMs = 25000, retries = 1 } = {}) {
+async function apiPost(path, body, { timeoutMs = 25000, retries = 1, signal = null } = {}) {
+  if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
   if (isStaticWebRuntime() && String(path).startsWith('/api/')) {
-    return await getStaticWebApi().post(path, body);
+    const result = await getStaticWebApi().post(path, body);
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    return result;
   }
   const canRetry =
     retries > 0 &&
@@ -789,8 +804,11 @@ async function apiPost(path, body, { timeoutMs = 25000, retries = 1 } = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const useTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
-    const ctrl = useTimeout && typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    const ctrl = (useTimeout || signal) && typeof AbortController === 'function' ? new AbortController() : null;
+    if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
+    const parentAbort = () => ctrl?.abort();
+    signal?.addEventListener('abort', parentAbort, { once: true });
+    const timer = ctrl && useTimeout ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
     try {
       const res = await fetch(path, {
         method: 'POST',
@@ -809,6 +827,7 @@ async function apiPost(path, body, { timeoutMs = 25000, retries = 1 } = {}) {
       }
       return await res.json();
     } catch (err) {
+      if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
       if (err?.name === 'AbortError') {
         lastErr = new Error('通道响应超时');
         break;
@@ -822,6 +841,7 @@ async function apiPost(path, body, { timeoutMs = 25000, retries = 1 } = {}) {
       lastErr = isNet ? new Error('通道连接超时或中断') : err;
       break;
     } finally {
+      signal?.removeEventListener('abort', parentAbort);
       if (timer) clearTimeout(timer);
     }
   }
@@ -1734,7 +1754,8 @@ function saveEpisodeProgress(mediaId, epIdx, posSec, durSec, episodeId = null) {
     lastDurSec: dur,
     updatedAt: now,
     episodes,
-    ...(stableId ? { lastEpisodeId: stableId, stableEpisodes } : {}),
+    ...(stableId ? { lastEpisodeId: stableId, stableEpisodes } :
+      (prev.stableEpisodes ? { stableEpisodes:prev.stableEpisodes,lastEpisodeId:prev.lastEpisodeId } : {})),
   };
   const keys = Object.keys(store);
   if (keys.length > EP_PROGRESS_MAX_ITEMS) {
@@ -1797,6 +1818,29 @@ function getStableLocalEpisodeProgress(mediaId, episodeId) {
   const pos = Number(entry.pos) || 0, dur = Number(entry.dur) || 0;
   return isResumableProgress(pos, dur) ? { pos, dur, updatedAt: Number(entry.updatedAt) || 0 } : null;
 }
+function stableEpisodeId(detail,idx){
+  const id=detail?.episodes?.[idx]?.id;return id==null||String(id).trim()===''?null:String(id);
+}
+function hasStableLocalProgress(mediaId,episodeId){
+  const rec=ownProgressRecord(loadLocalJson(EP_PROGRESS_STORAGE_KEY,{}),mediaId);
+  return Boolean(rec?.stableEpisodes&&Object.hasOwn(rec.stableEpisodes,String(episodeId)))||
+    (state.continueWatching||[]).some(c=>c.id===mediaId&&String(c.episodeId||'')===String(episodeId));
+}
+function episodeDisplayLabel(ep){
+  if(!ep)return '';
+  if(Number(ep.episode)>0)return Number(ep.season)>1?`第${ep.season}季 第${ep.episode}集`:`第${ep.episode}集`;
+  return ep.title||'未标注集次';
+}
+function legacyEpisodeResume(detail,idx){
+  if(isAiShortId(detail?.item?.id)||isAiShortItem(detail?.item))return null;
+  const ep=detail?.episodes?.[idx],id=stableEpisodeId(detail,idx);
+  if(!id||hasStableLocalProgress(detail.item.id,id)||!(Number(ep.season)===1&&Number(ep.episode)>0))return null;
+  const cw=(state.continueWatching||[]).find(c=>c.id===detail.item.id&&!c.episodeId);
+  const label=String(cw?.episodeLabel||'').trim().match(/^第\s*(\d+)\s*集$/);
+  if(!label||Number(label[1])!==Number(ep.episode)||detail.episodes.filter(e=>Number(e.season)===1&&Number(e.episode)===Number(ep.episode)).length!==1)return null;
+  const pos=Number(cw.positionSec)||0,dur=Number(cw.durationSec)||0;
+  return isResumableProgress(pos,dur)?{pos,dur,updatedAt:Number(cw.updatedAt)||0}:null;
+}
 function resolveAiShortLocalResume(detail) {
   const episodes = detail?.episodes || [], mediaId = detail?.item?.id;
   const rec = ownProgressRecord(loadLocalJson(EP_PROGRESS_STORAGE_KEY,{}),mediaId);
@@ -1804,8 +1848,12 @@ function resolveAiShortLocalResume(detail) {
   const localTime = Math.max(Number(rec?.updatedAt)||0, Number(cw?.updatedAt)||0);
   const episodeId = Number(rec?.updatedAt || 0) >= Number(cw?.updatedAt || 0) ? rec?.lastEpisodeId : cw?.episodeId;
   const idx = episodeId == null ? -1 : episodes.findIndex(ep => String(ep.id) === String(episodeId));
-  const entry = idx < 0 ? null : getStableLocalEpisodeProgress(mediaId, episodes[idx].id);
-  return { updatedAt: localTime, selection: entry ? { epIdx: idx, ...entry, episodeId: String(episodes[idx].id) } : null };
+  const entry=idx<0?null:getStableLocalEpisodeProgress(mediaId,episodes[idx].id);
+  if(entry)return {updatedAt:localTime,selection:{epIdx:idx,...entry,episodeId:String(episodes[idx].id)}};
+  if(episodeId==null&&!isAiShortId(mediaId)&&!isAiShortItem(detail?.item)){
+    for(let i=0;i<episodes.length;i++){const saved=legacyEpisodeResume(detail,i);if(saved)return {updatedAt:localTime,selection:{epIdx:i,...saved,episodeId:String(episodes[i].id)}};}
+  }
+  return {updatedAt:localTime,selection:null};
 }
 async function readAiShortLastWatched(detail) {
   const local = resolveAiShortLocalResume(detail).selection;
@@ -2136,8 +2184,8 @@ function recordLocalContinueWatching(item, positionSec, durationSec, episodeIdx 
     hubReplay: finalHubReplay,
     ...((aiShortMarker(item) || aiShortMarker(prev)) ? { ai_short: aiShortMarker(item) || aiShortMarker(prev) } : {}),
     episodeIdx: Math.max(0, Math.floor(Number(episodeIdx) || 0)),
-    ...(exactAiShort && state.player.detail?.item?.id === item.id && state.player.detail.episodes?.[episodeIdx]?.id != null
-      ? { episodeId: String(state.player.detail.episodes[episodeIdx].id) } : {}),
+    ...(state.player.detail?.item?.id===item.id&&stableEpisodeId(state.player.detail,episodeIdx)!=null
+      ?{episodeId:stableEpisodeId(state.player.detail,episodeIdx)}:{}),
     episodeLabel: String(episodeLabel || item.episodeLabel || prev?.episodeLabel || ''),
     positionSec: Math.floor(positionSec),
     durationSec: Math.floor(dur),
@@ -2935,13 +2983,15 @@ function buildHomeHotBoardInnerMarkup() {
   };
   const cards = (map[activeTab.id] || d.hot_all || []).slice(0, 18);
   const railId = 'rail_home_hot';
-  const srcCount = d.quality_stats?.sources_queried || 10;
+  const srcCount=Number(d.quality_stats?.sources_queried)||0;
+  const sourceStatus=d.source_status||d.quality_stats?.source_status;
+  const sourceSummary=(srcCount?('本次查询 '+srcCount+' 个来源'):'聚合目录')+(d.stale?' · 上次目录':sourceStatus==='partial'?' · 部分来源暂不可用':'');
 
   return `
     <div class="rail-header" style="padding-bottom:10px">
       <div class="rail-title-group">
-        <h2 class="rail-title">全网实时热榜</h2>
-        <span class="rail-subtitle">聚合 ${srcCount} 大高清片源与口碑热度榜</span>
+        <h2 class="rail-title">资源热榜</h2>
+        <span class="rail-subtitle">${esc(sourceSummary)}</span>
       </div>
       <button class="rail-more-btn" id="homeHotMoreBtn" data-open-catalog="${esc(activeTab.navKind)}" data-open-sub="${esc(activeTab.navSub)}">查看全部 ›</button>
     </div>
@@ -3067,7 +3117,7 @@ function renderHome() {
   const d = state.discover;
   if (!d) {
     if(state.discoverError&&!state.discoverLoading){
-      main.innerHTML='<div class="page-shell"><div class="empty-state-box"><h3>发现加载失败</h3><button class="action-btn outline" id="btnRetryDiscover">重试</button></div></div>';
+      main.innerHTML=`<div class="page-shell"><div class="empty-state-box"><h3>${esc(state.discoverError||'发现加载失败')}</h3><button class="action-btn outline" id="btnRetryDiscover">重试</button></div></div>`;
       $('#btnRetryDiscover',main)?.addEventListener('click',()=>refreshDiscoverCatalog(true));
       return;
     }
@@ -3112,7 +3162,7 @@ function renderHome() {
         <section class="rail-section" id="homeRecoSection">${buildHomeRecoInnerMarkup()}</section>
         <section class="rail-section" id="homeHotSection">${buildHomeHotBoardInnerMarkup()}</section>
         <section class="rail-section" id="homeAnimeSection">${buildHomeAnimeInnerMarkup()}</section>
-        ${renderRail('院线口碑影单', '华语高分与全球精选大片 · 1080P 秒播', d.movies, { moreView: 'movie' })}
+        ${renderRail('院线口碑影单','华语高分与全球精选影片', d.movies, { moreView: 'movie' })}
       </div>
     </div>
   `;
@@ -3152,7 +3202,7 @@ function catalogRequestKey(cat) {
     cat.kind===AI_SHORT_VIEW?(cat.sourceFilter||'all'):'']);
 }
 function providerRegistryFingerprint(sources) {
-  return JSON.stringify((sources||[]).map(s=>[s.id,s.enabled,s.ai_short?.mode||'auto',s.ai_short?.category_hints||[]]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
+  return JSON.stringify((sources||[]).map(s=>[s.id,s.enabled,s.api_url,s.ai_short?.mode||'auto',s.ai_short?.category_hints||[]]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
 }
 function invalidateCatalogForProviderChange() {
   const cat=state.catalog;
@@ -3161,6 +3211,11 @@ function invalidateCatalogForProviderChange() {
   cat.items=[];cat.hasMore=false;cat.loading=false;cat.loadingMore=false;cat.catalogError='';cat.aiError='';
   cat.aiNeedsRefresh=false;cat.catalogStale=false;
   catalogLoadMoreObserver?.disconnect();
+  // Provider removal/edition invalidates any previously returned home deck.
+  state.discoverReqSeq++;state.discover=null;state.discoverLoading=false;state.discoverError='';
+  state.heroDeck=[];stopHeroAutoRotate();
+  clearTimeout(state.sourceRegistryRefreshTimer);
+  state.sourceRegistryRefreshTimer=setTimeout(()=>refreshDiscoverCatalog(true),250);
 }
 async function fetchAiCatalogPage(append = false) {
   const cat=state.catalog;
@@ -3223,7 +3278,9 @@ async function fetchAiCatalogPage(append = false) {
   } catch(err) {
     if(!isCurrent()) return;
     cat.aiError=err?.status===409||err?.status===410?'目录已更新，请刷新':'片库加载失败，请重试';
-    if(retain){cat.catalogStale=true;cat.aiNeedsRefresh=true;cat.hasMore=false;}
+    if(err?.code==='snapshot_changed'||(err?.status===409&&!err?.code)){
+      cat.items=[];cat.catalogKey=null;cat.catalogStale=false;cat.hasMore=false;cat.aiNeedsRefresh=true;cat.aiSnapshotId=null;
+    }else if(retain){cat.catalogStale=true;cat.aiNeedsRefresh=true;cat.hasMore=false;}
     if(append&&(err?.status===409||err?.status===410)){cat.aiNeedsRefresh=true;cat.hasMore=false;}
   } finally {
     if(isCurrent()){
@@ -3271,6 +3328,10 @@ async function fetchCatalogPage(append = false) {
     if(append&&oldRevision!=null&&revision!=null&&oldRevision!==revision){
       const e=new Error('片源配置已更新');e.status=409;throw e;
     }
+    if(data.source_status==='changed'){
+      cat.items=[];cat.catalogKey=null;cat.catalogSourceRevision=revision;cat.hasMore=false;cat.page=1;
+      cat.catalogError='片源配置已更新，请刷新';cat.catalogSourceStatus='changed';cat.catalogStale=false;return;
+    }
     if(data.source_status==='unavailable'){
       if(retain&&revision!=null&&revision===oldRevision){cat.catalogStale=true;cat.page=oldPage;}
       else{cat.items=[];cat.catalogKey=null;}
@@ -3303,7 +3364,7 @@ async function fetchCatalogPage(append = false) {
     cat.catalogStale=retain;
     cat.catalogError=err?.status===409?'目录已更新，请刷新':'片库加载失败，请重试';
     cat.catalogRetryPage=append&&err?.status!==409?oldPage+1:1;
-    if(err?.status===409)cat.hasMore=false;
+    if(err?.status===409){cat.hasMore=false;cat.items=[];cat.catalogKey=null;cat.catalogStale=false;cat.page=1;}
   } finally {
     if (seq === cat.reqSeq) {
       cat.loading = false;
@@ -3320,13 +3381,13 @@ function filterCatalogDisplayItems(items, sourceFilter) {
   const list = Array.isArray(items) ? items : [];
   if (!sourceFilter || sourceFilter === 'all') return list;
   if (sourceFilter === 'hd_clean') {
-    return list.filter((c) => !/\b(TC|TS|CAM|枪版|预告)\b/i.test(`${c.quality || ''} ${c.episodeLabel || ''}`));
+    return list.filter(c=>classifyResourceEvidence(c).isHdClean);
   }
   if (sourceFilter === 'high_score') {
     return list.filter((c) => Number(c.rating || 0) >= 7.5);
   }
   if (sourceFilter === 'completed') {
-    return list.filter((c) => /完结|全\d+|HD|1080|4K|正片/i.test(`${c.episodeLabel || ''} ${c.quality || ''}`));
+    return list.filter(c=>classifyResourceEvidence(c).isCompleted);
   }
   return list;
 }
@@ -3351,7 +3412,7 @@ function renderCatalogPage({ loadMoreOnly = false, appendedItems = null } = {}) 
         <button class="action-btn outline" id="${cat.aiSourceStatus==='unavailable'||cat.aiError?'btnCatalogRetry':'btnCatalogResetEmpty'}">${cat.aiSourceStatus==='unavailable'||cat.aiError?'重试':'重置筛选'}</button>
         ${cat.aiSourceStatus==='unavailable'?'<button class="action-btn outline" id="btnCatalogManageSources">管理片源</button>':''}</div>`
     : cat.catalogError ? `<div class="empty-state-box"><h3>${esc(cat.catalogError)}</h3><button class="action-btn outline" id="btnCatalogRetry">重试</button></div>`
-    : `<div class="empty-state-box"><h3>当前筛选条件下暂无匹配影片</h3><p>可放宽地区、年份或片源条件，或重置筛选查看该分类全部片库</p><button class="action-btn outline" id="btnCatalogResetEmpty">重置全部筛选</button></div>`;
+    : `<div class="empty-state-box"><h3>${cat.hasMore?'本批暂无匹配资源':'当前条件暂无匹配资源'}</h3><p>${cat.hasMore?'其他页面可能有匹配，可继续加载。':'可调整筛选条件。'}</p><button class="action-btn outline" id="btnCatalogResetEmpty">重置筛选</button></div>`;
   const isMobileUi = document.body.classList.contains('biro-mobile');
   const activeExtraCount =
     (cat.region !== '全部' ? 1 : 0) +
@@ -3372,20 +3433,20 @@ function renderCatalogPage({ loadMoreOnly = false, appendedItems = null } = {}) 
   const aiVisibleSources=new Set(displayItems.flatMap(c=>(c.ai_short?.evidence||[]).map(e=>e.source_id).filter(Boolean))).size;
   const statusLine = isAiCatalog
     ? cat.loading ? '正在加载片库…' : `${cat.aiSourceStatus==='unavailable'&&!displayItems.length?'片源暂不可用':`已加载 ${displayItems.length} 部资源`}${aiVisibleSources?` · 来自 ${aiVisibleSources} 个来源`:''}${cat.aiQuery?` · 搜索：${cat.aiQuery}`:''}${cat.catalogStale?' · 上次目录':cat.aiSourceStatus==='partial'?' · 部分片源暂不可用':''}`
-    : cat.loading ? '正在多源并发聚合高清片库…'
-    : `已加载 ${displayItems.length} 部高清影片${cat.sourcesQueried ? ` · 查询 ${cat.sourcesQueried} 个片源` : ''}${cat.catalogStale?' · 上次目录':cat.catalogSourceStatus==='partial'?' · 部分片源暂不可用':''}${subSummary ? ` · 当前：${subSummary}` : ''}`;
+    : cat.loading ? '正在加载片库…'
+    : `已加载 ${displayItems.length} 部资源${cat.sourcesQueried ? ` · 查询 ${cat.sourcesQueried} 个片源` : ''}${cat.catalogStale?' · 上次目录':cat.catalogSourceStatus==='partial'?' · 部分片源暂不可用':''}${subSummary ? ` · 当前：${subSummary}` : ''}`;
 
   const buildLoadMoreHtml = () =>
     !cat.loading && displayItems.length && ((isAiCatalog&&(cat.aiNeedsRefresh||cat.aiError))||(!isAiCatalog&&cat.catalogError))
       ? `<div class="load-more-wrap"><button class="load-more-btn" id="btnCatalogRetry">${esc(cat.aiNeedsRefresh||cat.catalogStale?'刷新目录':'重试加载')}</button></div>`
-      : !cat.loading && displayItems.length
+      : !cat.loading && (displayItems.length||cat.hasMore)
       ? `<div class="load-more-wrap">
            ${
              cat.hasMore
                ? `<button class="load-more-btn" id="btnCatalogLoadMore" ${cat.loadingMore ? 'disabled' : ''}>
-                    ${cat.loadingMore ? (isAiCatalog?'正在加载…':'正在加载下一页高清资源…') : `加载更多 · 查看第 ${cat.page + 1} 页`}
+                    ${cat.loadingMore ? '正在加载…' : `加载更多 · 查看第 ${cat.page + 1} 页`}
                   </button>`
-               : `<span class="load-more-meta">${isAiCatalog&&cat.aiScanTruncated?`已展示本次收录 ${displayItems.length} 部`:`已展示当前条件全部 ${displayItems.length} 部${isAiCatalog?'资源':'高清资源'}`}</span>`
+               : `<span class="load-more-meta">${isAiCatalog&&cat.aiScanTruncated?`已展示本次收录 ${displayItems.length} 部`:`已展示当前条件全部 ${displayItems.length} 部${'资源'}`}</span>`
            }
            ${cat.filteredLq > 0 ? `<span class="load-more-meta">已自动过滤 ${cat.filteredLq} 条低清/枪版资源</span>` : ''}
          </div>`
@@ -4876,34 +4937,8 @@ function buildEpisodeChunks(total, chunkSize, reverse) {
 
 const prewarmedDetailIds = new Set();
 
-function prewarmDetailVodStreams(detail) {
-  const itemId = detail?.item?.id;
-  if (!itemId || prewarmedDetailIds.has(itemId)) return;
-  const ep0Streams = getUnifiedEpisodeStreams(detail, 0);
-  const top4 = ep0Streams
-    .filter((s) => {
-      const u = String(s?.url || '');
-      const sk = String(s?.source_kind || '').toLowerCase();
-      return (
-        u &&
-        !u.startsWith('biro-hub://') &&
-        !['local', 'emby', 'jellyfin', 'stremio', 'pansou', 'magnet'].includes(sk) &&
-        (s.format === 'hls' || u.toLowerCase().includes('.m3u8'))
-      );
-    })
-    .slice(0, 4);
-  if (!top4.length) return;
-  if (prewarmedDetailIds.size > 200) prewarmedDetailIds.clear();
-  prewarmedDetailIds.add(itemId);
-  apiPost(
-    '/api/play/fastest',
-    {
-      candidates: top4.map((s) => s.url),
-      candidate_ids: top4.map((s) => s.id || ''),
-      raw: false,
-    },
-    { timeoutMs: 3500 }
-  ).catch(() => {});
+function prewarmDetailVodStreams(_detail) {
+  // Only an explicit playback attempt races exact server-admitted sources.
 }
 
 async function openDetail(kind, id, { fromSearch = false, pushNav = true, exactRequested = false } = {}) {
@@ -4935,7 +4970,7 @@ async function openDetail(kind, id, { fromSearch = false, pushNav = true, exactR
   const exactAiShort = isAiShortId(id);
   try {
     const cachedTitle = state.detailLoadingCard?.title || '';
-    const titleQs = !exactAiShort && !exactRequested && cachedTitle ? `?title=${encodeURIComponent(cachedTitle)}` : '';
+    const titleQs = exactAiShort ? `?filter_low_quality=${state.settings.filterLowQuality !== false}` : (!exactRequested && cachedTitle ? `?title=${encodeURIComponent(cachedTitle)}` : '');
     const res = await apiGet(
       `/api/detail/${encodeURIComponent(kind || 'movie')}/${encodeURIComponent(id)}${titleQs}`,
       { timeoutMs: 14000, retries: 2 }
@@ -5098,17 +5133,18 @@ function renderDetailPage() {
   const logo = item.clear_logo_url ? imgProxy(item.clear_logo_url, { hero: true }) : '';
   const fav = isFavorited(item.id);
   const eps = data.episodes || [];
-  const lastWatched = exactAiShort ? visibleAiShortLastWatched(data) : getLastWatchedEpisode(item.id);
+  const lastWatched=eps.length?visibleAiShortLastWatched(data):getLastWatchedEpisode(item.id);
   const lastEpIdx = lastWatched && eps.length ? Math.max(0, Math.min(lastWatched.epIdx, eps.length - 1)) : 0;
-  const lastEpNum = eps.length ? (eps[lastEpIdx]?.episode ?? lastEpIdx + 1) : 0;
-  const streams = getUnifiedEpisodeStreams(data, eps.length ? lastEpIdx : 0);
+  const lastEpNum=eps.length?episodeDisplayLabel(eps[lastEpIdx]):'';
+  const streams=getUnifiedEpisodeStreams(data,eps.length?lastEpIdx:0);
+  const relatedHub=exactAiShort?[]:(data._hubStreams||[]).filter(line=>!streams.some(st=>getCanonicalStreamKey(st)===getCanonicalStreamKey(line))&&['emby','jellyfin','stremio'].includes(line.source_kind)&&/^https?:\/\//i.test(line.url||'')).slice(0,6);
   if (state.detailSelectedLine >= streams.length) state.detailSelectedLine = 0;
-  const hasStreams = streams.length > 0 || eps.some((e) => e.streams?.length > 0);
+  const hasStreams=streams.length>0||eps.some((_,i)=>getUnifiedEpisodeStreams(data,i).length>0);
   const playText = officialWatchUrl ? '前往官网观看' : !hasStreams
     ? '暂无线路'
     : lastWatched && lastWatched.pos > 3
       ? eps.length
-        ? `继续播放 · 第${lastEpNum}集 ${formatTime(lastWatched.pos)}`
+        ? `继续播放 · ${lastEpNum} ${formatTime(lastWatched.pos)}`
         : `继续播放 · ${formatTime(lastWatched.pos)}`
       : '立即播放';
 
@@ -5126,10 +5162,10 @@ function renderDetailPage() {
           officialWatchUrl&&item.ai_short?.numbering_ambiguous ? (ep.title||'官方分集') :
           ep.title && ep.title.length <= 6 && /\d/.test(ep.title)
             ? ep.title.replace(/^第/, '').replace(/集$/, '')
-            : String(ep.episode).padStart(2, '0');
+            : (Number(ep.episode)>0?String(ep.episode).padStart(2,'0'):(ep.title||'未标注'));
         const isLastEp = Boolean(lastWatched && epIdx === lastEpIdx);
-        const epSavedSec = exactAiShort ? (getStableLocalEpisodeProgress(item.id,ep.id)?.pos || 0) : getSavedEpisodeProgress(item.id, epIdx);
-        const baseTitle = ep.title || `第 ${ep.episode} 集`;
+        const epSavedSec=stableEpisodeId(data,epIdx)?(getStableLocalEpisodeProgress(item.id,ep.id)?.pos||legacyEpisodeResume(data,epIdx)?.pos||0):getSavedEpisodeProgress(item.id,epIdx);
+        const baseTitle=ep.title||episodeDisplayLabel(ep);
         const tileTitle = epSavedSec > 3 ? `${baseTitle} · 已看 ${formatTime(epSavedSec)}` : baseTitle;
         return `<button class="ep-tile-btn ${isLastEp ? 'is-last-watched' : ''}" data-play-ep="${epIdx}" title="${esc(tileTitle)}" ${exactAiShort&&!getUnifiedEpisodeStreams(data,epIdx).length&&!officialEpisodeUrl(ep)?'disabled':''}>${esc(shortLbl)}</button>`;
       })
@@ -5170,7 +5206,7 @@ function renderDetailPage() {
             <div class="hero-meta-row">
               ${item.rating ? `<span class="spec-badge rating">★ ${Number(item.rating).toFixed(1)}</span>` : ''}
               ${[item.year, item.runtime, item.genres?.length ? item.genres.slice(0, 4).join(' / ') : ''].filter(Boolean).length ? `<span>${esc([item.year, item.runtime, item.genres?.length ? item.genres.slice(0, 4).join(' / ') : ''].filter(Boolean).join(' · '))}</span>` : ''}
-              <span class="spec-badge">${esc(item.source_label || KIND_LABELS[item.kind] || '高清正片')}</span>
+              <span class="spec-badge">${esc(item.source_label || KIND_LABELS[item.kind] || '资源')}</span>
               ${exactAiShort ? `<span class="spec-badge">${esc(item.ai_short?.status === 'confirmed' ? 'AI 分类已确认' : 'AI 来源标注')}</span>` : ''}
             </div>
             <div class="hero-actions" style="margin-top:18px">
@@ -5226,7 +5262,7 @@ function renderDetailPage() {
           return `
           <div class="detail-line-head">
             <div class="detail-line-head-left">
-              <span class="search-section-title">高清线路 (${streams.length})</span>
+              <span class="search-section-title">可用线路候选 (${streams.length})</span>
               ${
                 showFilterBar
                   ? `<div class="detail-line-filters" id="detailLineFilterBar">
@@ -5251,13 +5287,14 @@ function renderDetailPage() {
                 ({ st, idx }) => `
                 <button class="line-pill ${idx === state.detailSelectedLine ? 'active' : ''}" data-select-line="${idx}" title="${esc(st.label)}">
                   <span class="line-pill-label">${esc(st.label)}</span>
-                  <span class="line-pill-qual">${esc(st.quality)}</span>
+                  <span class="line-pill-qual">${esc(formatSourceQuality(st))}</span>
                 </button>`
               )
               .join('')}
           </div>`;
         })()}
 
+        ${relatedHub.length?`<section class="ep-panel"><div class="ep-panel-head"><span class="search-section-title">相关来源 · 需核对</span></div><div class="line-pill-bar">${relatedHub.map((line,i)=>`<button class="line-pill" data-related-hub-index="${i}"><span class="line-pill-label">${esc(line.label||'相关来源')}</span><span class="line-pill-qual">需核对</span></button>`).join('')}</div></section>`:''}
         <!-- Tencent Video-Style Grouped Paginated Episode Panel (ZERO-FLASH Surgical Updates!) -->
         ${
           eps.length
@@ -5304,7 +5341,7 @@ function renderDetailPage() {
             ${officialWatchUrl&&item.ai_short?.creator ? `<div><strong>创作者：</strong>${esc(item.ai_short.creator)}</div>` : item.director?.length ? `<div><strong>${officialWatchUrl?'创作者':'导演'}：</strong>${esc(item.director.join('、'))}</div>` : ''}
             ${item.cast?.length ? `<div><strong>主演：</strong>${esc(item.cast.slice(0, 8).join('、'))}</div>` : ''}
             ${item.awards ? `<div><strong>荣誉：</strong>${esc(item.awards)}</div>` : ''}
-            <div><strong>资源状态：</strong>${esc(item.source_label || '高清直连')}</div>
+            <div><strong>资源状态：</strong>${esc(item.source_label || '来源待验证')}</div>
           </div>
         </div>
       </div>
@@ -5337,6 +5374,12 @@ function renderDetailPage() {
   };
 
   $('#detailBackBtn')?.addEventListener('click', () => navigateBack());
+  $$('[data-related-hub-index]',main).forEach(btn=>btn.addEventListener('click',()=>{
+    const line=relatedHub[Number(btn.dataset.relatedHubIndex)];if(!line)return;
+    const identity='hub:manual:'+(globalThis.crypto?.randomUUID?.()||Date.now());
+    launchPlayer({item:{id:identity,kind:'movie',title:line.label||'相关来源',source_label:line.source_kind,
+      hubReplay:{kind:'direct',source_kind:line.source_kind,url:line.url,label:line.label}},_manualHubSelection:true,episodes:[],streams:[line],danmaku_samples:[]},0,0,{manualLine:true});
+  }));
   $('#detailGoSourcesBtn')?.addEventListener('click', () => openProfilePage('vod', { pushNav: true }));
   $('#detailManageHubBtn')?.addEventListener('click', () => openProfilePage(null, { pushNav: true }));
   $('#detailCopyLineBtn')?.addEventListener('click', copySelectedHubLine);
@@ -5478,35 +5521,23 @@ function hidePlayerEmptyState() {
 }
 
 function showPlayerEmptyState({ kind = 'movie', id = '', title = '', reason = '' } = {}) {
-  state.player.isLoadingSource = false;
-  const exactAiShort = isAiShortId(id) || isAiShortItem(state.player.detail?.item);
-  state.player.emptyRescueTarget = { kind, id, title };
-  $('#playerEmptySearchBtn')?.classList.toggle('hidden', exactAiShort);
-  const retry = $('#playerEmptyRetryBtn');
-  if (retry) retry.textContent = exactAiShort ? '重新检查该条目' : '重新深度检索';
-  $('#playerLoader')?.classList.add('hidden');
-  const titleEl = $('#playerEmptyTitle');
-  const descEl = $('#playerEmptyDesc');
-  if (titleEl) titleEl.textContent = title ? `「${title}」暂未找到可用片源` : '暂未找到该片可用片源';
-  if (descEl) {
-    descEl.textContent =
-      exactAiShort ? '该来源当前无法播放，请重试该条目或返回 AI 短剧专区刷新。不会使用其他同名影片作为替代。' :
-        (reason || '已完成多站高清采集、放宽过滤、网盘与磁力通道检索，可点击重试或直接全网搜网盘/磁力。');
+  if (finishFailedPlayback(state.player.streamLoadId, 'no_source', { kind, id, title })) {
+    if (reason && !isAiShortId(id) && !isAiShortItem(state.player.detail?.item)) {
+      const desc = $('#playerEmptyDesc'); if (desc) desc.textContent = reason;
+    }
   }
-  $('#playerEmptyState')?.classList.remove('hidden');
-  bumpHud();
 }
 
 async function runInPlayerDeepEnrich({ kind, id, title, seq = null, loadId = null } = {}) {
   const exactAiShort = isAiShortId(id);
   const loaderText = $('#loaderText');
-  if (loaderText) loaderText.textContent = exactAiShort ? '正在重新核对 AI 短剧的专属片源…' : '正在全网深度检索可用片源（多站采集 + 网盘 + 磁力）…';
+  if (loaderText) loaderText.textContent = exactAiShort ? '正在重新核对 AI 短剧的专属片源…' : '正在检查可用片源…';
   $('#playerLoader')?.classList.remove('hidden');
   hidePlayerEmptyState();
   try {
     const res = exactAiShort
-      ? await apiGet(`/api/detail/${encodeURIComponent(kind || 'series')}/${encodeURIComponent(id)}`)
-      : await apiPost('/api/detail/enrich', { kind: kind || 'movie', id: id || '', title: title || null });
+      ? await apiGet(`/api/detail/${encodeURIComponent(kind || 'series')}/${encodeURIComponent(id)}?filter_low_quality=${state.settings.filterLowQuality !== false}`, { timeoutMs: 18000, retries: 0, signal: playbackSession.controller.signal })
+      : await apiPost('/api/detail/enrich', { kind: kind || 'movie', id: id || '', title: title || null }, { timeoutMs: 20000, retries: 0, signal: playbackSession.controller.signal });
     if (!state.player.open) return null;
     if (seq !== null && state.player.quickPlaySeq !== seq) return null;
     if (loadId !== null && state.player.streamLoadId !== loadId) return null;
@@ -5517,10 +5548,7 @@ async function runInPlayerDeepEnrich({ kind, id, title, seq = null, loadId = nul
       detail._priorityPolicy = res.priority_policy || '4k_first';
     }
     detail._deepEnriched = true;
-    const hasAny =
-      (detail.streams?.length || 0) > 0 ||
-      (detail._hubStreams?.length || 0) > 0 ||
-      detail.episodes?.some((e) => e.streams?.length > 0);
+    const hasAny=detail.episodes?.length?detail.episodes.some((_,i)=>getUnifiedEpisodeStreams(detail,i).length>0):getUnifiedEpisodeStreams(detail,0).length>0;
     return hasAny ? detail : null;
   } catch {
     return null;
@@ -5554,13 +5582,16 @@ async function quickPlay(kind, id, { fromContinueWatching = false } = {}) {
     : (cached?.title || '正在加载影片');
   const subHint = cached?.hubReplay
     ? `正在恢复 ${cached.sourceLabel || '4K'} 直连续播…`
-    : '正在连接高清正片线路…';
+    : '正在连接片源…';
 
   // Immediately clear any previous video/WebGL/WebCodecs frame BEFORE showing the new player screen!
   resetPlayerVisualStage();
   closeSearchIsland();
   state.player.open = true;
   state.player.detail = null;
+  state.player.pendingPlaybackTarget = {kind:kind||'movie',id,title:cached?.title||''};
+  state.player.streamLoadId = playbackSession.begin(0);
+  playerLoadingUi.begin(state.player.streamLoadId, { phase: 'resolving', timeoutMs: 40000, resetDeadline: true });
   resetHudTimeline();
   closeAllPopovers();
   resetMobilePlayerState();
@@ -5583,9 +5614,9 @@ async function quickPlay(kind, id, { fromContinueWatching = false } = {}) {
 
   setTopLoading(true);
   const tryReplayHubItem = () => {
-    if (exactAiShort) return false;
-    const hr = cached?.hubReplay;
-    if (!hr) return false;
+    if(exactAiShort)return false;
+    const hr=cached?.hubReplay;
+    if(!hr||(!/^(pansou|magnet|hub|emby):/i.test(String(id||''))&&hr.verified_item_id!==id))return false;
     let streamUrl = '';
     let sourceKind = hr.kind || 'hub';
     let label = cached.sourceLabel || '4K 直连';
@@ -5619,6 +5650,7 @@ async function quickPlay(kind, id, { fromContinueWatching = false } = {}) {
     launchPlayer(
       {
         item: { ...cached },
+        _manualHubSelection:true,
         episodes: [],
         streams: [replayStream],
         danmaku_samples: [],
@@ -5647,8 +5679,8 @@ async function quickPlay(kind, id, { fromContinueWatching = false } = {}) {
       });
       return;
     }
-    const titleQs = !exactAiShort && cachedTitle ? `?title=${encodeURIComponent(cachedTitle)}` : '';
-    const res = await apiGet(`/api/detail/${encodeURIComponent(kind || 'movie')}/${encodeURIComponent(lookupId)}${titleQs}`);
+    const titleQs = exactAiShort ? `?filter_low_quality=${state.settings.filterLowQuality !== false}` : (cachedTitle ? `?title=${encodeURIComponent(cachedTitle)}` : '');
+    const res = await apiGet(`/api/detail/${encodeURIComponent(kind || 'movie')}/${encodeURIComponent(lookupId)}${titleQs}`, { timeoutMs: 18000, retries: 0, signal: playbackSession.controller.signal });
     if (!state.player.open || state.player.quickPlaySeq !== seq) return;
     let detail = exactAiShort ? exactAiShortDetail(res, lookupId) : (res.detail || res);
     if (!detail?.item) throw new Error(res.error || '片源不可用');
@@ -5656,10 +5688,7 @@ async function quickPlay(kind, id, { fromContinueWatching = false } = {}) {
       detail._hubStreams = Array.isArray(res.hub_streams) ? res.hub_streams : [];
       detail._priorityPolicy = res.priority_policy || '4k_first';
     }
-    let hasStreams =
-      (detail.streams?.length || 0) > 0 ||
-      (detail._hubStreams?.length || 0) > 0 ||
-      detail.episodes?.some((e) => e.streams?.length > 0);
+    let hasStreams=detail.episodes?.length?detail.episodes.some((_,i)=>getUnifiedEpisodeStreams(detail,i).length>0):getUnifiedEpisodeStreams(detail,0).length>0;
     if (!hasStreams && !exactAiShort) {
       if (tryReplayHubItem()) return;
       // Stay INSIDE the player and run automatic multi-source deep rescue!
@@ -5685,7 +5714,7 @@ async function quickPlay(kind, id, { fromContinueWatching = false } = {}) {
       });
       return;
     }
-    const last = exactAiShort ? await readAiShortLastWatched(detail) : getLastWatchedEpisode(detail.item.id);
+    const last=detail.episodes?.length?await readAiShortLastWatched(detail):getLastWatchedEpisode(detail.item.id);
     if (!state.player.open || state.player.quickPlaySeq !== seq) return;
     const startEp = last && detail.episodes?.length ? Math.max(0, Math.min(last.epIdx, detail.episodes.length - 1)) : 0;
     launchPlayer(detail, 0, startEp);
@@ -5700,7 +5729,7 @@ async function quickPlay(kind, id, { fromContinueWatching = false } = {}) {
       });
       if (!state.player.open || state.player.quickPlaySeq !== seq) return;
       if (rescued) {
-        const last = getLastWatchedEpisode(rescued.item.id);
+        const last=rescued.episodes?.length?await readAiShortLastWatched(rescued):getLastWatchedEpisode(rescued.item.id);
         const startEp = last && rescued.episodes?.length ? Math.max(0, Math.min(last.epIdx, rescued.episodes.length - 1)) : 0;
         launchPlayer(rescued, 0, startEp);
         return;
@@ -6111,6 +6140,7 @@ function buildHubUiContext() {
       if (specs.length) targetItem.specBadges = specs;
       const syntheticDetail = {
         item: targetItem,
+        _manualHubSelection:true,
         episodes: [],
         streams: [
           {
@@ -6205,7 +6235,7 @@ async function openSettingsPage(tab = null, { pushNav = true } = {}) {
   saveUiPrefs({ settingsTab: state.settingsTab });
   state.settingsStatusMsg = '';
   setView('settings', { keepNavStack: pushNav });
-  await Promise.allSettled([fetchHubState(apiGet), fetchLibraryData(), fetchHardware()]);
+  await Promise.allSettled([fetchHubState(apiGet),fetchVodSources(),fetchLibraryData(),fetchHardware()]);
   if (state.view === 'settings') renderSettingsPage();
 }
 
@@ -6376,12 +6406,11 @@ function renderSettingsTabContent(tab) {
                   <div style="min-width:0">
                     <div style="font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                       <span>${esc(v.name)}</span>
-                      <span class="meta-pill ok">${esc(v.status || '在线')}</span>
-                      ${v.last_latency_ms ? `<span class="meta-pill">${v.last_latency_ms} ms</span>` : ''}
+                      <span class="meta-pill" data-source-health title="${esc(sourceHealthPresentation(v.runtime_health,v.enabled).detail)}">${esc(sourceHealthPresentation(v.runtime_health,v.enabled).summary)}</span>
                     </div>
-                    <div style="font-size:11.5px;color:var(--text-tertiary);margin-top:3px;word-break:break-all">${esc(v.api_url)}</div>
+                    <div style="font-size:11.5px;color:var(--text-tertiary);margin-top:3px;word-break:break-all">${esc(sourceLocationLabel(v.api_url))}</div>
                   </div>
-                  <label class="ios-switch sm"><input type="checkbox" data-toggle-vod="${esc(v.id)}" ${v.enabled ? 'checked' : ''} /><i></i></label>
+                  <label class="ios-switch sm"><input type="checkbox" aria-label="${esc(v.name)} 启用片源" data-toggle-vod="${esc(v.id)}" ${v.enabled ? 'checked' : ''} /><i></i></label>
                 </div>`
               )
               .join('')}
@@ -6792,16 +6821,15 @@ function bindSettingsTabContentEvents(root) {
   });
 
   $$('[data-toggle-vod]', root).forEach((chk) => {
-    chk.addEventListener('change', async () => {
-      const res = await apiPost('/api/vod/sources/toggle', {
-        id: chk.dataset.toggleVod,
-        enabled: chk.checked,
-      });
-      if (res.ok && res.sources) {
-        state.vodSources = res.sources;
-        showToast(chk.checked ? '已启用该片源' : '已停用该片源');
-        renderSettingsPage();
-      }
+    chk.addEventListener('change',async()=>{
+      const desired=chk.checked,previous=!desired;chk.disabled=true;
+      try{
+        const res=await apiPost('/api/vod/sources/toggle',{id:chk.dataset.toggleVod,enabled:desired});
+        if(!res?.ok||!Array.isArray(res.sources))throw Error('片源设置未保存');
+        state.vodSources=res.sources;invalidateCatalogForProviderChange();
+        showToast(desired?'已启用该片源':'已停用该片源');renderSettingsPage();
+      }catch{chk.checked=previous;showToast('片源设置未保存，请重试');}
+      finally{chk.disabled=false;}
     });
   });
 
@@ -6811,7 +6839,7 @@ function bindSettingsTabContentEvents(root) {
     try {
       const res = await apiPost('/api/vod/sources/sync-ziyuanzhan', {});
       if (res.ok) {
-        state.vodSources = res.sources || state.vodSources;
+        if(Array.isArray(res.sources)){state.vodSources=res.sources;invalidateCatalogForProviderChange();}
         showToast(
           res.added_count > 0
             ? `已同步并新增 ${res.added_count} 个健康高速影视源`
@@ -6834,8 +6862,8 @@ function bindSettingsTabContentEvents(root) {
     if (!name || !api_url) return showToast('请填写片源名称和接口地址');
     const res = await apiPost('/api/vod/sources/add', { name, api_url, ad_free: false });
     if (res.ok) {
-      state.vodSources = res.sources || state.vodSources;
-      showToast(`已添加高清片源「${name}」`);
+      if(Array.isArray(res.sources)){state.vodSources=res.sources;invalidateCatalogForProviderChange();}
+      showToast(`已添加片源「${name}」`);
       renderSettingsPage();
     } else {
       showToast(res.error || '添加失败');
@@ -7443,6 +7471,100 @@ const audioDsp = new CinemaAudioDsp(videoEl);
 const danmaku = new DanmakuOverlay(danmakuCanvas, videoEl);
 
 const playbackSession = new PlaybackSession();
+const playerLoadingUi = createPlayerLoadingUi({
+  document,
+  onTimeout: generation => finishFailedPlayback(generation, 'timeout'),
+  onCancel: generation => {
+    if (!state.player.open || generation !== state.player.streamLoadId) return;
+    state.player.quickPlaySeq++;
+    state.player.streamLoadId = playbackSession.close();
+    resetPlayerVisualStage();
+    closePlayer();
+  },
+  onSwitch: () => retryCurrentPlayback(true),
+});
+function currentPlayback(generation) {
+  return state.player.open && playbackSession.current(generation) && generation === state.player.streamLoadId;
+}
+function finishFailedPlayback(generation, code = 'network', target = null) {
+  if (!currentPlayback(generation)) return false;
+  const item = state.player.detail?.item;
+  const identity = target || (item?.id ? { kind: item.kind || 'movie', id: item.id, title: item.title || '' } :
+    state.player.pendingPlaybackTarget || {kind:'movie',id:'',title:''});
+  const canSwitch = getActiveEpisodeStreams().length > 1;
+  state.player.failureResumeSec = Math.max(0, getActivePlaybackTime());
+  state.player.failureStreamKey=state.player.lastFailedLineKey||currentActiveSource(generation)?.key||getCanonicalStreamKey(getActiveEpisodeStreams()[state.player.streamIdx]);
+  if(currentActiveSource(generation))reportCurrentPlaybackFailure(generation,code==='timeout'?'unknown':code);
+  state.player.quickPlaySeq++;
+  state.player.streamLoadId = playbackSession.close();
+  resetPlayerVisualStage();
+  state.player.isLoadingSource = false;
+  state.player.activeStreamUrl = '';
+  activeStreamProxyTokenPrefix = '';
+  state.player.emptyRescueTarget = identity;
+  state.player.transportFailure = code !== 'no_source';
+  playerLoadingUi.fail(generation, { code, canSwitch, allowSearch: code === 'no_source' && !isAiShortId(identity.id) && !isAiShortItem(item) });
+  bumpHud();
+  return true;
+}
+function retryCurrentPlayback(switchLine = false) {
+  if (!state.player.open || !state.player.detail?.item || !getActiveEpisodeStreams().length) return false;
+  const streams=getActiveEpisodeStreams();
+  const failedKey=state.player.failureStreamKey||getSelectedStreamKey();
+  const failedIdx=streams.findIndex(st=>getCanonicalStreamKey(st)===failedKey);
+  if(!switchLine&&failedKey&&failedIdx<0)return false;
+  if(switchLine){if(streams.length<2)return false;state.player.streamIdx=failedIdx>=0?(failedIdx+1)%streams.length:0;}
+  else if(failedIdx>=0)state.player.streamIdx=failedIdx;
+  const resume = Number.isFinite(state.player.failureResumeSec) ? state.player.failureResumeSec : getActivePlaybackTime();
+  state.player.failoverTried = 0;
+  state.player.failedStreamKeys?.clear();
+  playerLoadingUi.reset();
+  populateQualityMenu();
+  updatePlayerHeader();
+  loadActiveStream(resume, { manualLine: true }).catch(() => {});
+  return true;
+}
+function markBrowserPlaybackReady(generation, frameReceived = false) {
+  if (!currentPlayback(generation) || isWebCodecsActive() || isEmbeddedNativeActive() ||
+    videoEl.readyState < 2 || !(videoEl.videoWidth > 0) ||
+    (!frameReceived && typeof videoEl.requestVideoFrameCallback === 'function')) return false;
+  state.player._stallActive = false;
+  if (state.player._browserFirstFrameGeneration !== generation) {
+    state.player._browserFirstFrameGeneration = generation;
+    const active=currentActiveSource(generation);
+    const elapsed=active?performance.now()-active.startedAt:null;
+    reportSourceHealth(active?.stream,true,elapsed);
+  }
+  clearPlaybackWatchdogs();
+  playerLoadingUi.ready(generation);
+  return true;
+}
+function waitForBrowserFrame(generation) {
+  if (!currentPlayback(generation)) return;
+  if (typeof videoEl.requestVideoFrameCallback !== 'function') {
+    markBrowserPlaybackReady(generation, false);
+    return;
+  }
+  if (state.player._rvfcGeneration === generation && state.player._rvfcPending) return;
+  state.player._rvfcGeneration = generation;
+  state.player._rvfcPending = true;
+  const signal = playbackSession.controller.signal;
+  const id = videoEl.requestVideoFrameCallback(() => {
+    state.player._rvfcPending = false;
+    signal.removeEventListener('abort', cancel);
+    markBrowserPlaybackReady(generation, true);
+  });
+  const cancel = () => {
+    try { videoEl.cancelVideoFrameCallback(id); } catch {}
+    if (state.player._rvfcGeneration === generation) state.player._rvfcPending = false;
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+}
+function acceptedPlayerProxy(value) {
+  const url = String(value || '');
+  if (/^\/api\/media\/[^/?#]+(?:[/?#]|$)/.test(url)) return true;
+  return isStaticWebRuntime() && /^https?:\/\//i.test(url);
+}
 let webcodecsPlayer = null;
 let webcodecsActive = false;
 let latestPrefetchStats = null;
@@ -7624,7 +7746,10 @@ function isEmbeddedNativeActive() {
 }
 
 function getActivePlaybackTime() {
-  if (isEmbeddedNativeActive()) return mpvRemote.getDisplayTime() || 0;
+  if (isEmbeddedNativeActive()) {
+    const native = mpvRemote.getState();
+    return native.timePosConfirmed ? Math.max(0, Number(native.confirmedTimePos) || 0) : playbackSession.positionSec;
+  }
   if (isWebCodecsActive()) return Number(webcodecsPlayer.getTelemetry().currentTime || 0);
   if (playbackSession.phase === 'resolving' || playbackSession.phase === 'recovering') return playbackSession.positionSec;
   return playbackSession.fromLocalTime(Number(videoEl?.currentTime));
@@ -7735,14 +7860,91 @@ function buildNativeAlphaPurifyPayload(enh = state.player.enhancement) {
   };
 }
 
+function normalizeVideoFitMode(mode) {
+  return ['contain', 'cover', 'fill'].includes(mode) ? mode : 'contain';
+}
+function getVideoFitMode() {
+  return normalizeVideoFitMode(state.player.videoFitMode);
+}
+function fitViewport(w, h, vw, vh, mode) {
+  if (!(w>0 && h>0 && vw>0 && vh>0) || mode === 'fill') return {x:0,y:0,w,h};
+  const scale = mode === 'cover' ? Math.max(w/vw,h/vh) : Math.min(w/vw,h/vh);
+  const outW=vw*scale,outH=vh*scale;
+  return {x:(w-outW)/2,y:(h-outH)/2,w:outW,h:outH};
+}
+function syncVideoFitUi() {
+  const mode=getVideoFitMode();
+  $$('#videoFitRow [data-player-fit]').forEach(btn=>{
+    const selected=btn.dataset.playerFit===mode;
+    btn.classList.toggle('active',selected);
+    btn.setAttribute('aria-pressed',String(selected));
+  });
+  const status=$('#videoFitStatus');
+  if(status){
+    let text='';
+    if(state.player.open&&isEmbeddedNativeActive()){
+      const native=mpvRemote.getState();
+      if(native.aspectPending)text='等待原生确认';
+      else if(native.effectiveAspectMode!==mode)text=native.effectiveAspectMode?'当前原生未应用所选比例':'原生比例尚未确认';
+    }else if(state.player.open&&webgl.active&&webgl.needsWebGL()&&!isWebCodecsActive()){
+      const actual=webgl.getTelemetry()?.effectiveAspectMode;
+      if(actual!==mode)text='等待画面比例确认';
+    }
+    status.textContent=text;
+    status.classList.toggle('hidden',!text);
+  }
+}
+function applyVideoFitToRenderers() {
+  const mode=getVideoFitMode();
+  const stage=$('#playerStage');if(stage)stage.dataset.videoFit=mode;
+  if(videoEl)videoEl.style.objectFit=mode;
+  if(webcodecsCanvas)webcodecsCanvas.style.objectFit=mode;
+  // A WebGL canvas already fills the stage; cropping belongs to its shader
+  // viewport rather than another CSS stretch.
+  if(webglCanvas)webglCanvas.style.objectFit='';
+  webgl.setAspectMode?.(mode);
+  const root=state.player.pipWin?.document?.getElementById('pipRoot');
+  if(root){
+    root.classList.toggle('fit-cover',mode==='cover');
+    root.classList.toggle('fit-fill',mode==='fill');
+    const button=root.ownerDocument.getElementById('pipFitBtn');
+    if(button){button.textContent={contain:'适应',cover:'填充',fill:'铺满'}[mode];button.classList.toggle('active',mode!=='contain');}
+  }
+  syncVideoFitUi();
+}
+async function setVideoFitMode(mode) {
+  if (!['contain','cover','fill'].includes(mode)) return false;
+  state.player.videoFitMode=mode;
+  saveUiPrefs({videoFitMode:mode});
+  applyVideoFitToRenderers();
+  const generation=state.player.streamLoadId;
+  if(isEmbeddedNativeActive()){
+    const result=await mpvRemote.setAspectMode(mode);
+    if(!currentPlayback(generation)||getVideoFitMode()!==mode)return false;
+    syncVideoFitUi();
+    if(!result?.ok)showToast('原生比例未确认，已保留所选设置用于兼容引擎');
+  }
+  refreshMobilePlayerUi();
+  if(state.player.roiDrawActive)renderRoiBoxes();
+  return true;
+}
 function getActiveVideoViewportCssRect() {
   if (!isEmbeddedNativeActive()) {
-    return webgl.getVideoViewportCssRect();
+    if (webgl.active && webgl.needsWebGL() && !isWebCodecsActive()) return webgl.getVideoViewportCssRect();
+    const ref=$('#playerStage')?.getBoundingClientRect?.()||{width:1,height:1};
+    const mode=getVideoFitMode();
+    const vw=isWebCodecsActive()?webcodecsCanvas.width:videoEl.videoWidth;
+    const vh=isWebCodecsActive()?webcodecsCanvas.height:videoEl.videoHeight;
+    return fitViewport(ref.width,ref.height,vw,vh,mode);
   }
   const refEl = $('#roiDrawLayer') || $('#playerStage');
   const rect = refEl?.getBoundingClientRect?.() || { width: window.innerWidth, height: window.innerHeight };
   const stageW = Math.max(1, rect.width || window.innerWidth || 1);
   const stageH = Math.max(1, rect.height || window.innerHeight || 1);
+  const nativeFit=normalizeVideoFitMode(mpvRemote.getState()?.effectiveAspectMode);
+  if(nativeFit==='cover'||nativeFit==='fill'){
+    return fitViewport(stageW,stageH,Number(mpvRemote.videoW)||0,Number(mpvRemote.videoH)||0,nativeFit);
+  }
   const osd = state.player.nativeOsdDimensions || mpvRemote.session?.osd_dimensions || null;
   if (osd && Number(osd.w) > 0 && Number(osd.h) > 0) {
     const ow = Number(osd.w);
@@ -7808,18 +8010,17 @@ function startEmbeddedHudTicker() {
     if (!state.player.isDraggingSeek) {
       const cur = mpvRemote.getDisplayTime() || 0;
       const dur = mpvRemote.duration || 0;
-      if (mpvRemote.videoW > 0 || cur > 0.12) {
+      if (mpvRemote.hasPlaybackEvidence() && currentPlayback(state.player.streamLoadId)) {
         if (!state.player._embeddedFirstFrameSeen) {
           state.player._embeddedFirstFrameSeen = true;
           clearTimeout(state.player._embeddedStartupTimer);
-          const streams = getActiveEpisodeStreams();
-          const active = streams[state.player.streamIdx] || streams[0];
-          const elapsed = state.player._embeddedLaunchedAt ? performance.now() - state.player._embeddedLaunchedAt : null;
-          reportSourceHealth(active, true, elapsed);
+          const active=currentActiveSource();
+          const elapsed=active?performance.now()-active.startedAt:null;
+          reportSourceHealth(active?.stream,true,elapsed);
         }
-        if (!$('#playerLoader')?.classList.contains('hidden')) {
-          $('#playerLoader')?.classList.add('hidden');
-        }
+        state.player.isLoadingSource = false;
+        clearPlaybackWatchdogs();
+        playerLoadingUi.ready(state.player.streamLoadId);
       }
       const curEl = $('#timeCurrent');
       const totEl = $('#timeTotal');
@@ -8050,11 +8251,11 @@ const mpvRemote = new NativeMpvRemoteController({
     }
     const ep = state.player.detail.episodes?.[state.player.episodeIdx];
     const epIdx = state.player.episodeIdx || 0;
-    const epLabel = ep ? `第${ep.episode ?? epIdx + 1}集` : (item.episodeLabel || '');
-    const dur = Number.isFinite(duration) && duration > 0 ? duration : (videoEl?.duration || 0);
+    const epLabel = ep ? episodeDisplayLabel(ep) : (item.episodeLabel || '');
+    const dur = Number.isFinite(duration) && duration > 0 ? duration : 0;
     const activeStream = getActiveEpisodeStreams()[state.player.streamIdx] || null;
     queueEpisodeProgress(timePos, dur);
-    saveEpisodeProgress(item.id, epIdx, timePos, dur, isAiShortItem(item) || isAiShortId(item.id) ? ep?.id : null);
+    saveEpisodeProgress(item.id, epIdx, timePos, dur, ep?.id ?? null);
     recordLocalContinueWatching(item, timePos, dur, epIdx, epLabel, activeStream);
     if (state.settings.rememberProgress) {
       apiPost('/api/progress', {
@@ -8372,28 +8573,39 @@ const streamFailPenaltyMap = new Map();
 const PLAYER_LINE_COMPACT_LIMIT = 8;
 
 function getCanonicalStreamKey(st) {
-  if (!st) return '';
-  const url = String(st.url || '').trim();
-  if (url.startsWith('biro-hub://pansou')) {
-    try {
-      const u = new URL(url);
-      const prov = (u.searchParams.get('provider') || 'quark').toLowerCase();
-      const share = (u.searchParams.get('share_url') || '').replace(/\/+$/, '');
-      if (share) return `pansou:${prov}:${share}`;
-    } catch {
-      // fallback
-    }
-  } else if (url.startsWith('biro-hub://magnet')) {
-    try {
-      const u = new URL(url);
-      const mag = u.searchParams.get('magnet') || '';
-      const btih = mag.match(/btih:([a-zA-Z0-9]+)/i)?.[1]?.toLowerCase();
-      if (btih) return `magnet:${btih}`;
-    } catch {
-      // fallback
-    }
+  if(!st)return '';
+  const raw=String(st.url||'').trim(),source=String(st.source_kind||''),issuer=String(st.source_id||st.provider_id||st.id||'');
+  if(raw.startsWith('biro-hub://pansou')||raw.startsWith('biro-hub://magnet')){
+    try{
+      const u=new URL(raw),p=u.searchParams;
+      if(u.hostname==='pansou'){
+        const share=String(p.get('share_url')||'').replace(/\/+$/,'');
+        const fid=st._selectedCloudFile?.fid||p.get('file_id')||p.get('file_index')||'';
+        if(share)return JSON.stringify([source,issuer,'cloud',p.get('provider')||'',share,p.get('episode')||'',String(fid)]);
+      }else{
+        const magnet=p.get('magnet')||'',btih=magnet.match(/btih:([a-zA-Z0-9]+)/i)?.[1]?.toLowerCase();
+        if(btih)return JSON.stringify([source,issuer,'torrent',btih,p.get('episode')||'',p.get('file_id')||p.get('file_index')||p.get('fileIdx')||'']);
+      }
+    }catch{}
   }
-  return url || String(st.id || '');
+  // Distinct issuers remain selectable even if they return the same URL.
+  // Internal identity is never rendered into HTML or logged.
+  return raw?JSON.stringify([source,issuer,raw]):issuer;
+}
+function rememberActiveSource(generation,stream){
+  if(stream)state.player.activeSourceSnapshot={generation,key:getCanonicalStreamKey(stream),stream,startedAt:state.player._sourceStartedAt||performance.now()};
+}
+function currentActiveSource(generation=state.player.streamLoadId){
+  const active=state.player.activeSourceSnapshot;
+  return active?.generation===generation?active:null;
+}
+function getSelectedStreamKey(){
+  return currentActiveSource()?.key||getCanonicalStreamKey(getActiveEpisodeStreams()[state.player.streamIdx]);
+}
+function reportCurrentPlaybackFailure(generation,kind,stream=null){
+  if(state.player._reportedFailureGeneration===generation)return;
+  state.player._reportedFailureGeneration=generation;
+  reportSourceHealth(stream||currentActiveSource(generation)?.stream,false,null,kind);
 }
 
 function scorePlayableStream(st, { policy = '4k_first', isMobile = false, origIndex = 0 } = {}) {
@@ -8425,10 +8637,7 @@ function scorePlayableStream(st, { policy = '4k_first', isMobile = false, origIn
       score = 220;
     } else {
       score = 940;
-      if (/夸克|quark/i.test(fullText) || url.includes('provider=quark')) score += 34;
-      else if (/\buc\b|uc网盘/i.test(fullText) || url.includes('provider=uc')) score += 26;
-      else if (/openlist|115|阿里|aliyun/i.test(fullText)) score += 18;
-      if (/全\d+|全集|合集|更\d+|完结/.test(fullText)) score += 14;
+      // Provider marketing names are not measured throughput.
     }
   } else if (isStremio && !url.startsWith('biro-hub://magnet') && st.playable_immediately !== false) {
     score = 880;
@@ -8437,19 +8646,16 @@ function scorePlayableStream(st, { policy = '4k_first', isMobile = false, origIn
   } else {
     // Online VOD / fast streaming tier
     if (policy === 'free_fast') score += 480;
-    if (/零水印|无水印|直连|蓝光|原画|臻彩/.test(fullText)) score += 26;
-    if (st.format === 'hls' || url.toLowerCase().includes('.m3u8')) score += 10;
-    if (/量子|非凡|暴风|卧龙|茅台|无尽|黑木耳|索尼|魔爪|极速|优质|虎牙|360|红牛/.test(fullText)) score += 18;
-    if (/枪版|抢先|\btc\b|\bts\b|\bcam\b|低清|标清|水印|广告|赌/.test(lower)) score -= 180;
+    if (/枪版|抢先|\btc\b|\bcam\b|低清|标清/.test(quality.toLowerCase())) score -= 180;
   }
 
   // 2) Resolution & visual fidelity bonus
-  if (/8k|4320p/i.test(fullText)) score += 140;
-  else if (/4k|2160p|uhd|原盘|remux|臻彩max|臻彩/i.test(fullText)) score += 115;
-  else if (/2k|1440p|蓝光|bluray|blu-ray/i.test(fullText)) score += 78;
-  else if (/1080p|fhd|超清/i.test(fullText)) score += 46;
-  else if (/720p|\bhd\b|高清/i.test(fullText)) score += 18;
-  else if (/480p|\bsd\b|标清/i.test(fullText)) score -= 35;
+  if (/8k|4320p/i.test(quality)) score += 140;
+  else if (/4k|2160p|uhd/i.test(quality)) score += 115;
+  else if (/2k|1440p/i.test(quality)) score += 78;
+  else if (/1080p|fhd/i.test(quality)) score += 46;
+  else if (/720p/i.test(quality)) score += 18;
+  else if (/480p|\bsd\b|标清/i.test(quality)) score -= 35;
 
   let specBonus = 0;
   if (/杜比视界|\bdv\b|dolby\s*vision/i.test(fullText)) specBonus += 18;
@@ -8458,12 +8664,10 @@ function scorePlayableStream(st, { policy = '4k_first', isMobile = false, origIn
   if (/60fps|高帧/i.test(fullText)) specBonus += 8;
   score += Math.min(42, specBonus);
 
-  // 3) Runtime stability penalty (demotes lines that failed/timed out in this session)
-  const key = getCanonicalStreamKey(st);
-  const penalty = key ? (streamFailPenaltyMap.get(key) || 0) : 0;
-  score -= penalty;
-
-  // 4) Stable tie-breaker preserving backend liveness/rank order
+  // Failures are excluded by this attempt's stable key set, not a global
+  // score that invisibly reorders numeric selections. Fresh backend ranking
+  // can incorporate its independent metadata/playback observations.
+  // Stable tie-breaker preserving backend liveness/rank order
   score -= origIndex * 0.05;
   return score;
 }
@@ -8471,78 +8675,74 @@ function scorePlayableStream(st, { policy = '4k_first', isMobile = false, origIn
 function rankAndDedupeStreams(rawStreams, { policy = '4k_first' } = {}) {
   if (!Array.isArray(rawStreams) || !rawStreams.length) return [];
   const isMobile = document.body.classList.contains('biro-mobile');
-  const seen = new Set();
-  const ranked = [];
-  for (let i = 0; i < rawStreams.length; i++) {
-    const st = rawStreams[i];
-    if (!st || !st.url) continue;
-    const key = getCanonicalStreamKey(st);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    ranked.push({
-      st,
-      score: scorePlayableStream(st, { policy, isMobile, origIndex: i }),
-    });
+  const identities=new Map(),ranked=[];
+  for(let i=0;i<rawStreams.length;i++){
+    const st=rawStreams[i];if(!st?.url)continue;
+    const key=getCanonicalStreamKey(st),prev=identities.get(key);
+    if(prev){
+      const missing=v=>!v||/^(未知|未验证|unknown)$/i.test(String(v).trim());
+      for(const field of ['quality','label','note','format','bitrate_label'])if(missing(prev.st[field])&&!missing(st[field]))prev.st[field]=st[field];
+      if(!prev.st.specs?.length&&st.specs?.length)prev.st.specs=st.specs.slice();
+      prev.score=scorePlayableStream(prev.st,{policy,isMobile,origIndex:prev.index});
+      continue;
+    }
+    const entry={st,index:i,score:scorePlayableStream(st,{policy,isMobile,origIndex:i})};
+    identities.set(key,entry);ranked.push(entry);
   }
   ranked.sort((a, b) => b.score - a.score);
   return ranked.map((x) => x.st);
 }
 
-function getUnifiedEpisodeStreams(detail, episodeIdx = 0) {
-  if (!detail) return [];
-  const ep = detail.episodes?.[episodeIdx];
-  const exactAiShort = detail._aiShortExact || isAiShortItem(detail.item) || isAiShortId(detail.item?.id);
-  if(exactAiShort&&['official_watch','metadata_only'].includes(detail.item?.ai_short?.availability)) return [];
-  const base = exactAiShort && detail.episodes?.length ? (ep?.streams || []) : (ep?.streams?.length ? ep.streams : (detail.streams || []));
-  const hub = !exactAiShort && Array.isArray(detail._hubStreams) ? detail._hubStreams : [];
-  const combined = hub.length ? [...hub, ...base] : [...base];
-  return rankAndDedupeStreams(combined, { policy: detail._priorityPolicy || '4k_first' });
+function getUnifiedEpisodeStreams(detail, episodeIdx=0) {
+  if(!detail)return [];
+  const ep=detail.episodes?.[episodeIdx];
+  const exactAiShort=detail._aiShortExact||isAiShortItem(detail.item)||isAiShortId(detail.item?.id);
+  if(exactAiShort&&['official_watch','metadata_only'].includes(detail.item?.ai_short?.availability))return [];
+  const episodic=Array.isArray(detail.episodes)&&detail.episodes.length>0;
+  // Never substitute title-level or episode-one URLs for another episode.
+  const base=episodic?(ep?.streams||[]):(detail.streams||[]);
+  const hub=!exactAiShort&&Array.isArray(detail._hubStreams)?detail._hubStreams:[];
+  const sameIdentity=st=>{
+    const kind=String(st?.source_kind||'');
+    if(!['emby','jellyfin','stremio','pansou','magnet','hub'].includes(kind))return true;
+    if(detail._manualHubSelection&&!episodic)return true;
+    if(st.verified_item_id!=null&&String(st.verified_item_id)!==String(detail.item?.id))return false;
+    if(episodic)return st.verified_episode_id!=null&&ep?.id!=null&&String(st.verified_episode_id)===String(ep.id);
+    return st.verified_item_id!=null&&String(st.verified_item_id)===String(detail.item?.id);
+  };
+  return rankAndDedupeStreams([...hub,...base].filter(sameIdentity),{policy:detail._priorityPolicy||'4k_first'});
 }
 
-function findPreferredStreamIndex(streams, prevStreamOrKey) {
-  if (!Array.isArray(streams) || !streams.length || !prevStreamOrKey) return 0;
-  const targetKey = typeof prevStreamOrKey === 'string' ? prevStreamOrKey : getCanonicalStreamKey(prevStreamOrKey);
-  if (targetKey) {
-    const exact = streams.findIndex((s) => getCanonicalStreamKey(s) === targetKey);
-    if (exact >= 0) return exact;
+function findPreferredStreamIndex(streams,prevStreamOrKey){
+  if(!Array.isArray(streams)||!streams.length||!prevStreamOrKey)return 0;
+  const target=typeof prevStreamOrKey==='string'?prevStreamOrKey:getCanonicalStreamKey(prevStreamOrKey);
+  const exact=streams.findIndex(st=>getCanonicalStreamKey(st)===target);
+  if(exact>=0)return exact;
+  if(typeof prevStreamOrKey==='string'){
+    const legacy=streams.map((st,i)=>st.url===target?i:-1).filter(i=>i>=0);
+    return legacy.length===1?legacy[0]:0;
   }
-  if (typeof prevStreamOrKey === 'object') {
-    if (prevStreamOrKey.id) {
-      const byId = streams.findIndex((s) => s.id === prevStreamOrKey.id);
-      if (byId >= 0) return byId;
-    }
-    const prevPrefix = String(prevStreamOrKey.label || '').split(' · ')[0].trim();
-    if (prevPrefix) {
-      const byPrefix = streams.findIndex(
-        (s) => String(s.label || '').split(' · ')[0].trim() === prevPrefix
-      );
-      if (byPrefix >= 0) return byPrefix;
-    }
-  }
-  return 0;
+  // Cross-episode preference only for one unambiguous provider/group.
+  const baseId=id=>String(id||'').split(':ep')[0];
+  const same=streams.map((st,i)=>st.source_kind===prevStreamOrKey.source_kind&&baseId(st.id)===baseId(prevStreamOrKey.id)?i:-1).filter(i=>i>=0);
+  return same.length===1?same[0]:0;
 }
 
-function formatCompactLineDisplay(st, idx) {
-  const rawLabel = String(st?.label || `线路 ${idx + 1}`).replace(/^[✦★•]\s*/, '').trim();
-  const rawQual = String(st?.quality || '').trim();
-  const full = `${rawLabel} ${rawQual}`;
-  let badge = rawQual;
-  if (/4K.*HDR|HDR.*4K/i.test(full)) badge = '4K HDR';
-  else if (/杜比|\bDV\b/i.test(full)) badge = '4K DV';
-  else if (/4K|2160P|原盘|REMUX/i.test(full)) badge = '4K';
-  else if (/2K|1440P|蓝光/i.test(full)) badge = '蓝光';
-  else if (/1080P|超清/i.test(full)) badge = '1080P';
-  else if (/720P|高清/i.test(full)) badge = '高清';
-  else if (badge.length > 8) badge = badge.split(/[·\s]/)[0].slice(0, 8);
-  const isPremiumBadge = /4K|DV|HDR|原盘|蓝光|零水印/i.test(`${badge} ${rawQual}`);
-  // Strip duplicated quality token from left title so rows stay crisp & short
-  const parts = rawLabel.split(/\s*·\s*/).filter(Boolean);
-  let title = parts[0] || rawLabel;
-  if (parts.length > 1) {
-    const extra = parts.find((p, i) => i > 0 && !/^(4K(\s*HDR)?|1080P|720P|超清|高清|零水印|无水印)$/i.test(p));
-    if (extra) title = `${title} · ${extra}`;
+function sourceLocationLabel(raw){
+  try{const u=new URL(raw);return u.origin;}catch{return '已配置接口';}
+}
+function formatCompactLineDisplay(st,idx){
+  const rawLabel=String(st?.label||`线路 ${idx+1}`).replace(/^[✦★•]\s*/,'').trim();
+  let measured=null;
+  if(currentActiveSource()?.key===getCanonicalStreamKey(st)){
+    if(isEmbeddedNativeActive()&&mpvRemote.hasPlaybackEvidence())measured={width:mpvRemote.videoW,height:mpvRemote.videoH};
+    else if(isWebCodecsActive()){
+      const t=webcodecsPlayer.getTelemetry();
+      if(t?.presentedFrames>0)measured={width:t.width,height:t.height};
+    }else if(state.player._browserFirstFrameGeneration===state.player.streamLoadId)measured={width:videoEl.videoWidth,height:videoEl.videoHeight};
   }
-  return { title, badge: badge || '高清', isPremiumBadge };
+  const badge=formatSourceQuality(st,measured);
+  return {title:rawLabel,badge,isPremiumBadge:badge==='标称4K'||(measured&&Math.max(measured.width,measured.height)>=2160)||false};
 }
 
 function getActiveEpisodeStreams() {
@@ -10163,13 +10363,14 @@ function buildMediaTranscodeUrl(proxyUrl, startSec = 0, maxH = 1080, audioIdx = 
   return `${m[1]}/transcode?${params.toString()}`;
 }
 
-function reportSourceHealth(stream, ok, latencyMs = null) {
-  const sid = stream?.id;
+function reportSourceHealth(stream,ok,latencyMs=null,failureKind=null) {
+  const sid=stream?.id;
   if (!sid || stream.source_kind !== 'vod') return;
   apiPost('/api/play/health', {
     source_id: String(sid),
     ok: Boolean(ok),
-    latency_ms: Number.isFinite(latencyMs) ? Math.round(latencyMs) : null,
+    latency_ms:Number.isFinite(latencyMs)?Math.round(latencyMs):null,
+    failure_kind:ok?null:(failureKind||'unknown'),
   }).catch(() => {});
 }
 
@@ -10272,6 +10473,7 @@ function normalizeDecodeRouteKey(val) {
 }
 
 function syncDecodeRouteUi() {
+  syncVideoFitUi();
   const route = normalizeDecodeRouteKey(state.player.decodeRoute || 'auto');
   const active = normalizeDecodeRouteKey(state.player.activeDecodeBackend || route);
   const ai = state.aiStatus || {};
@@ -10400,9 +10602,11 @@ async function launchNativeGpuPlayback({
   forceStandalone = false,
   silent = false,
 } = {}) {
+  const launchLoadId = state.player.streamLoadId;
   if (!silent || !state.aiStatus?.mpv_gpu_ready) {
     await fetchAiStatus();
   }
+  if (!currentPlayback(launchLoadId)) return false;
   const ai = state.aiStatus || {};
   let interp = interpOverride ?? state.player.enhancement.interp ?? 'off';
   if (!ai.mpv_gpu_ready) {
@@ -10431,8 +10635,8 @@ async function launchNativeGpuPlayback({
     active?._resolvedRawProxyUrl ||
     active?._resolvedProxyUrl ||
     active?.url;
-  if (!resolvedStreamUrl) {
-    if (!silent) showToast('当前无可切换的播放线路');
+  if (!acceptedPlayerProxy(resolvedStreamUrl) || !String(resolvedStreamUrl).startsWith('/api/media/')) {
+    if (!silent) showToast('当前无已授权的可切换播放线路');
     return false;
   }
   let sr = state.player.enhancement.super_res || 'off';
@@ -10488,11 +10692,10 @@ async function launchNativeGpuPlayback({
   state.player._suppressMpvStopResume = true;
   state.player._embeddedFirstFrameSeen = false;
   state.player._embeddedLaunchedAt = performance.now();
-  const launchLoadId = state.player.streamLoadId;
   if (canEmbed) {
     const lt = $('#loaderText');
     if (lt) lt.textContent = '正在启动原生 GPU-Next 影院引擎…';
-    $('#playerLoader')?.classList.remove('hidden');
+    playerLoadingUi.begin(launchLoadId,{phase:'connecting',timeoutMs:40000});
     enterEmbeddedNativeHost();
   }
   try {
@@ -10504,6 +10707,7 @@ async function launchNativeGpuPlayback({
       interp: interp === 'rife_lite_half_scale' ? 'rife_60fps' : interp === 'temporal_smooth' ? 'display_resample' : 'off',
       rtx_hdr: rtxHdr,
       hwdec_mode: hwdecMode,
+      aspect_mode: getVideoFitMode(),
       wid: canEmbed ? Number(host.wid) : null,
       speed,
       volume,
@@ -10515,9 +10719,9 @@ async function launchNativeGpuPlayback({
       split_compare: enh.split_compare_ratio != null ? enh.split_compare_ratio : null,
       audio_dsp: enh.audio_dsp || 'native',
       vs_backend: state.settings.vsBackend || 'auto',
-    });
-    if (!state.player.open) {
-      if (canEmbed) exitEmbeddedNativeHost({ stopMpv: true, suppressResume: true });
+    }, { timeoutMs: 14000, retries: 0, signal: playbackSession.controller.signal });
+    if (!currentPlayback(launchLoadId)) {
+      if (!state.player.open && canEmbed) exitEmbeddedNativeHost({ stopMpv: true, suppressResume: true });
       state.player._suppressMpvStopResume = false;
       return false;
     }
@@ -10537,6 +10741,7 @@ async function launchNativeGpuPlayback({
         duration: durHint,
         embedded,
         session: res.session,
+        aspectMode:getVideoFitMode(),
         speed,
         volume,
         muted,
@@ -10545,12 +10750,7 @@ async function launchNativeGpuPlayback({
         startEmbeddedHudTicker();
         clearTimeout(state.player._embeddedLoaderTimer);
         clearTimeout(state.player._embeddedStartupTimer);
-        // Only reveal video surface once first frame arrives (or max 5.5s safety), and auto-failover if dead after 8.5s!
-        state.player._embeddedLoaderTimer = setTimeout(() => {
-          if (state.player._embeddedFirstFrameSeen) {
-            $('#playerLoader')?.classList.add('hidden');
-          }
-        }, 5500);
+        // Never reveal the native surface on a timer or a predicted timestamp.
         state.player._embeddedStartupTimer = setTimeout(() => {
           if (
             !state.player.open ||
@@ -10562,8 +10762,13 @@ async function launchNativeGpuPlayback({
           }
           showGestureToast('当前线路起播超时，正在秒切稳定线路…', 1800);
           exitEmbeddedNativeHost({ stopMpv: true, suppressResume: true });
-          tryFailoverStream(active);
-        }, 8500);
+          if (!active?._nativeStartupFallback) {
+            if (active) active._nativeStartupFallback = true;
+            loadActiveStream(posSec, { manualLine: true, forcedEngine: 'browser_native' }).catch(() => {});
+          } else {
+            tryFailoverStream(active, 'decode');
+          }
+        }, 14000);
         syncPlayPauseIcons();
         syncEnhancementUi();
       }
@@ -10591,6 +10796,7 @@ async function launchNativeGpuPlayback({
     if (!silent) showToast(res.error || '启动原生引擎失败', 3600);
     return false;
   } catch (e) {
+    if (!currentPlayback(launchLoadId)) return false;
     if (canEmbed) exitEmbeddedNativeHost({ stopMpv: false });
     state.player._suppressMpvStopResume = false;
     if (!silent) showToast(`启动原生引擎失败：${e.message}`, 3600);
@@ -12353,6 +12559,7 @@ function cancelActiveWhisper(notify = false) {
 
 let nativeHotUpdateSeq = 0;
 function applyEnhancementPipeline() {
+  applyVideoFitToRenderers();
   const enh = state.player.enhancement;
   // Silently enable deband on desktop/iPad whenever any visual enhancement is active
   if (!isTouchPlayerShell()) {
@@ -12515,6 +12722,7 @@ function resolveSrTierBadge(enh, tel) {
 
 function updateLiveTelemetryUi() {
   if (!state.player.open) return;
+  syncVideoFitUi();
   if (isEmbeddedNativeActive()) {
     const sess = mpvRemote.session || {};
     const host = getNativeHostInfo();
@@ -12634,8 +12842,10 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
   if (state.player.pipWin || document.pictureInPictureElement) {
     await exitCinemaPip({ keepOverlayHidden: false });
   }
+  const continuingQuickPlay = state.player.open && state.player.detail == null && playerLoadingUi.getState().phase === 'resolving';
   resetPlayerVisualStage();
   state.player.detail = detail;
+  state.player.pendingPlaybackTarget = {kind:detail.item?.kind||'movie',id:detail.item?.id||'',title:detail.item?.title||''};
   state.player.episodeIdx = Math.max(0, Math.min(episodeIdx, Math.max(0, (detail.episodes?.length || 1) - 1)));
   state.player.epPage = Math.floor(state.player.episodeIdx / 16);
   state.player.epReverse = Boolean(uiPrefs.playerEpReverse);
@@ -12647,6 +12857,10 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
     : Math.max(0, Math.min(streamIdx, Math.max(0, activeStreams.length - 1)));
   state.player.streamIdx = resolvedIdx;
   state.player.open = true;
+  if (!continuingQuickPlay) {
+    state.player.streamLoadId = playbackSession.begin(0);
+    playerLoadingUi.begin(state.player.streamLoadId, { phase: 'resolving', timeoutMs: 40000, resetDeadline: true });
+  }
   state.player.autoSkippedIntro = false;
   state.player.autoSkippedOutro = false;
   state.player.failoverTried = 0;
@@ -12748,7 +12962,7 @@ async function launchPlayer(detail, streamIdx = 0, episodeIdx = 0, { manualLine 
 
   const session = beginEpisodeProgress(true);
   const savedEntry = await readEpisodeResume(detail, state.player.episodeIdx, getSavedEpisodeProgressEntry(detail.item.id, state.player.episodeIdx));
-  if (progressSession !== session || !state.player.open) return;
+  if (progressSession !== session || !currentPlayback(state.player.streamLoadId)) return;
   const resumeSec = resumeAt != null && Number.isFinite(Number(resumeAt)) ? Math.max(0, Number(resumeAt)) : (savedEntry?.pos || 0);
   await loadActiveStream(resumeSec, {
     manualLine,
@@ -12777,7 +12991,7 @@ function updatePlayerHeader() {
   const ep = eps[state.player.episodeIdx];
   const streams = getActiveEpisodeStreams();
   const st = streams[state.player.streamIdx];
-  const epText = ep ? (ep.title || `第 ${ep.episode} 集`) : (item.episodeLabel || '');
+  const epText = ep ? (ep.title || episodeDisplayLabel(ep)) : (item.episodeLabel || '');
   $('#playerTitle').textContent = epText ? `${item.title} · ${epText}` : item.title;
   $('#playerSubtitle').textContent = [st?.label, st?.quality, item.year].filter(Boolean).join(' · ');
   const nextBtn = $('#nextEpBtn');
@@ -12848,14 +13062,19 @@ function populateQualityMenu() {
     el.addEventListener('click', async (e) => {
       e.stopPropagation();
       resetPopoverIdleTimer();
-      const idx = Number(el.dataset.pickStream);
-      if (idx === state.player.streamIdx) return;
-      const curT = videoEl.currentTime || 0;
-      state.player.streamIdx = idx;
+      const renderedIdx=Number(el.dataset.pickStream);
+      const expected=getCanonicalStreamKey(streams[renderedIdx]);
+      const current=getActiveEpisodeStreams();
+      const idx=current.findIndex(st=>getCanonicalStreamKey(st)===expected);
+      if(!expected||idx<0){showToast('线路已更新，请重新选择');populateQualityMenu();return;}
+      if(expected===getSelectedStreamKey())return;
+      const curT=getActivePlaybackTime();
+      playerLoadingUi.reset();
+      state.player.streamIdx=idx;
       state.player.failoverTried = 0;
       populateQualityMenu();
       updatePlayerHeader();
-      showGestureToast(`已切换线路：${streams[idx].label}`, 1300);
+      showGestureToast(`正在切换线路：${current[idx].label}`, 1300);
       await loadActiveStream(curT, { manualLine: true });
     });
   });
@@ -13074,7 +13293,7 @@ function populateEpisodesMenu() {
       const lbl =
         ep.title && ep.title.length <= 5 && /\d/.test(ep.title)
           ? ep.title.replace(/^第/, '').replace(/集$/, '')
-          : String(ep.episode).padStart(2, '0');
+          : (Number(ep.episode)>0?String(ep.episode).padStart(2,'0'):(ep.title||'未标注'));
       return `<button class="pop-ep-btn ${idx === state.player.episodeIdx ? 'active' : ''}" style="--stagger:${pos}" data-pick-ep="${idx}" title="${esc(ep.title || '')}">${esc(lbl)}</button>`;
     })
     .join('');
@@ -13097,7 +13316,7 @@ function populateEpisodesMenu() {
       populateEpisodesMenu();
       populateQualityMenu();
       updatePlayerHeader();
-      showGestureToast(`正在播放：${eps[idx].title || `第 ${eps[idx].episode} 集`}`, 1200);
+      showGestureToast(`正在播放：${eps[idx].title || episodeDisplayLabel(eps[idx])}`, 1200);
       const epSaved = getSavedEpisodeProgressEntry(state.player.detail?.item?.id, idx);
       const epResumeSec = epSaved?.pos || 0;
       await loadActiveStream(epResumeSec, {
@@ -13126,11 +13345,11 @@ function clearPlaybackWatchdogs() {
 
 function armPlaybackStartupWatchdog(loadId, isLazyHubStream = false, isDirectPremium = false) {
   clearPlaybackWatchdogs();
-  const timeoutMs = isLazyHubStream ? 28000 : isDirectPremium ? 16000 : 10500;
+  const timeoutMs = isLazyHubStream ? 26000 : isDirectPremium ? 18000 : 18000;
   state.player.startupWatchdogTimer = setTimeout(async () => {
     if (loadId !== state.player.streamLoadId || !state.player.open) return;
     if (state.player.nativeEmbedded || mpvRemote.isActive()) return;
-    if (!videoEl.paused && videoEl.readyState >= 3 && (videoEl.currentTime || 0) > 0.1) return;
+    if (playerLoadingUi.getState().phase === 'ready') return;
     const streams = getActiveEpisodeStreams();
     const cur = streams[state.player.streamIdx] || streams[0];
     // On direct/cloud/magnet streams, try transcode/remux/mpv recovery before jumping away to VOD
@@ -13225,6 +13444,13 @@ async function loadActiveStream(
   const myLoadId = playbackSession.begin(seekToSec, savedDur);
   state.player.streamLoadId = myLoadId;
   const generationSignal = playbackSession.controller.signal;
+  state.player.activeStreamUrl = '';
+  activeStreamProxyTokenPrefix = '';
+  state.player.transportFailure = false;
+  state.player._browserLoadStarted=performance.now();
+  state.player._sourceStartedAt=state.player._browserLoadStarted;
+  state.player.lastFailedLineKey='';
+  state.player.activeSourceSnapshot=null;
   state.player.isLoadingSource = true;
   state.player.stallCount = 0;
   state.player._stallActive = false;
@@ -13242,7 +13468,7 @@ async function loadActiveStream(
     loadRealEpisodeDanmaku();
   }
   resetHudTimeline();
-  $('#playerLoader')?.classList.remove('hidden');
+  playerLoadingUi.begin(myLoadId, { phase: 'resolving', timeoutMs: 40000 });
 
   let streams = getActiveEpisodeStreams();
   if (!streams.length) {
@@ -13293,8 +13519,9 @@ async function loadActiveStream(
   state.player.adCleanStats = { removed: 0, skippedSec: 0, circuitBroken: false, rawMode: wantRaw, toastedUrl: '' };
   syncPurifyUi();
 
-  let stream = streams[state.player.streamIdx] || streams[0];
-  let proxyUrl = stream.url;
+  let stream=streams[state.player.streamIdx]||streams[0];
+  rememberActiveSource(myLoadId,stream);
+  let proxyUrl=stream.url;
   let isHls = stream.format === 'hls' || stream.url.toLowerCase().includes('.m3u8');
 
   // Resolve on-demand 4K Hub lines (PanSou Cloud Drive temp transfer / local rqbit Magnet stream) right inside the Player!
@@ -13332,13 +13559,13 @@ async function loadActiveStream(
               file_name: selCloudFile?.name || null,
               client_mode: clientMode,
             },
-            { timeoutMs: 14000 }
+            { timeoutMs: 14000, retries: 0, signal: generationSignal }
           );
           if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
-          if (!r.ok || !(r.proxy_url || r.stream_url)) {
+          if (!r.ok || !acceptedPlayerProxy(r.proxy_url)) {
             throw new Error(r.error || '网盘 4K 直链解析失败');
           }
-          proxyUrl = r.proxy_url || r.stream_url;
+          proxyUrl = r.proxy_url;
           isHls = Boolean(r.is_hls) || String(proxyUrl).toLowerCase().includes('.m3u8');
           stream._resolvedCacheKey = cacheKey;
           stream._resolvedAt = Date.now();
@@ -13375,13 +13602,13 @@ async function loadActiveStream(
               magnet: parsed.searchParams.get('magnet') || '',
               episode: activeEpNum || urlEpNum,
             },
-            { timeoutMs: 16000 }
+            { timeoutMs: 16000, retries: 0, signal: generationSignal }
           );
           if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
-          if (!r.ok || !(r.proxy_url || r.stream_url)) {
+          if (!r.ok || !acceptedPlayerProxy(r.proxy_url)) {
             throw new Error(r.error || '本机 rqbit 磁力引擎未就绪');
           }
-          proxyUrl = r.proxy_url || r.stream_url;
+          proxyUrl = r.proxy_url;
           isHls = false;
           stream._resolvedCacheKey = cacheKey;
           stream._resolvedAt = Date.now();
@@ -13407,15 +13634,14 @@ async function loadActiveStream(
         const failedKey = getCanonicalStreamKey(stream);
         if (failedKey) {
           state.player.failedStreamKeys.add(failedKey);
-          streamFailPenaltyMap.set(failedKey, (streamFailPenaltyMap.get(failedKey) || 0) + 1200);
+          state.player.lastFailedLineKey=failedKey;
         }
         if (state.player.failoverTried + 1 < streams.length) {
           showToast(`${msg}，正在切换备用线路…`, 2400);
           await tryFailoverStream(stream);
           return;
         }
-        $('#playerLoader')?.classList.add('hidden');
-        showToast(msg, 4200);
+        finishFailedPlayback(myLoadId, 'network');
         return;
       }
     }
@@ -13463,12 +13689,14 @@ async function loadActiveStream(
         candidates: directCandidates.map((c) => c.s.url),
         candidate_ids: directCandidates.map((c) => c.s.id || ''),
         raw: wantRaw,
-      });
-      if (fast.ok && fast.proxy_url && typeof fast.best_index === 'number') {
+      }, { timeoutMs: 8000, retries: 0, signal: generationSignal });
+      if (!currentPlayback(myLoadId)) return;
+      if (fast.ok && acceptedPlayerProxy(fast.proxy_url) && typeof fast.best_index === 'number') {
         const picked = directCandidates[fast.best_index];
         if (picked) {
           state.player.streamIdx = picked.origIdx;
           stream = picked.s;
+          rememberActiveSource(myLoadId,stream);
         }
         proxyUrl = fast.proxy_url;
         isHls = Boolean(fast.is_hls);
@@ -13489,20 +13717,18 @@ async function loadActiveStream(
     }
   }
 
-  if (
-    proxyUrl === stream.url &&
-    !stream.url.startsWith('/api/media/') &&
-    !stream.url.startsWith('/api/hls-proxy')
-  ) {
+  if (!currentPlayback(myLoadId)) return;
+  if (proxyUrl === stream.url && !String(stream.url).startsWith('/api/media/')) {
     const preloaded = !wantRaw ? autoPilot.consumePreloaded(stream.url) : null;
-    if (preloaded?.proxy_url) {
-      proxyUrl = preloaded.proxy_url;
-      isHls = Boolean(preloaded.is_hls);
-    } else {
+    {
       $('#loaderText').textContent = wantRaw ? `正在切换原始流直通 (raw=1) ${stream.label}…` : `正在连接 ${stream.label}…`;
       try {
-        const reg = await apiPost('/api/play/register', { url: stream.url, headers: {}, raw: wantRaw });
-        if (reg.ok && reg.proxy_url) {
+        const priorToken=String(stream._resolvedRawProxyUrl||preloaded?.proxy_url||'').match(/^\/api\/media\/([a-f0-9]{64})(?:[/?#]|$)/i)?.[1]||null;
+        const reg=await apiPost('/api/play/register',{
+          url:stream.url,headers:{},raw:wantRaw,stream_id:stream.id||null,format:stream.format||null,reuse_token:priorToken
+        }, { timeoutMs: 10000, retries: 0, signal: generationSignal });
+        if (!currentPlayback(myLoadId)) return;
+        if (reg.ok && acceptedPlayerProxy(reg.proxy_url)) {
           proxyUrl = reg.proxy_url;
           isHls = Boolean(reg.is_hls);
           if (reg.clean_stats) {
@@ -13513,15 +13739,22 @@ async function loadActiveStream(
               stream.url
             );
           }
+        } else {
+          await tryFailoverStream(stream, reg?.code === 'source_not_authorized' ? 'register_rejected' : 'register_unavailable');
+          return;
         }
       } catch {
-        // fallback to direct url
+        if (currentPlayback(myLoadId)) await tryFailoverStream(stream, 'network');
+        return;
       }
     }
   }
-  if (wantRaw && isHls && String(proxyUrl).startsWith('/api/hls-proxy') && !/[?&]raw=1\b/.test(proxyUrl)) {
-    proxyUrl += (proxyUrl.includes('?') ? '&' : '?') + 'raw=1';
+  if (!currentPlayback(myLoadId)) return;
+  if (!acceptedPlayerProxy(proxyUrl)) {
+    await tryFailoverStream(stream, 'register_rejected');
+    return;
   }
+  playerLoadingUi.update(myLoadId, 'connecting');
 
   // Preserve lossless raw proxy URL for native mpv switching across direct/cloud/magnet streams
   if (proxyUrl) {
@@ -13617,11 +13850,13 @@ async function loadActiveStream(
         canvas: webcodecsCanvas,
         onReady: ({ width, height, duration }) => {
           if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
-          $('#playerLoader')?.classList.add('hidden');
+          clearPlaybackWatchdogs();
+          playerLoadingUi.ready(myLoadId);
           if (Number.isFinite(duration) && duration > 0) {
             $('#timeTotal').textContent = formatTime(duration);
           }
-          reportSourceHealth(stream, true, performance.now() - loadStartAt);
+          const active=currentActiveSource(myLoadId);
+          reportSourceHealth(stream,true,active?performance.now()-active.startedAt:performance.now()-loadStartAt);
           syncDecodeRouteUi();
           decodeArbiter.startSession({
             streamKey: arbiterStreamKey,
@@ -13686,6 +13921,7 @@ async function loadActiveStream(
         streamUrlOverride: stream._resolvedRawProxyUrl || proxyUrl,
         silent: userRoute === 'auto' && wantsAutoEmbeddedSr,
       });
+      if (!currentPlayback(myLoadId)) return;
       if (ok) {
         state.player.activeDecodeBackend = effectiveRoute;
         state.player.activeDecodeReason = ladderRes.reason || DECODE_ROUTE_LABELS[effectiveRoute];
@@ -14017,12 +14253,13 @@ async function loadActiveStream(
       videoEl.playbackRate = Number(uiPrefs.playbackRate);
     }
     applyResumeIfNeeded();
+    waitForBrowserFrame(myLoadId);
     if (!autoplay) { videoEl.pause(); return; }
     videoEl
       .play()
       .then(() => {
         if (!playbackSession.current(myLoadId) || !state.player.open) return;
-        reportSourceHealth(stream, true, performance.now() - loadStartAt);
+        waitForBrowserFrame(myLoadId);
         window.__BIRO_NATIVE__?.updatePipState?.(true, videoEl?.videoWidth || 16, videoEl?.videoHeight || 9);
         scheduleAudioCompatGuard();
         attachDeferredSeekPreview();
@@ -14050,8 +14287,10 @@ async function loadActiveStream(
           }
         }, 3500);
       })
-      .catch(() => {
+      .catch((err) => {
+        if (!currentPlayback(myLoadId)) return;
         syncPlayPauseIcons();
+        if (err?.name === 'NotAllowedError') finishFailedPlayback(myLoadId, 'autoplay_blocked');
       });
   };
 
@@ -14126,7 +14365,7 @@ async function loadActiveStream(
           // fall through to failover
         }
       }
-      tryFailoverStream();
+      tryFailoverStream(stream,errData.type===window.Hls.ErrorTypes.MEDIA_ERROR?'decode':'network');
     });
   } else {
     videoEl.src = proxyUrl;
@@ -14150,7 +14389,7 @@ async function loadActiveStream(
         const handled = await escalateDecodeFallback('浏览器硬解/容器不兼容');
         if (handled) return;
       }
-      tryFailoverStream();
+      tryFailoverStream(stream,code===2?'network':'decode');
     };
     videoEl.addEventListener('error', onNativeErr, { once: true, signal: generationSignal });
     videoEl.addEventListener('loadedmetadata', startPlay, { once: true, signal: generationSignal });
@@ -14158,30 +14397,23 @@ async function loadActiveStream(
   }
 }
 
-async function tryFailoverStream(failedStreamOverride = null) {
+async function tryFailoverStream(failedStreamOverride = null, failureCode = 'network') {
   if (!state.player.open) return;
   const resumeSec = getActivePlaybackTime();
   if (!playbackSession.claimRecovery(state.player.streamLoadId)) return;
   const streams = getActiveEpisodeStreams();
-  const curStream = failedStreamOverride || streams[state.player.streamIdx] || streams[0];
-  reportSourceHealth(curStream, false, null);
+  const currentGeneration=state.player.streamLoadId;
+  const curStream=failedStreamOverride||currentActiveSource(currentGeneration)?.stream||streams[state.player.streamIdx]||streams[0];
+  reportCurrentPlaybackFailure(currentGeneration,failureCode,curStream);
   if (!state.player.failedStreamKeys) state.player.failedStreamKeys = new Set();
   const prevKey = curStream ? getCanonicalStreamKey(curStream) : '';
   if (prevKey && !state.player.failedStreamKeys.has(prevKey)) {
     state.player.failedStreamKeys.add(prevKey);
-    // Decisive -1200 penalty sinks broken Hub/VOD lines below all healthy lines so they NEVER ping-pong back!
-    streamFailPenaltyMap.set(prevKey, (streamFailPenaltyMap.get(prevKey) || 0) + 1200);
+    state.player.lastFailedLineKey=prevKey;
   }
   const maxFailovers = Math.min(streams.length, 6);
   if (state.player.failoverTried + 1 >= maxFailovers) {
-    state.player.isLoadingSource = false;
-    $('#playerLoader')?.classList.add('hidden');
-    const isHubRaw = curStream && (curStream.source_kind === 'magnet' || curStream.source_kind === 'pansou' || curStream.source_kind === 'hub');
-    if (isHubRaw && isWindowsDesktop()) {
-      showToast('当前高画质通道波动或编码不兼容，可手动切换线路或启用原生 GPU 引擎 (mpv)', 4500);
-    } else {
-      showToast('当前片源多条线路繁忙，请手动切换其他线路或稍后重试', 3600);
-    }
+    finishFailedPlayback(state.player.streamLoadId, failureCode==='register_unavailable'?'network':failureCode);
     return;
   }
   state.player.failoverTried += 1;
@@ -14200,16 +14432,14 @@ async function tryFailoverStream(failedStreamOverride = null) {
     nextIdx = nextStreams.findIndex((s) => !state.player.failedStreamKeys.has(getCanonicalStreamKey(s)));
   }
   if (nextIdx < 0) {
-    state.player.isLoadingSource = false;
-    $('#playerLoader')?.classList.add('hidden');
-    showToast('当前片源所有可用线路均繁忙，请稍后重试', 3600);
+    finishFailedPlayback(state.player.streamLoadId, failureCode==='register_unavailable'?'network':failureCode);
     return;
   }
   state.player.streamIdx = nextIdx;
   populateQualityMenu();
   updatePlayerHeader();
   const nextStream = nextStreams[nextIdx];
-  showGestureToast(`已切换稳定线路：${nextStream.label}`, 1600);
+  showGestureToast(`正在尝试备用线路：${nextStream.label}`, 1600);
   // Allow fastest-start parallel racer whenever jumping onto direct VOD lines!
   await loadActiveStream(resumeSec, { manualLine: isLazyHub(nextStream) });
 }
@@ -14252,9 +14482,8 @@ async function deleteEpisodeProgressForMedia(mediaId) {
 }
 async function readEpisodeResume(detail, idx, fallback) {
   const identity = episodeProgressKey(detail, idx);
-  if (identity && (detail._aiShortExact || isAiShortItem(detail.item) || isAiShortId(identity.media_id))) {
-    // Old index-based progress from a differently ordered catalog is not safe.
-    fallback = getStableLocalEpisodeProgress(identity.media_id, identity.episode_id);
+  if(identity&&stableEpisodeId(detail,idx)!=null){
+    fallback=getStableLocalEpisodeProgress(identity.media_id,identity.episode_id)||legacyEpisodeResume(detail,idx);
   }
   if (!identity || window.__BIRO_STATIC_WEB__) return fallback;
   try {
@@ -14303,10 +14532,12 @@ function queueEpisodeProgress(pos, dur, completed = false) {
 async function persistConfirmedNearZero(item,pos,dur,{flush=false}={}){
   if(!state.settings.rememberProgress||!item?.id||!Number.isFinite(pos)||pos<0)return;
   const epIdx=state.player.episodeIdx||0,ep=state.player.detail?.episodes?.[epIdx];
-  const ai=isAiShortItem(item)||isAiShortId(item.id);
-  saveEpisodeProgress(item.id,epIdx,pos,dur,ai?ep?.id:null);
+  const stableId=stableEpisodeId(state.player.detail,epIdx);
+  const legacyMatch=stableId&&Boolean(legacyEpisodeResume(state.player.detail,epIdx));
+  saveEpisodeProgress(item.id,epIdx,pos,dur,stableId);
   const existing=state.continueWatching.find(c=>c.id===item.id);
-  if(existing&&(ai?ep?.id!=null&&String(existing.episodeId)===String(ep.id):Number(existing.episodeIdx||0)===epIdx)){
+  if(existing&&(stableId?String(existing.episodeId||'')===stableId||legacyMatch:Number(existing.episodeIdx||0)===epIdx)){
+    if(stableId)existing.episodeId=stableId;
     existing.positionSec=Math.floor(pos);existing.pct=0;existing.updatedAt=Date.now();
     if(Number.isFinite(dur)&&dur>0)existing.durationSec=Math.floor(dur);
     saveLocalJson('cinema_cw_v2',state.continueWatching);
@@ -14332,10 +14563,10 @@ async function persistPlaybackProgress({ flush = false } = {}) {
 
   const epIdx = state.player.episodeIdx || 0;
   const ep = state.player.detail.episodes?.[epIdx];
-  const epLabel = ep ? `第${ep.episode ?? epIdx + 1}集` : (item.episodeLabel || '');
+  const epLabel = ep ? episodeDisplayLabel(ep) : (item.episodeLabel || '');
   const activeStream = getActiveEpisodeStreams()[state.player.streamIdx] || null;
   const v2Write = queueEpisodeProgress(pos, dur);
-  saveEpisodeProgress(item.id, epIdx, pos, dur, isAiShortItem(item) || isAiShortId(item.id) ? ep?.id : null);
+  saveEpisodeProgress(item.id, epIdx, pos, dur, ep?.id ?? null);
   const persistPromise = recordLocalContinueWatching(item, pos, dur, epIdx, epLabel, activeStream, { flush });
   if (state.settings.rememberProgress) {
     try {
@@ -14381,7 +14612,7 @@ function populatePipStageCover() {
   const detail = state.player.detail;
   const item = detail?.item;
   const ep = detail?.episodes?.[state.player.episodeIdx];
-  const titleText = ep ? `${item?.title || '正在播放'} · ${ep.title || `第 ${ep.episode} 集`}` : item?.title || '正在播放';
+  const titleText = ep ? `${item?.title || '正在播放'} · ${ep.title || episodeDisplayLabel(ep)}` : item?.title || '正在播放';
   const posterUrl = imgProxy(item?.poster_url || item?.backdrop_url || '', { w: 640 });
   const bgUrl = imgProxy(item?.backdrop_url || item?.poster_url || '', { w: 960 });
 
@@ -14448,7 +14679,7 @@ function minimizePlayerForPipBrowse() {
 function restoreMediaToMainStage() {
   const stage = $('#playerStage');
   if (!stage) return;
-  videoEl.style.objectFit = '';
+  applyVideoFitToRenderers();
   if (videoEl.parentNode !== stage) {
     stage.prepend(videoEl, webglCanvas, danmakuCanvas);
   }
@@ -14519,7 +14750,6 @@ async function openDocumentPipWindow() {
     disallowReturnToOpener: false,
   });
   state.player.pipWin = pipWin;
-  state.player.pipFillCover = false;
   state.player.pipDraggingSeek = false;
 
   const doc = pipWin.document;
@@ -14540,6 +14770,7 @@ async function openDocumentPipWindow() {
     }
     .pip-root video { object-fit: contain; background: #000; }
     .pip-root.fit-cover video { object-fit: cover; }
+    .pip-root.fit-fill video { object-fit: fill; }
     .pip-root .webgl-canvas { pointer-events: none; z-index: 2; }
     .pip-root .danmaku-canvas { pointer-events: none; z-index: 4; }
     .pip-hud-top, .pip-hud-bottom {
@@ -14660,6 +14891,7 @@ async function openDocumentPipWindow() {
   const pipRoot = doc.getElementById('pipRoot');
   // Move live video + WebGL shaders + Danmaku seamlessly into the free-resize floating PiP window!
   pipRoot.prepend(videoEl, webglCanvas, danmakuCanvas);
+  applyVideoFitToRenderers();
   danmaku.setSuspended(false);
 
   // Show luxury cover on main stage (zero stray danmaku, zero ugly browser black screen!)
@@ -14728,11 +14960,10 @@ async function openDocumentPipWindow() {
   });
   doc.getElementById('pipFitBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    state.player.pipFillCover = !state.player.pipFillCover;
-    pipRoot.classList.toggle('fit-cover', state.player.pipFillCover);
-    e.currentTarget.textContent = state.player.pipFillCover ? '铺满' : '适应';
-    e.currentTarget.classList.toggle('active', state.player.pipFillCover);
-    pipShowToast(state.player.pipFillCover ? '已切换：铺满小窗' : '已切换：完整适应');
+    const modes=['contain','cover','fill'];
+    const mode=modes[(modes.indexOf(getVideoFitMode())+1)%modes.length];
+    setVideoFitMode(mode);
+    pipShowToast({contain:'完整适应',cover:'等比填充',fill:'拉伸铺满'}[mode]);
   });
   doc.getElementById('pipBackBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -14994,6 +15225,8 @@ async function closePlayer({ fromHostWindow = false } = {}) {
   state.player.open = false;
   state.player.quickPlaySeq = (state.player.quickPlaySeq || 0) + 1;
   state.player.streamLoadId = playbackSession.close();
+  playerLoadingUi.reset();
+  state.player.pendingPlaybackTarget=null;
   state.player.isDraggingSeek = false;
   state.player.isHoveringSeek = false;
   state.player.isHoveringHud = false;
@@ -15208,22 +15441,12 @@ function toggleFullscreen() {
   }
   if (document.body.classList.contains('biro-ipad')) {
     const stage = $('#playerStage');
-    const toggleIpadFit = () => {
-      const v = $('#cinemaVideo');
-      const nextCover = v?.style.objectFit !== 'cover';
-      const fit = nextCover ? 'cover' : 'contain';
-      if (v) v.style.objectFit = fit;
-      if (webglCanvas) webglCanvas.style.objectFit = fit;
-      const wc = $('#webcodecsCanvas');
-      if (wc) wc.style.objectFit = fit;
-      showGestureToast(nextCover ? '已切换满屏铺满' : '已切换比例适应', 1100);
-    };
     if (!document.fullscreenElement && typeof stage?.requestFullscreen === 'function') {
-      stage.requestFullscreen().catch(() => toggleIpadFit());
+      stage.requestFullscreen().catch(() => showToast('该环境暂不支持直接全屏，可使用画面比例选项'));
     } else if (document.fullscreenElement) {
       document.exitFullscreen?.().catch(() => {});
     } else {
-      toggleIpadFit();
+      showToast('该环境暂不支持直接全屏，可使用画面比例选项');
     }
     bumpHud();
     return;
@@ -15517,7 +15740,7 @@ function advanceToNextEpisode({ auto = false } = {}) {
   populateQualityMenu();
   updatePlayerHeader();
   refreshMobilePlayerUi();
-  const title = eps[state.player.episodeIdx]?.title || `第 ${eps[state.player.episodeIdx]?.episode || state.player.episodeIdx + 1} 集`;
+  const title = eps[state.player.episodeIdx]?.title || episodeDisplayLabel(eps[state.player.episodeIdx]);
   showGestureToast(auto ? `即将自动连播：${title}` : `切换到：${title}`, 1500);
   loadActiveStream(0, { manualLine: Boolean(prevStream) });
 }
@@ -16006,7 +16229,7 @@ function renderTheaterSidePanel() {
       gridEl.innerHTML = slice
         .map(({ ep, origIdx }) => {
           const active = origIdx === state.player.episodeIdx;
-          const label = ep.episode != null ? String(ep.episode) : String(ep.title || origIdx + 1).replace(/^第|集$/g, '').slice(0, 6);
+          const label = Number(ep.episode)>0?String(ep.episode):String(ep.title||'未标注').replace(/^第|集$/g,'').slice(0,6);
           return `<button class="side-ep-tile ${active ? 'active' : ''}" data-side-ep-idx="${origIdx}" title="${esc(ep.title || `第 ${label} 集`)}" type="button"><span>${esc(label)}</span>${active ? '<i class="side-eq-bars" aria-hidden="true"><b></b><b></b><b></b></i>' : ''}</button>`;
         })
         .join('');
@@ -16125,17 +16348,20 @@ function handlePlaybackEnded() {
 
 function bindPlayerControls() {
   const stage = $('#playerStage');
+  $$('#videoFitRow [data-player-fit]').forEach(btn=>btn.addEventListener('click',e=>{
+    e.stopPropagation();setVideoFitMode(btn.dataset.playerFit);
+  }));
+  applyVideoFitToRenderers();
 
   videoEl.addEventListener('playing', () => {
     if (isWebCodecsActive() || isEmbeddedNativeActive()) return;
-    state.player._stallActive = false;
-    clearPlaybackWatchdogs();
-    $('#playerLoader')?.classList.add('hidden');
+    if (!currentPlayback(state.player.streamLoadId)) return;
+    waitForBrowserFrame(state.player.streamLoadId);
     syncPlayPauseIcons();
     bumpHud();
   });
   videoEl.addEventListener('pause', () => {
-    clearPlaybackWatchdogs();
+    if (playerLoadingUi.getState().phase === 'ready') clearPlaybackWatchdogs();
     syncPlayPauseIcons();
     stage.classList.remove('hud-hidden');
   });
@@ -16143,8 +16369,8 @@ function bindPlayerControls() {
     if (!state.player.open || isWebCodecsActive() || isEmbeddedNativeActive() || videoEl.seeking || videoEl.paused) return;
     if (!state.player._stallActive) state.player.stallCount = (state.player.stallCount || 0) + 1;
     state.player._stallActive = true;
-    $('#playerLoader')?.classList.remove('hidden');
-    $('#loaderText').textContent = '正在缓冲高清画面…';
+    if (!currentPlayback(state.player.streamLoadId)) return;
+    playerLoadingUi.begin(state.player.streamLoadId, { phase: 'buffering', timeoutMs: 20000 });
     armPlaybackStallWatchdog();
   });
   videoEl.addEventListener('stalled', () => {
@@ -16154,11 +16380,7 @@ function bindPlayerControls() {
     armPlaybackStallWatchdog();
   });
   videoEl.addEventListener('canplay', () => {
-    if (state.player.startupWatchdogTimer) {
-      clearTimeout(state.player.startupWatchdogTimer);
-      state.player.startupWatchdogTimer = null;
-    }
-    $('#playerLoader')?.classList.add('hidden');
+    if (currentPlayback(state.player.streamLoadId)) waitForBrowserFrame(state.player.streamLoadId);
   });
   // Generation-specific native/HLS error handlers own recovery; the global media listener must not race them.
   videoEl.addEventListener('ended', () => {
@@ -16169,6 +16391,7 @@ function bindPlayerControls() {
     if (!state.player.open || state.player.isDraggingSeek || isWebCodecsActive() || isEmbeddedNativeActive()) return;
     const cur = playbackSession.fromLocalTime(Number(videoEl.currentTime));
     const dur = getActivePlaybackDuration();
+    if (state.player._browserFirstFrameGeneration !== state.player.streamLoadId) return;
     if (playbackSession.phase === 'resolving' && cur + 0.15 < playbackSession.positionSec) return;
     playbackSession.confirm(state.player.streamLoadId, cur, videoEl.paused ? 'paused' : 'playing');
     $('#timeCurrent').textContent = formatTime(cur);
@@ -16421,6 +16644,9 @@ function bindPlayerControls() {
   });
   $('#playerEmptyRetryBtn')?.addEventListener('click', async (e) => {
     e.stopPropagation();
+    if (state.player.transportFailure && retryCurrentPlayback(false)) return;
+    state.player.streamLoadId = playbackSession.begin(0);
+    playerLoadingUi.begin(state.player.streamLoadId, { phase: 'resolving', timeoutMs: 40000, resetDeadline: true });
     const target = state.player.emptyRescueTarget || {
       kind: state.player.detail?.item?.kind || 'movie',
       id: state.player.detail?.item?.id || '',
@@ -16431,7 +16657,7 @@ function bindPlayerControls() {
     const rescued = await runInPlayerDeepEnrich({ ...target, seq, loadId });
     if (!state.player.open || seq !== state.player.quickPlaySeq || loadId !== state.player.streamLoadId) return;
     if (rescued) {
-      const last = isAiShortId(rescued.item.id) ? await readAiShortLastWatched(rescued) : getLastWatchedEpisode(rescued.item.id);
+      const last=rescued.episodes?.length?await readAiShortLastWatched(rescued):getLastWatchedEpisode(rescued.item.id);
       if (!state.player.open || seq !== state.player.quickPlaySeq || loadId !== state.player.streamLoadId) return;
       const startEp = last && rescued.episodes?.length ? Math.max(0, Math.min(last.epIdx, rescued.episodes.length - 1)) : 0;
       launchPlayer(rescued, 0, startEp);
@@ -17692,7 +17918,7 @@ function bindGlobalEvents() {
       if (!hit) return;
       if (state.searchQuery) pushSearchHistory(state.searchQuery);
       closeSearchIsland();
-      const ordered = [hit, ...hits.filter((x, i) => i !== idx && x.can_direct_play)].slice(0, 6);
+      const ordered = [hit]; // selected exact share, not unrelated title-search hits
       const streams = ordered.map((h, i) => ({
         id: `hub:pansou:${h.provider}:${i}`,
         label: `✦ ${String(h.provider || 'quark').toUpperCase()} #${h.rank || i + 1} · ${h.quality_tag || '4K HDR'}${h.resource_badge ? ` · ${h.resource_badge}` : ''}`,
@@ -17702,7 +17928,7 @@ function bindGlobalEvents() {
         source_kind: 'pansou',
       }));
       const pansouItem = {
-        id: hit.matched_card_id || `pansou:${hit.share_url}`,
+        id:'pansou:manual:'+(globalThis.crypto?.randomUUID?.()||Date.now()),
         kind: hit.matched_kind || 'movie',
         title: hit.display_title || hit.title || state.searchQuery,
         rawName: hit.title || '',
@@ -17728,6 +17954,7 @@ function bindGlobalEvents() {
       launchPlayer(
         {
           item: pansouItem,
+          _manualHubSelection:true,
           episodes: [],
           streams,
           danmaku_samples: [],
@@ -17751,7 +17978,7 @@ function bindGlobalEvents() {
       if (state.searchQuery) pushSearchHistory(state.searchQuery);
       closeSearchIsland();
       const embyItem = {
-        id: em.matched_card_id || `emby:${em.url}`,
+        id:'emby:manual:'+(globalThis.crypto?.randomUUID?.()||Date.now()),
         kind: em.matched_kind || 'movie',
         title: em.display_title || em.label || state.searchQuery,
         rawName: em.label || '',
@@ -17784,6 +18011,7 @@ function bindGlobalEvents() {
       launchPlayer(
         {
           item: embyItem,
+          _manualHubSelection:true,
           episodes: [],
           streams: [embyStream],
           danmaku_samples: [],
@@ -17807,7 +18035,7 @@ function bindGlobalEvents() {
       if (!m) return;
       if (state.searchQuery) pushSearchHistory(state.searchQuery);
       closeSearchIsland();
-      const ordered = [m, ...mags.filter((_, i) => i !== idx)].slice(0, 5);
+      const ordered = [m]; // retain exact provider/file selection
       const streams = ordered.map((x, i) => ({
         id: `hub:magnet:${i}`,
         label: `✦ 磁力 #${x.rank || i + 1} · ${x.quality || '4K 原盘'}`,
@@ -17817,7 +18045,7 @@ function bindGlobalEvents() {
         source_kind: x.playable_immediately ? 'stremio' : 'magnet',
       }));
       const magItem = {
-        id: m.matched_card_id || `magnet:${m.magnet || m.label}`,
+        id:'magnet:manual:'+(globalThis.crypto?.randomUUID?.()||Date.now()),
         kind: m.matched_kind || 'movie',
         title: m.display_title || state.searchQuery || m.label,
         rawName: m.label || '',
@@ -17839,6 +18067,7 @@ function bindGlobalEvents() {
       launchPlayer(
         {
           item: magItem,
+          _manualHubSelection:true,
           episodes: [],
           streams,
           danmaku_samples: [],
@@ -18499,7 +18728,20 @@ async function refreshDiscoverCatalog(force = false) {
     if(ticket!==state.discoverReqSeq)return;
     if (!res?.ok||!(res.discover||res.data)||typeof (res.discover||res.data)!=='object')throw new Error('discover unavailable');
     if (res.ok) {
-      state.discover = res.discover || res.data;
+      const incoming=res.discover||res.data;
+      const status=incoming.source_status||incoming.quality_stats?.source_status;
+      if(status==='changed'){
+        state.discover=null;state.heroDeck=[];state.discoverError='片源已更新，请重试';state.discoverLoading=false;
+        if(state.view==='home')renderHome();return;
+      }
+      if(status==='unavailable'){
+        const old=state.discover;
+        const oldRevision=old?.source_revision??old?.quality_stats?.source_revision;
+        const newRevision=incoming.source_revision??incoming.quality_stats?.source_revision;
+        if(!old||oldRevision==null||oldRevision!==newRevision){state.discover=null;state.heroDeck=[];}
+        throw new Error('source unavailable');
+      }
+      state.discover=incoming;
       state.discoverLoading=false;
       const d = state.discover || {};
       registerCards([
@@ -18709,6 +18951,12 @@ function initPlatformBridge() {
     shuffleHero: () => shuffleHeroBatch(),
     dislikeHero: (id) => dismissHeroSlide(id),
     getActiveEpisodeStreams: () => getActiveEpisodeStreams(),
+    getCanonicalStreamKey,
+    getSelectedStreamKey,
+    formatCompactLineDisplay,
+    buildEpisodeChunks,
+    getVideoFitMode,
+    setVideoFitMode,
     hasActiveCloudShare: () => Boolean(getActivePanSouStreamMeta()),
     getCloudShareState: () => {
       const meta = getActivePanSouStreamMeta();
@@ -18722,9 +18970,15 @@ function initPlatformBridge() {
     },
     fetchCloudShareFiles: () => fetchActiveCloudShareFiles(),
     playCloudShareFile: (fileObj) => playCloudShareFile(fileObj),
-    switchEpisode: (idx) => {
+    switchEpisode: (idx, expectedId = null) => {
       const eps = state.player.detail?.episodes || [];
+      if (expectedId != null) {
+        const currentIndex=eps.findIndex(ep=>String(ep.id)===String(expectedId));
+        if(currentIndex<0)return;
+        idx=currentIndex;
+      }
       if (idx < 0 || idx >= eps.length) return;
+      playerLoadingUi.reset();
       const prevStream = getActiveEpisodeStreams()[state.player.streamIdx] || null;
       persistPlaybackProgress();
       state.player.episodeIdx = idx;
@@ -18735,14 +18989,18 @@ function initPlatformBridge() {
       loadActiveStream(0, { manualLine: Boolean(prevStream) });
       refreshMobilePlayerUi();
     },
-    switchLine: (idx) => {
-      const streams = getActiveEpisodeStreams();
-      if (idx < 0 || idx >= streams.length) return;
-      state.player.streamIdx = idx;
+    switchLine:(idx,expectedKey=null)=>{
+      const streams=getActiveEpisodeStreams();
+      if(expectedKey!=null)idx=streams.findIndex(st=>getCanonicalStreamKey(st)===expectedKey);
+      if(idx<0||idx>=streams.length){refreshMobilePlayerUi();return;}
+      if(getCanonicalStreamKey(streams[idx])===getSelectedStreamKey())return;
+      const resume=getActivePlaybackTime();
+      playerLoadingUi.reset();
+      state.player.streamIdx=idx;
       state.player.failoverTried = 0;
       populateQualityMenu();
       updatePlayerHeader();
-      loadActiveStream(getActivePlaybackTime(), { manualLine: true });
+      loadActiveStream(resume,{manualLine:true});
     },
     setEnhancementField: (field, val) => {
       if (field === 'super_res') state.player.enhancement.super_res = val;

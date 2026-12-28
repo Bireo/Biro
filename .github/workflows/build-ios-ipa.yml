@@ -17,10 +17,10 @@ on:
         description: "Runner with Xcode 26+"
         type: choice
         required: true
-        default: macos-26-intel
+        default: macos-26
         options: [macos-26-intel, macos-26]
       simulator_install:
-        description: "Also compile and install into iPhone/iPad simulators (do not launch/network)"
+        description: "Also compile and launch native iPhone/iPad simulators with synthetic localhost metadata"
         type: boolean
         required: false
         default: true
@@ -142,9 +142,96 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+
+  android-native-smoke:
+    if: ${{ inputs.platform == 'all' || inputs.platform == 'android' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+      - name: Configure x86_64 Android test emulator and native tools
+        timeout-minutes: 12
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | head -n 1)"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "emulator" "platform-tools" "ndk;26.3.11579264" "platforms;android-35" "build-tools;35.0.0" "system-images;android-35;google_apis;x86_64"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked
+      - name: Build a separate x86_64 debug test APK (not the final ARM64 artifact)
+        timeout-minutes: 22
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
+        run: |
+          python3 scripts/verify-build-version.py "$BIRO_VERSION"
+          mkdir -p mobile/android/app/src/main/jniLibs/x86_64 mobile/android/app/src/main/assets/web mobile/android/app/src/main/assets/shaders
+          cargo ndk -t x86_64 -o mobile/android/app/src/main/jniLibs build --locked --release -p biro-mobile-ffi
+          test -s mobile/android/app/src/main/jniLibs/x86_64/libbiro_mobile_ffi.so
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("mobile/android/app/build.gradle.kts")
+          s=p.read_text()
+          old='abiFilters += listOf("arm64-v8a")'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,'abiFilters += listOf("x86_64")'))
+          PY
+          cp -r apps/cinema_web/* mobile/android/app/src/main/assets/web/
+          cp assets/shaders/*.glsl mobile/android/app/src/main/assets/shaders/
+          (cd mobile/android && gradle assembleDebug --no-daemon)
+      - name: Boot emulator and verify actual native app lifecycle against localhost synthetic metadata
+        timeout-minutes: 14
+        run: |
+          mkdir -p native-smoke-evidence/android
+          SDK_ROOT="$ANDROID_HOME"
+          AVDMGR="$(find "$SDK_ROOT/cmdline-tools" -name avdmanager | head -n 1)"
+          # Hosted disposable Linux runner, never the user's device.
+          test -e /dev/kvm
+          sudo chmod 666 /dev/kvm
+          echo no | "$AVDMGR" create avd --force -n biro-ci-api35 -k "system-images;android-35;google_apis;x86_64"
+          "$SDK_ROOT/emulator/emulator" -avd biro-ci-api35 -port 5554 -wipe-data -no-window -no-snapshot -noaudio -no-boot-anim -gpu swiftshader_indirect >"$RUNNER_TEMP/biro-emulator.log" 2>&1 &
+          emu_pid=$!
+          python3 scripts/ci-mobile-smoke.py fixture >"$RUNNER_TEMP/biro-fixture.log" 2>&1 &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" "$emu_pid" 2>/dev/null || true' EXIT
+          export ANDROID_SERIAL=emulator-5554
+          timeout 300 adb wait-for-device
+          for i in $(seq 1 100); do
+            if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ]; then break; fi
+            sleep 2
+          done
+          test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb shell input keyevent 82
+          python3 scripts/ci-mobile-smoke.py android mobile/android/app/build/outputs/apk/debug/app-debug.apk native-smoke-evidence/android
+          echo "Android x86_64 test-emulator native launch, local synthetic core and background/resume; independent ARM64 APK unchanged." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Biro-Android-${{ inputs.version }}-native-emulator-smoke
+          path: |
+            native-smoke-evidence/android/*.png
+            native-smoke-evidence/android/*.json
+          if-no-files-found: warn
+          retention-days: 7
+
   ios-ipa:
     if: ${{ inputs.platform == 'all' || inputs.platform == 'ios' }}
-    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -197,6 +284,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Compile simulator build for runner architecture
+        timeout-minutes: 35
         if: ${{ inputs.simulator_install }}
         run: |
           arch="$(uname -m)"
@@ -208,24 +296,22 @@ jobs:
           xcodebuild -project Biro.xcodeproj -scheme Biro -sdk iphonesimulator -configuration Release \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath build-simulator \
             ARCHS="$arch" ONLY_ACTIVE_ARCH=YES CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
-      - name: Install but do not launch on available iPhone and iPad simulators
+      - name: Launch native iPhone and iPad simulators with isolated synthetic metadata
         if: ${{ inputs.simulator_install }}
-        working-directory: mobile/ios
+        timeout-minutes: 28
         run: |
-          python3 - <<'PY'
-          import json, subprocess
-          devices=json.loads(subprocess.check_output(["xcrun","simctl","list","devices","available","-j"], text=True))["devices"]
-          for family in ("iPhone","iPad"):
-              choices=[d for ds in devices.values() for d in ds if d.get("isAvailable",True) and d.get("name","").startswith(family)]
-              if not choices: raise SystemExit("No available "+family+" simulator")
-              d=choices[-1]; udid=d["udid"]
-              try:
-                  if d.get("state")!="Booted": subprocess.run(["xcrun","simctl","boot",udid],check=True,timeout=120)
-                  subprocess.run(["xcrun","simctl","bootstatus",udid,"-b"],check=True,timeout=240)
-                  subprocess.run(["xcrun","simctl","install",udid,"build-simulator/Build/Products/Release-iphonesimulator/Biro.app"],check=True,timeout=60)
-                  subprocess.run(["xcrun","simctl","get_app_container",udid,"io.biro.cinema","app"],check=True,timeout=30)
-                  print(f"{family}: simulator package installation verified (not launched)")
-              finally:
-                  subprocess.run(["xcrun","simctl","shutdown",udid],check=False,timeout=30)
-          PY
-          echo "iPhone/iPad simulator installation checked; app deliberately not launched and no real device/signing test claimed." >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p native-smoke-evidence/ios
+          python3 scripts/ci-mobile-smoke.py fixture >"$RUNNER_TEMP/biro-ios-fixture.log" 2>&1 &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+          python3 scripts/ci-mobile-smoke.py ios mobile/ios/build-simulator/Build/Products/Release-iphonesimulator/Biro.app native-smoke-evidence/ios
+          echo "iPhone and iPad simulator native launch, local synthetic core and background/resume verified; no real device or Apple provisioning claimed." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Biro-iOS-iPadOS-${{ inputs.version }}-native-simulator-smoke
+          path: |
+            native-smoke-evidence/ios/*.png
+            native-smoke-evidence/ios/*.json
+          if-no-files-found: warn
+          retention-days: 7

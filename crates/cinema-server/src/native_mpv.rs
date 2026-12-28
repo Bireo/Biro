@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 const PIPE_PATH: &str = r"\\.\pipe\biro-mpv-ipc";
 #[path = "native_mpv_ipc.rs"]
@@ -333,6 +336,48 @@ pub fn stop_global_native_mpv() -> bool {
     ctrl.map(|c| c.stop()).unwrap_or(false)
 }
 
+/// Aspect semantics match HTML object-fit. A request is not proof of a rendered native frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspectMode {
+    #[default]
+    Contain,
+    Cover,
+    Fill,
+}
+impl AspectMode {
+    fn keepaspect(self) -> bool { self != Self::Fill }
+    fn panscan(self) -> f64 { if self == Self::Cover { 1.0 } else { 0.0 } }
+    fn launch_args(self) -> [String; 5] {
+        [format!("--keepaspect={}", if self.keepaspect() { "yes" } else { "no" }),
+         format!("--panscan={:.1}", self.panscan()), "--keepaspect-window=no".into(),
+         "--video-unscaled=no".into(), "--video-zoom=0".into()]
+    }
+    fn commands(self) -> [Value; 2] {
+        [json!(["set_property", "options/keepaspect", self.keepaspect()]),
+         json!(["set_property", "options/panscan", self.panscan()])]
+    }
+}
+fn native_flag(value: Option<&Value>) -> Option<bool> {
+    value.and_then(|v| v.as_bool().or_else(|| match v.as_str()? { "yes" => Some(true), "no" => Some(false), _ => None }))
+}
+const ASPECT_PROPERTIES: &[&str] = &["options/keepaspect", "options/panscan", "fullscreen", "vo-configured"];
+fn observed_aspect_mode(props: &std::collections::HashMap<String, Value>) -> Option<AspectMode> {
+    // Do not claim an active fit from argument construction or an absent VO.
+    // mpv documents keepaspect=no as ignored in its own fullscreen mode. Biro's
+    // embedded Win32 host may fullscreen without setting that mpv property.
+    if native_flag(props.get("vo-configured")) != Some(true) { return None; }
+    let keep = native_flag(props.get("options/keepaspect"))?;
+    let pan = props.get("options/panscan")?.as_f64()?;
+    if !pan.is_finite() { return None; }
+    if !keep {
+        return if native_flag(props.get("fullscreen")) == Some(false) && pan.abs() < 0.001 { Some(AspectMode::Fill) } else { None };
+    }
+    if pan.abs() < 0.001 { Some(AspectMode::Contain) }
+    else if (pan - 1.0).abs() < 0.001 { Some(AspectMode::Cover) }
+    else { None } // externally configured intermediate zoom; not one of these UI modes
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct NativeLaunchReq {
     pub stream_url: String,
@@ -340,6 +385,8 @@ pub struct NativeLaunchReq {
     pub title: String,
     #[serde(default)]
     pub start_sec: f64,
+    #[serde(default)]
+    pub aspect_mode: AspectMode,
     /// `"off" | "cas_light" | "anime4k_small" | "anime4k_medium" | "anime4k_large" | "art_cnn_c4_f16" | "art_cnn_c4_f32" | "rtx_vsr" | "span_onnx" | "animejanai_onnx"`
     #[serde(default = "default_sr")]
     pub super_res: String,
@@ -392,6 +439,11 @@ pub struct NativeLaunchReq {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct NativeHotUpdateReq {
+    #[serde(default)]
+    pub aspect_mode: Option<AspectMode>,
+    /// Optional identity from the launch response; prevents a queued fit update hitting another title.
+    #[serde(default)]
+    pub expected_session_id: Option<String>,
     #[serde(default)]
     pub super_res: Option<String>,
     #[serde(default)]
@@ -504,6 +556,9 @@ pub struct ResolvedNativeLaunchPlan {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NativePlayerSessionInfo {
+    pub session_id: String,
+    pub requested_aspect_mode: AspectMode,
+    pub effective_aspect_mode: Option<AspectMode>,
     pub running: bool,
     pub embedded: bool,
     pub wid: Option<i64>,
@@ -729,6 +784,7 @@ pub fn resolve_native_launch_plan(
         "--demuxer-max-bytes=180MiB".to_string(),
         "--demuxer-readahead-secs=30".to_string(),
     ];
+    args.extend(req.aspect_mode.launch_args());
 
     if embedded {
         let wid = req.wid.unwrap_or_default();
@@ -1113,6 +1169,9 @@ impl NativeMpvController {
             .map_err(|e| format!("启动原生 mpv GPU 引擎失败: {e}"))?;
 
         let info = NativePlayerSessionInfo {
+            session_id: format!("mpv-{}-{}", std::process::id(), SESSION_SEQUENCE.fetch_add(1, Ordering::Relaxed)),
+            requested_aspect_mode: req.aspect_mode,
+            effective_aspect_mode: None,
             running: true,
             embedded: plan.embedded,
             wid: if plan.embedded { req.wid } else { None },
@@ -1214,6 +1273,10 @@ impl NativeMpvController {
             )
         };
 
+        if upd.expected_session_id.as_deref().is_some_and(|expected| expected != cur.session_id) {
+            return Err("native playback session changed; update cancelled".into());
+        }
+        let next_aspect = upd.aspect_mode.unwrap_or(cur.requested_aspect_mode);
         let next_sr = upd.super_res.clone().unwrap_or_else(|| cur.super_res.clone());
         let next_interp = upd.interp.clone().unwrap_or_else(|| cur.interp.clone());
         let next_rtx_hdr = upd.rtx_hdr.unwrap_or(cur.rtx_hdr);
@@ -1238,6 +1301,7 @@ impl NativeMpvController {
             stream_url: String::new(),
             title: cur.title.clone(),
             start_sec: 0.0,
+            aspect_mode: next_aspect,
             super_res: next_sr.clone(),
             interp: next_interp.clone(),
             rtx_hdr: next_rtx_hdr,
@@ -1276,6 +1340,9 @@ impl NativeMpvController {
         }
 
         let mut commands: Vec<Value> = Vec::new();
+        if let Some(mode) = upd.aspect_mode {
+            commands.extend(mode.commands());
+        }
         // Apply live `hwdec` + `vf` filter chain (empty, d3d11vpp RTX VSR 2x/HDR, and/or vapoursynth=file="...")
         // without restarting mpv.exe. Switch hwdec between d3d11va-copy (for VapourSynth) and d3d11va (for d3d11vpp).
         if upd.super_res.is_some() || upd.rtx_hdr.is_some() || upd.interp.is_some() {
@@ -1378,10 +1445,13 @@ impl NativeMpvController {
             return Err(format!("{error}；{}", if restored { "已恢复原配置" } else { "部分状态无法确认，请重新切换播放器" }));
         }
         let confirmed_state = query_mpv_properties(&["vf", "glsl-shaders", "hwdec-current"]);
+        let observed_mode = observed_aspect_mode(&query_mpv_properties(ASPECT_PROPERTIES));
         let runtime_confirmed = confirmed_state.contains_key("vf") && confirmed_state.contains_key("hwdec-current");
         let updated = if let Ok(mut guard) = self.inner.lock() {
             if let Some(run) = guard.as_mut() {
                 run.info.tier = plan.tier;
+                run.info.requested_aspect_mode = next_aspect;
+                run.info.effective_aspect_mode = observed_mode;
                 run.info.super_res = next_sr;
                 run.info.effective_super_res = plan.effective_super_res;
                 run.info.interp = next_interp;
@@ -1421,7 +1491,7 @@ impl NativeMpvController {
     /// Best-effort live playback & track state snapshot from mpv IPC.
     /// Never panics if mpv is starting up or IPC is temporarily busy.
     pub fn live_state(&self) -> Value {
-        let session_info = {
+        let mut session_info = {
             let mut guard = match self.inner.lock() {
                 Ok(g) => g,
                 Err(_) => return json!({ "running": false }),
@@ -1445,6 +1515,11 @@ impl NativeMpvController {
             "mute",
             "eof-reached",
             "core-idle",
+            "paused-for-cache",
+            "vo-configured",
+            "options/keepaspect",
+            "options/panscan",
+            "fullscreen",
             "video-params/w",
             "video-params/h",
             "video-out-params/w",
@@ -1465,6 +1540,8 @@ impl NativeMpvController {
             "video-out-params/gamma",
         ]);
 
+        let aspect_mode = observed_aspect_mode(&props);
+        session_info.effective_aspect_mode = aspect_mode;
         let tracks = props
             .get("track-list")
             .filter(|v| v.is_array())
@@ -1487,6 +1564,9 @@ impl NativeMpvController {
             "muted": props.get("mute").cloned().unwrap_or(Value::Null),
             "eof": props.get("eof-reached").cloned().unwrap_or(Value::Null),
             "core_idle": props.get("core-idle").cloned().unwrap_or(Value::Null),
+            "paused_for_cache": props.get("paused-for-cache").cloned().unwrap_or(Value::Null),
+            "vo_configured": props.get("vo-configured").cloned().unwrap_or(Value::Null),
+            "aspect_mode": aspect_mode,
             "video_w": props.get("video-params/w").cloned().unwrap_or(Value::Null),
             "video_h": props.get("video-params/h").cloned().unwrap_or(Value::Null),
             "video_out_w": props.get("video-out-params/w").cloned().unwrap_or(Value::Null),
@@ -1549,6 +1629,7 @@ mod tests {
             stream_url: "http://127.0.0.1:8789/test.m3u8".into(),
             title: "Test".into(),
             start_sec: 0.0,
+            aspect_mode: AspectMode::Contain,
             super_res: sr.into(),
             interp: interp.into(),
             rtx_hdr,
@@ -1567,6 +1648,30 @@ mod tests {
             audio_dsp: String::new(),
             vs_backend: "auto".into(),
         }
+    }
+
+    #[test]
+    fn aspect_mode_commands_and_observations_are_not_guesses() {
+        let c = AspectMode::Contain; let z = AspectMode::Cover; let f = AspectMode::Fill;
+        assert_eq!(c.launch_args()[0], "--keepaspect=yes");
+        assert_eq!(z.launch_args()[1], "--panscan=1.0");
+        assert_eq!(f.launch_args()[0], "--keepaspect=no");
+        assert_eq!(f.commands()[0], json!(["set_property", "options/keepaspect", false]));
+        assert_eq!(z.commands()[1], json!(["set_property", "options/panscan", 1.0]));
+        let mut props = std::collections::HashMap::from([
+            ("options/keepaspect".into(), json!(true)), ("options/panscan".into(), json!(1.0)),
+            ("vo-configured".into(), json!(true)), ("fullscreen".into(), json!(false)),
+        ]);
+        assert_eq!(observed_aspect_mode(&props), Some(z));
+        props.insert("options/panscan".into(), json!(0.0));
+        assert_eq!(observed_aspect_mode(&props), Some(c));
+        props.insert("options/keepaspect".into(), json!(false));
+        assert_eq!(observed_aspect_mode(&props), Some(f));
+        props.insert("fullscreen".into(), json!(true));
+        assert_eq!(observed_aspect_mode(&props), None);
+        props.insert("vo-configured".into(), json!(false));
+        assert_eq!(observed_aspect_mode(&props), None);
+        assert!(serde_json::from_str::<AspectMode>("\"stretch-all\"").is_err());
     }
 
     #[test]

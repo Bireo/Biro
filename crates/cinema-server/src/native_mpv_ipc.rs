@@ -14,7 +14,7 @@ const MAX_LINE: usize = 1_048_576;
 const IPC_TIMEOUT: Duration = Duration::from_millis(1500);
 const OBSERVED: &[&str] = &[
     "time-pos", "pause", "speed", "volume", "mute", "eof-reached",
-    "core-idle", "video-params/w", "video-params/h", "video-out-params/w",
+    "core-idle", "paused-for-cache", "vo-configured", "fullscreen", "video-params/w", "video-params/h", "video-out-params/w",
     "video-out-params/h", "estimated-vf-fps", "hwdec-current", "vf",
     "glsl-shaders", "aid", "sid", "track-list", "duration", "osd-dimensions",
 ];

@@ -24,6 +24,7 @@
 
 import { WebGLNeuralSR } from './player-neural-sr.js';
 import { GpuFrameTimer, interpolationSample } from './gpu-frame-scheduler.js';
+import { getAspectGeometry, normalizeAspectMode } from './player-aspect.js';
 
 const VERT_SRC = `#version 300 es
 in vec2 a_pos;
@@ -1228,6 +1229,7 @@ uniform sampler2D u_rawVideo;
 uniform vec2 u_srcTexel;
 uniform vec2 u_srcSize;
 uniform vec2 u_neuralTexel;
+uniform vec4 u_viewUv; // normalized source crop x,y,width,height
 uniform float u_neuralScale; // baseW / vidW (1.0 on RTX/full-res, <1.0 on iGPU capped budget)
 uniform int u_hasNeural;    // 1 when authentic trained CNN output texture is bound
 uniform int u_superRes;     // 0=off, 1=cas_light(L1), 2=anime4k_l2, 3=fsrcnnx_l2, 4=dual_4k_l2, 5=anime4k_s_l2
@@ -1588,12 +1590,13 @@ vec3 applyLut(vec3 c, int lut) {
 
 void main() {
   // Split-screen compare: left of divider is ALWAYS 100% pure untouched native video!
+  vec2 sourceUv = u_viewUv.xy + v_uv * u_viewUv.zw;
   if (u_split > 0.0 && v_uv.x < u_split) {
-    fragColor = vec4(texture(u_rawVideo, v_uv).rgb, 1.0);
+    fragColor = vec4(texture(u_rawVideo, sourceUv).rgb, 1.0);
     return;
   }
 
-  vec2 fboUv = vec2(v_uv.x, 1.0 - v_uv.y);
+  vec2 fboUv = vec2(sourceUv.x, 1.0 - sourceUv.y);
   vec3 col;
   if (u_superRes > 0) {
     float s = clamp(u_srStrength, 0.5, 1.5);
@@ -1787,6 +1790,8 @@ export class WebGLCinemaPipeline {
     this.outW = 0;
     this.outH = 0;
     this.viewportCssRect = { x: 0, y: 0, w: 0, h: 0 };
+    this.aspectMode = 'contain';
+    this._drawnAspectMode = null;
 
     // Neural CNN caching (runs strictly ONCE per new clean video frame!)
     this.neuralSr = null;
@@ -2350,6 +2355,7 @@ export class WebGLCinemaPipeline {
       srcTexel: gl.getUniformLocation(this.pFinal, 'u_srcTexel'),
       srcSize: gl.getUniformLocation(this.pFinal, 'u_srcSize'),
       neuralTexel: gl.getUniformLocation(this.pFinal, 'u_neuralTexel'),
+      viewUv: gl.getUniformLocation(this.pFinal, 'u_viewUv'),
       neuralScale: gl.getUniformLocation(this.pFinal, 'u_neuralScale'),
       hasNeural: gl.getUniformLocation(this.pFinal, 'u_hasNeural'),
       superRes: gl.getUniformLocation(this.pFinal, 'u_superRes'),
@@ -2999,19 +3005,20 @@ export class WebGLCinemaPipeline {
       (this.activeManualRoi1[2] > 0.005 ? 1 : 0);
   }
 
+  setAspectMode(mode) {
+    const next = normalizeAspectMode(mode);
+    if (next !== this.aspectMode) {
+      this.aspectMode = next;
+      this._drawnAspectMode = null;
+      this.dirty = true;
+    }
+    return this.aspectMode;
+  }
+
   getVideoViewportCssRect() {
     const rect = this.canvas?.getBoundingClientRect();
-    if (!rect || !this.video?.videoWidth || !this.video?.videoHeight) {
-      return { x: 0, y: 0, w: rect?.width || 0, h: rect?.height || 0 };
-    }
-    const videoAspect = this.video.videoWidth / this.video.videoHeight;
-    const viewAspect = rect.width / Math.max(1, rect.height);
-    if (videoAspect > viewAspect) {
-      const h = rect.width / videoAspect;
-      return { x: 0, y: (rect.height - h) * 0.5, w: rect.width, h };
-    }
-    const w = rect.height * videoAspect;
-    return { x: (rect.width - w) * 0.5, y: 0, w, h: rect.height };
+    return getAspectGeometry(this.video?.videoWidth, this.video?.videoHeight,
+      rect?.width, rect?.height, this.aspectMode).imageRect;
   }
 
   setStreamCleanHint(isZeroWatermark) {
@@ -3780,11 +3787,9 @@ export class WebGLCinemaPipeline {
     const rect = this.canvas.getBoundingClientRect();
     const rawW = Math.max(2, Math.round(rect.width * effScale));
     const rawH = Math.max(2, Math.round(rect.height * effScale));
-    const videoAspect = v.videoWidth / v.videoHeight;
-    const rawViewAspect = rawW / rawH;
-    const rawVpW = videoAspect > rawViewAspect ? rawW : Math.round(rawH * videoAspect);
-    const rawVpH = videoAspect > rawViewAspect ? Math.round(rawW / videoAspect) : rawH;
-    const capScale = Math.min(1.0, maxCapW / Math.max(2, rawVpW), maxCapH / Math.max(2, rawVpH));
+    // The backing framebuffer always has a bounded stage size, including its black bars.
+    // Cover crops in shader UV space instead of allocating an oversized offscreen viewport.
+    const capScale = Math.min(1.0, maxCapW / rawW, maxCapH / rawH);
     const targetW = Math.max(2, Math.round(rawW * capScale));
     const targetH = Math.max(2, Math.round(rawH * capScale));
 
@@ -3846,17 +3851,12 @@ export class WebGLCinemaPipeline {
     const t0 = performance.now();
     this._gpuTimer?.begin();
 
-    const viewAspect = targetW / targetH;
-    let vpW = targetW, vpH = targetH, vpX = 0, vpY = 0;
-    if (videoAspect > viewAspect) {
-      vpH = Math.round(targetW / videoAspect);
-      vpY = Math.round((targetH - vpH) * 0.5);
-    } else {
-      vpW = Math.round(targetH * videoAspect);
-      vpX = Math.round((targetW - vpW) * 0.5);
-    }
-    vpW = Math.max(2, vpW);
-    vpH = Math.max(2, vpH);
+    const geometry = getAspectGeometry(v.videoWidth, v.videoHeight, targetW, targetH, this.aspectMode);
+    const visible = geometry.viewport;
+    const vpW = Math.max(1, Math.round(visible.w));
+    const vpH = Math.max(1, Math.round(visible.h));
+    const vpX = Math.max(0, Math.round((targetW - vpW) * 0.5));
+    const vpY = Math.max(0, Math.round((targetH - vpH) * 0.5));
     this.outW = vpW;
     this.outH = vpH;
 
@@ -4200,6 +4200,7 @@ export class WebGLCinemaPipeline {
     gl.uniform1i(this.uFinal.rawVideo, 2);
     gl.uniform2f(this.uFinal.srcTexel, 1.0 / this.vidW, 1.0 / this.vidH);
     gl.uniform2f(this.uFinal.srcSize, this.vidW, this.vidH);
+    gl.uniform4f(this.uFinal.viewUv, ...geometry.uv);
     gl.uniform2f(
       this.uFinal.neuralTexel,
       1.0 / (neuralOut?.w || this.vidW),
@@ -4220,6 +4221,7 @@ export class WebGLCinemaPipeline {
     gl.drawArrays(gl.TRIANGLES, 0, 6);
 
     this.dirty = false;
+    this._drawnAspectMode = geometry.mode;
     this._lastInterpolationKey = interpolationKey;
     if (interpMode > 0) {
       const period = 1000 / targetFps;
@@ -4318,6 +4320,8 @@ export class WebGLCinemaPipeline {
       effectiveSrMode: this._platformBypassed ? 'platform_bypass' : this.needsWebGL() ? this._lastActualSr : 'native_unconfirmed',
       effectiveInterp: this.needsWebGL() ? this._lastActualInterp : 'off',
       hdrOutputMode: this.needsWebGL() ? 'sdr_canvas' : 'native_unconfirmed',
+      requestedAspectMode: this.aspectMode,
+      effectiveAspectMode: this.running && this.active && !this._platformBypassed && this.needsWebGL() && this.canvas?.style.opacity === '1' ? this._drawnAspectMode : null,
       syntheticFrames: this.interpFramesRendered,
       webglActive: Boolean(this.running && this.active && !this._platformBypassed && this.needsWebGL()),
       zeroCopyPassthrough: !this.needsWebGL(),

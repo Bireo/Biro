@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Authorized local Biro normal catalogue preview. Empty isolated profile; no imported accounts or DB."""
 from __future__ import annotations
-import argparse,contextlib,hashlib,json,os,pathlib,queue,shutil,subprocess,sys,threading,time
+import argparse,contextlib,hashlib,json,os,pathlib,queue,re,shutil,subprocess,sys,threading,time
 from urllib.parse import urlsplit
 sys.dont_write_bytecode=True
 from run import ROOT,configure_bench_storage,NO_WINDOW,readurl,digest
@@ -38,8 +38,8 @@ def main():
         try:
             lines=queue.Queue()
             def drain():
-                ready=False;written=0
-                with (root/'image-diagnostics.log').open('wb') as diag:
+                ready=False;written=0;play_written=0
+                with (root/'image-diagnostics.log').open('wb') as diag, (root/'playback-diagnostics.log').open('w',encoding='utf8') as playdiag:
                     for row in process.stdout:
                         if b'CINEMA_WEB_READY' in row and not ready:
                             lines.put(row.decode(errors='replace').split()[-1]);ready=True
@@ -47,6 +47,14 @@ def main():
                         # URLs, tokens, headers, or user-specific logs); keep size bounded.
                         if (b'catalog image TLS DoH verification' in row or b'catalog image upstream' in row) and written+len(row)<1_000_000:
                             diag.write(row);diag.flush();written+=len(row)
+                        if b'playback transport result' in row and play_written<500_000:
+                            # Parse only enumerated safe fields; never copy the original message, URL,
+                            # token, headers, title, or host. This is opt-in local preview diagnostics.
+                            tail=row.split(b'playback transport result',1)[1].decode(errors='ignore')
+                            fields={k:v for k,v in re.findall(r'\b(route|status|reason)=["\']?([A-Za-z0-9_-]{1,48})',tail)}
+                            if fields:
+                                safe=json.dumps({'timestamp_utc':time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime()),**fields})+'\n'
+                                playdiag.write(safe);playdiag.flush();play_written+=len(safe)
             threading.Thread(target=drain,daemon=True).start()
             url=lines.get(timeout=45).rstrip('/')
             if urlsplit(url).hostname!='127.0.0.1':raise RuntimeError('Expected localhost-only server')

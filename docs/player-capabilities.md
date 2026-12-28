@@ -34,3 +34,20 @@
 - 主要页面实际本地浏览器验收可运行 `scripts/test_full_ui_audit.py --binary <隔离服务二进制> --out <E盘隔离证据目录>`，覆盖桌面与 iPad/iPhone/Android 视口模拟、目录/搜索/详情/播放/设置与深浅主题；自制素材用于本机播放证据，模拟不代表原生手机或硬件真机认证。
 - 完整验收要用同一设备、片源、分辨率和驱动对比前后版本；分别保存首帧时间、稳定期 P50/P95 帧耗时、独立/合成/丢帧、CPU/GPU 时间、视觉质量与 A/V 同步结果。应同时测试禁用增强、GPU timer 不可用、缺少模型、网络不可用和取消。
 - 只使用自制或有权使用的测试图像/视频。单个工作负载出现两倍吞吐不能外推成整机或所有片源提升 100%。
+
+
+## 播放恢复、画面比例与移动选集
+
+- 播放加载属于实际源世代。解析、连接、缓冲、恢复有明确有限期限；连续自动换线不能无限延长同一次加载。只有引擎的实际首帧/可显示画面确认才清除加载；线路耗尽、注册拒绝或超时时停止旧源，持久显示重试、可用时切换已授权线路和返回。迟到旧事件不覆盖新世代。
+- 画面比例三模式：**适应**（contain，等比完整）、**填充**（cover，等比裁切）、**铺满**（fill，拉伸）；默认为适应。采用 [W3C CSS Images object-fit](https://www.w3.org/TR/css-images/#the-object-fit) 的语义，与 [Android Media3 FIT/ZOOM/FILL](https://developer.android.com/reference/androidx/media3/ui/AspectRatioFrameLayout) 和 [Apple AVLayerVideoGravity](https://developer.apple.com/documentation/avfoundation/avlayervideogravity) 概念对应。HTML 视频、WebCodecs 及 GPU/native 的实际实现应分别核验，不能把控件选中当成真实渲染证据。
+- 移动选集复用桌面每 16 集的完整列表分组，重开自动定位当前集，可切范围与正/倒序；实际播放调用根据稳定分集 ID 在最新完整列表重新确认索引，避免长剧页内序号误作全剧序号。相关风险可见 [Jellyfin Web 上游长集选集问题 #7243](https://github.com/jellyfin/jellyfin-web/issues/7243)，本项目不复制第三方实现。
+- 独立逻辑门禁：`node --test scripts/test_player_loading_ui.mjs scripts/test_player_episode_groups.mjs`。真实本地测试可运行 `scripts/test_player_loading_real.py --binary <隔离测试二进制> --out <E盘隔离证据目录>`，仅使用合成授权媒体，检查实际首帧、错误遮罩、重复旧事件、重试与取消；浏览器模拟不替代原生硬件验收。
+
+
+## 片源运行证据与移动线路选择
+
+- 目录访问状态与播放状态分别记录；一次有效目录响应不代表该源的媒体可播放，一次实际首帧也不代表其所有片源可靠。配置写入失败时，界面应保持上一次已确认的启停状态。预置站点名、历史速度或广告标签不作为当前运行证明。
+- 标称清晰度仅表示来源提供的声明，实际分辨率需要当前解码输出。完结、评分、地区和清晰度应分别使用其对应证据；未说明或无法验证的属性保留未知。
+- 移动线路菜单按私有 canonical key 重新确认实际选中的源，不能依靠过时的列表索引。屏幕按压至兼容 click 期间保持原选择身份，来源重排时仍选择原线路；来源已移除或身份冲突则拒绝，并要求重选。AI 专区不提供普通标题泛搜补源捷径。
+- 画质浮层在播放遥测更新时保留比例、超分、色彩、音效、诊断的操作节点，仅原地更新真实状态，避免触摸按下后节点被销毁；打开诊断和键盘焦点也应保持。
+- 门禁：`node --test scripts/test_source_evidence_ui.mjs`；`scripts/test_mobile_source_lines_browser.py --out <E盘隔离目录>` 用真实浏览器触摸事件覆盖受控重排、下架、重复身份、恢复以及 AI 线路界面；`scripts/test_mobile_player_touch_real.py --binary <隔离服务二进制> --out <E盘隔离目录>` 使用实际 localhost Biro 与自制视频检查高频遥测、触摸长按/快速点击、旋转视口、关闭、倍速和比例。手机 UA 浏览器模拟不是原生手机真机认证。

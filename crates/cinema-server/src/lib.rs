@@ -106,6 +106,7 @@ struct AppState {
     img_http: Client,
     catalog_img_http: Client,
     catalog_image_dns: media_security::CatalogImageDns,
+    catalog_media_urls: Arc<RwLock<HashMap<String, Vec<CatalogMediaAdmission>>>>,
     stream_http: Client,
     /// Long-lived streaming client (idle read_timeout only, NO hard wall-clock timeout!)
     /// so 4K MP4 / PanSou / Emby / rqbit / peak-hour HLS segments never get aborted at 12-16s.
@@ -156,10 +157,17 @@ struct AppState {
 }
 
 #[derive(Clone)]
+struct CatalogMediaAdmission{source_id:String,stream_id:String,observed:Instant}
+#[derive(Clone)]
 struct ProxiedTarget {
     url_or_path: String,
     headers: HashMap<String, String>,
     trusted_origin: bool,
+    public_scope:Option<Arc<media_security::RegisteredMediaHttp>>,
+    hls_hint:bool,
+    catalog_sources:Vec<String>,
+    configured_origin_required:bool,
+    hub_grant:Option<premium_sources::HubMediaGrant>,
     hls_children: Arc<RwLock<std::collections::HashSet<String>>>,
     created_at: Instant,
 }
@@ -170,11 +178,18 @@ fn register_media_token(
     headers: HashMap<String, String>,
 ) -> String {
     let trusted_origin=!is_safe_public_http_url(&url_or_path,false);
-    register_media_token_scoped(state,url_or_path,headers,trusted_origin)
+    let hls_hint=url_or_path.to_ascii_lowercase().contains(".m3u8");
+    // These tokens are generated only from the server's actual configured Hub
+    // resolver results, not an arbitrary caller URL.
+    register_media_token_scoped(state,url_or_path,headers,trusted_origin,true,hls_hint)
 }
 fn register_media_token_scoped(
-    state:&AppState,url_or_path:String,headers:HashMap<String,String>,trusted_origin:bool
+    state:&AppState,url_or_path:String,headers:HashMap<String,String>,trusted_origin:bool,
+    verified_source:bool,hls_hint:bool,
 )->String{
+    let public_scope=if verified_source{
+        media_security::RegisteredMediaHttp::new(&state.catalog_image_dns,&url_or_path).map(Arc::new)
+    }else{None};
     let token = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -198,6 +213,11 @@ fn register_media_token_scoped(
                 url_or_path,
                 headers:media_security::sanitize_headers(headers),
                 trusted_origin,
+                public_scope,
+                hls_hint,
+                catalog_sources:Vec::new(),
+                configured_origin_required:false,
+                hub_grant:None,
                 hls_children:Arc::default(),
                 created_at: Instant::now(),
             },
@@ -299,7 +319,7 @@ pub async fn start_embedded_server(
         .read_timeout(Duration::from_secs(30))
         .tcp_nodelay(true)
         .pool_max_idle_per_host(64);
-    let media_http=media_builder().no_proxy().redirect(media_security::redirect_policy(true,true))
+    let media_http=media_security::authorized_origin_client(media_builder())
         .build().expect("authorized-origin media streaming client");
     let public_media_http=media_security::public_client(media_builder(),false).build().expect("public media streaming client");
     let public_auth_media_http=media_security::public_client(media_builder(),true).build().expect("authenticated public media streaming client");
@@ -412,6 +432,7 @@ pub async fn start_embedded_server(
         img_http,
         catalog_img_http,
         catalog_image_dns,
+        catalog_media_urls:Arc::default(),
         stream_http,
         media_http,
         public_media_http,
@@ -883,11 +904,12 @@ fn is_ai_short_catalog_id(id: &str) -> bool {
     id.get(.."ai-short:".len()).is_some_and(|p| p.eq_ignore_ascii_case("ai-short:"))
 }
 
-async fn ai_short_exact_detail_response(state: &AppState, kind: &str, id: &str) -> Response {
+async fn ai_short_exact_detail_response(state: &AppState, kind: &str, id: &str, filter_low_quality:bool) -> Response {
     if kind == "series" {
-        if let Some((detail, proof)) = state.catalog.ai_short_detail(id).await {
+        if let Some((detail, proof)) = state.catalog.ai_short_detail_with_filter(id,filter_low_quality).await {
             if detail.item.id == id {
                 admit_card_artwork(state,&detail.item);
+                admit_catalog_detail_media(state,&detail).await;
                 if let Ok(mut data) = serde_json::to_value(detail) {
                     if let Some(item) = data.get_mut("item").and_then(Value::as_object_mut) {
                         item.insert("ai_short".to_string(), proof);
@@ -1029,6 +1051,34 @@ struct DetailEnrichReq {
     id: String,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    filter_low_quality:Option<bool>,
+}
+
+fn verified_hub_line_json(state:&AppState,detail:&catalog::WebDetailResponse,stream:&catalog::WebPlayableStream)->Value{
+    let mut value=serde_json::to_value(stream).unwrap_or(Value::Null);
+    // A Stremio actual provider request for an IMDb id is strong identity
+    // evidence. A title-only Emby/PanSou search result is not.
+    if stream.source_kind=="stremio"{
+        if let Some(grant)=state.hub.direct_media_grant(&stream.url){
+            let id=&detail.item.id;
+            if id.starts_with("tt")&&id[2..].bytes().all(|v|v.is_ascii_digit()){
+                if detail.episodes.is_empty()&&grant.resource_id==*id{
+                    value["verified_item_id"]=json!(id);
+                }else{
+                    let matches:Vec<_>=detail.episodes.iter().filter(|ep|ep.season>0&&ep.episode>0
+                        &&grant.resource_id==format!("{}:{}:{}",id,ep.season,ep.episode)).collect();
+                    if matches.len()==1{value["verified_item_id"]=json!(id);value["verified_episode_id"]=json!(matches[0].id);}
+                }
+            }
+        }
+    }
+    value
+}
+fn verified_detail_json(state:&AppState,detail:&catalog::WebDetailResponse)->Value{
+    let mut data=serde_json::to_value(detail).unwrap_or(Value::Null);
+    data["streams"]=Value::Array(detail.streams.iter().map(|line|verified_hub_line_json(state,detail,line)).collect());
+    data
 }
 
 async fn api_detail_enrich(
@@ -1036,7 +1086,7 @@ async fn api_detail_enrich(
     Json(req): Json<DetailEnrichReq>,
 ) -> Response {
     if is_ai_short_catalog_id(&req.id) {
-        return ai_short_exact_detail_response(&state, &req.kind, &req.id).await;
+        return ai_short_exact_detail_response(&state, &req.kind, &req.id, req.filter_low_quality.unwrap_or(true)).await;
     }
     match state
         .catalog
@@ -1064,10 +1114,13 @@ async fn api_detail_enrich(
                     detail.streams = merged;
                 }
             }
+            admit_catalog_detail_media(&state,&detail).await;
+            let verified_lines:Vec<_>=premium_streams.iter().map(|line|verified_hub_line_json(&state,&detail,line)).collect();
+            let verified_detail=verified_detail_json(&state,&detail);
             Json(json!({
                 "ok": true,
-                "detail": detail,
-                "hub_streams": premium_streams,
+                "detail": verified_detail,
+                "hub_streams": verified_lines,
                 "pansou_hits": pansou_hits,
                 "magnet_hits": magnet_hits,
             }))
@@ -1082,7 +1135,9 @@ struct PlayHealthReq {
     source_id: String,
     ok: bool,
     #[serde(default)]
-    latency_ms: Option<u32>,
+    latency_ms:Option<u32>,
+    #[serde(default)]
+    failure_kind:Option<String>,
 }
 
 async fn api_health(State(state): State<AppState>) -> Json<Value> {
@@ -1099,7 +1154,7 @@ async fn api_play_health(
 ) -> Json<Value> {
     state
         .catalog
-        .record_source_health(&req.source_id, req.ok, req.latency_ms)
+        .record_playback_health(&req.source_id,req.ok,req.latency_ms,req.failure_kind.as_deref())
         .await;
     Json(json!({ "ok": true }))
 }
@@ -1108,6 +1163,8 @@ async fn api_play_health(
 struct DetailQuery {
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    filter_low_quality:Option<bool>,
 }
 
 async fn api_detail(
@@ -1116,7 +1173,7 @@ async fn api_detail(
     Query(q): Query<DetailQuery>,
 ) -> Response {
     if is_ai_short_catalog_id(&id) {
-        return ai_short_exact_detail_response(&state, &kind, &id).await;
+        return ai_short_exact_detail_response(&state, &kind, &id, q.filter_low_quality.unwrap_or(true)).await;
     }
     // Check local mounted library first if ID matches.
     if let Ok(local) = state.core.list_library(None, 300) {
@@ -1173,10 +1230,13 @@ async fn api_detail(
                     detail.streams = merged;
                 }
             }
+            admit_catalog_detail_media(&state,&detail).await;
+            let verified_lines:Vec<_>=premium_streams.iter().map(|line|verified_hub_line_json(&state,&detail,line)).collect();
+            let verified_detail=verified_detail_json(&state,&detail);
             Json(json!({
                 "ok": true,
-                "detail": detail,
-                "hub_streams": premium_streams,
+                "detail": verified_detail,
+                "hub_streams": verified_lines,
                 "priority_policy": policy,
                 "pansou_hits": pansou_hits,
                 "magnet_hits": magnet_hits,
@@ -1198,8 +1258,9 @@ async fn api_detail(
 // No network or media lookup occurs when reading this settings response.
 async fn unified_vod_sources(state: &AppState) -> Vec<Value> {
     let grants = state.catalog.get_ai_short_grants().await;
-    let capabilities = state.catalog.ai_short_provider_capabilities().await;
-    let sources = state.catalog.list_vod_sources().await;
+    let capabilities=state.catalog.ai_short_provider_capabilities().await;
+    let runtime_health=state.catalog.vod_source_runtime_health().await;
+    let sources=state.catalog.list_vod_sources().await;
     sources.into_iter().filter_map(|source| {
         let related: Vec<_> = grants.iter().filter(|g|g.source_id==source.id).collect();
         let mode = if related.iter().any(|g| !g.enabled) { "off" } else { "auto" };
@@ -1209,6 +1270,9 @@ async fn unified_vod_sources(state: &AppState) -> Vec<Value> {
         let capability = capabilities.iter().find(|c|c.get("source_id").and_then(Value::as_str)==Some(source.id.as_str()));
         let mut value = serde_json::to_value(&source).ok()?;
         let obj=value.as_object_mut()?;
+        if let Some(health)=runtime_health.iter().find(|v|v.get("source_id").and_then(Value::as_str)==Some(source.id.as_str())){
+            obj.insert("runtime_health".into(),health.clone());
+        }
         obj.insert("ai_short".into(),json!({
             "mode": mode,
             "state": capability.and_then(|c|c.get("state")).cloned().unwrap_or(json!("unknown")),
@@ -2244,7 +2308,8 @@ async fn configured_media_origin(state:&AppState,raw:&str)->bool{
     let hub=state.hub.snapshot();
     if hub.emby_servers.iter().any(|s|s.enabled&&matches(&s.base_url))
         || (hub.pansou.enabled&&(matches(&hub.pansou.api_url)||hub.pansou.backup_api_urls.iter().any(|s|matches(s))))
-        || (hub.stremio_magnet.rqbit_enabled&&matches(&hub.stremio_magnet.rqbit_url)){return true;}
+        || (hub.stremio_magnet.rqbit_enabled&&matches(&hub.stremio_magnet.rqbit_url))
+        || (!hub.stremio_magnet.mediaflow_proxy_url.trim().is_empty()&&matches(&hub.stremio_magnet.mediaflow_proxy_url)){return true;}
     state.core.list_library(None,10000).unwrap_or_default().iter().any(|m|matches(&m.source_path))
 }
 fn allowed_indexed_local_path(state:&AppState,raw:&str)->Option<String>{
@@ -2281,6 +2346,58 @@ async fn api_image_proxy(State(state): State<AppState>, Query(q): Query<ImgQuery
     }
 }
 
+// Admit only exact media URLs actually emitted by an enabled catalog provider.
+// A caller cannot manufacture a trusted host or stream id by sending a URL.
+// These transient records contain no credentials other than the existing server
+// detail field and are never persisted or logged.
+async fn admit_catalog_detail_media(state:&AppState,detail:&catalog::WebDetailResponse){
+    let enabled=state.catalog.list_vod_sources().await.into_iter()
+        .filter(|s|s.enabled&&vod::provider_kind(s)=="maccms").map(|s|s.id).collect::<Vec<_>>();
+    let Ok(mut map)=state.catalog_media_urls.write()else{return;};
+    let now=Instant::now();
+    map.retain(|_,values|{values.retain(|v|now.duration_since(v.observed)<Duration::from_secs(1800));!values.is_empty()});
+    for stream in detail.streams.iter().chain(detail.episodes.iter().flat_map(|e|e.streams.iter())){
+        if stream.source_kind!="vod"||stream.url.len()>8192||!is_safe_public_http_url(&stream.url,false){continue;}
+        let Some(source)=enabled.iter().filter(|id|stream.id==**id||stream.id.strip_prefix(id.as_str()).is_some_and(|r|r.starts_with(':'))).max_by_key(|id|id.len())else{continue;};
+        if map.len()>=4096&&!map.contains_key(&stream.url){
+            if let Some(old)=map.iter().min_by_key(|(_,v)|v.iter().map(|x|x.observed).max()).map(|(k,_)|k.clone()){map.remove(&old);}
+        }
+        let entries=map.entry(stream.url.clone()).or_default();
+        entries.retain(|v|v.source_id!=*source||v.stream_id!=stream.id);
+        if entries.len()>=16{entries.remove(0);}
+        entries.push(CatalogMediaAdmission{source_id:source.clone(),stream_id:stream.id.clone(),observed:now});
+    }
+}
+async fn catalog_media_authorized_sources(state:&AppState,raw:&str,stream_id:Option<&str>)->Vec<String>{
+    let candidates=state.catalog_media_urls.read().ok().and_then(|m|m.get(raw).cloned()).unwrap_or_default();
+    if candidates.is_empty(){return Vec::new();}
+    let enabled=state.catalog.list_vod_sources().await;
+    let mut admitted:Vec<String>=candidates.iter().filter(|v|v.observed.elapsed()<Duration::from_secs(1800)
+        &&stream_id.is_none_or(|id|id==v.stream_id)
+        &&enabled.iter().any(|s|s.id==v.source_id&&s.enabled&&vod::provider_kind(s)=="maccms")).map(|v|v.source_id.clone()).collect();
+    admitted.sort();admitted.dedup();admitted
+}
+fn attach_token_authority(state:&AppState,token:&str,sources:Vec<String>,configured:bool){
+    if let Ok(mut map)=state.media_tokens.write(){if let Some(t)=map.get_mut(token){
+        t.catalog_sources=sources;t.configured_origin_required=configured;
+    }}
+}
+async fn media_token_authority_current(state:&AppState,target:&ProxiedTarget)->bool{
+    // Internal Hub tokens and indexed local files have already been resolved
+    // through their own server-authorized routes. Catalog tokens retain only
+    // the actual enabled provider ids, not the transient discovery TTL.
+    if target.catalog_sources.is_empty()&&!target.configured_origin_required&&target.hub_grant.is_none(){return true;}
+    if target.hub_grant.as_ref().is_some_and(|g|state.hub.grant_still_current(g)){return true;}
+    if target.configured_origin_required&&configured_media_origin(state,&target.url_or_path).await{return true;}
+    let enabled=state.catalog.list_vod_sources().await;
+    enabled.iter().any(|s|s.enabled&&target.catalog_sources.contains(&s.id)&&vod::provider_kind(s)=="maccms")
+}
+fn media_client_for<'a>(state:&'a AppState,target:&'a ProxiedTarget,raw:&str,trusted:bool,has_headers:bool)->&'a Client{
+    if trusted{return &state.media_http;}
+    if let Some(scope)=target.public_scope.as_ref().filter(|scope|scope.admitted(raw)){return &scope.client;}
+    if has_headers{&state.public_auth_media_http}else{&state.public_media_http}
+}
+
 // ======================== CORS-Clean Media & HLS Range Proxy ========================
 
 #[derive(Deserialize)]
@@ -2290,37 +2407,113 @@ struct RegisterStreamReq {
     headers: HashMap<String, String>,
     #[serde(default)]
     raw: bool,
+    #[serde(default)]
+    stream_id:Option<String>,
+    #[serde(default)]
+    format:Option<String>,
+    #[serde(default)]
+    reuse_token:Option<String>,
 }
 
 async fn api_register_stream(
     State(state): State<AppState>,
     Json(req): Json<RegisterStreamReq>,
 ) -> Json<Value> {
-    let is_hls=req.url.to_ascii_lowercase().contains(".m3u8");
+    let initial_hls=req.url.to_ascii_lowercase().contains(".m3u8");
+    let hinted_hls=req.format.as_deref().is_some_and(|f|f.eq_ignore_ascii_case("hls"));
     let public=is_safe_public_http_url(&req.url,false);
     let remote=is_safe_public_http_url(&req.url,true);
-    let trusted=remote&&configured_media_origin(&state,&req.url).await;
-    let target=if public||trusted {req.url.clone()} else if !remote && !req.url.starts_with("http://") && !req.url.starts_with("https://") {
-        match allowed_indexed_local_path(&state,&req.url){Some(path)=>path,None=>return Json(json!({"ok":false,"error":"本地媒体尚未扫描授权，请从片库打开"}))}
-    }else{return Json(json!({"ok":false,"error":"未授权的媒体来源，请先配置片源"}));};
-    let has_headers=!req.headers.is_empty();
-    let token=register_media_token_scoped(&state,target,req.headers,trusted);
-
-    let proxy_url = if is_hls && public && !trusted && !has_headers {
-        let enc = url::form_urlencoded::byte_serialize(req.url.as_bytes()).collect::<String>();
-        let raw_q = if req.raw { "&raw=1" } else { "" };
-        format!("/api/hls-proxy?url={enc}{raw_q}")
-    } else {
-        format!("/api/media/{token}")
-    };
-
+    let configured=remote&&configured_media_origin(&state,&req.url).await;
+    let catalog_sources=if public{catalog_media_authorized_sources(&state,&req.url,req.stream_id.as_deref()).await}else{Vec::new()};
+    let catalog_allowed=!catalog_sources.is_empty();
+    let hub_grant=if public{state.hub.direct_media_grant(&req.url)}else{None};
+    let hub_allowed=hub_grant.is_some();
+    let trusted=configured&&(!public||media_security::resolves_configured_lan(&req.url).await);
+    let target=if remote&&(configured||catalog_allowed||hub_allowed){req.url.clone()} else if !remote && !req.url.starts_with("http://") && !req.url.starts_with("https://") {
+        match allowed_indexed_local_path(&state,&req.url){Some(path)=>path,None=>return Json(json!({"ok":false,"error":"本地媒体未扫描或授权","code":"source_not_authorized"}))}
+    }else{return Json(json!({"ok":false,"error":"该媒体不属于当前已启用来源或已授权媒体","code":"source_not_authorized"}));};
+    // A caller may present a previous opaque token, but only for the exact
+    // same currently authorised URL, headers, media type and issuer. This
+    // avoids repeating classification/DNS and losing Range cache on a decoder
+    // switch without extending the lifetime/authority of another source.
+    let normalized_headers=media_security::sanitize_headers(req.headers);
+    if let Some(previous)=req.reuse_token.as_deref().filter(|t|t.len()==64&&t.bytes().all(|v|v.is_ascii_hexdigit())){
+        let prior=state.media_tokens.read().ok().and_then(|m|m.get(previous).cloned());
+        if let Some(prior)=prior{
+            let same_issuer=prior.catalog_sources==catalog_sources&&prior.configured_origin_required==configured
+                &&match (&prior.hub_grant,&hub_grant){
+                    (None,None)=>true,(Some(a),Some(b))=>a.issuer_id==b.issuer_id&&a.generation==b.generation&&a.resource_id==b.resource_id,_=>false
+                };
+            if same_issuer&&prior.url_or_path==target&&prior.headers==normalized_headers&&prior.trusted_origin==trusted
+                &&(!initial_hls||prior.hls_hint)&&(!hinted_hls||prior.hls_hint)&&media_token_authority_current(&state,&prior).await{
+                return Json(json!({"ok":true,"token":previous,"proxy_url":format!("/api/media/{previous}"),"is_hls":prior.hls_hint,"raw":req.raw,"reused":true}));
+            }
+        }
+    }
+    let token=register_media_token_scoped(&state,target,normalized_headers,trusted,configured||catalog_allowed||hub_allowed,initial_hls);
+    attach_token_authority(&state,&token,catalog_sources,configured);
+    if let Ok(mut map)=state.media_tokens.write(){if let Some(t)=map.get_mut(&token){t.hub_grant=hub_grant;}}
+    // Signed playlists routinely omit their suffix. For unknown remote types,
+    // use a bounded authorized HEAD/range probe, never an unscoped URL fetch.
+    let lower=req.url.to_ascii_lowercase();
+    let known_video=[".mp4",".mkv",".webm",".mov",".avi",".ts"].iter().any(|ext|lower.split('?').next().unwrap_or("").ends_with(ext));
+    let mut is_hls=initial_hls;
+    if remote&&!initial_hls&&(!known_video||hinted_hls){
+        let target=state.media_tokens.read().ok().and_then(|m|m.get(&token).cloned());
+        let verdict=match target{Some(t)=>probe_registered_hls(&state,&t).await,None=>None};
+        let Some(verdict)=verdict else{
+            if let Ok(mut map)=state.media_tokens.write(){map.remove(&token);}
+            return Json(json!({"ok":false,"code":"source_probe_failed","error":"无法验证该线路的媒体类型，请重试或切换"}));
+        };
+        is_hls=verdict;
+        if is_hls{if let Ok(mut map)=state.media_tokens.write(){if let Some(t)=map.get_mut(&token){t.hls_hint=true;}}}
+    }
     Json(json!({
         "ok": true,
         "token": token,
-        "proxy_url": proxy_url,
+        "proxy_url": format!("/api/media/{token}"),
         "is_hls": is_hls,
         "raw": req.raw,
     }))
+}
+
+fn response_is_hls(resp:&reqwest::Response)->bool{
+    resp.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok())
+        .is_some_and(|v|{let l=v.to_ascii_lowercase();l.contains("mpegurl")||l.contains("m3u8")})
+}
+async fn probe_registered_hls(state:&AppState,target:&ProxiedTarget)->Option<bool>{
+    let raw=&target.url_or_path;
+    let client=media_client_for(state,target,raw,target.trusted_origin,!target.headers.is_empty());
+    let probe_deadline=Instant::now()+Duration::from_secs(6);
+    tokio::time::timeout(Duration::from_secs(6),async{
+        let attach=|mut r:reqwest::RequestBuilder|{for(k,v)in &target.headers{r=r.header(k,v);}r};
+        let empty=HeaderMap::new();
+        if let Ok(resp)=attach(client.head(raw)).timeout(Duration::from_secs(3)).send().await{
+            let resp=follow_public_media_redirect(resp,&state.public_media_http,&Method::HEAD,&empty,target.public_scope.as_deref(),probe_deadline).await;
+            if resp.status().is_success(){
+                if response_is_hls(&resp){return Some(true);}
+                if resp.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|m|m.starts_with("video/")||m.starts_with("audio/")){return Some(false);}
+            }
+        }
+        let mut range=HeaderMap::new();range.insert(header::RANGE,HeaderValue::from_static("bytes=0-63"));
+        let resp=attach(client.get(raw)).header(header::RANGE,"bytes=0-63").header(header::ACCEPT_ENCODING,"identity").send().await.ok()?;
+        let mut resp=follow_public_media_redirect(resp,&state.public_media_http,&Method::GET,&range,target.public_scope.as_deref(),probe_deadline).await;
+        if !resp.status().is_success(){return None;}
+        if response_is_hls(&resp){return Some(true);}
+        let mut prefix=Vec::with_capacity(64);
+        while prefix.len()<64{
+            let Some(chunk)=resp.chunk().await.ok()?else{break;};
+            let take=(64-prefix.len()).min(chunk.len());prefix.extend_from_slice(&chunk[..take]);
+            if std::str::from_utf8(&prefix).ok().is_some_and(|t|t.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U")){return Some(true);}
+        }
+        // Unknown octet-stream/HTML must not be guessed as MP4. A short
+        // verified container signature is sufficient for a direct-media hint.
+        let known_video=(prefix.len()>=8&&&prefix[4..8]==b"ftyp")
+            ||prefix.starts_with(&[0x1a,0x45,0xdf,0xa3]) // Matroska/WebM
+            ||prefix.starts_with(b"OggS")
+            ||(prefix.len()>=12&&prefix.starts_with(b"RIFF")&&&prefix[8..12]==b"AVI ");
+        known_video.then_some(false)
+    }).await.ok().flatten()
 }
 
 #[derive(Deserialize)]
@@ -2331,10 +2524,13 @@ struct MediaProxyQuery {
 
 fn allow_hls_child(target:&ProxiedTarget,url:&Url)->bool{
     let same=media_security::same_http_origin(&target.url_or_path,url.as_str());
+    if target.url_or_path.starts_with("https://")&&url.scheme()!="https"{return false;}
     if !is_safe_public_http_url(url.as_str(),same&&target.trusted_origin){return false;}
     let Ok(mut children)=target.hls_children.write() else{return false;};
     if children.len()>=8192&&!children.contains(url.as_str()){return false;}
-    children.insert(url.to_string());true
+    children.insert(url.to_string());
+    if let Some(scope)=target.public_scope.as_ref(){scope.admit(url.as_str());}
+    true
 }
 fn rewrite_auth_m3u8_for_media_token(token:&str,target:&ProxiedTarget,base:&Url,playlist:&str)->String{
     let mut out = String::with_capacity(playlist.len() + 512);
@@ -2349,16 +2545,15 @@ fn rewrite_auth_m3u8_for_media_token(token:&str,target:&ProxiedTarget,base:&Url,
                 let start = pos + 5;
                 if let Some(end_rel) = trimmed[start..].find('"') {
                     let raw_uri = &trimmed[start..start + end_rel];
-                    if let Ok(abs) = base.join(raw_uri) {
-                        let permitted=allow_hls_child(target,&abs);
+                    let proxied=base.join(raw_uri).ok().filter(|abs|allow_hls_child(target,abs)).map(|abs|{
                         let enc:String=url::form_urlencoded::byte_serialize(abs.as_str().as_bytes()).collect();
-                        let proxied=if permitted{format!("/api/media/{token}?sub={enc}")}else{format!("/api/media/{token}?sub=blocked")};
-                        out.push_str(&trimmed[..start]);
-                        out.push_str(&proxied);
-                        out.push_str(&trimmed[start + end_rel..]);
-                        out.push('\n');
-                        continue;
-                    }
+                        format!("/api/media/{token}?sub={enc}")
+                    }).unwrap_or_else(||format!("/api/media/{token}?sub=blocked"));
+                    out.push_str(&trimmed[..start]);
+                    out.push_str(&proxied);
+                    out.push_str(&trimmed[start + end_rel..]);
+                    out.push('\n');
+                    continue;
                 }
             }
             out.push_str(line);
@@ -2369,8 +2564,7 @@ fn rewrite_auth_m3u8_for_media_token(token:&str,target:&ProxiedTarget,base:&Url,
             if permitted{out.push_str(&format!("/api/media/{token}?sub={enc}\n"));}
             else{out.push_str(&format!("/api/media/{token}?sub=blocked\n"));}
         } else {
-            out.push_str(line);
-            out.push('\n');
+            out.push_str(&format!("/api/media/{token}?sub=blocked\n"));
         }
     }
     out
@@ -3124,16 +3318,27 @@ async fn api_subtitles_convert(Json(req): Json<SubtitlesConvertReq>) -> Json<Val
 
 /// Proxies local/NAS files, upstream MP4s, OR authenticated HLS playlists (e.g. Quark/UC v2/play)
 /// with full HTTP 206 Range + preserved auth headers and same-origin CORS headers for WebGL2.
-async fn follow_public_media_redirect(resp:reqwest::Response,public_client:&Client,method:&Method,req_headers:&HeaderMap)->reqwest::Response{
-    if !resp.status().is_redirection(){return resp;}
-    let Some(location)=resp.headers().get(header::LOCATION).and_then(|v|v.to_str().ok()) else{return resp;};
-    let Ok(next)=resp.url().join(location) else{return resp;};
-    if !is_safe_public_http_url(next.as_str(),false)||next.origin()==resp.url().origin(){return resp;}
-    let mut req=if *method==Method::HEAD{public_client.head(next)}else{public_client.get(next)};
-    if let Some(range)=req_headers.get(header::RANGE){req=req.header(header::RANGE,range).header(header::ACCEPT_ENCODING,"identity");}
-    if let Some(if_range)=req_headers.get(header::IF_RANGE){req=req.header(header::IF_RANGE,if_range);}
-    // New origin has no inherited Authorization, Cookie, or custom source headers.
-    match req.send().await{Ok(next)=>next,Err(_)=>resp}
+async fn follow_public_media_redirect(mut resp:reqwest::Response,public_client:&Client,method:&Method,req_headers:&HeaderMap,scope:Option<&media_security::RegisteredMediaHttp>,deadline:Instant)->reqwest::Response{
+    for _ in 0..8{
+        if !resp.status().is_redirection(){return resp;}
+        let Some(location)=resp.headers().get(header::LOCATION).and_then(|v|v.to_str().ok()) else{return resp;};
+        let Ok(next)=resp.url().join(location) else{return resp;};
+        if !is_safe_public_http_url(next.as_str(),false)||next.origin()==resp.url().origin(){return resp;}
+        // An accepted HTTPS source/redirect must never silently downgrade.
+        if resp.url().scheme()=="https"&&next.scheme()!="https"{return resp;}
+        let client=if let Some(scope)=scope{
+            if scope.admit(next.as_str()){&scope.client}else{return resp;}
+        }else{public_client};
+        let mut req=if *method==Method::HEAD{client.head(next)}else{client.get(next)};
+        if let Some(range)=req_headers.get(header::RANGE){req=req.header(header::RANGE,range).header(header::ACCEPT_ENCODING,"identity");}
+        if let Some(if_range)=req_headers.get(header::IF_RANGE){req=req.header(header::IF_RANGE,if_range);}
+        // No Authorization, cookies, custom headers or private-origin request
+        // context are inherited by a different origin.
+        let remaining=deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero(){return resp;}
+        match tokio::time::timeout(remaining,req.send()).await{Ok(Ok(next))=>resp=next,_=>return resp}
+    }
+    resp
 }
 async fn api_media_proxy(
     State(state): State<AppState>,
@@ -3150,6 +3355,10 @@ async fn api_media_proxy(
     let Some(target) = target else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if !media_token_authority_current(&state,&target).await{
+        tracing::info!(route="token",status=403,reason="source_revoked","playback transport result");
+        return StatusCode::FORBIDDEN.into_response();
+    }
 
     let fetch_url=if let Some(sub)=q.sub.as_deref(){
         let Ok(parsed)=Url::parse(sub) else{return StatusCode::FORBIDDEN.into_response();};
@@ -3161,22 +3370,25 @@ async fn api_media_proxy(
         let trusted=target.trusted_origin&&same_origin;
         if !is_safe_public_http_url(fetch_url,trusted){return StatusCode::FORBIDDEN.into_response();}
         let extra=if same_origin{target.headers.clone()}else{HashMap::new()};
-        let client=if trusted{&state.media_http}else if extra.is_empty(){&state.public_media_http}else{&state.public_auth_media_http};
+        let client=media_client_for(&state,&target,fetch_url,trusted,!extra.is_empty());
         let lower = fetch_url.to_ascii_lowercase();
-        let looks_m3u8 = method == Method::GET && lower.contains(".m3u8");
+        let looks_m3u8 = method == Method::GET && (lower.contains(".m3u8") || (q.sub.is_none()&&target.hls_hint));
         if looks_m3u8 {
+            let manifest_deadline=Instant::now()+Duration::from_secs(18);
             let mut resp_opt = None;
             for attempt in 0..2 {
                 let mut req=client.get(fetch_url);
                 for (k,v) in &extra {
                     req = req.header(k, v);
                 }
-                match req.send().await {
-                    Ok(r) if r.status().is_success() || r.status().is_redirection() || attempt == 1 => {
-                        resp_opt = Some(follow_public_media_redirect(r,&state.public_media_http,&method,&req_headers).await);
+                let remaining=manifest_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero(){break;}
+                match tokio::time::timeout(remaining,req.send()).await {
+                    Ok(Ok(r)) if r.status().is_success() || r.status().is_redirection() || attempt == 1 => {
+                        resp_opt = Some(follow_public_media_redirect(r,&state.public_media_http,&method,&req_headers,target.public_scope.as_deref(),manifest_deadline).await);
                         break;
                     }
-                    Ok(_) | Err(_) => {
+                    _ => {
                         if attempt == 0 {
                             tokio::time::sleep(Duration::from_millis(180)).await;
                         }
@@ -3184,16 +3396,21 @@ async fn api_media_proxy(
                 }
             }
             let Some(resp) = resp_opt else {
+                tracing::info!(route="hls",status=502,reason="first_response_unavailable","playback transport result");
                 return StatusCode::BAD_GATEWAY.into_response();
             };
             let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
             let final_url = resp.url().clone();
             if !status.is_success() {
+                tracing::info!(route="hls",status=status.as_u16(),reason="upstream_status","playback transport result");
                 return status.into_response();
             }
-            let Some(bytes)=media_security::bounded_bytes(resp,media_security::MAX_MANIFEST_BYTES).await else{return StatusCode::BAD_GATEWAY.into_response();};
+            let Ok(Some(bytes))=tokio::time::timeout(manifest_deadline.saturating_duration_since(Instant::now()),media_security::bounded_bytes(resp,media_security::MAX_MANIFEST_BYTES)).await else{return StatusCode::BAD_GATEWAY.into_response();};
             let Ok(body_text)=String::from_utf8(bytes) else{return StatusCode::BAD_GATEWAY.into_response();};
-            if !body_text.trim_start().starts_with("#EXTM3U"){return StatusCode::BAD_GATEWAY.into_response();}
+            if !body_text.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U"){
+                tracing::info!(route="hls",status=502,reason="invalid_manifest","playback transport result");
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
             let rewritten=rewrite_auth_m3u8_for_media_token(&token,&target,&final_url,&body_text);
             return Response::builder()
                 .status(StatusCode::OK)
@@ -3204,18 +3421,12 @@ async fn api_media_proxy(
                 .body(Body::from(rewritten))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
         }
+        // Cold start goes straight to the authorized origin. Only a previously
+        // observed stable representation may try bounded warm prefetch.
+        let first_response_deadline=Instant::now()+Duration::from_secs(18);
         if method == Method::GET && q.sub.is_none() {
-            if let Some(resp) = state
-                .media_prefetch
-                .serve_range(
-                    &token,
-                    client,
-                    fetch_url,
-                    &extra,
-                    &req_headers,
-                )
-                .await
-            {
+            if let Some(resp) = state.media_prefetch.serve_warm_range(&token,client,fetch_url,&extra,&req_headers,
+                Duration::from_secs(2).min(first_response_deadline.saturating_duration_since(Instant::now()))).await{
                 return resp;
             }
         }
@@ -3227,6 +3438,8 @@ async fn api_media_proxy(
             &req_headers,
             Some((&token,&target)),
             Some(&state.public_media_http),
+            q.sub.is_none().then_some(state.media_prefetch.as_ref()),
+            first_response_deadline,
         )
         .await
     } else {
@@ -3451,141 +3664,44 @@ async fn api_fastest_stream(
     State(state): State<AppState>,
     Json(req): Json<FastestStreamReq>,
 ) -> Json<Value> {
-    let candidate_ids = req.candidate_ids;
-    let candidates: Vec<(usize, String)> = req
-        .candidates
-        .into_iter()
-        .enumerate()
-        .take(8)
-        .filter(|(_, u)| is_allowed_hls_url(u) && u.to_ascii_lowercase().contains(".m3u8"))
-        .collect();
-
-    if candidates.is_empty() {
-        return Json(json!({ "ok": false }));
-    }
-
-    // Public URL racing has no verified source-ownership provenance. Keep the
-    // original stream even if a legacy global UI preference requests cleaning.
-    let raw_bypass = true;
-    let clean_enabled = false;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<(usize, String, Url, String, u32)>(8);
-
-    for (idx, raw_url) in candidates {
-        let client = state.stream_http.clone();
-        let catalog = state.catalog.clone();
-        let cid = candidate_ids
-            .get(idx)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let t0 = Instant::now();
-            let Some((final_url, text)) =
-                fetch_m3u8_with_referer_fallback(&client, &raw_url, Duration::from_millis(2400))
-                    .await
-            else {
-                if let Some(id) = cid {
-                    catalog.record_source_health(&id, false, None).await;
-                }
-                return;
-            };
-
-            // Stage 2 verification: ensure the first child playlist or media segment is actually reachable
-            // so fake-200 playlists pointing at 403/404/dead segment CDNs NEVER win the race!
-            let first_entry = text
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with('#'))
-                .and_then(|l| final_url.join(l).ok());
-            if let Some(next_url) = first_entry {
-                let next_str = next_url.to_string();
-                if is_allowed_hls_url(&next_str) {
-                    let is_child_m3u8 = next_str.to_ascii_lowercase().contains(".m3u8");
-                    let stage2_ok = if is_child_m3u8 {
-                        fetch_m3u8_with_referer_fallback(&client, &next_str, Duration::from_millis(1800))
-                            .await
-                            .is_some()
-                    } else {
-                        let mut probe = client
-                            .get(&next_str)
-                            .header(header::RANGE, "bytes=0-63")
-                            .timeout(Duration::from_millis(1800));
-                        if let Some((ref_hdr, org_hdr)) = build_cdn_referer_origin(&next_str) {
-                            probe = probe
-                                .header(header::REFERER, ref_hdr)
-                                .header(header::ORIGIN, org_hdr);
-                        }
-                        probe
-                            .send()
-                            .await
-                            .map(|r| r.status().is_success() || r.status() == StatusCode::PARTIAL_CONTENT)
-                            .unwrap_or(false)
-                    };
-                    if !stage2_ok {
-                        if let Some(id) = cid {
-                            catalog.record_source_health(&id, false, None).await;
-                        }
-                        return;
-                    }
-                }
-            }
-
-            let elapsed_ms = t0.elapsed().as_millis().min(u32::MAX as u128) as u32;
-            let _ = tx.send((idx, raw_url, final_url, text, elapsed_ms)).await;
+    let mut races=tokio::task::JoinSet::new();
+    for (idx,raw) in req.candidates.into_iter().take(4).enumerate(){
+        let source=req.candidate_ids.get(idx).filter(|s|!s.is_empty());
+        if !is_safe_public_http_url(&raw,false)||!raw.to_ascii_lowercase().contains(".m3u8"){continue;}
+        let sources=catalog_media_authorized_sources(&state,&raw,source.map(String::as_str)).await;
+        if sources.is_empty(){continue;}
+        let token=register_media_token_scoped(&state,raw,HashMap::new(),false,true,true);
+        attach_token_authority(&state,&token,sources,false);
+        let run_state=state.clone();
+        races.spawn(async move{
+            let started=Instant::now();
+            let outcome=tokio::time::timeout(Duration::from_secs(7),async{
+                // The exact same token route validates and rewrites the actual
+                // source manifest. No separate unscoped prefetch occurs.
+                let response=api_media_proxy(State(run_state.clone()),Method::GET,Path(token.clone()),Query(MediaProxyQuery{sub:None}),HeaderMap::new()).await;
+                if !response.status().is_success(){return None;}
+                let body=axum::body::to_bytes(response.into_body(),media_security::MAX_MANIFEST_BYTES).await.ok()?;
+                let text=std::str::from_utf8(&body).ok()?;
+                let first=text.lines().map(str::trim).find(|l|!l.is_empty()&&!l.starts_with('#'))?;
+                let url=Url::parse("https://localhost/").ok()?.join(first).ok()?;
+                if url.path()!=format!("/api/media/{token}"){return None;}
+                let sub=url.query_pairs().find(|(k,_)|k=="sub")?.1.into_owned();
+                let mut range=HeaderMap::new();range.insert(header::RANGE,HeaderValue::from_static("bytes=0-63"));
+                let child=api_media_proxy(State(run_state.clone()),Method::GET,Path(token.clone()),Query(MediaProxyQuery{sub:Some(sub)}),range).await;
+                if !child.status().is_success(){return None;}
+                Some((idx,token.clone(),started.elapsed().as_millis().min(u32::MAX as u128) as u32))
+            }).await.ok().flatten();
+            outcome
         });
     }
-    drop(tx);
-
-    if let Some((win_idx, win_url, final_url, text, elapsed_ms)) = rx.recv().await {
-        if let Some(winner_id) = candidate_ids
-            .get(win_idx)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            state
-                .catalog
-                .record_source_health(winner_id, true, Some(elapsed_ms))
-                .await;
-        }
-        let (cleaned, rewritten, stats) =
-            clean_and_rewrite_m3u8(&state, &final_url, &text, clean_enabled, raw_bypass).await;
-        if let Ok(mut cache) = state.hls_manifest_cache.write() {
-            if cache.len() > 64 {
-                cache.clear();
-            }
-            cache.insert(
-                (win_url.clone(), clean_enabled),
-                CachedManifest {
-                    ttl: hls_manifest_ttl(&rewritten),
-                    rewritten,
-                    stats: stats.clone(),
-                    inserted_at: Instant::now(),
-                },
-            );
-        }
-        // Immediately prefetch post-clean first 2 segments (or child media playlist!) into RAM!
-        spawn_hls_prefetch(state.clone(), final_url, cleaned, clean_enabled, raw_bypass);
-
-        let enc: String = url::form_urlencoded::byte_serialize(win_url.as_bytes()).collect();
-        let raw_q = if raw_bypass { "&raw=1" } else { "" };
-        return Json(json!({
-            "ok": true,
-            "best_index": win_idx,
-            "latency_ms": elapsed_ms,
-            "proxy_url": format!("/api/hls-proxy?url={enc}{raw_q}"),
-            "is_hls": true,
-            "clean_stats": stats,
-        }));
-    }
-
-    // All raced candidates failed or timed out: feed back failure so circuit breaker demotes dead sources
-    for cid in candidate_ids.iter().take(8) {
-        let trimmed = cid.trim();
-        if !trimmed.is_empty() {
-            state.catalog.record_source_health(trimmed, false, None).await;
+    while let Some(completed)=races.join_next().await{
+        if let Ok(Some((idx,token,latency)))=completed{
+            races.abort_all();
+            return Json(json!({"ok":true,"best_index":idx,"latency_ms":latency,
+                "proxy_url":format!("/api/media/{token}"),"is_hls":true,"raw":req.raw}));
         }
     }
-    Json(json!({ "ok": false }))
+    Json(json!({"ok":false}))
 }
 
 fn spawn_hls_prefetch(
@@ -3746,65 +3862,13 @@ async fn api_hls_proxy(
     if !is_allowed_hls_url(&q.url) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let sources=catalog_media_authorized_sources(&state,&q.url,None).await;
+    if sources.is_empty(){return StatusCode::FORBIDDEN.into_response();}
+    let token=register_media_token_scoped(&state,q.url.clone(),HashMap::new(),false,true,q.url.to_ascii_lowercase().contains(".m3u8"));
+    attach_token_authority(&state,&token,sources,false);
+    return api_media_proxy(State(state),Method::GET,Path(token),Query(MediaProxyQuery{sub:None}),req_headers).await;
 
-    let is_playlist = q.url.to_ascii_lowercase().contains(".m3u8");
-    if !is_playlist {
-        if req_headers.get(header::RANGE).is_none() {
-            if let Ok(cache) = state.hls_seg_cache.read() {
-                if let Some((ct, bytes, ts)) = cache.get(&q.url) {
-                    if ts.elapsed() < Duration::from_secs(90) {
-                        return Response::builder()
-                            .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, ct.clone())
-                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_CINEMA_HEADERS)
-                            .header("X-Cinema-Seg-Cache", "HIT")
-                            .body(Body::from(bytes.clone()))
-                            .unwrap();
-                    }
-                }
-            }
-        }
-        return proxy_http_stream(&state.public_media_http, &Method::GET, &q.url, &HashMap::new(), &req_headers, None,None).await;
-    }
 
-    // A public URL, a global preference, or a query flag is not media authorization.
-    let raw_bypass = true;
-    let clean_enabled = false;
-
-    // Instant RAM hit keyed by (raw_url, clean_enabled) -> ?raw=1 NEVER receives a scrubbed cache!
-    if let Ok(cache) = state.hls_manifest_cache.read() {
-        if let Some(entry) = cache.get(&(q.url.clone(), clean_enabled)) {
-            if entry.inserted_at.elapsed() < entry.ttl {
-                return build_hls_manifest_response(entry.rewritten.clone(), &entry.stats, true);
-            }
-        }
-    }
-
-    let Some((final_url, text)) =
-        fetch_m3u8_with_referer_fallback(&state.stream_http, &q.url, Duration::from_secs(6)).await
-    else {
-        return StatusCode::BAD_GATEWAY.into_response();
-    };
-
-    let (cleaned, rewritten, stats) =
-        clean_and_rewrite_m3u8(&state, &final_url, &text, clean_enabled, raw_bypass).await;
-    if let Ok(mut cache) = state.hls_manifest_cache.write() {
-        if cache.len() > 64 {
-            cache.clear();
-        }
-        cache.insert(
-            (q.url.clone(), clean_enabled),
-            CachedManifest {
-                ttl: hls_manifest_ttl(&rewritten),
-                rewritten: rewritten.clone(),
-                stats: stats.clone(),
-                inserted_at: Instant::now(),
-            },
-        );
-    }
-    spawn_hls_prefetch(state.clone(), final_url, cleaned, clean_enabled, raw_bypass);
-    build_hls_manifest_response(rewritten, &stats, false)
 }
 
 fn rewrite_m3u8_urls(base: &Url, playlist: &str, raw_bypass: bool) -> String {
@@ -3869,13 +3933,14 @@ async fn proxy_http_stream(
     req_headers: &HeaderMap,
     media_token: Option<(&str,&ProxiedTarget)>,
     redirect_public:Option<&Client>,
+    observed_prefetch:Option<&media_prefetch::MediaPrefetchEngine>,
+    first_byte_deadline:Instant,
 ) -> Response {
     let range_hdr = req_headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(ToString::to_string);
     let mut resp_opt = None;
-    let mut use_referer_fallback = false;
     for attempt in 0..3 {
         let mut req = if *method == Method::HEAD {
             client.head(url)
@@ -3885,13 +3950,6 @@ async fn proxy_http_stream(
         for (k, v) in extra_headers {
             req = req.header(k, v);
         }
-        if use_referer_fallback && !extra_headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
-            if let Some((ref_hdr, org_hdr)) = build_cdn_referer_origin(url) {
-                req = req
-                    .header(header::REFERER, ref_hdr)
-                    .header(header::ORIGIN, org_hdr);
-            }
-        }
         if let Some(ref range) = range_hdr {
             req = req.header(header::RANGE, range);
             if let Some(if_range) = req_headers.get(header::IF_RANGE) {
@@ -3899,14 +3957,12 @@ async fn proxy_http_stream(
             }
             req = req.header(header::ACCEPT_ENCODING, "identity");
         }
-        match req.send().await {
-            Ok(r) => {
-                let r=if let Some(public)=redirect_public{follow_public_media_redirect(r,public,method,req_headers).await}else{r};
+        let remaining=first_byte_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero(){break;}
+        match tokio::time::timeout(remaining,req.send()).await {
+            Ok(Ok(r)) => {
+                let r=if let Some(public)=redirect_public{follow_public_media_redirect(r,public,method,req_headers,media_token.and_then(|(_,t)|t.public_scope.as_deref()),first_byte_deadline).await}else{r};
                 let code = r.status().as_u16();
-                if matches!(code, 401 | 403) && !use_referer_fallback && attempt < 2 {
-                    use_referer_fallback = true;
-                    continue;
-                }
                 if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
                     tokio::time::sleep(Duration::from_millis(if attempt == 0 { 160 } else { 360 })).await;
                     continue;
@@ -3914,17 +3970,23 @@ async fn proxy_http_stream(
                 resp_opt = Some(r);
                 break;
             }
-            Err(_) if attempt < 2 => {
-                use_referer_fallback = true;
+            Ok(Err(_)) if attempt < 2 => {
                 tokio::time::sleep(Duration::from_millis(if attempt == 0 { 160 } else { 360 })).await;
             }
-            Err(_) => break,
+            _ => break,
         }
     }
     let Some(resp) = resp_opt else {
+        tracing::info!(route="media",status=502,reason="first_response_unavailable","playback transport result");
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
+    if !status.is_success(){tracing::info!(route="media",status=status.as_u16(),reason="upstream_status","playback transport result");}
+    if let (Some(prefetch),Some((token,_)))=(observed_prefetch,media_token){
+        if media_security::same_http_origin(url,resp.url().as_str()){
+            prefetch.observe_direct_response(token,resp.status(),resp.headers());
+        }
+    }
     // Rewrite signed HLS playlists that omit `.m3u8` from their URL path when Content-Type advertises M3U8
     // OR when a small non-Range text/octet-stream response begins with `#EXTM3U`.
     let ct_lower = resp
@@ -5625,11 +5687,17 @@ async fn api_native_player_launch(
         }));
     };
 
-    // Convert relative same-origin `/api/...` paths into local loopback URLs for mpv.exe
-    if req.stream_url.starts_with('/') {
-        let port = if state.server_port > 0 { state.server_port } else { 8789 };
-        req.stream_url = format!("http://127.0.0.1:{port}{}", req.stream_url);
-    }
+    // Native playback uses the same registered token/authorization as HTML,
+    // not an arbitrary direct URL or local path supplied to mpv.
+    let port=if state.server_port>0{state.server_port}else{8789};
+    let request_path=req.stream_url.strip_prefix(&format!("http://127.0.0.1:{port}")).unwrap_or(&req.stream_url);
+    let Some(token)=request_path.strip_prefix("/api/media/").filter(|t|t.len()==64&&t.bytes().all(|v|v.is_ascii_hexdigit()))else{
+        return Json(json!({"ok":false,"error":"原生播放需要已注册且授权的媒体线路"}));
+    };
+    let target=state.media_tokens.read().ok().and_then(|map|map.get(token).cloned());
+    let Some(target)=target else{return Json(json!({"ok":false,"error":"媒体线路授权已失效"}));};
+    if !media_token_authority_current(&state,&target).await{return Json(json!({"ok":false,"error":"媒体来源授权已撤销"}));}
+    req.stream_url=format!("http://127.0.0.1:{port}/api/media/{token}");
 
     state.packs.ensure_bundled_shaders();
     state.packs.normalize_installed_vapoursynth();

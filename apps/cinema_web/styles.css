@@ -3550,6 +3550,17 @@ body.theme-light .ios-switch i { background: rgba(17, 19, 24, 0.18); }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 .loader-text { font-size: 13px; color: rgba(245, 247, 250, 0.82); }
+.player-loader .loader-text { max-width: min(88%,400px); text-align: center; line-height: 1.4; overflow-wrap: anywhere; }
+.player-loader-cancel-btn {
+  pointer-events: auto; min-height: 36px; border: .5px solid rgba(255,255,255,.26);
+  border-radius: 999px; padding: 6px 18px; background: rgba(10,11,14,.74);
+  color: #f5f7fa; font: inherit; font-size: 13px; cursor: pointer;
+}
+.player-loader-cancel-btn:focus-visible, .player-empty-card button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+.player-loader.hidden { display: none !important; }
+@media (prefers-reduced-motion: reduce) { .player-loader .pulse-dots span { animation: none !important; opacity: .75; } }
+body.reduced-motion .player-loader .pulse-dots span { animation: none !important; opacity: .75; }
+
 
 .speed-pill {
   position: absolute;
@@ -6656,6 +6667,9 @@ body.native-embedded-active #nativeMpvControlBar {
 }
 .player-empty-card {
   width: min(440px, 100%);
+  max-height: 100%;
+  overflow-y: auto;
+  box-sizing: border-box;
   padding: 24px 22px;
   border-radius: 20px;
   text-align: center;
@@ -6663,6 +6677,7 @@ body.native-embedded-active #nativeMpvControlBar {
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
 }
 .player-empty-title {
+  overflow-wrap: anywhere;
   font-size: 16px;
   font-weight: 700;
   color: #fff;
@@ -6738,3 +6753,13 @@ body.theme-light .island-pick-badge.random {
 }
 
 
+
+/* HTML and source-sized WebCodecs canvas use the shared requested fit. WebGL
+   and native output use their renderer-specific mapping; do not crop twice. */
+#webcodecsCanvas { object-fit: contain; }
+#playerStage[data-video-fit="contain"] #cinemaVideo,
+#playerStage[data-video-fit="contain"] #webcodecsCanvas { object-fit: contain; }
+#playerStage[data-video-fit="cover"] #cinemaVideo,
+#playerStage[data-video-fit="cover"] #webcodecsCanvas { object-fit: cover; }
+#playerStage[data-video-fit="fill"] #cinemaVideo,
+#playerStage[data-video-fit="fill"] #webcodecsCanvas { object-fit: fill; }

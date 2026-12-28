@@ -10,6 +10,7 @@ import {
   installDownloadedUpdate,
   openExternalLink,
 } from './updater-ui.js';
+import { sourceHealthPresentation } from './source-evidence-ui.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -816,12 +817,11 @@ function renderHubSheetBody(kind, ctx) {
               <div class="hub-mini-item-main">
                 <div class="hub-mini-item-title">
                   <span>${esc(v.name)}</span>
-                  ${v.last_latency_ms ? `<span class="meta-pill">${v.last_latency_ms}ms</span>` : ''}
-                  ${v.ad_free ? `<span class="meta-pill ok">无广</span>` : ''}
+
                   ${v.ai_short?.state==='supported' ? '<span class="meta-pill">AI短剧</span>' : ''}
                   ${v.ai_short?.official_watch===true ? '<span class="meta-pill">官方入口</span>' : ''}
                 </div>
-                <div class="hub-mini-item-sub">${esc(v.status || v.api_url)}</div>
+                <div class="hub-mini-item-sub" data-source-health title="${esc(sourceHealthPresentation(v.runtime_health,v.enabled).detail)}" aria-label="${esc(sourceHealthPresentation(v.runtime_health,v.enabled).detail)}">${esc(sourceHealthPresentation(v.runtime_health,v.enabled).summary)}</div>
                 ${v.ai_short && v.ai_short.provider_kind!=='official_catalog' && !v.readonly ? `
                   <details class="hub-card-fold">
                     <summary>AI分类映射</summary>
@@ -834,7 +834,7 @@ function renderHubSheetBody(kind, ctx) {
               ${v.ai_short ? `<select class="cinema-input" style="width:auto;min-width:90px" data-hub-ai-mode="${esc(v.id)}" aria-label="${esc(v.name)} AI短剧收录" ${v.readonly?'disabled':''}>
                 <option value="auto" ${v.ai_short.mode!=='off'?'selected':''}>AI自动</option><option value="off" ${v.ai_short.mode==='off'?'selected':''}>AI关闭</option>
               </select>` : ''}
-              <label class="ios-switch sm"><input type="checkbox" data-hub-toggle-vod="${esc(v.id)}" ${v.enabled ? 'checked' : ''} /><i></i></label>
+              <label class="ios-switch sm"><input type="checkbox" aria-label="${esc(v.name)} 启用片源" data-hub-toggle-vod="${esc(v.id)}" ${v.enabled ? 'checked' : ''} /><i></i></label>
             </div>`
             )
             .join('')}
@@ -937,12 +937,14 @@ function renderHubSheetBody(kind, ctx) {
       });
     });
     $$('[data-hub-toggle-vod]', body).forEach((chk) => {
-      chk.addEventListener('change', async () => {
-        const res = await apiPost('/api/vod/sources/toggle', { id: chk.dataset.hubToggleVod, enabled: chk.checked });
-        if (res.ok && res.sources) {
-          state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();
-          refreshAll();
-        }
+      chk.addEventListener('change',async()=>{
+        const desired=chk.checked,previous=!desired;chk.disabled=true;
+        try{
+          const res=await apiPost('/api/vod/sources/toggle',{id:chk.dataset.hubToggleVod,enabled:desired});
+          if(!res?.ok||!Array.isArray(res.sources))throw Error('片源设置未保存');
+          state.vodSources=res.sources;ctx.invalidateCatalogForProviderChange?.();refreshAll();
+        }catch{chk.checked=previous;showToast('片源设置未保存，请重试');}
+        finally{chk.disabled=false;}
       });
     });
     return;

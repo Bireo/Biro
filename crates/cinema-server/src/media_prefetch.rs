@@ -211,6 +211,43 @@ impl MediaPrefetchEngine {
         Self::with_loopback_policy(false)
     }
 
+    /// Learn an immutable representation from the already-authorized ordinary
+    /// response. No extra HEAD or Range is needed on the first playback request.
+    pub fn observe_direct_response(&self,token:&str,status:reqwest::StatusCode,headers:&reqwest::header::HeaderMap){
+        if !status.is_success(){return;}
+        let no_store=headers.get_all(header::CACHE_CONTROL).iter().filter_map(|v|v.to_str().ok())
+            .any(|v|v.split(',').any(|part|part.trim().eq_ignore_ascii_case("no-store")));
+        let content_type=header_str(headers,header::CONTENT_TYPE).unwrap_or("application/octet-stream").to_owned();
+        let encoding_ok=header_str(headers,header::CONTENT_ENCODING).is_none_or(|v|v.eq_ignore_ascii_case("identity"));
+        let declared_len=header_str(headers,header::CONTENT_LENGTH).and_then(|v|v.parse::<u64>().ok());
+        let strong=strong_etag(headers);
+        let total=if status==reqwest::StatusCode::PARTIAL_CONTENT{
+            header_str(headers,header::CONTENT_RANGE).and_then(|raw|{
+                let (range,total)=raw.strip_prefix("bytes ")?.split_once('/')?;
+                let (start,end)=range.split_once('-')?;
+                let (start,end,total)=(start.parse::<u64>().ok()?,end.parse::<u64>().ok()?,total.parse::<u64>().ok()?);
+                (start<=end&&end<total&&declared_len==end.checked_sub(start)?.checked_add(1)).then_some(total)
+            })
+        }else if status==reqwest::StatusCode::OK&&header_str(headers,header::ACCEPT_RANGES).is_some_and(|v|v.eq_ignore_ascii_case("bytes")){
+            declared_len
+        }else{None};
+        let supports=!no_store&&encoding_ok&&!is_hls_content_type(&content_type)&&strong.is_some()&&total.is_some_and(|n|n>=MIN_PREFETCH_FILE_BYTES);
+        self.inner.store_meta(token,StreamMeta{total_len:total.unwrap_or(0),content_type,supports_range:supports,
+            strong_etag:if supports{strong}else{None},probed_at:Instant::now()});
+    }
+
+    /// The public media proxy only attempts prefetch after a real direct response
+    /// established validators. A warm miss has a short absolute budget and then
+    /// falls back to the original single-stream request. Unknown is not failure.
+    pub async fn serve_warm_range(&self,token:&str,client:&Client,url:&str,extra_headers:&HashMap<String,String>,
+        req_headers:&HeaderMap,budget:Duration)->Option<Response>{
+        if budget.is_zero(){return None;}
+        let fresh=self.inner.meta_cache.read().ok().and_then(|m|m.get(token).cloned())
+            .is_some_and(|m|m.supports_range&&m.strong_etag.is_some()&&m.probed_at.elapsed()<META_TTL);
+        if !fresh{return None;}
+        tokio::time::timeout(budget,self.serve_range(token,client,url,extra_headers,req_headers)).await.ok().flatten()
+    }
+
     /// Serves a browser HTTP Range (or full-file GET) via aligned 2 MiB parallel chunk prefetch.
     /// Returns `None` if upstream is a loopback/P2P torrent stream, does not support Range, is
     /// `< 16 MiB`, looks like an HLS manifest, or fails initial probing/fetch — letting the
@@ -777,10 +814,9 @@ impl PrefetchInner {
             ClaimOutcome::Leader(tx, rx) => {
                 self.record_hit_or_miss(token, false);
                 // Acquire permit for the priority first chunk BEFORE spawning lookahead tasks.
-                let permit = sem
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| "prefetch semaphore closed".to_string())?;
+                // Never await after claiming a unique inflight slot: a dropped
+                // request would orphan the watch receiver and future seeks.
+                let permit=sem.try_acquire_owned().ok();
                 self.spawn_chunk_fetch_task(
                     token.to_string(),
                     client.clone(),
@@ -789,13 +825,16 @@ impl PrefetchInner {
                     total_len,
                     first_chunk_idx,
                     tx,
-                    Some(permit),
+                    permit,
+                    Some(Duration::from_secs(3)),
                 );
                 rx
             }
         };
 
-        // Fire parallel lookahead immediately while awaiting the first chunk.
+        // A slow initial chunk must not fan out speculative background work.
+        // Once it actually arrived, warm the next chunks concurrently.
+        let bytes = wait_inflight(rx).await?;
         self.spawn_lookahead(
             token,
             client,
@@ -806,7 +845,6 @@ impl PrefetchInner {
             max_chunk_idx,
         );
 
-        let bytes = wait_inflight(rx).await?;
         Ok((bytes, false))
     }
 
@@ -859,6 +897,7 @@ impl PrefetchInner {
                     chunk_idx,
                     tx,
                     None,
+                    None,
                 );
                 rx
             }
@@ -910,6 +949,7 @@ impl PrefetchInner {
                     next_idx,
                     tx,
                     None,
+                    None,
                 );
             }
         }
@@ -946,30 +986,21 @@ impl PrefetchInner {
         chunk_idx: u64,
         tx: watch::Sender<InflightState>,
         preacquired_permit: Option<OwnedSemaphorePermit>,
+        initial_budget:Option<Duration>,
     ) {
         let inner = self.clone();
         tokio::spawn(async move {
-            let _permit = match preacquired_permit {
-                Some(p) => p,
-                None => {
-                    let sem = inner.session_semaphore(&token, &url);
-                    match sem.acquire_owned().await {
-                        Ok(p) => p,
-                        Err(_) => {
-                            let _ = tx.send(InflightState::Failed("semaphore closed".into()));
-                            inner
-                                .inflight
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&(token, chunk_idx));
-                            return;
-                        }
-                    }
-                }
+            let started=Instant::now();
+            let fetch=async{
+                let _permit=match preacquired_permit{
+                    Some(p)=>p,
+                    None=>inner.session_semaphore(&token,&url).acquire_owned().await.map_err(|_|"semaphore closed".to_owned())?,
+                };
+                fetch_upstream_chunk(&client,&url,&extra_headers,total_len,chunk_idx).await
             };
-
-            let started = Instant::now();
-            let res = fetch_upstream_chunk(&client, &url, &extra_headers, total_len, chunk_idx).await;
+            let res=if let Some(budget)=initial_budget{
+                tokio::time::timeout(budget,fetch).await.unwrap_or_else(|_|Err("first prefetch chunk budget elapsed".into()))
+            }else{fetch.await};
             match res {
                 Ok(bytes) => {
                     inner.record_fetch_throughput(&token, bytes.len(), started.elapsed());
@@ -1109,12 +1140,15 @@ async fn fetch_upstream_chunk(
 }
 
 fn strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    let value = header_str(headers, header::ETAG)?;
-    let bytes = value.as_bytes();
-    if bytes.len() >= 2 && bytes.first() == Some(&b'"') && bytes.last() == Some(&b'"')
-        && !bytes[1..bytes.len()-1].contains(&b'"') {
-        Some(value.to_string())
-    } else { None }
+    let all=headers.get_all(header::ETAG);
+    let mut values=all.iter();
+    let value=values.next()?;
+    if values.next().is_some(){return None;}
+    let bytes=value.as_bytes();
+    // A single quoted opaque tag with no whitespace, controls or extra quotes.
+    if bytes.len()<2||bytes.first()!=Some(&b'"')||bytes.last()!=Some(&b'"')
+        ||!bytes[1..bytes.len()-1].iter().all(|&c|c==0x21||(0x23..=0x7e).contains(&c)||c>=0x80){return None;}
+    value.to_str().ok().map(ToOwned::to_owned)
 }
 
 fn is_p2p_torrent_url(url: &str) -> bool {
@@ -1398,6 +1432,53 @@ mod tests {
             out.extend_from_slice(&chunk.expect("body chunk"));
         }
         out
+    }
+
+    #[tokio::test]
+    async fn cold_start_skips_probe_and_warm_slow_first_chunk_stays_bounded() {
+        let (base, st)=spawn_mock_server(500).await;
+        let engine=MediaPrefetchEngine::new_allowing_loopback_for_test();
+        let client=Client::builder().no_proxy().build().unwrap();
+        let url=format!("{base}/large.mp4");
+        let mut range=HeaderMap::new();range.insert(header::RANGE,"bytes=0-65535".parse().unwrap());
+        let started=Instant::now();
+        assert!(engine.serve_warm_range("token",&client,&url,&HashMap::new(),&range,Duration::from_millis(100)).await.is_none());
+        assert!(started.elapsed()<Duration::from_millis(200));
+        assert_eq!(st.range_get_count.load(Ordering::SeqCst),0);
+        // Only actual origin metadata can warm this token; preserve exact ETag.
+        let head=client.head(&url).send().await.unwrap();
+        engine.observe_direct_response("token",head.status(),head.headers());
+        let started=Instant::now();
+        assert!(engine.serve_warm_range("token",&client,&url,&HashMap::new(),&range,Duration::from_millis(100)).await.is_none());
+        assert!(started.elapsed()<Duration::from_millis(350));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(st.range_get_count.load(Ordering::SeqCst),1,"slow first chunk must not fan out");
+        // The late completed, strongly validated chunk may be reused, rather than
+        // orphaning an inflight claim or launching duplicate fetches.
+        let response=engine.serve_warm_range("token",&client,&url,&HashMap::new(),&range,Duration::from_millis(300)).await.unwrap();
+        assert_eq!(response.headers().get("X-Biro-Prefetch").unwrap(),"hit");
+        assert_eq!(collect_response_bytes(response).await,deterministic_slice(0,65535));
+    }
+
+    #[test]
+    fn direct_observation_requires_exact_strong_validator_and_real_range() {
+        let engine=MediaPrefetchEngine::new_allowing_loopback_for_test();
+        let mut h=HeaderMap::new();
+        h.insert(header::ETAG,"\"v1\"".parse().unwrap());
+        h.insert(header::CONTENT_TYPE,"video/mp4".parse().unwrap());
+        h.insert(header::CONTENT_RANGE,format!("bytes 0-63/{MOCK_LARGE_LEN}").parse().unwrap());
+        h.insert(header::CONTENT_LENGTH,"64".parse().unwrap());
+        engine.observe_direct_response("good",reqwest::StatusCode::PARTIAL_CONTENT,&h);
+        assert!(engine.inner.meta_cache.read().unwrap()["good"].supports_range);
+        h.append(header::ETAG,"\"v2\"".parse().unwrap());
+        engine.observe_direct_response("good",reqwest::StatusCode::PARTIAL_CONTENT,&h);
+        assert!(!engine.inner.meta_cache.read().unwrap()["good"].supports_range);
+        h.remove(header::ETAG);h.insert(header::ETAG,"\"bad tag\"".parse().unwrap());
+        assert!(strong_etag(&h).is_none());
+        h.remove(header::ETAG);h.insert(header::ETAG,"\"v1\"".parse().unwrap());
+        h.insert(header::CACHE_CONTROL,"no-store".parse().unwrap());
+        engine.observe_direct_response("private",reqwest::StatusCode::PARTIAL_CONTENT,&h);
+        assert!(!engine.inner.meta_cache.read().unwrap()["private"].supports_range);
     }
 
     #[tokio::test]

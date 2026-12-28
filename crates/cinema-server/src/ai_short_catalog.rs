@@ -14,10 +14,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::{BTreeMap, BTreeSet}, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use tokio::sync::{Mutex, RwLock};
 
-const MAX_SOURCES: usize = 10;
 const MAX_PROBE_SOURCES: usize = 32;
 const CAPABILITY_TTL: Duration = Duration::from_secs(1800);
-const CAPABILITY_ERROR_TTL: Duration = Duration::from_secs(60);
+const CAPABILITY_ERROR_TTL: Duration = Duration::from_secs(15);
 const MAX_CATEGORIES: usize = 4;
 const MAX_PAGES_PER_CATEGORY: u32 = 4;
 const MAX_RECORDS_PER_PAGE: usize = 100;
@@ -77,6 +76,9 @@ struct Snapshot {
     queried: usize,
     succeeded: usize,
     capable: usize,
+    checked: usize,
+    failed: usize,
+    deferred: usize,
     truncated: bool,
     partial: bool,
     source_options: Vec<Value>,
@@ -113,10 +115,11 @@ pub struct AiShortCatalog {
     grants: Arc<RwLock<Vec<AiShortGrant>>>,
     capabilities: Arc<RwLock<BTreeMap<String, SourceCapability>>>,
     metadata: Arc<RwLock<BTreeMap<ProviderKey, MetadataCache>>>,
-    snapshot: Arc<RwLock<Option<Arc<Snapshot>>>>,
+    snapshot: Arc<RwLock<BTreeMap<bool,Arc<Snapshot>>>>,
     refresh: Arc<Mutex<()>>,
     epoch: Arc<AtomicU64>,
     revision_salt: Arc<String>,
+    probe_cursor: Arc<AtomicU64>,
 }
 
 impl Default for AiShortCatalog {
@@ -134,6 +137,7 @@ impl Default for AiShortCatalog {
             refresh: Arc::default(),
             epoch: Arc::new(AtomicU64::new(0)),
             revision_salt: Arc::new(uuid::Uuid::new_v4().simple().to_string()),
+            probe_cursor: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -393,15 +397,15 @@ fn parse_record(raw:&Value,source:&VodSourceConfig,categories:&[(String,String)]
         for segment in raw_line.split('#').take(MAX_EPISODES_PER_RECORD){
             if by_ref.len()>=MAX_STREAMS_PER_RECORD{break;}
             let (label,url)=segment.split_once('$').map(|(l,u)|(l.trim(),u.trim())).unwrap_or(("正片",segment.trim()));
-            let low=url.to_ascii_lowercase();
-            if !is_http(url)||!(low.contains(".mp4")||low.contains(".m3u8"))||url.len()>8192{continue;}
+            let Some(format)=vod::maccms_playback_candidate_format(group,url) else{continue;};
             let label=if label.is_empty(){"正片"}else{label};
             let opaque=format!("{}:{}",hex(&group_key),by_ref.len());
             let stream_id=format!("{}:g{}:ep{}",source.id,hex(&group_key),hex(label));
             by_ref.push((EpisodeInput{line:line.clone(),label:limited(label,200),verified:None,provider_episode_id:None,stream_ref:opaque},WebPlayableStream{
                 id:stream_id,label:if group.is_empty(){source.name.clone()}else{format!("{} ({})",source.name,limited(group,80))},quality:"片源原画".into(),
-                url:url.to_owned(),format:if low.contains(".mp4"){"mp4".into()}else{"hls".into()},
-                specs:vec![],bitrate_label:"片源直连".into(),source_kind:"vod".into(),note:"AI短剧专区 · 原片源线路（制作方式由片源声明）".into()
+                url:url.to_owned(),format:format.into(),
+                specs:vec![],bitrate_label:if format=="unknown"{"待媒体类型验证".into()}else{"片源直连".into()},source_kind:"vod".into(),
+                note:if format=="unknown"{"AI短剧专区 · 原片源声明线路（待媒体类型验证）".into()}else{"AI短剧专区 · 原片源线路（制作方式由片源声明）".into()}
             }));
         }
     }
@@ -471,6 +475,7 @@ fn meta(group:&CardGroup,records:&BTreeMap<ProviderKey,SourceRecord>)->Value{
     let mut value=json!({"status":group.classification.status.as_str(),"category":group.classification.category.as_str(),
         "source_count":group.source_count(),"confidence":group.classification.confidence.as_str(),"stale":record.is_some_and(|r|r.stale),
         "availability":if record.is_some_and(|r|r.official.is_some()){"official_watch"}else if record.is_some_and(|r|!r.streams.is_empty()){"native_source"}else{"metadata_only"},
+        "requires_media_probe":record.is_some_and(|r|r.streams.iter().any(|(_,stream)|stream.format=="unknown")),
         "rights_note":if record.is_some_and(|r|r.official.is_some()){"官方目录；仅原站观看入口"}else{"片源分类声明；实际播放权限及版权归属未独立核验"},
         "evidence":group.classification.evidence.iter().map(|e|json!({"kind":e.kind,"source_id":e.source_id,"label":e.label})).collect::<Vec<_>>()});
     if let Some(official)=record.and_then(|r|r.official.as_ref()){
@@ -535,15 +540,22 @@ fn matches_year(year:Option<&str>,filter:&str)->bool{
     let Some(y)=year.and_then(|s|s.parse::<u16>().ok())else{return false;};
     match filter{"2020-2022"=>(2020..=2022).contains(&y),"更早"=>y<2020,_=>filter.parse::<u16>().ok()==Some(y)}
 }
+fn snapshot_fresh(snapshot:&Snapshot)->bool{
+    // Never turn a cold/upstream transient one-card result into a three-minute empty directory.
+    let ttl=if snapshot.partial{Duration::from_secs(if snapshot.groups.len()<8{8}else{25})}else{LIVE_TTL};
+    snapshot.created.elapsed()<ttl
+}
 fn error_json(code:&str,msg:&str)->Value{json!({"ok":false,"error":msg,"error_code":code,"items":[],"has_more":false,"source_status":"unavailable"})}
 
 impl AiShortCatalog {
     pub async fn invalidate(&self){
         self.epoch.fetch_add(1,Ordering::AcqRel);
-        *self.snapshot.write().await=None;
+        self.snapshot.write().await.clear();
+        self.probe_cursor.store(0,Ordering::Release);
         self.capabilities.write().await.clear();
         self.metadata.write().await.clear();
     }
+    pub fn revision(&self)->u64{self.epoch.load(Ordering::Acquire)}
     pub async fn grants(&self)->Vec<AiShortGrant>{self.grants.read().await.clone()}
     pub async fn set_grants(&self,grants:Vec<AiShortGrant>,sources:&[VodSourceConfig])->Result<(),String>{
         validate_grants(&grants,sources)?;
@@ -622,16 +634,17 @@ impl AiShortCatalog {
     }
     async fn cached_capability(&self,source:&VodSourceConfig,grants:&[AiShortGrant],epoch:u64)->SourceCapability{
         if let Some(v)=self.capabilities.read().await.get(&source.id).filter(|c|c.valid()).cloned(){return v;}
-        let result=probe_capability(&self.client,source,grants).await;
+        let started=Instant::now();
+        let result=tokio::time::timeout(Duration::from_secs(3),probe_capability(&self.client,source,grants)).await.unwrap_or_else(|_|SourceCapability{source_id:source.id.clone(),categories:vec![],checked:Instant::now(),checked_unix_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,latency_ms:started.elapsed().as_millis() as u64,failed:true,official:false});
         let mut caps=self.capabilities.write().await;
         if self.epoch.load(Ordering::Acquire)==epoch {caps.insert(source.id.clone(),result.clone());}
         result
     }
-    async fn refresh_snapshot(&self,sources:&[VodSourceConfig],filter_lq:bool)->Option<Arc<Snapshot>>{
+    async fn refresh_snapshot(&self,sources:&[VodSourceConfig],filter_lq:bool,epoch:u64)->Option<Arc<Snapshot>>{
         let _lock=self.refresh.lock().await;
-        let epoch=self.epoch.load(Ordering::Acquire);
-        if let Some(cached)=self.snapshot.read().await.clone().filter(|v|v.epoch==epoch&&v.filter_low_quality==filter_lq&&v.created.elapsed()<LIVE_TTL){return Some(cached);}
-        let previous=self.snapshot.read().await.clone().filter(|v|v.epoch==epoch&&v.filter_low_quality==filter_lq&&v.created.elapsed()<PAGE_LEASE);
+        if self.revision()!=epoch{return None;}
+        if let Some(cached)=self.snapshot.read().await.get(&filter_lq).cloned().filter(|v|v.epoch==epoch&&snapshot_fresh(v)){return Some(cached);}
+        let previous=self.snapshot.read().await.get(&filter_lq).cloned().filter(|v|v.epoch==epoch&&v.created.elapsed()<PAGE_LEASE);
         let grants=self.grants.read().await.clone();
         let mut enabled=sources.iter().filter(|s|eligible(s,&grants)).cloned().collect::<Vec<_>>();
         enabled.sort_by(|a,b|a.priority.cmp(&b.priority).then_with(||a.id.cmp(&b.id)));
@@ -641,10 +654,11 @@ impl AiShortCatalog {
             ||s.id==crate::official_ai_catalog::CCTV_SOURCE_ID&&s.api_url==crate::official_ai_catalog::CCTV_CATALOG_URL).cloned().collect::<Vec<_>>();
         let mut source_pool=enabled.into_iter().filter(vod::is_maccms_source).collect::<Vec<_>>();
         let mut truncated=source_pool.len()>MAX_PROBE_SOURCES;
-        source_pool.truncate(MAX_PROBE_SOURCES);
+        if source_pool.len()>MAX_PROBE_SOURCES{let len=source_pool.len();let offset=self.probe_cursor.fetch_add(MAX_PROBE_SOURCES as u64,Ordering::AcqRel) as usize%len;source_pool.rotate_left(offset);source_pool.truncate(MAX_PROBE_SOURCES);}
         let count=source_pool.len()+official.len();
         let mut candidates=Vec::<(VodSourceConfig,SourceCapability)>::new();
         let mut partial=false;
+        let mut checked_sources=BTreeSet::new();let mut failed_sources=BTreeSet::new();let mut deferred_sources=BTreeSet::new();
         let mut scanned=0;
         let mut healthy_without_category=BTreeSet::new();
         // The category capability is discovered independently of priority, so a source late in the
@@ -654,12 +668,12 @@ impl AiShortCatalog {
             let jobs=stream::iter(source_pool.into_iter().map(move |source|{
                 let catalog=catalog.clone();let grants=probe_grants.clone();
                 async move {let cap=catalog.cached_capability(&source,&grants,epoch).await;(source,cap)}
-            })).buffer_unordered(8);
+            })).buffer_unordered(16);
             tokio::pin!(jobs);
-            let deadline=tokio::time::Instant::now()+Duration::from_secs(6);
+            let deadline=tokio::time::Instant::now()+Duration::from_secs(7);
             while let Ok(Some((source,cap)))=tokio::time::timeout_at(deadline,jobs.next()).await{
-                scanned+=1;
-                partial|=cap.failed;
+                scanned+=1;checked_sources.insert(source.id.clone());
+                partial|=cap.failed;if cap.failed{failed_sources.insert(source.id.clone());}
                 if !cap.categories.is_empty()&&!cap.failed {candidates.push((source,cap));}
                 else if !cap.failed{healthy_without_category.insert(source.id);}
             }
@@ -669,12 +683,11 @@ impl AiShortCatalog {
         candidates.sort_by(|(a,ca),(b,cb)| (cb.exact_count()>0).cmp(&(ca.exact_count()>0))
             .then_with(||a.priority.cmp(&b.priority)).then_with(||ca.latency_ms.cmp(&cb.latency_ms)).then_with(||a.id.cmp(&b.id)));
         let mut generic_count=0;
-        candidates.retain(|(_,c)|{
+        candidates.retain(|(source,c)|{
             if c.exact_count()>0{return true;}
-            if generic_count>=2{truncated=true;return false;}
+            if generic_count>=2{truncated=true;deferred_sources.insert(source.id.clone());return false;}
             generic_count+=1;true
         });
-        if candidates.len()>MAX_SOURCES{truncated=true;candidates.truncate(MAX_SOURCES);}
         let mut source_options=candidates.iter().map(|(s,_)|json!({"id":s.id,"label":s.name,"provider_kind":"maccms"})).collect::<Vec<_>>();
         for source in &official{source_options.push(json!({"id":source.id,"label":source.name,"provider_kind":"official_catalog"}));}
         let mut all_candidates=Vec::new();
@@ -693,7 +706,9 @@ impl AiShortCatalog {
             }
             (usize::from(result.succeeded),usize::from(result.capable))
         };
-        let total_scans=candidates.len()+official.len();
+        let expected_scan_ids=candidates.iter().map(|(s,_)|s.id.clone()).chain(official.iter().map(|s|s.id.clone())).collect::<BTreeSet<_>>();
+        let mut completed_scan_ids=BTreeSet::new();
+        let total_scans=expected_scan_ids.len();
         let (mut done,mut succeeded,mut capable)=(0,0,0);
         let deadline=tokio::time::Instant::now()+Duration::from_secs(11);
         // Official metadata retrieval is a separate branch: no MacCMS parameters, redirects or media fetch.
@@ -734,10 +749,15 @@ impl AiShortCatalog {
         };
         let (results,official_results)=tokio::join!(maccms_task, official_task);
         for result in results.into_iter().chain(official_results){
+            checked_sources.insert(result.source_id.clone());completed_scan_ids.insert(result.source_id.clone());
+            if result.partial||!result.succeeded{failed_sources.insert(result.source_id.clone());}
             done+=1;let (a,b)=ingest(result);succeeded+=a;capable+=b;
         }
         drop(ingest);
         if done<total_scans {partial=true;truncated=true;}
+        deferred_sources.extend(eligible_ids.difference(&checked_sources).cloned());
+        deferred_sources.extend(expected_scan_ids.difference(&completed_scan_ids).cloned());
+        if !deferred_sources.is_empty(){partial=true;}
         let mut stale_sources=BTreeSet::new();
         if let Some(old)=previous {
             for (key,old_record) in &old.records {
@@ -765,21 +785,22 @@ impl AiShortCatalog {
         }
         drop(cache);
         let groups=core::group_candidates(all_candidates);
-        let snapshot=Arc::new(Snapshot{id:uuid::Uuid::new_v4().simple().to_string(),created:Instant::now(),epoch,filter_low_quality:filter_lq,groups,records,queried:count,succeeded,capable,truncated,partial,source_options,stale_sources});
+        let snapshot=Arc::new(Snapshot{id:uuid::Uuid::new_v4().simple().to_string(),created:Instant::now(),epoch,filter_low_quality:filter_lq,groups,records,queried:count,succeeded,capable,checked:checked_sources.len(),failed:failed_sources.len(),deferred:deferred_sources.len(),truncated,partial,source_options,stale_sources});
         let mut slot=self.snapshot.write().await;
         if self.epoch.load(Ordering::Acquire)!=epoch{return None;}
-        *slot=Some(snapshot.clone());
+        slot.insert(filter_lq,snapshot.clone());
         Some(snapshot)
     }
-    pub async fn browse(&self,sources:&[VodSourceConfig],q:&AiShortQuery)->Value{
+    pub async fn browse(&self,sources:&[VodSourceConfig],q:&AiShortQuery)->Value{self.browse_at(sources,q,self.revision()).await}
+    pub async fn browse_at(&self,sources:&[VodSourceConfig],q:&AiShortQuery,epoch:u64)->Value{
+        if self.revision()!=epoch{return error_json("snapshot_changed","片源配置已改变，请重新加载AI短剧");}
         let f=match filters(q){Ok(f)=>f,Err(msg)=>return error_json("bad_request",msg)};
         let filter_lq=q.filter_low_quality.unwrap_or(true);
-        let epoch=self.epoch.load(Ordering::Acquire);
-        let existing=self.snapshot.read().await.clone().filter(|v|v.epoch==epoch&&v.filter_low_quality==filter_lq&&v.created.elapsed()<PAGE_LEASE);
+        let existing=self.snapshot.read().await.get(&filter_lq).cloned().filter(|v|v.epoch==epoch&&v.created.elapsed()<PAGE_LEASE);
         let snapshot=if let Some(expected)=&q.snapshot_id{
             match existing.filter(|v|v.id==*expected){Some(v)=>v,None=>return error_json("snapshot_expired","AI短剧目录已刷新，请从第一页重新加载")}
-        }else if let Some(v)=existing.filter(|v|f.page>1||v.created.elapsed()<LIVE_TTL){v}
-        else{match self.refresh_snapshot(sources,filter_lq).await{Some(v)=>v,None=>return error_json("snapshot_changed","片源配置已改变，请重新加载AI短剧")}};
+        }else if let Some(v)=existing.filter(|v|f.page>1||snapshot_fresh(v)){v}
+        else{match self.refresh_snapshot(sources,filter_lq,epoch).await{Some(v)=>v,None=>return error_json("snapshot_changed","片源配置已改变，请重新加载AI短剧")}};
         if self.epoch.load(Ordering::Acquire)!=snapshot.epoch{return error_json("snapshot_changed","片源配置已改变，请重新加载AI短剧");}
         let year=q.year.as_deref().unwrap_or("全部");let region=q.region.as_deref().unwrap_or("全部");
         if !(matches!(year,"all"|"全部"|"2020-2022"|"更早")||year.parse::<u16>().is_ok_and(|y|(1900..=2100).contains(&y))){
@@ -820,24 +841,32 @@ impl AiShortCatalog {
             value.as_object_mut()?.insert("ai_short".into(),meta(g,&snapshot.records));Some(value)
         }).collect::<Vec<_>>();
         let source_status=if !snapshot.stale_sources.is_empty(){SourceStatus::Partial}
-            else if snapshot.succeeded==0||snapshot.capable==0{SourceStatus::Unavailable}
+            else if snapshot.partial&&snapshot.succeeded==0&&snapshot.groups.is_empty(){SourceStatus::Unavailable}
             else if snapshot.partial{SourceStatus::Partial}
             else if page.total==0{SourceStatus::Empty}else{SourceStatus::Ready};
         json!({"ok":true,"items":items,"page":page.page,"page_size":page.page_size,"total":page.total,"has_more":page.has_more,
             "source_status":source_status.as_str(),"sources_queried":snapshot.queried,"classified_count":page.classified_count,
             "source_options":snapshot.source_options,"snapshot_id":snapshot.id,"scan_truncated":snapshot.truncated,"sources_succeeded":snapshot.succeeded,
+            "sources_checked":snapshot.checked,"sources_failed":snapshot.failed,"sources_deferred":snapshot.deferred,"sources_capable":snapshot.capable,
             "available_years":available_years,"available_regions":available_regions,"has_ratings":has_ratings,
             "source_revision":format!("{}:{}",self.revision_salt,snapshot.epoch),"stale":!snapshot.stale_sources.is_empty(),"stale_sources":snapshot.stale_sources})
     }
     pub async fn cached_cards(&self)->Vec<WebMediaCard>{
         let epoch=self.epoch.load(Ordering::Acquire);
-        let snapshot=self.snapshot.read().await.clone().filter(|s|s.epoch==epoch&&s.created.elapsed()<PAGE_LEASE);
-        let cards=snapshot.map(|s|s.groups.iter().filter_map(|g|card_for(g,&s.records)).collect()).unwrap_or_default();
+        let snapshots=self.snapshot.read().await.values().filter(|s|s.epoch==epoch&&s.created.elapsed()<PAGE_LEASE).cloned().collect::<Vec<_>>();
+        let mut by_id=BTreeMap::new();for s in snapshots{for g in &s.groups{if let Some(card)=card_for(g,&s.records){by_id.insert(card.id.clone(),card);}}}
+        let cards=by_id.into_values().collect();
         if self.epoch.load(Ordering::Acquire)==epoch {cards}else{vec![]}
     }
     pub async fn detail(&self,sources:&[VodSourceConfig],id:&str)->Option<(WebDetailResponse,Value)>{
-        let epoch=self.epoch.load(Ordering::Acquire);
-        let snapshot=self.snapshot.read().await.clone().filter(|s|s.epoch==epoch&&s.created.elapsed()<PAGE_LEASE);
+        self.detail_with_filter(sources,id,true).await
+    }
+    /// The caller's explicit low-quality preference must match list and exact detail;
+    /// it never replaces enabled-source, category or exact provider identity checks.
+    pub async fn detail_with_filter(&self,sources:&[VodSourceConfig],id:&str,filter_low_quality:bool)->Option<(WebDetailResponse,Value)>{self.detail_at(sources,id,filter_low_quality,self.revision()).await}
+    pub async fn detail_at(&self,sources:&[VodSourceConfig],id:&str,filter_low_quality:bool,epoch:u64)->Option<(WebDetailResponse,Value)>{
+        if self.revision()!=epoch{return None;}
+        let snapshot=self.snapshot.read().await.get(&filter_low_quality).cloned().filter(|s|s.epoch==epoch&&s.created.elapsed()<PAGE_LEASE);
         if let Some(s)=snapshot{
             if let Some(g)=s.groups.iter().find(|g|g.id==id){
                 if s.records.get(&g.representative.provider).is_some_and(|r|r.official.is_some()||!r.streams.is_empty()){
@@ -868,7 +897,7 @@ impl AiShortCatalog {
         if categories.is_empty(){return None;}
         let raw=get_json(&self.client,source,&[("ac","detail"),("ids",&key.provider_series_id)]).await?;
         let row=raw.get("list")?.as_array()?.iter().find(|r|id_value(r.get("vod_id").unwrap_or(&Value::Null)).as_deref()==Some(key.provider_series_id.as_str()))?;
-        let record=parse_source_record(row,source,&categories,true)?;
+        let record=parse_source_record(row,source,&categories,filter_low_quality)?;
         let group=core::group_candidates(vec![record.candidate.clone()]).into_iter().find(|g|g.id==id)?;
         let records=BTreeMap::from([(key,record)]);
         if self.epoch.load(Ordering::Acquire)!=epoch{return None;}
@@ -891,6 +920,70 @@ mod tests{
         let r=BTreeMap::from([(record.candidate.provider.clone(),record)]);
         let (d,proof)=detail_for(&g,&r).unwrap();assert_eq!(d.item.id,g.id);assert_eq!(d.item.kind,"series");
         assert_eq!(d.episodes[0].episode,2);assert_eq!(d.episodes[0].streams[0].url,"http://127.0.0.1:9/b.mp4");assert_eq!(proof["status"],"source_declared");
+    }
+    #[test]
+    fn exact_ai_extensionless_detail_marks_candidate_unverified(){
+        let source=fixture_source();
+        let mut item=raw(42,7,"AI漫剧");
+        item["vod_play_from"]=json!("fixturem3u8$$$embed");
+        item["vod_play_url"]=json!("第02集$http://127.0.0.1:9/media/opaque$$$第02集$http://127.0.0.1:9/watch/opaque");
+        let cats=vec![("7".into(),"AI漫剧".into())];
+        let record=parse_source_record(&item,&source,&cats,true).unwrap();
+        let group=core::group_candidates(vec![record.candidate.clone()]).remove(0);
+        let (detail,proof)=detail_for(&group,&BTreeMap::from([(record.candidate.provider.clone(),record)])).unwrap();
+        assert_eq!(detail.item.id,group.id);
+        assert_eq!(detail.episodes.len(),1);
+        assert_eq!(detail.episodes[0].episode,2);
+        assert_eq!(detail.episodes[0].streams.len(),1);
+        assert_eq!(detail.episodes[0].streams[0].format,"unknown");
+        assert_eq!(proof["requires_media_probe"],true);
+        assert!(detail.episodes[0].streams[0].note.contains("待媒体类型验证"));
+        // Metadata scan never resolves candidate URLs; no stream appears in list.
+        let public_record=parse_public_record(&item,&source,&cats,true).unwrap();
+        assert!(public_record.streams.is_empty());
+    }
+    #[tokio::test]
+    async fn explicit_quality_preference_is_consistent_across_list_and_exact_detail(){
+        use axum::{Router,Json,extract::Query,routing::get};
+        use std::collections::HashMap;
+        async fn fixture(Query(q):Query<HashMap<String,String>>)->Json<Value>{
+            let mut item=raw(42,7,"AI漫剧");
+            item["vod_remarks"]=json!("枪版");
+            if q.get("ac").map(String::as_str)==Some("detail"){
+                assert_eq!(q.get("ids").map(String::as_str),Some("42"));
+                return Json(json!({"list":[item]}));
+            }
+            // Metadata-only source list; no fixture media route is served or requested.
+            item.as_object_mut().unwrap().remove("vod_play_from");
+            item.as_object_mut().unwrap().remove("vod_play_url");
+            Json(json!({"class":[{"type_id":7,"type_name":"AI漫剧"}],"list":[item],"pagecount":1}))
+        }
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address=listener.local_addr().unwrap();
+        let server=tokio::spawn(async move {axum::serve(listener,Router::new().route("/fixture",get(fixture))).await.unwrap();});
+        let mut source=fixture_source();
+        source.api_url=format!("http://{address}/fixture");
+        let sources=vec![source];
+        let catalog=AiShortCatalog::default();
+        let allow=AiShortQuery{filter_low_quality:Some(false),..Default::default()};
+        let list=catalog.browse(&sources,&allow).await;
+        assert_eq!(list["items"].as_array().map(Vec::len),Some(1));
+        let id=list["items"][0]["id"].as_str().unwrap().to_owned();
+        assert!(catalog.detail(&sources,&id).await.is_none());
+        assert!(catalog.detail_with_filter(&sources,&id,true).await.is_none());
+        let (detail,proof)=catalog.detail_with_filter(&sources,&id,false).await.unwrap();
+        assert_eq!(detail.item.id,id);
+        assert_eq!(proof["availability"],"native_source");
+        assert_eq!(detail.episodes[0].episode,2);
+        let mut disabled=sources.clone();
+        disabled[0].enabled=false;
+        assert!(catalog.detail_with_filter(&disabled,&id,false).await.is_none());
+        let mut unsafe_category=raw(42,7,"普通短剧");
+        unsafe_category["vod_remarks"]=json!("枪版");
+        assert!(parse_source_record(&unsafe_category,&sources[0],&[("7".into(),"AI漫剧".into())],false).is_none());
+        let strict=catalog.browse(&sources,&AiShortQuery::default()).await;
+        assert_eq!(strict["items"].as_array().map(Vec::len),Some(0));
+        server.abort();
     }
     #[test]fn public_metadata_cover_is_raster_and_typed(){
         for bad in ["file:///tmp/poster.png","http://127.0.0.1/poster.png","http://192.168.1.2/a.png","https://bad.local/a.jpg","https://x.example/a.svg","https://user:pass@images.site/a.jpg","https://images.site/a.mp4"]{assert!(public_raster(bad).is_none());}

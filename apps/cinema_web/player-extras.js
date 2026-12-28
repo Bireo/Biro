@@ -1016,6 +1016,8 @@ export async function importDanmakuXmlFile(file, apiPost = defaultApiPost) {
 
 // ==================== 4. NativeMpvRemoteController ====================
 
+const normalizeNativeAspectMode = mode => ['contain', 'cover', 'fill'].includes(mode) ? mode : null;
+
 export class NativeMpvRemoteController {
   constructor(opts = {}) {
     this._explicitBarEl = opts.barEl || null;
@@ -1054,6 +1056,25 @@ export class NativeMpvRemoteController {
     this.activeSid = null;
     this.runtime = null;
     this._runtimeGeneration = 0;
+    this._timePosConfirmed = false;
+    this._lastConfirmedPos = null;
+    this._lastRawTimePos = null;
+    this._lastRawSampleAt = 0;
+    this._clockAdvancing = false;
+    this._playbackEvidence = false;
+    this._playedEvidenceSeen = false;
+    this.coreIdle = null;
+    this.pausedForCache = null;
+    this.voConfigured = null;
+    this.requestedAspectMode = 'contain';
+    this.effectiveAspectMode = null;
+    this.aspectPending = false;
+    this.aspectError = null;
+    this._lastConfirmedAspectMode = null;
+    this._aspectInitialRequest = 'contain';
+    this._aspectSerial = 0;
+    this._aspectEvidenceEpoch = 0;
+    this._aspectQueue = Promise.resolve();
 
     this._pollTimer = null;
     this._polling = false;
@@ -1079,10 +1100,64 @@ export class NativeMpvRemoteController {
     return this.active && this.running && this.embedded;
   }
 
+  // A launch/seek request, decoder metadata or interpolated UI time is not a first
+  // frame. This is conservative *playback-advancing evidence*, not proof of a
+  // presented frame: it requires current IPC outputs plus two actual progressing samples.
+  hasPlaybackEvidence() {
+    return this.isActive() && this._playbackEvidence;
+  }
+
+  _clearNativeEvidence({ resetSession = false } = {}) {
+    this._lastRawTimePos = null;
+    this._lastRawSampleAt = 0;
+    this._lastSyncPerfMs = 0;
+    this._timePosConfirmed = false;
+    this._clockAdvancing = false;
+    this._playbackEvidence = false;
+    this.coreIdle = null;
+    this.pausedForCache = null;
+    this.voConfigured = null;
+    this.videoW = 0; this.videoH = 0; this.outW = 0; this.outH = 0; this.fps = 0;
+    if (resetSession) {
+      this._playedEvidenceSeen = false;
+      this._lastConfirmedPos = null;
+    }
+  }
+
+  _resetAspectSession(request = 'contain') {
+    this._aspectSerial += 1;
+    this._aspectEvidenceEpoch += 1;
+    this._aspectQueue = Promise.resolve();
+    this.requestedAspectMode = normalizeNativeAspectMode(request) || 'contain';
+    this._aspectInitialRequest = this.requestedAspectMode;
+    this.effectiveAspectMode = null;
+    this._lastConfirmedAspectMode = null;
+    this.aspectPending = false;
+    this.aspectError = null;
+  }
+
+  _observeAspectMode(mode) {
+    this.effectiveAspectMode = normalizeNativeAspectMode(mode);
+    if (this.effectiveAspectMode) this._lastConfirmedAspectMode = this.effectiveAspectMode;
+  }
+
+  _aspectState() {
+    return {
+      requestedAspectMode: this.requestedAspectMode,
+      effectiveAspectMode: this.effectiveAspectMode,
+      aspectPending: this.aspectPending,
+      aspectError: this.aspectError,
+    };
+  }
+
   getDisplayTime() {
-    if (!this.active || !this.running) return this.timePos;
-    if (this.paused || !this._lastSyncPerfMs) return this.timePos;
-    const elapsedSec = Math.max(0, (performance.now() - this._lastSyncPerfMs) / 1000);
+    if (!this.isActive() || this.paused || !this._timePosConfirmed || !this._clockAdvancing ||
+        this.coreIdle === true || this.pausedForCache === true || !this._lastSyncPerfMs) return this.timePos;
+    // Smooth the HUD only between healthy real IPC samples. Do not keep inventing
+    // progress if the IPC request stalls; resume/progress persistence uses confirmed time.
+    const interval = this.embedded ? this.embeddedPollIntervalMs : this.pollIntervalMs;
+    const elapsedSec = Math.min(Math.max(0, (performance.now() - this._lastSyncPerfMs) / 1000),
+      Math.max(0.25, Math.min(2, interval * 2 / 1000)));
     const est = this.timePos + elapsedSec * (this.speed || 1);
     return this.duration > 0 ? Math.min(this.duration, est) : est;
   }
@@ -1096,8 +1171,11 @@ export class NativeMpvRemoteController {
     speed = 1.0,
     volume = 100,
     muted = false,
+    aspectMode = null,
   } = {}) {
     this._runtimeGeneration += 1;
+    this._resetAspectSession(aspectMode || session?.requested_aspect_mode);
+    this._clearNativeEvidence({ resetSession: true });
     this.runtime = null;
     this.hwdecCurrent = '';
     this.activeVf = [];
@@ -1119,7 +1197,8 @@ export class NativeMpvRemoteController {
     this.eof = false;
     this._eofFired = false;
     this._lastProgressSyncAt = Date.now();
-    this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
+    // Do not extrapolate from a launch request or a prior episode's dimensions.
+    this._lastSyncPerfMs = 0;
 
     const bar = this._getBarEl();
     if (bar) {
@@ -1138,6 +1217,8 @@ export class NativeMpvRemoteController {
 
   stop() {
     this._runtimeGeneration += 1;
+    this._resetAspectSession();
+    this._clearNativeEvidence({ resetSession: true });
     this.runtime = null;
     this.hwdecCurrent = '';
     this.activeVf = [];
@@ -1168,6 +1249,9 @@ export class NativeMpvRemoteController {
     if (generation !== this._runtimeGeneration) return { ok: false, stale: true };
     if (!commandSucceeded(res)) {
       this.runtime = null;
+      this._clearNativeEvidence();
+      this._aspectEvidenceEpoch += 1;
+      this._observeAspectMode(null);
       this._emitState();
     }
     return res;
@@ -1179,7 +1263,7 @@ export class NativeMpvRemoteController {
     const res = await this.sendCommand(['set_property', 'pause', paused]);
     if (commandSucceeded(res)) {
       this.timePos = nowTime;
-      this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
+      this._clearNativeEvidence();
       this.paused = paused;
       const bar = this._getBarEl();
       if (bar && !this.embedded) this._updateBarUi(bar);
@@ -1195,7 +1279,7 @@ export class NativeMpvRemoteController {
     const res = await this.sendCommand(['seek', delta, 'relative']);
     if (commandSucceeded(res)) {
       this.timePos = this.duration > 0 ? Math.min(this.duration, next) : next;
-      this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
+      this._clearNativeEvidence();
       this._eofFired = false;
       const bar = this._getBarEl();
       if (bar && !this.embedded) this._updateBarUi(bar);
@@ -1210,7 +1294,7 @@ export class NativeMpvRemoteController {
     const res = await this.sendCommand(['seek', next, 'absolute']);
     if (commandSucceeded(res)) {
       this.timePos = next;
-      this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
+      this._clearNativeEvidence();
       this._eofFired = false;
     }
     this._schedulePoll(this.embedded ? 160 : 300);
@@ -1223,7 +1307,7 @@ export class NativeMpvRemoteController {
     const res = await this.sendCommand(['set_property', 'speed', clamped]);
     if (commandSucceeded(res)) {
       this.timePos = position;
-      this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
+      this._clearNativeEvidence();
       this.speed = clamped;
     }
     this._emitState();
@@ -1247,13 +1331,79 @@ export class NativeMpvRemoteController {
   async hotUpdate(payload) {
     const generation = this._runtimeGeneration;
     this.runtime = null;
-    const res = await this.apiPost('/api/native-player/hot-update', payload || {});
+    const expected = this.session?.session_id;
+    const body = { ...(payload || {}) };
+    if (typeof expected === 'string' && expected) body.expected_session_id = expected;
+    const res = await this.apiPost('/api/native-player/hot-update', body);
     if (generation !== this._runtimeGeneration) return { ok: false, stale: true };
-    if (res?.ok && res?.session) {
+    if (res?.ok && res?.session && (!expected || res.session.session_id === expected)) {
       this.session = res.session;
       this._emitState();
     }
     return res;
+  }
+
+  // A setting request is not proof that the native renderer applied it. Serialize
+  // ratio updates, invalidate pre-update live samples, and only acknowledge a real
+  // IPC readback matching the requested mode. Other native settings are untouched.
+  setAspectMode(mode) {
+    const value = normalizeNativeAspectMode(mode);
+    if (!value) return Promise.resolve({ ok: false, error: 'invalid_aspect_mode', ...this._aspectState() });
+    if (!this.isActive()) return Promise.resolve({ ok: false, error: 'native_not_active', ...this._aspectState() });
+    const generation = this._runtimeGeneration;
+    const serial = ++this._aspectSerial;
+    this.requestedAspectMode = value;
+    this.aspectPending = true;
+    this.aspectError = null;
+    this._aspectEvidenceEpoch += 1;
+    this._emitState();
+    const stale = () => ({ ok: false, stale: true, ...this._aspectState() });
+    const operation = async () => {
+      // A superseded queued intent must not issue its own write.
+      if (!this.isActive() || generation !== this._runtimeGeneration || serial !== this._aspectSerial) return stale();
+      this._aspectEvidenceEpoch += 1;
+      let res;
+      const expected = this.session?.session_id;
+      try {
+        const payload = { aspect_mode: value };
+        // Bound to the native process if the backend supplies its opaque session identity.
+        if (typeof expected === 'string' && expected) payload.expected_session_id = expected;
+        res = await this.apiPost('/api/native-player/hot-update', payload, { timeoutMs: 10000, retries: 0 });
+      } catch {
+        res = null;
+      }
+      if (!this.isActive() || generation !== this._runtimeGeneration) return stale();
+      this._aspectEvidenceEpoch += 1;
+      const matchingSession = !expected || res?.session?.session_id === expected;
+      if (res?.session && matchingSession) this.session = res.session;
+      // Only the live IPC-derived effective field is evidence. The requested field,
+      // mismatched session or even a general ok response are insufficient.
+      const actual = matchingSession ? normalizeNativeAspectMode(res?.session?.effective_aspect_mode) : null;
+      this._observeAspectMode(actual);
+      const acknowledged = res?.ok === true && res?.running !== false && res?.needs_relaunch !== true &&
+        actual === value;
+      if (serial !== this._aspectSerial) {
+        this._emitState();
+        return stale();
+      }
+      this.aspectPending = false;
+      if (acknowledged) {
+        this.requestedAspectMode = value;
+        this.aspectError = null;
+      } else {
+        // Roll back the displayed requested selection without claiming an unobserved
+        // native state; an unknown result remains unknown until the next live poll.
+        this.requestedAspectMode = actual || this._lastConfirmedAspectMode || this._aspectInitialRequest;
+        this.aspectError = res?.needs_relaunch === true ? 'native_aspect_relaunch_required' :
+          res ? 'native_aspect_not_confirmed' : 'native_aspect_request_failed';
+      }
+      this._emitState();
+      this._schedulePoll(this.embedded ? 160 : 300);
+      return { ok: acknowledged, ...this._aspectState(), ...(acknowledged ? {} : { error: this.aspectError }) };
+    };
+    const next = this._aspectQueue.then(operation, operation);
+    this._aspectQueue = next.then(() => {}, () => {});
+    return next;
   }
 
   async setAudioTrack(id) {
@@ -1285,12 +1435,14 @@ export class NativeMpvRemoteController {
 
   async stopNativePlayer() {
     const snapshot = {
-      timePos: this.timePos,
+      timePos: this._lastConfirmedPos ?? this.timePos,
       duration: this.duration,
       title: this.title,
       reason: 'user_stop',
+      timePosConfirmed: this._lastConfirmedPos != null,
+      confirmedPlayback: this._playedEvidenceSeen,
     };
-    if (snapshot.timePos > 0 && this.onSyncProgress) {
+    if (snapshot.confirmedPlayback && snapshot.timePosConfirmed && this.onSyncProgress) {
       try {
         this.onSyncProgress(snapshot.timePos, snapshot.duration);
       } catch {
@@ -1326,12 +1478,14 @@ export class NativeMpvRemoteController {
     if (!this.active || this._polling) return;
     this._polling = true;
     const generation = this._runtimeGeneration;
+    const aspectEpoch = this._aspectEvidenceEpoch;
     try {
-      const res = await this.apiGet('/api/native-player/live');
+      const res = await this.apiGet('/api/native-player/live', { timeoutMs: 2500, retries: 0 });
       if (!this.active || generation !== this._runtimeGeneration) return;
       if (res?.ok === false) {
         this.runtime = null;
-        this._lastSyncPerfMs = 0;
+        this._clearNativeEvidence();
+        if (aspectEpoch === this._aspectEvidenceEpoch) this._observeAspectMode(null);
         this._emitState();
         return;
       }
@@ -1341,13 +1495,19 @@ export class NativeMpvRemoteController {
       const running = Boolean(data.running ?? res?.running);
 
       if (!running) {
+        const stoppedAt = typeof data.time_pos === 'number' && Number.isFinite(data.time_pos) && data.time_pos >= 0
+          ? data.time_pos : this._lastConfirmedPos;
+        const duration = typeof data.duration === 'number' && Number.isFinite(data.duration) && data.duration > 0
+          ? data.duration : this.duration;
         const snapshot = {
-          timePos: Number(data.time_pos ?? this.timePos) || this.timePos,
-          duration: Number(data.duration ?? this.duration) || this.duration,
+          timePos: stoppedAt ?? this.timePos,
+          duration,
           title: String(data.title || this.title || ''),
           reason: 'exited',
+          timePosConfirmed: stoppedAt != null,
+          confirmedPlayback: this._playedEvidenceSeen,
         };
-        if (snapshot.timePos > 0 && this.onSyncProgress) {
+        if (snapshot.confirmedPlayback && snapshot.timePosConfirmed && this.onSyncProgress) {
           try {
             this.onSyncProgress(snapshot.timePos, snapshot.duration);
           } catch {
@@ -1366,25 +1526,54 @@ export class NativeMpvRemoteController {
       }
 
       this.running = true;
-      if (data.session) this.session = data.session;
+      if (data.session && aspectEpoch === this._aspectEvidenceEpoch) this.session = data.session;
+      if (aspectEpoch === this._aspectEvidenceEpoch) this._observeAspectMode(data.aspect_mode);
       if (data.title) this.title = String(data.title);
-      if (data.time_pos != null && Number.isFinite(Number(data.time_pos))) {
-        this.timePos = Math.max(0, Number(data.time_pos));
-        this._lastSyncPerfMs = typeof performance !== 'undefined' ? performance.now() : 0;
-      }
-      if (data.duration != null && Number.isFinite(Number(data.duration)) && Number(data.duration) > 0) {
-        this.duration = Math.max(0, Number(data.duration));
-      }
+      const nowSample = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const positive = value => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+      const observed = typeof data.time_pos === 'number' && Number.isFinite(data.time_pos) && data.time_pos >= 0
+        ? data.time_pos : null;
+      if (positive(data.duration)) this.duration = data.duration;
       if (typeof data.pause === 'boolean') this.paused = data.pause;
       else if (typeof data.paused === 'boolean') this.paused = data.paused;
-      if (data.speed != null && Number.isFinite(Number(data.speed))) this.speed = Number(data.speed);
+      this.coreIdle = typeof data.core_idle === 'boolean' ? data.core_idle : null;
+      this.pausedForCache = typeof data.paused_for_cache === 'boolean' ? data.paused_for_cache : null;
+      this.voConfigured = typeof data.vo_configured === 'boolean' ? data.vo_configured : null;
+      if (positive(data.speed)) this.speed = data.speed;
       if (data.volume != null && Number.isFinite(Number(data.volume))) this.volume = Number(data.volume);
       if (typeof data.muted === 'boolean') this.muted = data.muted;
-      if (data.video_w != null && Number.isFinite(Number(data.video_w))) this.videoW = Number(data.video_w);
-      if (data.video_h != null && Number.isFinite(Number(data.video_h))) this.videoH = Number(data.video_h);
-      if (data.video_out_w != null && Number.isFinite(Number(data.video_out_w))) this.outW = Number(data.video_out_w);
-      if (data.video_out_h != null && Number.isFinite(Number(data.video_out_h))) this.outH = Number(data.video_out_h);
-      if (data.fps != null && Number.isFinite(Number(data.fps))) this.fps = Math.round(Number(data.fps));
+      // Never retain a prior session's dimensions, or assume unknown values from IPC.
+      this.videoW = positive(data.video_w);
+      this.videoH = positive(data.video_h);
+      this.outW = positive(data.video_out_w ?? data.runtime?.video_out_w);
+      this.outH = positive(data.video_out_h ?? data.runtime?.video_out_h);
+      this.fps = Math.round(positive(data.fps));
+      let advancing = false;
+      if (observed != null) {
+        const elapsed = Math.max(0, (nowSample - this._lastRawSampleAt) / 1000);
+        const delta = this._lastRawTimePos == null ? 0 : observed - this._lastRawTimePos;
+        // A large time discontinuity (seek, resume or stale result) is not clock advance.
+        advancing = this._lastRawTimePos != null && delta > 0.02 &&
+          delta <= Math.max(2, elapsed * (this.speed || 1) * 3 + 0.25);
+        this._lastRawTimePos = observed;
+        this._lastRawSampleAt = nowSample;
+        this.timePos = observed;
+        this._lastConfirmedPos = observed;
+        this._timePosConfirmed = true;
+        this._lastSyncPerfMs = nowSample;
+      } else {
+        this._lastRawTimePos = null;
+        this._lastRawSampleAt = 0;
+        this._timePosConfirmed = false;
+        this._lastSyncPerfMs = 0;
+      }
+      const notBuffering = !this.paused && this.coreIdle !== true && this.pausedForCache !== true;
+      const videoOut = this.outW > 0 && this.outH > 0 ||
+        this.voConfigured === true && this.videoW > 0 && this.videoH > 0;
+      this._clockAdvancing = advancing && notBuffering;
+      this._playbackEvidence = Boolean(this._timePosConfirmed && this._clockAdvancing &&
+        this.voConfigured !== false && videoOut);
+      this._playedEvidenceSeen = this._playedEvidenceSeen || this._playbackEvidence;
       if (typeof data.hwdec_current === 'string') this.hwdecCurrent = data.hwdec_current;
       if (Array.isArray(data.active_vf)) this.activeVf = data.active_vf;
       if (Array.isArray(data.active_shaders)) this.activeShaders = data.active_shaders;
@@ -1426,7 +1615,7 @@ export class NativeMpvRemoteController {
       const now = Date.now();
       if (
         this.onSyncProgress &&
-        this.timePos > 0 &&
+        this._playedEvidenceSeen && this._timePosConfirmed &&
         now - this._lastProgressSyncAt >= this.syncIntervalMs
       ) {
         this._lastProgressSyncAt = now;
@@ -1442,7 +1631,8 @@ export class NativeMpvRemoteController {
       // IPC loss invalidates evidence; retain last reported position, do not extrapolate it.
       if (generation === this._runtimeGeneration) {
         this.runtime = null;
-        this._lastSyncPerfMs = 0;
+        this._clearNativeEvidence();
+        if (aspectEpoch === this._aspectEvidenceEpoch) this._observeAspectMode(null);
         this._emitState();
       }
     } finally {
@@ -1571,6 +1761,13 @@ export class NativeMpvRemoteController {
       session: this.session,
       title: this.title,
       timePos: this.getDisplayTime(),
+      confirmedTimePos: this._lastConfirmedPos,
+      timePosConfirmed: this._timePosConfirmed,
+      playbackEvidence: this.hasPlaybackEvidence(),
+      coreIdle: this.coreIdle,
+      pausedForCache: this.pausedForCache,
+      voConfigured: this.voConfigured,
+      ...this._aspectState(),
       duration: this.duration,
       paused: this.paused,
       speed: this.speed,

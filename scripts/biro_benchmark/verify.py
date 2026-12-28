@@ -85,7 +85,7 @@ def main():
             step('syntax-'+module.stem,['node','--check',module],env,15)
         for p in sorted((ROOT/'scripts').glob('test_*.mjs')):
             # Explicit source whitelist: don't run arbitrary new scripts just because the name looks like a test.
-            if p.name in {'test_player_quality.mjs','test_platform_runtime.mjs','test_gpu_frame_scheduler.mjs','test_playback_session.mjs','test_player_runtime_ui.mjs','test_ai_short_ui.mjs','test_ai_short_native_nav.mjs','test_search_suggest.mjs'}:
+            if p.name in {'test_player_quality.mjs','test_platform_runtime.mjs','test_gpu_frame_scheduler.mjs','test_playback_session.mjs','test_player_runtime_ui.mjs','test_ai_short_ui.mjs','test_ai_short_native_nav.mjs','test_search_suggest.mjs','test_player_loading_ui.mjs','test_player_episode_groups.mjs','test_source_evidence_ui.mjs'}:
                 step(p.stem,['node',p],env,90)
         vpy=ROOT/'scripts/test_enhancement_vpy.py'
         if vpy.is_file():step('enhancement-vpy-fixture',[sys.executable,vpy],env,30)
@@ -118,13 +118,21 @@ def main():
                     ('webdav-real-api',[sys.executable,ROOT/'scripts/test_webdav_favorites.py',binary],150),
                     ('biro-window-real-ui',[sys.executable,HERE/'ui_smoke.py',binary,'--out',logs/'window.json'],90),
                     ('media-boundary',[sys.executable,HERE/'media_boundary.py',binary,'--out',logs/'media-boundary.json'],120),
+                    ('playback-transport',[sys.executable,HERE/'playback_transport.py',binary,'--out',logs/'playback-transport.json','--require-source-authorization','--require-hls-classification','--require-timeout','--timeout-budget','20'],150),
                     ('ai-shared-real-browser',[sys.executable,HERE/'ai_shared_catalog_real.py',binary,'--out',logs/'ai-shared.json','--screenshots',logs/'ai-screenshots'],300),
                     ('all-pages-real-browser',[sys.executable,HERE/'all_pages_smoke.py',binary,'--out',logs/'all-pages.json'],260),
                     ('skeleton-delay-real',[sys.executable,HERE/'skeleton_delay_real.py',binary,'--out',logs/'skeleton-delay.json'],260),
+                    ('player-loading-real',[sys.executable,ROOT/'scripts/test_player_loading_real.py','--binary',binary,'--out',logs/'player-loading','--slow'],360),
                     ('ai-unified-sources',[sys.executable,HERE/'ai_unified_sources_test.py',binary,'--out',logs/'ai-unified.json'],110),
-                    ('ai-source-resilience',[sys.executable,HERE/'ai_source_resilience.py',binary,'--out',logs/'ai-resilience.json'],220)
+                    ('ai-source-resilience',[sys.executable,HERE/'ai_source_resilience.py',binary,'--out',logs/'ai-resilience.json'],220),
+                    ('resource-core',[sys.executable,HERE/'resource_core_gate.py',binary,'--strict','--out',logs/'resource-core.json'],240),
+                    ('resource-adapters',[sys.executable,HERE/'resource_adapter_smoke.py',binary,'--out',logs/'resource-adapters.json'],120),
+                    ('aspect-episode-real',[sys.executable,HERE/'aspect_episode_real.py',binary,'--out',logs/'aspect-episode.json','--screenshots',logs/'aspect-episode-screenshots'],360),
+                    ('mobile-touch-real',[sys.executable,ROOT/'scripts/test_mobile_player_touch_real.py','--binary',binary,'--out',logs/'mobile-touch-real'],240),
+                    ('mobile-source-lines-real',[sys.executable,ROOT/'scripts/test_mobile_source_lines_browser.py','--out',logs/'mobile-source-lines-real'],120),
+                    ('source-management-real',[sys.executable,ROOT/'scripts/test_source_management_real.py','--binary',binary,'--out',logs/'source-management-real'],180)
                 ]:
-                    if opt.critical and not opt.full and label in ('ai-shared-real-browser','all-pages-real-browser','skeleton-delay-real'):continue
+                    if opt.critical and not opt.full and label in ('ai-shared-real-browser','all-pages-real-browser','skeleton-delay-real','player-loading-real','aspect-episode-real','mobile-touch-real','mobile-source-lines-real','source-management-real'):continue
                     step(label,c,env,timeout)
     report['source_after']=fingerprint();report['stable_sources']=report['source_before']==report['source_after']
     report['ok']=all(s.get('exit_code')==0 for s in report['steps']) and report['stable_sources']

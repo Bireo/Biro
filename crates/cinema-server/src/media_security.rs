@@ -20,6 +20,7 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 fn valid_local_ip(ip:IpAddr)->bool{
+    if fake_tun_ip(ip){return false;}
     match ip{
         IpAddr::V4(v)=>!v.is_unspecified()&&!v.is_multicast()&&!v.is_broadcast()&&!v.is_link_local()&&v.octets()!=[100,100,100,200],
         IpAddr::V6(v)=>if let Some(v4)=v.to_ipv4_mapped(){valid_local_ip(v4.into())}else{!v.is_unspecified()&&!v.is_multicast()&&!v.is_unicast_link_local()},
@@ -42,14 +43,39 @@ impl Resolve for PublicDnsResolver{
  fn resolve(&self,name:Name)->Resolving{
     let host=name.as_str().to_owned();
     Box::pin(async move{
-        let addresses:Vec<SocketAddr>=tokio::net::lookup_host((host.as_str(),0)).await?.filter(|a|public_ip(a.ip())).collect();
-        if addresses.is_empty(){return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"public media DNS resolved no public address").into());}
+        let addresses:Vec<SocketAddr>=tokio::net::lookup_host((host.as_str(),0)).await?.collect();
+        if addresses.is_empty()||addresses.iter().any(|a|!public_ip(a.ip())){return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"public media DNS resolved no uniformly public addresses").into());}
         Ok(Box::new(addresses.into_iter()) as Addrs)
     })
  }
 }
 pub(crate) fn public_client(builder:ClientBuilder,same_origin_only:bool)->ClientBuilder{
     builder.no_proxy().dns_resolver(Arc::new(PublicDnsResolver)).redirect(redirect_policy(false,same_origin_only))
+}
+// Explicitly configured LAN origins retain their normal resolver, but never
+// connect via the TUN's reserved fake-IP addresses.
+struct AuthorizedOriginDns;
+impl Resolve for AuthorizedOriginDns{
+ fn resolve(&self,name:Name)->Resolving{
+    let host=name.as_str().to_owned();
+    Box::pin(async move{
+        let addresses:Vec<SocketAddr>=tokio::net::lookup_host((host.as_str(),0)).await?.collect();
+        if addresses.is_empty()||addresses.iter().any(|a|!valid_local_ip(a.ip())){
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"configured media origin has no safe system address").into());
+        }
+        Ok(Box::new(addresses.into_iter()) as Addrs)
+    })
+ }
+}
+pub(crate) fn authorized_origin_client(builder:ClientBuilder)->ClientBuilder{
+    builder.no_proxy().dns_resolver(Arc::new(AuthorizedOriginDns)).redirect(redirect_policy(true,true))
+}
+pub(crate) async fn resolves_configured_lan(raw:&str)->bool{
+    let Ok(url)=Url::parse(raw)else{return false;};
+    let Some(host)=url.host_str()else{return false;};
+    let Ok(found)=tokio::net::lookup_host((host,0)).await else{return false;};
+    let addrs:Vec<_>=found.collect();
+    !addrs.is_empty()&&addrs.iter().all(|a|valid_local_ip(a.ip())&&!public_ip(a.ip()))
 }
 pub(crate) fn redirect_policy(allow_private_origin:bool,same_origin_only:bool)->Policy{
  Policy::custom(move|attempt|{
@@ -268,6 +294,40 @@ impl CatalogImageDns{
         None
     }
 }
+// Each registered, provenance-checked media token receives its own HTTPS
+// hostname admission set. The validated public DNS cache/bootstrap may be
+// reused, but image or other token admissions can never grant access.
+#[derive(Clone)]
+pub(crate) struct RegisteredMediaHttp{
+    policy:CatalogImageDns,
+    pub(crate) client:reqwest::Client,
+}
+impl RegisteredMediaHttp{
+    pub(crate) fn new(shared:&CatalogImageDns,root:&str)->Option<Self>{
+        let policy=CatalogImageDns{admitted:Arc::default(),cache:shared.cache.clone(),locks:shared.locks.clone(),slots:shared.slots.clone(),doh:shared.doh.clone()};
+        policy.admit_catalog_url(root);
+        // Cross-origin redirects are handled by the media route, which
+        // strips all source credentials before admitting the actual Location.
+        let client=reqwest::Client::builder().no_proxy().dns_resolver(Arc::new(policy.clone()))
+            .redirect(Policy::custom(|attempt|{
+                if attempt.previous().len()>=8||catalog_image_host(attempt.url().as_str()).is_none()
+                    ||!attempt.previous().last().is_some_and(|p|p.origin()==attempt.url().origin()){
+                    attempt.stop()
+                }else{attempt.follow()}
+            }))
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+            .connect_timeout(Duration::from_secs(12)).read_timeout(Duration::from_secs(25)).tcp_nodelay(true).pool_max_idle_per_host(8)
+            .build().ok()?;
+        Some(Self{policy,client})
+    }
+    pub(crate) fn admit(&self,raw:&str)->bool{
+        if catalog_image_host(raw).is_none(){return false;}
+        self.policy.admit_catalog_url(raw);
+        self.policy.admitted_url(raw)
+    }
+    pub(crate) fn admitted(&self,raw:&str)->bool{self.policy.admitted_url(raw)}
+}
+
 // Used only for server-admitted public poster metadata. Verification and the
 // actual image connector share the same process-wide DNS policy/cache. URL is
 // never mutated; private responses and unknown or fake IPs remain disallowed.
@@ -335,6 +395,16 @@ mod tests{
     assert!(parse_public_doh_answer(&fake,"poster.example.com",1).is_none());
     assert!(parse_public_doh_answer(&good,"unrelated.example.com",1).is_none());
     let registry=CatalogImageDns::new();
+    let media=RegisteredMediaHttp::new(&registry,"https://media.example.com/main.m3u8").unwrap();
+    assert!(media.admitted("https://media.example.com/main.m3u8"));
+    assert!(!media.admitted("https://poster.example.com/a.jpg"));
+    assert!(!registry.admitted_url("https://media.example.com/main.m3u8"));
+    assert!(!media.admit("https://127.0.0.1/secret"));
+    assert!(!media.admit("https://private.local/secret"));
+    assert!(!media.admit("http://media.example.com/downgrade"));
+    assert!(media.admit("https://cdn.example.com/chunk.ts"));
+    assert!(!registry.admitted_url("https://cdn.example.com/chunk.ts"));
+    assert!(!safe_http_url("http://198.18.1.2/file",true));
     assert!(!registry.admitted_url("https://poster.example.com/a.jpg"));
     registry.admit_catalog_url("https://poster.example.com/a.jpg");
     assert!(registry.admitted_url("https://poster.example.com/b.jpg"));

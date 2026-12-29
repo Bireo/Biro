@@ -130,7 +130,20 @@ jobs:
           out="../../dist-release/$BIRO_VERSION"
           mkdir -p "$out"
           apk="$out/Biro-Android-$BIRO_VERSION-debug-signed-arm64.apk"
-          cp app/build/outputs/apk/release/app-release.apk "$apk"
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            cp app/build/outputs/apk/release/app-release.apk "$apk"
+          else
+            raw_apk="app/build/outputs/apk/release/app-release-unsigned.apk"
+            test -s "$raw_apk"
+            aligned_apk="$RUNNER_TEMP/biro-aligned-$BIRO_VERSION.apk"
+            "$ANDROID_HOME/build-tools/35.0.0/zipalign" -P 16 -f -v 4 "$raw_apk" "$aligned_apk"
+            ks="$HOME/.android/debug.keystore"
+            if [ ! -f "$ks" ]; then
+              mkdir -p "$HOME/.android"
+              keytool -genkeypair -v -keystore "$ks" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            fi
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks "$ks" --ks-pass pass:android --key-pass pass:android --ks-key-alias androiddebugkey --out "$apk" "$aligned_apk"
+          fi
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 -v 4 "$apk"
           sha256sum "$apk"

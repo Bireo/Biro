@@ -1,0 +1,169 @@
+name: Finalize Release & Sync Website
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.16)"
+        required: true
+        default: "1.0.16"
+      ios_run_id:
+        description: "GitHub Actions run ID producing the iOS IPA artifact"
+        required: true
+      draft_tag:
+        description: "Draft release tag ID holding pre-uploaded Windows & Android installers"
+        required: true
+
+concurrency:
+  group: finalize-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  publish-release:
+    name: Wait iOS IPA, Publish Release & Update Manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+      IOS_RUN_ID: ${{ inputs.ios_run_id }}
+      DRAFT_TAG: ${{ inputs.draft_tag }}
+      WIN_SIZE: "26674081"
+      WIN_SHA: "832a1b112d7c54f7e9d9a5eb1008286f74e83ec8e649039b6a82a3825e6e9120"
+      AND_SIZE: "32969291"
+      AND_SHA: "944569a8ea5174e894fdbb8c1108cca5b6776c2fbc49d2582196dd7c22cfa99c"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+
+      - name: Wait for iOS IPA build completion
+        run: |
+          echo "Watching iOS workflow run $IOS_RUN_ID ..."
+          gh run watch "$IOS_RUN_ID" --exit-status
+
+      - name: Download iOS IPA and compute checksum
+        run: |
+          mkdir -p /tmp/ios-art
+          gh run download "$IOS_RUN_ID" -n "Biro-iOS-iPadOS-${VERSION}-unsigned" -D /tmp/ios-art
+          src_ipa="$(find /tmp/ios-art -maxdepth 3 -name '*.ipa' | head -n 1)"
+          test -s "$src_ipa"
+          out_ipa="/tmp/Biro-iOS-${VERSION}.ipa"
+          cp "$src_ipa" "$out_ipa"
+          ios_size="$(stat -c%s "$out_ipa")"
+          ios_sha="$(sha256sum "$out_ipa" | awk '{print $1}')"
+          test "$ios_size" -gt 1000000
+          echo "IOS_IPA=$out_ipa" >> "$GITHUB_ENV"
+          echo "IOS_SIZE=$ios_size" >> "$GITHUB_ENV"
+          echo "IOS_SHA=$ios_sha" >> "$GITHUB_ENV"
+          echo "Verified iOS IPA: size=$ios_size sha256=$ios_sha"
+
+      - name: Attach iOS IPA and publish GitHub Release
+        run: |
+          gh release upload "$DRAFT_TAG" "$IOS_IPA" --clobber
+          cat > /tmp/release-notes.md <<EOF
+          ## Biro v${VERSION}
+
+          ### 核心更新
+          - **画面净化与播放面板统一重排**：桌面端与移动端「画面净化」及画质/音效面板全面对齐 Apple 液态玻璃规范，自适应窗口尺寸，消除按钮换行、裁切与状态错位。
+          - **全局磁吸胶囊提示与交互细节打磨**：全站替换系统原生生硬悬浮框为磨砂胶囊提示（\`border-radius: 999px\`）；播放器音量条改为向上弹出、修复静音红斜杠对齐，彻底消除控件跳动。
+          - **首次使用引导与设置重播入口**：引导状态持久化至本地 SQLite \`cinema.db\`，升级与重启不再误弹；设置页新增轻量化 \`?\` 图标随时重看；修复首页 Hero 首屏垂直偏移。
+          - **AI 短剧去重、国漫精准隔离与封面补全**：大幅收紧 AI 漫剧/动态漫误入国漫分区规则，完善 AI 短剧跨源指纹去重与全局封面补全链路。
+          - **10-bit HEVC HDR10 原画硬解保护**：实测 Windows 同窗 D3D11VA \`p010\` 10-bit PQ BT.2020 原画输出零掉帧，杜绝静默降级为 8-bit。
+          - **代码精简与仓库精装修**：清理 953 行无调用冗余代码，全新升级双语文档、卡通影院视觉横幅与三端发布清单。
+
+          ### 安装包校验（SHA-256）
+          | 平台 | 安装包 | SHA-256 |
+          | :--- | :--- | :--- |
+          | Windows x64 | \`Biro_${VERSION}_x64-setup.exe\` | \`${WIN_SHA}\` |
+          | Android ARM64 | \`Biro-Android-${VERSION}.apk\` | \`${AND_SHA}\` |
+          | iOS / iPadOS (未签名) | \`Biro-iOS-${VERSION}.ipa\` | \`${IOS_SHA}\` |
+          EOF
+          gh release edit "$DRAFT_TAG" \
+            --tag "v${VERSION}" \
+            --draft=false \
+            --latest \
+            --title "Biro v${VERSION}" \
+            --notes-file /tmp/release-notes.md
+
+      - name: Update docs/update.json and push to main
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          ver = os.environ["VERSION"]
+          p = Path("docs/update.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          data["version"] = ver
+          data["tag"] = f"v{ver}"
+          data["released_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+          data["release_url"] = f"https://github.com/Bireo/Biro/releases/tag/v{ver}"
+          data["notes"] = [
+              "画面净化与播放器全套面板按 Apple 液态玻璃规范重排并自适应窗口缩放，桌面与移动端彻底消除换行、溢屏与状态错位",
+              "全站升级磁吸磨砂胶囊提示（替换系统生硬弹窗），音量条改为向上弹出并修正静音斜杠对齐，消除操作时按钮跳动",
+              "新手引导持久化至 cinema.db 仅首次使用弹出（更新/重启不误触），设置页新增轻量 ? 按钮随时重看；修复首页沉浸海报首屏偏移",
+              "AI 短剧跨源去重、国漫分类精准隔离 AI 漫剧并强化全局封面刮削补全；10-bit HEVC HDR10 原画同窗 D3D11VA 硬解防静默降 8-bit",
+              "清理 953 行无调用冗余代码，同步发布 Windows x64、Android ARM64 与 iOS/iPadOS 1.0.16 安装包并更新官网"
+          ]
+          base = f"https://github.com/Bireo/Biro/releases/download/v{ver}"
+          data["platforms"] = {
+              "windows": {
+                  "filename": f"Biro_{ver}_x64-setup.exe",
+                  "url": f"{base}/Biro_{ver}_x64-setup.exe",
+                  "size": int(os.environ["WIN_SIZE"]),
+                  "sha256": os.environ["WIN_SHA"],
+              },
+              "android": {
+                  "filename": f"Biro-Android-{ver}.apk",
+                  "url": f"{base}/Biro-Android-{ver}.apk",
+                  "size": int(os.environ["AND_SIZE"]),
+                  "sha256": os.environ["AND_SHA"],
+              },
+              "ios": {
+                  "filename": f"Biro-iOS-{ver}.ipa",
+                  "url": f"{base}/Biro-iOS-{ver}.ipa",
+                  "size": int(os.environ["IOS_SIZE"]),
+                  "sha256": os.environ["IOS_SHA"],
+              },
+          }
+          p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/update.json
+          git commit -m "chore: publish v${VERSION} verified update manifest"
+          git pull --rebase origin main
+          git push origin main
+
+  deploy-website:
+    name: Sync Official Website & Purge CDN
+    needs: publish-release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/configure-pages@v5
+      - run: node scripts/build-pages-site.mjs
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
+      - run: curl -fsSL "https://purge.jsdelivr.net/gh/Bireo/Biro@main/docs/update.json" || true

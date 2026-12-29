@@ -21,6 +21,9 @@ export class DanmakuOverlay {
     this.pool = [];
     this.active = [];
     this.sentIdx = new Set();
+    this.cursor = 0;
+    this.lastMediaTime = null;
+    this.widthCache = new Map();
     this.rafId = null;
     this.lastTs = 0;
     this._timeProvider = null;
@@ -31,9 +34,42 @@ export class DanmakuOverlay {
   }
 
   load(items) {
-    this.pool = (items || []).slice().sort((a, b) => a.time_sec - b.time_sec);
+    this.pool = (Array.isArray(items) ? items : [])
+      .filter(item => Number.isFinite(item?.time_sec) && item.time_sec >= 0)
+      .slice().sort((a, b) => a.time_sec - b.time_sec);
     this.active = [];
     this.sentIdx.clear();
+    this.cursor = 0;
+    this.lastMediaTime = null;
+    this.widthCache.clear();
+  }
+
+  _lowerBound(sec) {
+    let lo = 0;
+    let hi = this.pool.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.pool[mid].time_sec < sec) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
+
+  seekTo(sec) {
+    const t = Math.max(0, Number(sec) || 0);
+    this.active = [];
+    this.sentIdx.clear();
+    this.cursor = this._lowerBound(Math.max(0, t - 2));
+    this.lastMediaTime = t;
+  }
+
+  _measureText(text) {
+    const key = this.ctx.font + '|' + text;
+    if (this.widthCache.has(key)) return this.widthCache.get(key);
+    const width = this.ctx.measureText(text).width;
+    if (this.widthCache.size >= 1024) this.widthCache.delete(this.widthCache.keys().next().value);
+    this.widthCache.set(key, width);
+    return width;
   }
 
   setComments(items) {
@@ -41,7 +77,7 @@ export class DanmakuOverlay {
       ? items
           .map((item) => {
             if (!item || typeof item !== 'object') return null;
-            const text = String(item.text ?? item.content ?? '').trim();
+            const text = String(item.text ?? item.content ?? '').trim().slice(0, 500);
             if (!text) return null;
             const timeSec = Number(item.time_sec ?? item.time ?? item.t ?? 0);
             return {
@@ -51,7 +87,7 @@ export class DanmakuOverlay {
               kind: item.kind ?? item.type ?? item.mode ?? 'scroll',
             };
           })
-          .filter(Boolean)
+          .filter(Boolean).slice(0, 10000)
       : [];
     this.load(normalized);
     if (this.ctx) this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
@@ -86,6 +122,7 @@ export class DanmakuOverlay {
   setEnabled(on) {
     this.enabled = Boolean(on);
     this.canvas.style.opacity = this.enabled && !this.suspended ? '1' : '0';
+    if (!this.enabled) this.clearScreen();
   }
 
   setSuspended(paused) {
@@ -147,13 +184,14 @@ export class DanmakuOverlay {
 
     if (kind === 'top' || kind === 'bottom') {
       const fixedTracks = Math.max(2, Math.min(6, tracks));
-      const track = Math.floor(Math.random() * fixedTracks);
-      const y =
-        kind === 'top'
-          ? topPad + track * laneHeight
-          : Math.max(topPad, h - bottomPad - (track + 1) * laneHeight);
+      const track = Array.from({ length: fixedTracks }, (_, i) => i).find(i =>
+        !this.active.some(d => d.kind === kind && d.track === i));
+      if (track == null) return;
+      const y = kind === 'top' ? topPad + track * laneHeight :
+        Math.max(topPad, h - bottomPad - (track + 1) * laneHeight);
       this.active.push({
         kind,
+        track,
         text,
         color: item.color || '#F5F7FA',
         x: w * 0.5,
@@ -164,11 +202,17 @@ export class DanmakuOverlay {
       return;
     }
 
-    const track = Math.floor(Math.random() * tracks);
-    const baseSpeed = (w < 680 ? 92 : 126) + Math.random() * 44;
+    const baseSpeed = w < 680 ? 110 : 144;
+    // Same lane velocity and a minimum tail clearance prevent collisions after spawning.
+    const track = Array.from({ length: tracks }, (_, i) => i).find(i =>
+      !this.active.some(d => d.kind === 'scroll' && d.track === i &&
+        d.x + (d.textWidth || this._measureText(d.text)) > w - 28));
+    if (track == null) return;
     this.active.push({
       kind: 'scroll',
+      track,
       text,
+      textWidth: this._measureText(text),
       color: item.color || '#F5F7FA',
       x: w + 20,
       y: topPad + track * laneHeight,
@@ -195,9 +239,13 @@ export class DanmakuOverlay {
     }
     this.active = [];
     this.sentIdx.clear();
+    this.cursor = 0;
+    this.lastMediaTime = null;
+    this.lastTs = 0;
   }
 
   _render(dt) {
+    if (!this.enabled || this.suspended || !this.ctx) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const rect = this.canvas.getBoundingClientRect();
     const w = Math.max(1, Math.round(rect.width * dpr));
@@ -220,26 +268,28 @@ export class DanmakuOverlay {
     const clock = this._timeProvider ? this._timeProvider() : null;
     const curT = Number.isFinite(clock?.currentTime) ? clock.currentTime : (this.video?.currentTime || 0);
     const isPaused = clock && typeof clock.paused === 'boolean' ? clock.paused : Boolean(this.video?.paused);
-    if (curT < 0.4 && this.sentIdx.size > 0) this.sentIdx.clear();
-
-    if (!isPaused) {
-      for (let i = 0; i < this.pool.length; i++) {
-        if (!this.sentIdx.has(i) && this.pool[i].time_sec <= curT && curT - this.pool[i].time_sec < 2.0) {
-          this.sentIdx.add(i);
-          this._spawn(this.pool[i]);
-        }
-      }
-    }
+    const previousTime = this.lastMediaTime;
+    const jumped = previousTime == null || curT < previousTime - 0.05 || curT - previousTime > 2.0;
+    if (jumped) this.seekTo(curT);
+    const mediaDt = isPaused || jumped ? 0 : Math.min(0.25, Math.max(0, curT - previousTime));
+    this.lastMediaTime = curT;
 
     ctx.font = `600 ${effSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif`;
     ctx.textBaseline = 'top';
     ctx.globalAlpha = this.opacity;
 
+    if (!isPaused) {
+      while (this.cursor < this.pool.length && this.pool[this.cursor].time_sec <= curT) {
+        const item = this.pool[this.cursor++];
+        if (curT - item.time_sec < 2.0) this._spawn(item);
+      }
+    }
+
     const remaining = [];
     for (const d of this.active) {
-      const tw = ctx.measureText(d.text).width;
+      const tw = this._measureText(d.text);
       if (d.kind === 'top' || d.kind === 'bottom') {
-        if (!isPaused) d.ttl -= dt;
+        if (!isPaused) d.ttl -= mediaDt;
         if (d.ttl <= 0) continue;
         const drawX = Math.max(12, (rect.width - tw) * 0.5);
         ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
@@ -252,7 +302,7 @@ export class DanmakuOverlay {
         continue;
       }
 
-      if (!isPaused) d.x -= d.speed * this.speedScale * dt;
+      if (!isPaused) d.x -= d.speed * this.speedScale * mediaDt;
       if (d.x + tw < -40) continue;
 
       ctx.shadowColor = 'rgba(0, 0, 0, 0.82)';

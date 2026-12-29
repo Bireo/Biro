@@ -1,0 +1,505 @@
+{
+  "timestamp_utc": "2026-12-28T08:30:14Z",
+  "module_sha256": {
+    "player-webgl.js": "e4b4be013558473e81ee444fb3d163bd6c80432094b20133c59b9ce77340a44f",
+    "player-neural-sr.js": "40fafd006d8a3f0c27f31ba8ce7636fc2d6b264935df38fe2a5113eee06bcf2c",
+    "gpu-frame-scheduler.js": "5987bdc3dfe3a18ffb2e60f0de76ee41f87c4c593b58e4a547eff5d638c7962f"
+  },
+  "trials": [
+    {
+      "ok": false,
+      "interp": "off",
+      "sr": "fsr_easu",
+      "observedRafCallbacks": 1208,
+      "beforeStop": {
+        "effectiveSrMode": null,
+        "effectiveInterp": "off",
+        "sourceFps": 24,
+        "presentFps": null,
+        "rafFps": null,
+        "gpuMs": null,
+        "gpuTimingValid": false,
+        "cpuSubmitMs": null,
+        "syntheticFrames": 0,
+        "uniqueVideoFrames": 204,
+        "totalVideoFrames": 211,
+        "droppedVideoFrames": 2,
+        "webglRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "renderW": 300,
+        "renderH": 150,
+        "videoW": 320,
+        "videoH": 180,
+        "webglActive": true,
+        "neuralActive": false,
+        "neuralSupported": false,
+        "neuralModel": "off",
+        "neuralW": 0,
+        "neuralH": 0
+      },
+      "pixelSample": null,
+      "stopped": {
+        "running": false,
+        "rafCancelled": true,
+        "pendingVideoCancelled": true,
+        "telemetry": {
+          "effectiveSrMode": null,
+          "effectiveInterp": "off",
+          "sourceFps": null,
+          "presentFps": null,
+          "rafFps": null,
+          "gpuMs": null,
+          "gpuTimingValid": false,
+          "cpuSubmitMs": null,
+          "syntheticFrames": 0,
+          "uniqueVideoFrames": 0,
+          "totalVideoFrames": 211,
+          "droppedVideoFrames": 2,
+          "webglRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+          "renderW": 300,
+          "renderH": 150,
+          "videoW": 320,
+          "videoH": 180,
+          "webglActive": false,
+          "neuralActive": false,
+          "neuralSupported": false,
+          "neuralModel": "off",
+          "neuralW": 0,
+          "neuralH": 0
+        },
+        "canvasHidden": true
+      },
+      "contextLoss": {
+        "inactive": true,
+        "hidden": true,
+        "gpuMs": null
+      },
+      "page_errors": [],
+      "gpu_messages": []
+    },
+    {
+      "ok": true,
+      "interp": "temporal_smooth",
+      "sr": "fsr_easu",
+      "observedRafCallbacks": 145,
+      "beforeStop": {
+        "effectiveSrMode": "spatial_fsr_fallback",
+        "effectiveInterp": "webgl_optical_flow",
+        "sourceFps": 24,
+        "presentFps": 58,
+        "rafFps": 148,
+        "gpuMs": 0.48,
+        "gpuTimingValid": true,
+        "cpuSubmitMs": 0.27,
+        "syntheticFrames": 35,
+        "uniqueVideoFrames": 25,
+        "totalVideoFrames": 30,
+        "droppedVideoFrames": 0,
+        "webglRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "renderW": 480,
+        "renderH": 270,
+        "videoW": 320,
+        "videoH": 180,
+        "webglActive": true,
+        "neuralActive": false,
+        "neuralSupported": true,
+        "neuralModel": "off",
+        "neuralW": 0,
+        "neuralH": 0
+      },
+      "pixelSample": {
+        "distinctColors": 10,
+        "reads": [
+          [
+            0,
+            255,
+            1,
+            255
+          ],
+          [
+            0,
+            255,
+            0,
+            255
+          ],
+          [
+            25,
+            24,
+            161,
+            255
+          ],
+          [
+            0,
+            0,
+            255,
+            255
+          ],
+          [
+            174,
+            112,
+            225,
+            255
+          ],
+          [
+            0,
+            255,
+            1,
+            255
+          ],
+          [
+            0,
+            255,
+            1,
+            255
+          ],
+          [
+            25,
+            24,
+            161,
+            255
+          ],
+          [
+            0,
+            0,
+            255,
+            255
+          ],
+          [
+            244,
+            1,
+            254,
+            255
+          ],
+          [
+            1,
+            255,
+            1,
+            255
+          ],
+          [
+            6,
+            255,
+            6,
+            255
+          ],
+          [
+            19,
+            21,
+            161,
+            255
+          ],
+          [
+            0,
+            0,
+            255,
+            255
+          ],
+          [
+            255,
+            0,
+            255,
+            255
+          ]
+        ]
+      },
+      "stopped": {
+        "running": false,
+        "rafCancelled": true,
+        "pendingVideoCancelled": true,
+        "telemetry": {
+          "effectiveSrMode": null,
+          "effectiveInterp": "off",
+          "sourceFps": null,
+          "presentFps": null,
+          "rafFps": null,
+          "gpuMs": null,
+          "gpuTimingValid": false,
+          "cpuSubmitMs": null,
+          "syntheticFrames": 0,
+          "uniqueVideoFrames": 0,
+          "totalVideoFrames": 30,
+          "droppedVideoFrames": 0,
+          "webglRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+          "renderW": 480,
+          "renderH": 270,
+          "videoW": 320,
+          "videoH": 180,
+          "webglActive": false,
+          "neuralActive": false,
+          "neuralSupported": true,
+          "neuralModel": "off",
+          "neuralW": 0,
+          "neuralH": 0
+        },
+        "canvasHidden": true
+      },
+      "contextLoss": {
+        "inactive": true,
+        "hidden": true,
+        "gpuMs": null
+      },
+      "page_errors": [],
+      "gpu_messages": []
+    },
+    {
+      "ok": true,
+      "interp": "off",
+      "sr": "anime4k_small",
+      "observedRafCallbacks": 125,
+      "beforeStop": {
+        "effectiveSrMode": "L2 Anime4K Restore-CNN (S)",
+        "effectiveInterp": "off",
+        "sourceFps": 24,
+        "presentFps": 22,
+        "rafFps": 143,
+        "gpuMs": 10.2,
+        "gpuTimingValid": true,
+        "cpuSubmitMs": 12.73,
+        "syntheticFrames": 0,
+        "uniqueVideoFrames": 22,
+        "totalVideoFrames": 30,
+        "droppedVideoFrames": 0,
+        "webglRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        "renderW": 480,
+        "renderH": 270,
+        "videoW": 320,
+        "videoH": 180,
+        "webglActive": true,
+        "neuralActive": true,
+        "neuralSupported": true,
+        "neuralModel": "L2 Anime4K Restore-CNN (S)",
+        "neuralW": 320,
+        "neuralH": 180
+      },
+      "pixelSample": {
+        "distinctColors": 14,
+        "reads": [
+          [
+            35,
+            211,
+            33,
+            255
+          ],
+          [
+            38,
+            219,
+            35,
+            255
+          ],
+          [
+            28,
+            26,
+            115,
+            255
+          ],
+          [
+            1,
+            2,
+            255,
+            255
+          ],
+          [
+            112,
+            152,
+            185,
+            255
+          ],
+          [
+            0,
+            255,
+            0,
+            255
+          ],
+          [
+            1,
+            255,
+            2,
+            255
+          ],
+          [
+            30,
+            28,
+            120,
+            255
+          ],
+          [
+            2,
+            1,
+            253,
+            255
+          ],
+          [
+            254,
+            0,
+            253,
+            255
+          ],
+          [
+            208,
+            255,
+            7,
+            255
+          ],
+          [
+            0,
+            255,
+            6,
+            255
+          ],
+          [
+            28,
+            26,
+            114,
+            255
+          ],
+          [
+            0,
+            1,
+            255,
+            255
+          ],
+          [
+            254,
+            0,
+            253,
+            255
+          ]
+        ]
+      },
+      "stopped": {
+        "running": false,
+        "rafCancelled": true,
+        "pendingVideoCancelled": true,
+        "telemetry": {
+          "effectiveSrMode": null,
+          "effectiveInterp": "off",
+          "sourceFps": null,
+          "presentFps": null,
+          "rafFps": null,
+          "gpuMs": null,
+          "gpuTimingValid": false,
+          "cpuSubmitMs": null,
+          "syntheticFrames": 0,
+          "uniqueVideoFrames": 0,
+          "totalVideoFrames": 30,
+          "droppedVideoFrames": 0,
+          "webglRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+          "renderW": 480,
+          "renderH": 270,
+          "videoW": 320,
+          "videoH": 180,
+          "webglActive": false,
+          "neuralActive": false,
+          "neuralSupported": true,
+          "neuralModel": "off",
+          "neuralW": 0,
+          "neuralH": 0
+        },
+        "canvasHidden": true
+      },
+      "contextLoss": {
+        "inactive": true,
+        "hidden": true,
+        "gpuMs": null
+      },
+      "page_errors": [],
+      "gpu_messages": []
+    },
+    {
+      "mode": "synthetic_roi",
+      "ok": false,
+      "before": {
+        "roi": [
+          254,
+          0,
+          0
+        ],
+        "reference": [
+          0,
+          0,
+          255
+        ],
+        "subtitle": [
+          255,
+          255,
+          255
+        ],
+        "size": [
+          480,
+          270
+        ]
+      },
+      "after": {
+        "roi": [
+          154,
+          0,
+          100
+        ],
+        "reference": [
+          0,
+          0,
+          255
+        ],
+        "subtitle": [
+          255,
+          255,
+          255
+        ],
+        "size": [
+          480,
+          270
+        ]
+      },
+      "manualRoiActive": true,
+      "centerErrorToOwnBackgroundBefore": 509,
+      "centerErrorToOwnBackgroundAfter": 309,
+      "unchangedSubtitleL1": 0,
+      "unchangedBackgroundL1": 0,
+      "scope": "one opaque synthetic patch on uniform ground + separated subtitle marker; not arbitrary watermark recovery or content removal",
+      "sr": "synthetic_roi",
+      "interp": "off",
+      "page_errors": [],
+      "gpu_messages": []
+    },
+    {
+      "ok": false,
+      "reason": "Baseline synthetic overlay or subtitle marker not visible",
+      "before": {
+        "roi": [
+          183,
+          0,
+          20
+        ],
+        "reference": [
+          0,
+          0,
+          255
+        ],
+        "subtitle": [
+          255,
+          255,
+          255
+        ],
+        "size": [
+          480,
+          270
+        ]
+      },
+      "sr": "known_alpha",
+      "interp": "off",
+      "page_errors": [],
+      "gpu_messages": []
+    }
+  ],
+  "measurement": "Real headless WebGL2 product framebuffer smoke. Not screen scanout, true hardware VSR, Film IQ score or throughput.",
+  "fixture": {
+    "sha256": "8110d0c99f1463880e11ab2654f71170963fc5ac81583361e4480dc188c22632",
+    "frames": 36,
+    "own_alpha_sha256": "af674c359ce7dc07e5b0df286cf55ceba3e59fb39b9f2b797d2cb14fa8660801",
+    "own_overlay_sha256": "9cb5130f1ebe7391fe0a127eeb10549d64d7bd16b7ffadc6b008835aa67f1f02"
+  },
+  "browser": {
+    "channel": "msedge",
+    "version": "159.0.4402.78"
+  },
+  "ok": false
+}

@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{OnceLock,atomic::{AtomicBool,AtomicUsize,Ordering}};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
@@ -488,6 +488,19 @@ fn run_ffmpeg_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
 ) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    run_ffmpeg_owned(cmd,timeout,None,None)
+}
+fn drain_bounded<R:Read>(pipe:Option<R>)->(Vec<u8>,bool){
+    const CAP:usize=8*1024*1024;
+    let mut bytes=Vec::new();let mut overflow=false;
+    if let Some(mut r)=pipe {
+        let mut buf=[0u8;8192];
+        while let Ok(n)=r.read(&mut buf){if n==0{break;}let keep=n.min(CAP.saturating_sub(bytes.len()));bytes.extend_from_slice(&buf[..keep]);overflow |= keep<n;}
+    }
+    (bytes,overflow)
+}
+pub(crate) fn run_ffmpeg_owned(cmd:&mut Command,timeout:Duration,cancel:Option<&AtomicBool>,spawn_count:Option<&AtomicUsize>)->Result<(bool,Vec<u8>,Vec<u8>),String>{
+    if cancel.is_some_and(|c|c.load(Ordering::Relaxed)){return Err("cancelled".into());}
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -500,43 +513,34 @@ fn run_ffmpeg_with_timeout(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("启动 FFmpeg 失败: {e}"))?;
+    if let Some(count)=spawn_count{count.fetch_add(1,Ordering::Relaxed);}
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let out_handle=std::thread::spawn(move||drain_bounded(stdout_pipe));
+    let err_handle=std::thread::spawn(move||drain_bounded(stderr_pipe));
 
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                if start.elapsed() >= timeout || cancel.is_some_and(|c|c.load(Ordering::Relaxed)) {
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => break None,
+            Err(_) => {let _=child.kill();let _=child.wait();break None;},
         }
     };
 
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    let (stdout,out_overflow)=out_handle.join().unwrap_or_default();
+    let (stderr,err_overflow)=err_handle.join().unwrap_or_default();
+    if cancel.is_some_and(|c|c.load(Ordering::Relaxed)){return Err("cancelled".into());}
+    if out_overflow||err_overflow{return Err("FFmpeg output exceeded bound".into());}
 
     match status {
         Some(st) => Ok((st.success(), stdout, stderr)),
@@ -545,25 +549,18 @@ fn run_ffmpeg_with_timeout(
 }
 
 /// Probe available audio and subtitle tracks of a local file or remote stream using FFmpeg.
-pub fn probe_media_tracks(
-    ffmpeg_exe: &Path,
-    source_url: &str,
-    headers: &[(String, String)],
-) -> MediaTrackProbe {
-    let url = source_url.trim();
-    if url.is_empty() || !ffmpeg_exe.is_file() {
-        return MediaTrackProbe::default();
-    }
-
-    let mut cmd = Command::new(ffmpeg_exe);
-    cmd.arg("-hide_banner");
-    apply_ffmpeg_http_args(&mut cmd, url, headers);
-    cmd.args(["-i", url]);
-
-    match run_ffmpeg_with_timeout(&mut cmd, Duration::from_secs(10)) {
-        Ok((_, _, stderr)) => parse_ffmpeg_tracks_stderr(&String::from_utf8_lossy(&stderr)),
-        Err(_) => MediaTrackProbe::default(),
-    }
+pub fn probe_media_tracks(ffmpeg_exe:&Path,source_url:&str,headers:&[(String,String)])->MediaTrackProbe{
+    probe_media_tracks_checked(ffmpeg_exe,source_url,headers,None,None).unwrap_or_default()
+}
+pub(crate) fn probe_media_tracks_checked(ffmpeg_exe:&Path,source_url:&str,headers:&[(String,String)],cancel:Option<&AtomicBool>,spawn_count:Option<&AtomicUsize>)->Result<MediaTrackProbe,String>{
+    let url=source_url.trim();if url.is_empty()||!ffmpeg_exe.is_file(){return Err("tool_or_media_unavailable".into());}
+    let mut cmd=crate::pack_runtime_trust::verified_tool_command(ffmpeg_exe)?;
+    cmd.arg("-hide_banner");apply_ffmpeg_http_args(&mut cmd,url,headers);cmd.args(["-i",url]);
+    let (_,_,stderr)=run_ffmpeg_owned(&mut cmd,Duration::from_secs(10),cancel,spawn_count)?;
+    let text=String::from_utf8_lossy(&stderr);
+    // With only -i ffmpeg exits nonzero (no output specified); require actual input identification.
+    if !text.lines().any(|line|line.starts_with("Input #0,")){return Err("media_probe_failed".into());}
+    Ok(parse_ffmpeg_tracks_stderr(&text))
 }
 
 /// Extract an embedded subtitle stream (`0:<stream_idx>`) as WebVTT via FFmpeg.
@@ -573,6 +570,9 @@ pub fn extract_embedded_subtitle_vtt(
     headers: &[(String, String)],
     stream_idx: usize,
 ) -> Result<String, String> {
+    extract_embedded_subtitle_vtt_checked(ffmpeg_exe,source_url,headers,stream_idx,None)
+}
+pub(crate) fn extract_embedded_subtitle_vtt_checked(ffmpeg_exe:&Path,source_url:&str,headers:&[(String,String)],stream_idx:usize,cancel:Option<&AtomicBool>)->Result<String,String>{
     let url = source_url.trim();
     if url.is_empty() {
         return Err("媒体地址为空".to_string());
@@ -581,7 +581,7 @@ pub fn extract_embedded_subtitle_vtt(
         return Err("未找到 FFmpeg 可执行文件".to_string());
     }
 
-    let mut cmd = Command::new(ffmpeg_exe);
+    let mut cmd=crate::pack_runtime_trust::verified_tool_command(ffmpeg_exe)?;
     cmd.args(["-hide_banner", "-loglevel", "error"]);
     apply_ffmpeg_http_args(&mut cmd, url, headers);
     cmd.args([
@@ -594,7 +594,7 @@ pub fn extract_embedded_subtitle_vtt(
         "pipe:1",
     ]);
 
-    let (ok, stdout, stderr) = run_ffmpeg_with_timeout(&mut cmd, Duration::from_secs(20))?;
+    let (ok, stdout, stderr) = run_ffmpeg_owned(&mut cmd, Duration::from_secs(20),cancel,None)?;
     let text = String::from_utf8_lossy(&stdout).to_string();
     if !ok || text.trim().is_empty() {
         let err_msg = String::from_utf8_lossy(&stderr).trim().to_string();

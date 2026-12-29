@@ -9,17 +9,22 @@
  *  - Q-Bounce Jelly Bottom Tab Bar Physics with pixel-exact offsetLeft/offsetWidth tracking
  */
 
-const TAB_ORDER = ['home', 'all', 'calendar', 'library', 'profile'];
+import { playbackEvidence } from './player-runtime-ui.js';
+import { formatSourceQuality } from './source-evidence-ui.js';
+import { selectMobileEpisodeGroup,episodeIdentity,resolveEpisodeIndex,episodeDisplayLabel } from './player-episode-groups.js';
+
+const TAB_ORDER = ['home', 'all', 'ai_short_drama', 'calendar', 'library', 'profile'];
 
 let ctx = null;
 let activePopoverKind = null; // 'hero' | 'speed' | 'lines' | 'episodes' | 'quality' | 'more' | 'decode' | 'tracks'
 let activeAnchorEl = null;
 let popoverBackTarget = null; // 'more' when navigating into decode/tracks from More
+let activePopoverLayout = null;
 let heroActionItemId = null;
 let heroActionKind = 'movie';
 let isScreenLocked = false;
+let lastUnlockAt=-Infinity;
 let lockHintTimer = null;
-let isFillMode = false;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -38,10 +43,6 @@ function haptic(style = 'light') {
   } catch {
     // ignore
   }
-}
-
-function hasNativeMobileOcr() {
-  return typeof window.__BIRO_NATIVE__?.ocrProbe === 'function';
 }
 
 function isIpadShell() {
@@ -264,14 +265,51 @@ function ensurePopoverDom() {
   pop.id = 'mobilePopover';
   pop.className = 'm-popover lg-surface';
   pop.setAttribute('role', 'menu');
-  pop.addEventListener('pointerdown', (e) => e.stopPropagation());
+  pop.inert = true;
+  pop.setAttribute('aria-hidden','true');
+  pop.addEventListener('pointerdown', (e) => {
+    e.stopPropagation();
+    const line=e.target.closest?.('[data-m-line]');
+    if(activePopoverKind==='lines'&&line&&!line.disabled){
+      clearMobileLinePress();
+      mobileLinePress={pointerId:e.pointerId,key:mobileRenderedLines[Number(line.dataset.mLine)]};
+    }
+  });
+  window.addEventListener('pointerup',(e)=>{
+    if(!mobileLinePress||mobileLinePress.pointerId!==e.pointerId)return;
+    // Actual compatibility click on mobile may arrive after pointer-up.
+    // Keep the pressed identity/list until click (or an absent-click expiry).
+    mobileLineReleaseTimer=setTimeout(()=>clearMobileLinePress(true),500);
+  },{capture:true,passive:true});
+  window.addEventListener('pointercancel',(e)=>{
+    if(mobileLinePress?.pointerId===e.pointerId)clearMobileLinePress(true);
+  },{capture:true,passive:true});
   pop.addEventListener('click', (e) => {
     e.stopPropagation();
     handlePopoverClick(e);
   });
+  pop.addEventListener('input', (e) => {
+    const input=e.target.closest?.('[data-m-brightness-range]');
+    if (!input || activePopoverKind !== 'more') return;
+    e.stopPropagation();
+    if (ctx?.getPlayerBrightnessInfo?.()?.supported) ctx.setPlayerBrightness?.(Number(input.value));
+    updateMobileMorePopover(pop);
+  });
   pop.addEventListener('change', (e) => {
     e.stopPropagation();
     handlePopoverChange(e);
+  });
+  pop.addEventListener('keydown',(e)=>{
+    const current=e.target.closest?.('[data-m-ep-page]');
+    if(!current||!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;
+    const tabs=Array.from(pop.querySelectorAll('[data-m-ep-page]'));
+    if(!tabs.length)return;
+    e.preventDefault();e.stopPropagation();
+    const i=tabs.indexOf(current);
+    const next=e.key==='Home'?0:e.key==='End'?tabs.length-1:e.key==='ArrowRight'?Math.min(tabs.length-1,i+1):Math.max(0,i-1);
+    mobileEpisodePageOverride=Number(tabs[next].dataset.mEpPage);
+    renderEpisodesPopover(activeAnchorEl||$('#mQuickEpBtn'),{replace:true});
+    requestAnimationFrame(()=>$('#mobileEpisodeRanges')?.querySelector('[aria-selected="true"]')?.focus({preventScroll:true}));
   });
 
   document.body.appendChild(layer);
@@ -344,11 +382,23 @@ export function isMobilePopoverOpen() {
 }
 
 export function closeMobileSheet() {
+  const pop = $('#mobilePopover'), anchor = activeAnchorEl;
+  const focused = document.activeElement;
+  const returnKeyboardFocus = Boolean(pop?.contains(focused) && focused?.matches?.(':focus-visible'));
   activePopoverKind = null;
   activeAnchorEl = null;
+  activePopoverLayout = null;
   popoverBackTarget = null;
-  const pop = $('#mobilePopover');
+  clearMobileLinePress();
+  mobileLineRefreshPending=false;
   if (pop) {
+    // Never focus a closed/removed anchor or invoke a touch keyboard.
+    if(returnKeyboardFocus && anchor?.isConnected && !anchor.disabled && anchor.getClientRects().length) {
+      anchor.focus({preventScroll:true});
+    }
+    if(pop.contains(document.activeElement)) document.activeElement?.blur?.();
+    pop.inert = true;
+    pop.setAttribute('aria-hidden','true');
     pop.classList.remove('is-open');
   }
   $('#mobilePopoverLayer')?.classList.remove('is-open');
@@ -364,10 +414,17 @@ function openFloatingPopover(kind, anchorEl, html, { width = 248, prefer = 'abov
   }
   activePopoverKind = kind;
   activeAnchorEl = anchorEl;
+  activePopoverLayout = { width, prefer, kind };
   pop.innerHTML = html;
-  positionPopover(pop, anchorEl, { width, prefer, kind });
+  positionPopover(pop, anchorEl, activePopoverLayout);
   $('#mobilePopoverLayer')?.classList.add('is-open');
-  requestAnimationFrame(() => pop.classList.add('is-open'));
+  const layout = activePopoverLayout;
+  requestAnimationFrame(() => {
+    if(activePopoverLayout !== layout || activePopoverKind !== kind) return;
+    pop.inert = false;
+    pop.removeAttribute('aria-hidden');
+    pop.classList.add('is-open');
+  });
 }
 
 /* ==================== Hero Compact ⋯ Context Menu ==================== */
@@ -421,12 +478,82 @@ function renderSpeedPopover(anchorEl) {
 }
 
 let mobileLinesExpanded = false;
+let mobileRenderedLines = [];
+let mobileLinePress=null;
+let mobileLineReleaseTimer=null;
+let mobileLineRefreshPending=false;
+
+function clearMobileLinePress(refresh=false){
+  clearTimeout(mobileLineReleaseTimer);mobileLineReleaseTimer=null;
+  mobileLinePress=null;
+  if(refresh&&mobileLineRefreshPending){
+    mobileLineRefreshPending=false;refreshMobileLinePopover();
+  }
+}
+
+function mobileStreamKey(stream){
+  // The backend/app canonical key is private to JS; never put URLs/credentials
+  // into data-attributes or use a visual list index as a stream identity.
+  return typeof ctx?.getCanonicalStreamKey==='function' ? ctx.getCanonicalStreamKey(stream)||'' : '';
+}
+function mobileSelectedLineKey(streams){
+  return ctx?.getSelectedStreamKey?.()||mobileStreamKey(streams[ctx?.state?.player?.streamIdx||0]);
+}
+function mobileLinePresentation(st,idx){
+  const shared=ctx?.formatCompactLineDisplay?.(st,idx);
+  return {
+    title:String(shared?.title||st?.label||`线路 ${idx+1}`).replace(/^[✦★•]\s*/, ''),
+    badge:shared?.badge||formatSourceQuality(st),
+  };
+}
+function exactAiPlayerDetail(){
+  const item=ctx?.state?.player?.detail?.item;
+  return Boolean(ctx?.state?.player?.detail?._aiShortExact||item?.ai_short||String(item?.id||'').startsWith('ai-short:'));
+}
+function refreshMobileLinePopover(){
+  if(activePopoverKind!=='lines')return;
+  if(mobileLinePress){mobileLineRefreshPending=true;return;}
+  const pop=$('#mobilePopover');
+  const streams=ctx?.getActiveEpisodeStreams?.()||[];
+  const selected=mobileSelectedLineKey(streams);
+  const signature=streams.map(mobileStreamKey);
+  const changed=signature.length!==mobileRenderedLines.length||signature.some((key,i)=>key!==mobileRenderedLines[i]);
+  if(changed){
+    const oldFocus=pop?.querySelector('[data-m-line]:focus');
+    const focusKey=oldFocus?mobileRenderedLines[Number(oldFocus.dataset.mLine)]:null;
+    const oldScroll=pop?.querySelector('.m-pop-scroll')?.scrollTop||0;
+    renderLinesPopover(activeAnchorEl||$('#mQuickLineBtn'),{replace:true});
+    const nextScroll=pop?.querySelector('.m-pop-scroll');if(nextScroll)nextScroll.scrollTop=oldScroll;
+    if(focusKey)for(const button of pop?.querySelectorAll('[data-m-line]')||[]){if(mobileRenderedLines[Number(button.dataset.mLine)]===focusKey){button.focus({preventScroll:true});break;}}
+    return;
+  }
+  for(const button of pop?.querySelectorAll('[data-m-line]')||[]){
+    const i=Number(button.dataset.mLine);
+    const st=streams[i],key=signature[i],active=Boolean(selected&&key&&selected===key);
+    if(!st)continue;
+    const {title,badge}=mobileLinePresentation(st,i);
+    button.classList.toggle('active',active);
+    if(active){button.setAttribute('aria-current','true');}else{button.removeAttribute('aria-current');}
+    button.disabled=!key||signature.filter(k=>k===key).length!==1;
+    const titleEl=button.querySelector('[data-m-line-label]'),badgeEl=button.querySelector('[data-m-line-badge]');
+    if(titleEl&&titleEl.textContent!==title)titleEl.textContent=title;
+    const text=active?'✓':badge;
+    if(badgeEl&&badgeEl.textContent!==text)badgeEl.textContent=text;
+    const a11y=title+(active?' · 当前线路':' · '+badge);
+    if(button.getAttribute('aria-label')!==a11y)button.setAttribute('aria-label',a11y);
+  }
+  // If automatic failover selected a folded source, reveal just that row.
+  if(selected&&!Array.from(pop?.querySelectorAll('[data-m-line]')||[]).some(b=>mobileRenderedLines[Number(b.dataset.mLine)]===selected)
+      && signature.includes(selected))renderLinesPopover(activeAnchorEl||$('#mQuickLineBtn'),{replace:true});
+}
 
 function renderLinesPopover(anchorEl, { replace = false } = {}) {
   if (!ctx) return;
   popoverBackTarget = null;
   const streams = ctx.getActiveEpisodeStreams();
-  const curIdx = ctx.state.player.streamIdx || 0;
+  mobileRenderedLines=streams.map(mobileStreamKey);
+  const selected=mobileSelectedLineKey(streams);
+  const curIdx=selected?mobileRenderedLines.indexOf(selected):-1;
   const limit = 8;
   const needsFold = streams.length > limit;
   const visibleIndices = [];
@@ -436,7 +563,7 @@ function renderLinesPopover(anchorEl, { replace = false } = {}) {
     for (let i = 0; i < Math.min(limit, streams.length); i++) visibleIndices.push(i);
     if (curIdx >= limit && curIdx < streams.length) visibleIndices.push(curIdx);
   }
-  const hiddenCount = Math.max(0, streams.length - limit);
+  const hiddenCount = Math.max(0,streams.length-limit-(curIdx>=limit&&curIdx<streams.length?1:0));
   openFloatingPopover(
     'lines',
     anchorEl,
@@ -445,11 +572,12 @@ function renderLinesPopover(anchorEl, { replace = false } = {}) {
       ${visibleIndices
         .map((idx) => {
           const st = streams[idx];
-          const lbl = String(st.label || `线路 ${idx + 1}`).replace(/^[✦★•]\s*/, '');
-          const qual = String(st.quality || '').split(/[·\s]/)[0] || '';
-          return `<button class="m-menu-item ${idx === curIdx ? 'active' : ''}" data-m-line="${idx}">
-              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(lbl)}</span>
-              <span style="font-size:10.5px;opacity:0.72;flex-shrink:0;margin-left:6px">${idx === curIdx ? '✓' : esc(qual)}</span>
+          const {title,badge}=mobileLinePresentation(st,idx);
+          const key=mobileRenderedLines[idx],active=Boolean(key&&selected===key);
+          const disabled=!key||mobileRenderedLines.filter(k=>k===key).length!==1;
+          return `<button class="m-menu-item ${active?'active':''}" type="button" data-m-line="${idx}" ${active?'aria-current="true"':''} ${disabled?'disabled':''} aria-label="${esc(title+(active?' · 当前线路':' · '+badge))}">
+              <span data-m-line-label style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(title)}</span>
+              <span data-m-line-badge style="font-size:10.5px;opacity:0.72;flex-shrink:0;margin-left:6px">${active?'✓':esc(badge)}</span>
             </button>`;
         })
         .join('')}
@@ -460,7 +588,7 @@ function renderLinesPopover(anchorEl, { replace = false } = {}) {
             }</button>`
           : ''
       }
-      <button class="m-menu-item" data-m-enrich-lines="1" style="justify-content:center;color:#60a5fa;font-size:12px;font-weight:600">✦ 补搜全站更多优选源</button>
+      ${exactAiPlayerDetail()?'':'<button class="m-menu-item" data-m-enrich-lines="1" style="justify-content:center;color:#60a5fa;font-size:12px;font-weight:600">补充线路</button>'}
     </div>`,
     { width: 236, prefer: 'above', replace }
   );
@@ -469,6 +597,9 @@ function renderLinesPopover(anchorEl, { replace = false } = {}) {
 let mobileEpCloudMode = false;
 let mobileCloudFolder = '';
 let mobileCloudVisibleFiles = [];
+let mobileEpisodeSelection=null;
+let mobileEpisodePageOverride=null;
+let mobileEpisodeListRef=null;
 
 function renderEpisodesPopover(anchorEl, { replace = false } = {}) {
   if (!ctx) return;
@@ -540,64 +671,163 @@ function renderEpisodesPopover(anchorEl, { replace = false } = {}) {
   }
 
   const curIdx = ctx.state.player.episodeIdx || 0;
-  const cloudSwitch = hasCloud
-    ? `<button type="button" class="m-pop-link" data-m-ep-mode="cloud">网盘目录</button>`
-    : `<span class="m-pop-hint">第 ${curIdx + 1} 集</span>`;
+  const mediaId=String(ctx.state.player.detail?.item?.id || '');
+  const reverse=Boolean(ctx.state.player.epReverse);
+  mobileEpisodeSelection=selectMobileEpisodeGroup({episodes:eps,currentIndex:curIdx,mediaId,reverse,
+    previous:mobileEpisodeSelection,reopen:!replace,pageOverride:mobileEpisodePageOverride,
+    buildChunks:typeof ctx.buildEpisodeChunks==='function'?ctx.buildEpisodeChunks:undefined});
+  mobileEpisodePageOverride=null;
+  mobileEpisodeListRef=eps;
+  const group=mobileEpisodeSelection;
+  const cloudSwitch=hasCloud?`<button type="button" class="m-pop-link" data-m-ep-mode="cloud">网盘目录</button>`:'';
   openFloatingPopover(
     'episodes',
     anchorEl,
     `<div class="m-pop-scroll">
-      <div class="m-pop-label"><span>选集 (${eps.length})</span>${cloudSwitch}</div>
-      <div class="m-ep-grid">
-        ${eps
-          .map((ep, idx) => {
-            const lbl = String(ep.episode ?? idx + 1).padStart(2, '0');
-            return `<button class="m-chip ${idx === curIdx ? 'active' : ''}" data-m-play-ep="${idx}" style="text-align:center;padding:7px 2px">${esc(lbl)}</button>`;
-          })
-          .join('')}
+      <div class="m-pop-label"><span>选集 (${eps.length})</span><span class="m-ep-header-actions">${cloudSwitch}<button class="m-pop-link" type="button" data-m-ep-sort aria-label="切换分集顺序">${reverse?'倒序 ↓':'正序 ↑'}</button></span></div>
+      ${group.chunks.length>1?`<div class="m-ep-ranges" id="mobileEpisodeRanges" role="tablist" aria-label="分集范围">
+        ${group.chunks.map((ch,i)=>`<button type="button" class="m-chip ${i===group.page?'active':''}" data-m-ep-page="${i}" role="tab" aria-selected="${i===group.page}" tabindex="${i===group.page?0:-1}" aria-controls="mobileEpisodeGrid">${esc(ch.label)}</button>`).join('')}
+      </div>`:''}
+      <div class="m-ep-grid" id="mobileEpisodeGrid" aria-label="分集列表">
+        ${group.selected.indices.map(idx=>{
+          const ep=eps[idx];const key=episodeIdentity(ep);
+          return `<button type="button" class="m-chip ${idx===curIdx?'active':''}" data-m-play-ep="${idx}" data-m-episode-id="${esc(key||'')}" aria-current="${idx===curIdx?'true':'false'}" ${key?'':'disabled'} title="${esc(ep?.title||'')}">${esc(episodeDisplayLabel(ep,idx))}</button>`;
+        }).join('')}
       </div>
     </div>`,
-    { width: 262, prefer: 'above', replace }
+    {width:262,prefer:'above',replace}
   );
+  requestAnimationFrame(()=>{
+    const ranges=$('#mobileEpisodeRanges');const active=ranges?.querySelector('.active');
+    if(ranges&&active){const ar=active.getBoundingClientRect(),rr=ranges.getBoundingClientRect();ranges.scrollLeft=Math.max(0,ranges.scrollLeft+ar.left-rr.left+ar.width/2-ranges.clientWidth/2);}
+  });
 }
 
 /* ==================== Dedicated Quality & Audio Panel (Phone FSR vs iPad Silicon) ==================== */
 function getTouchSrKey(sr) {
   if (!sr || sr === 'off') return 'off';
-  if (sr === 'fsr_easu' || sr === 'cas_light') return 'fsr_easu';
-  if (isIpadShell()) {
-    return 'anime4k_medium';
-  }
-  return 'fsr_easu';
+  if (sr === 'fsr_easu') return sr;
+  if (isIpadShell()&&sr==='anime4k_medium') return sr;
+  // A precise advanced request cannot be shown as a different algorithm.
+  return sr;
 }
 
 function applyTouchSuperRes(nextVal) {
-  if (!ctx) return;
-  const allowed = isIpadShell()
-    ? ['off', 'fsr_easu', 'anime4k_medium']
-    : ['off', 'fsr_easu'];
-  const safeVal = allowed.includes(nextVal) ? nextVal : 'off';
-
-  // AMD FSR 1.0 co-runs cleanly alongside Watermark Purification; only pause WM for heavier iPad neural SR
-  const hadWm =
-    safeVal === 'anime4k_medium' &&
-    (ctx.state.player.enhancement?.purify?.watermark_mode || 'off') !== 'off';
-  if (hadWm) {
-    ctx.setWatermarkMode('off');
+  if(!ctx||typeof ctx.requestAdvancedMode!=='function')return false;
+  const allowed=isIpadShell()?['off','fsr_easu','anime4k_medium']:['off','fsr_easu'];
+  // Invalid/locked/pending requests cannot mutate enhancement, net purification
+  // or interpolation; the shared dispatcher owns exact mode authorization.
+  if(!allowed.includes(nextVal))return false;
+  const choice=getMobileAdvancedMode('super_res',nextVal);
+  if(!choice.enabled||choice.pending)return false;
+  try{
+    const result=ctx.requestAdvancedMode('super_res',nextVal);
+    Promise.resolve(result).catch(()=>ctx.showGestureToast?.('切换失败，保留当前画面',1200)).finally(refreshMobilePlayerUi);
+    return result;
+  }catch{
+    ctx.showGestureToast?.('切换失败，保留当前画面',1200);return false;
   }
-  ctx.state.player.enhancement.interp = 'off';
-  ctx.setEnhancementField('super_res', safeVal);
+}
 
-  if (hadWm) {
-    ctx.showGestureToast('已开启影院超分（已暂停去水印保持满帧）', 1700);
-  } else if (safeVal === 'fsr_easu') {
-    ctx.showGestureToast('已开启 AMD FSR 1.0 超分', 1200);
-  } else if (safeVal === 'anime4k_medium') {
-    ctx.showGestureToast('已开启影院超分', 1300);
-  } else {
-    ctx.showGestureToast('已切回原画', 1100);
+function getMobilePlaybackEvidence() {
+  const video = $('#cinemaVideo');
+  let tel=null,route=null,quality=null;
+  try { tel=window.__cinemaWebgl?.getTelemetry?.() || null; } catch {}
+  try { route=ctx?.getDecodeRouteInfo?.()?.active; } catch {}
+  try { quality=typeof video?.getVideoPlaybackQuality === 'function' ? video.getVideoPlaybackQuality() : null; } catch {}
+  const mode = !ctx?.state?.player?.open ? 'idle' : route === 'webcodecs_hw' ? 'webcodecs' : tel?.webglActive === true ? 'webgl' : 'web';
+  return playbackEvidence({mode, request:ctx?.state?.player?.enhancement || {}, webgl:tel, quality, packs:ctx?.state?.packsData?.packs});
+}
+function mobileEvidenceHtml() {
+  const e=getMobilePlaybackEvidence();
+  return `<details class="m-runtime-evidence" id="mobileRuntimeEvidence">
+    <summary>本次播放诊断</summary>
+    <dl>${[['播放','route'],['超分','sr'],['插帧','interp'],['输出','resolution'],['色彩','hdr'],['画帧','frames'],['耗时','timing']].map(([label,key])=>`<dt>${label}</dt><dd data-m-evidence="${key}">${esc(e[key])}</dd>`).join('')}</dl>
+  </details>`;
+}
+const MOBILE_ADVANCED_MODES = Object.freeze({
+  super_res: [["off", "关闭"], ["fsr_easu", "FSR EASU"], ["cas_light", "CAS"], ["art_cnn_c4_f16", "ArtCNN C4F16"], ["art_cnn_c4_f32", "ArtCNN C4F32"], ["anime4k_small", "Anime4K S"], ["anime4k_medium", "Anime4K M"], ["anime4k_large", "Anime4K L"], ["rtx_vsr", "RTX VSR"], ["real_esrgan_onnx", "APISR ×2"], ["span_onnx", "SPAN ×2"], ["animejanai_onnx", "AnimeJaNai"]],
+  interp: [["off", "原帧率"], ["temporal_smooth", "引擎平滑"], ["rife_v4_25_lite", "RIFE 4.25 Lite"], ["rife_v4_26_heavy", "RIFE 4.26 Heavy"]],
+});
+
+function getMobileAdvancedMode(field,key) {
+  try {
+    const state=ctx?.getAdvancedModeState?.(field,key);
+    if(state&&typeof state==='object')return {
+      enabled:state.enabled===true&&typeof ctx?.requestAdvancedMode==='function',
+      selected:state.selected===true,
+      pending:state.pending===true,
+      retryable:state.retryable===true,
+      reason:String(state.reason||(!state.enabled?'当前设备或线路不可用':'')).slice(0,160),
+    };
+  }catch{}
+  return {enabled:false,selected:false,pending:false,retryable:false,reason:'等待能力检测'};
+}
+function mobileAdvancedSummary() {
+  const parts=[];
+  for(const [field,options] of Object.entries(MOBILE_ADVANCED_MODES)){
+    for(const [key,label] of options){
+      const s=getMobileAdvancedMode(field,key);
+      if(s.pending)parts.push(label+' · 切换中');
+      else if(s.selected)parts.push(label+(s.enabled?' · 已请求':' · 不可用'));
+    }
   }
-  refreshMobilePlayerUi();
+  return parts.join(' / ')||'等待能力检测';
+}
+function mobileAdvancedRow(field,id,label,attribute) {
+  return `<div class="m-pop-label"><span>${label}</span></div>
+    <div class="m-pop-chips" id="${id}" role="group" aria-label="${label}">${MOBILE_ADVANCED_MODES[field].map(([key,name])=>{
+      const s=getMobileAdvancedMode(field,key);
+      const hint=s.pending?'切换中':s.enabled?'请求 '+name:s.reason;
+      return `<button class="m-chip ${s.selected?'active':''}" type="button" data-${attribute}="${key}" aria-pressed="${s.selected}" aria-disabled="${!s.enabled||s.pending}" ${!s.enabled||s.pending?'disabled':''} aria-label="${esc(name+'：'+hint)}" title="${esc(hint)}">${name}</button>`;
+    }).join('')}</div>`;
+}
+function canRetryMobileAdvancedModes() {
+  return typeof ctx?.retryAdvancedModes==='function'&&Object.entries(MOBILE_ADVANCED_MODES)
+    .some(([field,opts])=>opts.some(([key])=>getMobileAdvancedMode(field,key).retryable));
+}
+function mobileAdvancedModeHtml() {
+  return `<details class="m-runtime-evidence" id="mobileAdvancedEngine">
+    <summary>引擎微调</summary>
+    ${mobileAdvancedRow('super_res','mobileAdvancedSrModeRow','超分算法','m-sr-mode')}
+    ${mobileAdvancedRow('interp','mobileAdvancedInterpModeRow','插帧算法','m-interp-mode')}
+    <div class="m-pop-hint" data-mobile-advanced-status role="status">${esc(mobileAdvancedSummary())}</div>
+    <div data-mobile-advanced-retry-row ${canRetryMobileAdvancedModes()?'':'hidden'}><button class="m-chip" type="button" data-m-advanced-retry>重新检测</button></div>
+  </details>`;
+}
+function updateMobileAdvancedModes(pop) {
+  for(const [field,attr] of [['super_res','data-m-sr-mode'],['interp','data-m-interp-mode']]){
+    for(const b of pop.querySelectorAll('['+attr+']')){
+      const key=b.getAttribute(attr);
+      const label=MOBILE_ADVANCED_MODES[field].find(([id])=>id===key)?.[1];
+      if(!label)continue;
+      const s=getMobileAdvancedMode(field,key);
+      const hint=s.pending?'切换中':s.enabled?'请求 '+label:s.reason;
+      b.classList.toggle('active',s.selected);
+      const disabled=!s.enabled||s.pending;if(b.disabled!==disabled)b.disabled=disabled;
+      for(const [name,value] of [['aria-pressed',String(s.selected)],['aria-disabled',String(!s.enabled||s.pending)],['aria-label',label+'：'+hint],['title',hint]]) {
+        if(b.getAttribute(name)!==value)b.setAttribute(name,value);
+      }
+    }
+  }
+  const retryRow=pop.querySelector('[data-mobile-advanced-retry-row]');
+  if(retryRow)retryRow.hidden=!canRetryMobileAdvancedModes();
+  const status=pop.querySelector('[data-mobile-advanced-status]');
+  const value=mobileAdvancedSummary();
+  if(status&&status.textContent!==value)status.textContent=value;
+}
+
+function getMobileQualityRequestHint(srKey) {
+  const key=ctx?.state?.player?.enhancement?.super_res||srKey;
+  const label=MOBILE_ADVANCED_MODES.super_res.find(([id])=>id===key)?.[1];
+  return key==='off'?'原画请求':label?'请求 '+label:'待检测';
+}
+
+function mobileTouchSrButton(val,label,selectedKey) {
+  const s=getMobileAdvancedMode('super_res',val);
+  const disabled=!s.enabled||s.pending;
+  const hint=s.pending?'切换中':s.enabled?'请求 '+label:s.reason;
+  return `<button class="m-chip ${selectedKey===val?'active':''}" type="button" data-m-sr="${val}" aria-pressed="${selectedKey===val}" aria-disabled="${disabled}" ${disabled?'disabled':''} aria-label="${esc(label+'：'+hint)}" title="${esc(hint)}">${esc(label)}</button>`;
 }
 
 function buildQualityPopoverHtml() {
@@ -619,15 +849,7 @@ function buildQualityPopoverHtml() {
         ['fsr_easu', 'FSR'],
       ];
 
-  const srHint = isIpad
-    ? srKey === 'off'
-      ? '原画直通'
-      : srKey === 'fsr_easu'
-        ? 'AMD FSR 1.0'
-        : 'Apple Silicon 加速'
-    : srKey === 'fsr_easu'
-      ? 'AMD FSR 1.0'
-      : '原画省电';
+  const srHint=getMobileQualityRequestHint(srKey);
 
   return `
     <div class="m-pop-scroll">
@@ -639,16 +861,16 @@ function buildQualityPopoverHtml() {
                 <span>原画对比</span>
                 <span class="ios-switch sm"><input type="checkbox" data-m-toggle="split_compare" ${splitOn ? 'checked' : ''} /><i></i></span>
               </label>`
-            : `<span class="m-pop-hint">${esc(srHint)}</span>`
+            : `<span class="m-pop-hint" data-m-quality-request>${esc(srHint)}</span>`
         }
       </div>
 
-      <div class="m-pop-label"><span>${isIpad ? '画质增强' : '清晰度'}</span>${isIpad ? `<span class="m-pop-hint">${esc(srHint)}</span>` : ''}</div>
+      <div class="m-pop-label"><span>${isIpad ? '画质增强' : '清晰度'}</span>${isIpad ? `<span class="m-pop-hint" data-m-quality-request>${esc(srHint)}</span>` : ''}</div>
       <div class="m-pop-chips">
         ${srOpts
           .map(
             ([val, lbl]) =>
-              `<button class="m-chip ${srKey === val ? 'active' : ''}" type="button" data-m-sr="${val}">${lbl}</button>`
+              mobileTouchSrButton(val,lbl,srKey)
           )
           .join('')}
       </div>
@@ -663,7 +885,7 @@ function buildQualityPopoverHtml() {
         ]
           .map(
             ([val, lbl]) =>
-              `<button class="m-chip ${enh.lut === val ? 'active' : ''}" type="button" data-m-lut="${val}">${lbl}</button>`
+              `<button class="m-chip ${enh.lut === val ? 'active' : ''}" type="button" data-m-lut="${val}" aria-pressed="${enh.lut===val}">${lbl}</button>`
           )
           .join('')}
       </div>
@@ -677,16 +899,17 @@ function buildQualityPopoverHtml() {
         ]
           .map(
             ([val, lbl]) =>
-              `<button class="m-chip ${audioKey === val ? 'active' : ''}" type="button" data-m-audio-dsp="${val}">${lbl}</button>`
+              `<button class="m-chip ${audioKey === val ? 'active' : ''}" type="button" data-m-audio-dsp="${val}" aria-pressed="${audioKey===val}">${lbl}</button>`
           )
           .join('')}
       </div>
 
       <div class="m-pop-label"><span>画面比例</span></div>
       <div class="m-pop-chips">
-        <button class="m-chip ${!isFillMode ? 'active' : ''}" type="button" data-m-fit="contain">适应</button>
-        <button class="m-chip ${isFillMode ? 'active' : ''}" type="button" data-m-fit="cover">满屏</button>
+        ${[['contain','适应','等比完整'],['cover','填充','等比裁切'],['fill','铺满','拉伸画面']].map(([mode,label,hint])=>`<button class="m-chip ${getMobileVideoFitMode()===mode?'active':''}" type="button" data-m-fit="${mode}" aria-pressed="${getMobileVideoFitMode()===mode}" aria-label="${label}：${hint}">${label}</button>`).join('')}
       </div>
+      ${mobileAdvancedModeHtml()}
+      ${mobileEvidenceHtml()}
     </div>
   `;
 }
@@ -705,17 +928,17 @@ function getDecodeShortLabel(info) {
   const map = {
     auto: '智能最优',
     browser_native: '原生直解',
-    hls_mse: 'MSE 硬解',
+    hls_mse: 'Hls.js MSE',
     webcodecs_hw: 'WebCodecs',
     hls_compat: 'AAC 流畅流',
-    remux_aac: '无损 Remux',
-    ffmpeg_transcode: '全能软解',
+    remux_aac: '兼容封装',
+    ffmpeg_transcode: '兼容转码',
   };
   return map[info?.route] || map[info?.active] || '智能最优';
 }
 
-function buildMorePopoverHtml() {
-  if (!ctx) return '';
+function readMobileMoreState() {
+  if (!ctx) return null;
   const s = ctx.state;
   const enh = s.player.enhancement || {};
   const pur = enh.purify || {};
@@ -724,8 +947,8 @@ function buildMorePopoverHtml() {
   const roiCnt = pur.fallback_rois?.length || 0;
   const purifySummary = wmActive
     ? isIpadShell()
-      ? '无损去混合'
-      : '极速无痕'
+      ? '物理逆混合'
+      : '局部校正'
     : roiCnt > 0
       ? `手动框选(${roiCnt})`
       : pur.clean_hls_ads !== false
@@ -751,15 +974,29 @@ function buildMorePopoverHtml() {
       ? `${dmCount} 条弹幕`
       : '自动匹配';
 
+  const rawBrightness=ctx.getPlayerBrightnessInfo?.() || { supported:false,pct:100 };
+  const native=rawBrightness.mode==='native';
+  const supported=rawBrightness.supported===true;
+  const min=native?-50:50,max=native?30:130;
+  const rawValue=Number(rawBrightness.value??rawBrightness.pct??(native?0:100));
+  const value=Math.min(max,Math.max(min,Number.isFinite(rawValue)?Math.round(rawValue):(native?0:100)));
+  const brightness={supported,min,max,value,display:rawBrightness.display??(supported?`${value}%`:'原生不可调'),hint:rawBrightness.hint??(supported?'仅调整播放画面，不改变系统亮度':'当前原生输出不支持软件亮度调节')};
+  return { s, wmActive, roiCnt, purifySummary, decodeSummary, tracksSummary, dmBadgeText, brightness };
+}
+function escapeBrightnessText(s) {
+  return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+}
+function buildMorePopoverHtml() {
+  const info = readMobileMoreState();
+  if (!info) return '';
+  const { s, wmActive, roiCnt, purifySummary, decodeSummary, tracksSummary, dmBadgeText, brightness } = info;
   return `
     <div class="m-pop-scroll">
       <div class="m-pop-top-bar">
         <span class="m-pop-title">更多设置</span>
       </div>
 
-      ${
-        isPhonePortrait()
-          ? `<div class="m-more-quick-strip">
+      <div class="m-more-quick-strip" data-m-more-quick${isPhonePortrait() ? '' : ' hidden'}>
               <button class="m-quick-action-tile" type="button" data-m-action="pip">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                   <rect x="3" y="4" width="18" height="15" rx="2.5"></rect>
@@ -774,25 +1011,28 @@ function buildMorePopoverHtml() {
                 </svg>
                 <span>锁屏</span>
               </button>
-            </div>`
-          : ''
-      }
+      </div>
 
       <div class="m-settings-group">
         <button class="m-nav-row" type="button" data-m-open-purify="1">
-          <span class="m-nav-row-title">画面净化${wmActive || roiCnt > 0 ? '<span class="m-purify-dot"></span>' : ''}</span>
-          <span class="m-nav-row-val">${esc(purifySummary)} ›</span>
+          <span class="m-nav-row-title">画面净化<span class="m-purify-dot" data-m-more-purify-dot${wmActive || roiCnt > 0 ? '' : ' hidden'}></span></span>
+          <span class="m-nav-row-val" data-m-more-summary="purify">${esc(purifySummary)} ›</span>
         </button>
         <button class="m-nav-row" type="button" data-m-open-decode="1">
           <span class="m-nav-row-title">解码与引擎</span>
-          <span class="m-nav-row-val">${esc(decodeSummary)} ›</span>
+          <span class="m-nav-row-val" data-m-more-summary="decode">${esc(decodeSummary)} ›</span>
         </button>
         <button class="m-nav-row" type="button" data-m-open-tracks="1">
           <span class="m-nav-row-title">字幕与音轨</span>
-          <span class="m-nav-row-val">${esc(tracksSummary)} ›</span>
+          <span class="m-nav-row-val" data-m-more-summary="tracks">${esc(tracksSummary)} ›</span>
         </button>
       </div>
 
+      <div class="m-settings-group m-more-brightness-group">
+        <div class="m-brightness-top"><label for="mMoreBrightnessRange">画面亮度</label><span id="mMoreBrightnessVal" data-m-brightness-val>${escapeBrightnessText(brightness.display)}</span></div>
+        <input id="mMoreBrightnessRange" class="m-brightness-range" data-m-brightness-range type="range" min="${brightness.min}" max="${brightness.max}" step="1" value="${brightness.value}" aria-label="软件画面亮度" aria-valuetext="${escapeBrightnessText(brightness.display)}" aria-disabled="${!brightness.supported}" ${brightness.supported ? '' : 'disabled'} />
+        <div class="m-pop-hint" data-m-brightness-hint>${escapeBrightnessText(brightness.hint)}</div>
+      </div>
       <div class="m-pop-label"><span>定时关闭</span></div>
       <div class="m-pop-chips">
         ${[
@@ -828,13 +1068,156 @@ function buildMorePopoverHtml() {
         <div class="m-pop-row">
           <div>
             <div>弹幕源</div>
-            <div class="m-pop-hint">${esc(dmBadgeText)}</div>
+            <div class="m-pop-hint" data-m-more-summary="danmaku">${esc(dmBadgeText)}</div>
           </div>
           <button class="m-chip" type="button" data-m-import-xml="1">导入 XML</button>
         </div>
       </div>
     </div>
   `;
+}
+
+
+const MOBILE_PURIFY_BUTTONS=new Set(['btnOwnedCardScan','btnOwnedCardKeepOriginal','btnPurifyCompatOriginal','btnPurifyReturnNative','btnReloadRawStream']);
+const MOBILE_PURIFY_CHECKS=new Set(['ownedCardConsent','purifyHlsAuthorizedCurrent']);
+const MOBILE_PURIFY_STATES=['idle','detecting','candidate','skipped','original','blocked','error','calibrating','armed'];
+function buildMobileOwnedAutomationHtml(){
+  return "<div class=\"purify-auto-stack\" id=\"mobilePurifyOwnedAutomation\" aria-label=\"本次片源自动净化\">\n  <div class=\"purify-auto-card\">\n    <div class=\"purify-auto-heading\"><span class=\"purify-auto-icon-box\"><svg class=\"purify-auto-icon\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><rect x=\"3\" y=\"5\" width=\"18\" height=\"14\" rx=\"3\"/><path d=\"M9 9l4 3-4 3V9Zm7 0v6\"/></svg></span><div><strong>整屏插播卡</strong><span>只跳过有证片段</span></div></div>\n    <label class=\"purify-auto-consent\"><input type=\"checkbox\" data-m-purify-proxy-check=\"ownedCardConsent\" autocomplete=\"off\" aria-describedby=\"mobileOwnedCardScope\"/><span>授权处理当前本地片源</span></label>\n    <div class=\"purify-auto-actions\"><button class=\"m-chip\" data-m-purify-proxy-button=\"btnOwnedCardScan\" type=\"button\" disabled>检测并跳过</button><button class=\"m-chip\" data-m-purify-proxy-button=\"btnOwnedCardKeepOriginal\" type=\"button\" disabled>停止 · 原片</button></div>\n    <p class=\"purify-auto-status\" data-m-purify-mirror-status=\"ownedCardStatus\" data-state=\"idle\" role=\"status\" aria-live=\"polite\">未启用 · 保持原片</p>\n    <p class=\"purify-auto-note\" id=\"mobileOwnedCardScope\">整屏检测目前仅 Windows 已授权本地原片；手机/iPad 暂未验证，保留原片。</p>\n  </div>\n  <div class=\"purify-auto-card\">\n    <div class=\"purify-auto-heading\"><span class=\"purify-auto-icon-box\"><svg class=\"purify-auto-icon\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3\"/><rect x=\"8\" y=\"8\" width=\"8\" height=\"8\" rx=\"2.5\"/></svg></span><div><strong>局部叠层校正</strong><span>复杂背景 · 最小有证区域</span></div></div>\n    <details class=\"m-runtime-evidence purify-auto-disclosure\"><summary><span>选择无叠层对照素材</span></summary><div class=\"purify-reference-form\">\n      <p class=\"purify-auto-note\" id=\"mobileOwnedMaskScope\">暂停短本地片段，选同场景干净视频与原色。仅限自有或获准编辑，非署名／版权／平台标识。</p>\n      <label class=\"purify-auto-field\"><span>干净对照视频</span><input type=\"file\" data-m-mask-field=\"reference\" accept=\"video/*\" aria-describedby=\"mobileOwnedMaskScope\"/></label>\n      <label class=\"purify-auto-field purify-auto-color\"><span>已知叠层原色</span><input type=\"color\" data-m-mask-field=\"color\" value=\"#d3398f\"/></label>\n      <label class=\"purify-auto-consent\"><input data-m-mask-field=\"consent\" type=\"checkbox\" autocomplete=\"off\" aria-describedby=\"mobileOwnedMaskScope\"/><span>确认当前片源及对照均获授权</span></label>\n      <button class=\"m-chip purify-auto-full\" data-m-mask-action=\"start\" type=\"button\" disabled>检测并预览</button>\n    </div></details>\n    <div class=\"purify-auto-footer\"><p class=\"purify-auto-status\" data-m-mask-status role=\"status\" aria-live=\"polite\">未启用 · 保持原画</p><button class=\"m-chip purify-auto-restore\" data-m-mask-action=\"original\" type=\"button\" disabled>恢复原画</button></div>\n  </div>\n  <details class=\"m-runtime-evidence purify-auto-disclosure\"><summary><span>播放通道</span></summary><div class=\"purify-reference-form\">\n    <div class=\"purify-auto-actions\"><button class=\"m-chip\" data-m-purify-proxy-button=\"btnPurifyCompatOriginal\" type=\"button\" disabled>兼容原画</button><button class=\"m-chip\" data-m-purify-proxy-button=\"btnPurifyReturnNative\" type=\"button\" disabled>原生原画</button></div>\n    <p class=\"purify-auto-status\" data-m-purify-mirror-status=\"purifyCompatRouteStatus\" role=\"status\" aria-live=\"polite\">播放通道待确认</p><p class=\"purify-auto-note\">切换后需重新确认本次净化授权。</p>\n  </div></details>\n</div>";
+}
+function currentMobilePurifyScope(){
+  const p=ctx?.state?.player;
+  return p?JSON.stringify([p.streamLoadId,p.activeSourceSnapshot?.key||'',p.detail?.item?.id||'',p.episodeIdx,p.streamIdx]):'';
+}
+function setMobilePurifyText(el,v){
+  const text=String(v||'').trim();
+  if(el&&el.textContent!==text)el.textContent=text;
+}
+function setMobilePurifyDisabled(el,disabled){
+  if(!el)return;
+  const v=Boolean(disabled);
+  if(el.disabled!==v)el.disabled=v;
+  if(el.getAttribute('aria-disabled')!==String(v))el.setAttribute('aria-disabled',String(v));
+}
+function readMobileMaskState(){
+  try{return ctx?.getOwnedDynamicMaskPreviewState?.()||{available:false,status:'idle',message:'等待当前本地片源'};}
+  catch{return {available:false,status:'error',message:'当前未获确认 · 保持原画'};}
+}
+function syncMobileOwnedAutomation(pop){
+  if(!pop)return;
+  const scope=currentMobilePurifyScope();
+  if(pop._purifySourceScope!==scope){
+    pop._purifySourceScope=scope;
+    const ref=pop.querySelector('[data-m-mask-field=reference]');
+    if(ref&&ref.value)ref.value='';
+    const consent=pop.querySelector('[data-m-mask-field=consent]');
+    if(consent)consent.checked=false;
+  }
+  for(const el of pop.querySelectorAll('[data-m-purify-proxy-button]')){
+    const key=el.dataset.mPurifyProxyButton,src=MOBILE_PURIFY_BUTTONS.has(key)?$('#'+key):null;
+    setMobilePurifyDisabled(el,!src||src.disabled||src.hidden||src.classList.contains('hidden'));
+  }
+  for(const el of pop.querySelectorAll('[data-m-purify-proxy-check]')){
+    const key=el.dataset.mPurifyProxyCheck,src=MOBILE_PURIFY_CHECKS.has(key)?$('#'+key):null;
+    const checked=Boolean(src?.checked);
+    if(el.checked!==checked)el.checked=checked;
+    setMobilePurifyDisabled(el,!src||src.disabled);
+  }
+  for(const el of pop.querySelectorAll('[data-m-purify-mirror-status]')){
+    const id=el.dataset.mPurifyMirrorStatus;
+    const src=['ownedCardStatus','purifyCompatRouteStatus','purifyAdBadge'].includes(id)?$('#'+id):null;
+    setMobilePurifyText(el,src?.textContent||'等待当前片源 · 保持原画');
+    const key=String(src?.dataset?.state||'idle');
+    const state=MOBILE_PURIFY_STATES.includes(key)?key:'idle';if(el.dataset.state!==state)el.dataset.state=state;
+  }
+  const state=readMobileMaskState();
+  const ref=pop.querySelector('[data-m-mask-field=reference]');
+  const consent=pop.querySelector('[data-m-mask-field=consent]');
+  const start=pop.querySelector('[data-m-mask-action=start]');
+  const original=pop.querySelector('[data-m-mask-action=original]');
+  setMobilePurifyDisabled(start,!state.available||state.status==='calibrating'||!ref?.files?.length||!consent?.checked||typeof ctx?.startOwnedDynamicMaskPreview!=='function');
+  setMobilePurifyDisabled(original,typeof ctx?.clearOwnedDynamicMaskPreview!=='function'||state.status==='idle');
+  const status=pop.querySelector('[data-m-mask-status]');
+  if(status){
+    // Only a detector-verified candidate can be stated here, not pixel effect.
+    // The current implementation has no per-frame displayed-pixel readback.
+    setMobilePurifyText(status,(!state.available&&state.status==='idle'&&state.unavailableReason)?state.unavailableReason+' · 保持原画':(state.message||'未启用 · 保持原画'));
+    const phase=MOBILE_PURIFY_STATES.includes(state.status)?state.status:'idle';if(status.dataset.state!==phase)status.dataset.state=phase;
+  }
+  const hls=pop.querySelector('[data-m-toggle=purify_hls]');
+  const lb=pop.querySelector('[data-m-toggle=purify_lb]');
+  const compare=pop.querySelector('[data-m-toggle=split_compare]');
+  if(hls){hls.checked=Boolean($('#togglePurifyHls')?.checked);setMobilePurifyDisabled(hls,!$('#togglePurifyHls')||$('#togglePurifyHls').disabled);}
+  if(lb){lb.checked=Boolean($('#togglePurifyLetterbox')?.checked);setMobilePurifyDisabled(lb,!$('#togglePurifyLetterbox')||$('#togglePurifyLetterbox').disabled);}
+  if(compare)compare.checked=ctx?.state?.player?.enhancement?.split_compare_ratio!=null;
+}
+function refreshMobilePurifyPopover(pop){
+  const html=buildPurifyPopoverHtml();
+  if(pop._purifyMarkup!==html){
+    pop._purifyMarkup=html;
+    const temp=document.createElement('template');
+    temp.innerHTML=html;
+    const current=pop.querySelector('#mobilePurifyLegacyContent');
+    const next=temp.content.querySelector('#mobilePurifyLegacyContent');
+    if(current&&next&&current.innerHTML!==next.innerHTML){
+      // Only existing legacy summary/ROI controls may need replacement.
+      // Never reconstruct the automatic form, file selection, consent, or folds.
+      const focused=document.activeElement;
+      const focusKey=focused&&current.contains(focused)&&focused.matches?.(':focus-visible')
+        ?Array.from(focused.attributes).find(a=>a.name.startsWith('data-m-')):null;
+      current.innerHTML=next.innerHTML;
+      if(focusKey){
+        const restore=Array.from(current.querySelectorAll('button,input')).find(el=>el.getAttribute(focusKey.name)===focusKey.value&&!el.disabled);
+        if(restore?.getClientRects().length)restore.focus({preventScroll:true});
+      }
+    }
+  }
+  syncMobileOwnedAutomation(pop);
+}
+function handleMobilePurifyClick(e){
+  if(activePopoverKind!=='purify')return false;
+  const proxy=e.target.closest?.('[data-m-purify-proxy-button]');
+  if(proxy){
+    const key=proxy.dataset.mPurifyProxyButton,src=MOBILE_PURIFY_BUTTONS.has(key)?$('#'+key):null;
+    if(!proxy.disabled&&src&&!src.disabled&&!src.hidden&&!src.classList.contains('hidden'))src.click();
+    syncMobileOwnedAutomation($('#mobilePopover'));return true;
+  }
+  const action=e.target.closest?.('[data-m-mask-action]');
+  if(!action)return false;
+  const pop=$('#mobilePopover');
+  if(action.disabled)return true;
+  if(action.dataset.mMaskAction==='original'){
+    ctx?.clearOwnedDynamicMaskPreview?.('已恢复原画');
+    syncMobileOwnedAutomation(pop);
+    return true;
+  }
+  if(action.dataset.mMaskAction==='start'){
+    const ref=pop.querySelector('[data-m-mask-field=reference]'),color=pop.querySelector('[data-m-mask-field=color]'),consent=pop.querySelector('[data-m-mask-field=consent]');
+    const state=readMobileMaskState();
+    if(state.available&&ref?.files?.[0]&&consent?.checked&&typeof ctx?.startOwnedDynamicMaskPreview==='function'){
+      try{
+        const pending=ctx.startOwnedDynamicMaskPreview(ref.files[0], color.value, true);
+        Promise.resolve(pending).catch(()=>ctx?.clearOwnedDynamicMaskPreview?.('本次未确认 · 保持原画')).finally(()=>{if(activePopoverKind==='purify')syncMobileOwnedAutomation($('#mobilePopover'));});
+      }catch{ctx?.clearOwnedDynamicMaskPreview?.('本次未确认 · 保持原画');}
+      syncMobileOwnedAutomation(pop);
+    }
+    return true;
+  }
+  return false;
+}
+function handleMobilePurifyChange(input){
+  if(activePopoverKind!=='purify')return false;
+  if(input?.dataset?.mPurifyProxyCheck){
+    const key=input.dataset.mPurifyProxyCheck,src=MOBILE_PURIFY_CHECKS.has(key)?$('#'+key):null;
+    if(src&&!src.disabled&&!input.disabled){
+      src.checked=input.checked;src.dispatchEvent(new Event('change',{bubbles:true}));
+    }
+    syncMobileOwnedAutomation($('#mobilePopover'));return true;
+  }
+  if(input?.dataset?.mMaskField){
+    ctx?.clearOwnedDynamicMaskPreview?.('对照或授权已变更 · 保持原画');
+    syncMobileOwnedAutomation($('#mobilePopover'));return true;
+  }
+  return false;
 }
 
 function buildPurifyPopoverHtml() {
@@ -848,14 +1231,14 @@ function buildPurifyPopoverHtml() {
   const splitOn = enh.split_compare_ratio != null;
   const rois = pur.fallback_rois || [];
   const tier = ctx.getPurifyTierInfo?.() || {
-    label: isIpad ? 'iPad 物理去混合' : '手机轻量无痕',
-    badge: isIpad ? '60FPS · 触控框选' : '逆混合 · 零发热',
+    label: isIpad ? 'iPad 物理去混合' : '手机局部校正',
+    badge: isIpad ? '触控框选' : '性能以实测为准',
     allowManualRoi: isIpad,
   };
   const sum = ctx.getPurifyEngineSummary?.() || {
     active: wmActive,
-    pill: wmActive ? '✦ 逆向去混合运行中' : '待命',
-    detail: '自动分离半透明水印，不伤原画并护画质',
+    pill: wmActive ? '局部校正已请求' : '待命',
+    detail: '仅处理有权修改的素材，效果请对比预览',
   };
 
   return `
@@ -873,12 +1256,15 @@ function buildPurifyPopoverHtml() {
         </label>
       </div>
 
+      ${buildMobileOwnedAutomationHtml()}
+      <details class="m-runtime-evidence" id="mobilePurifyManualFold"><summary>手动校正与区域</summary>
+      <div id="mobilePurifyLegacyContent">
       <div class="m-purify-tier-pill">${esc(tier.label)} · ${esc(tier.badge)}</div>
 
-      <div class="m-pop-label"><span>水印消除</span><span class="m-nav-row-val">${wmActive ? (isIpad ? '无损去混合' : '极速无痕') : '关闭'}</span></div>
+      <div class="m-pop-label"><span>叠层校正</span><span class="m-nav-row-val">${wmActive ? (isIpad ? '物理逆混合' : '局部校正') : '关闭'}</span></div>
       <div class="m-pop-chips" style="margin-bottom:8px">
         <button class="m-chip ${!wmActive ? 'active' : ''}" type="button" data-m-wm-mode="off">关闭</button>
-        <button class="m-chip ${wmActive ? 'active' : ''}" type="button" data-m-wm-mode="auto_temporal">${isIpad ? '无损去混合' : '极速无痕'}</button>
+        <button class="m-chip ${wmActive ? 'active' : ''}" type="button" data-m-wm-mode="auto_temporal">${isIpad ? '物理逆混合' : '局部校正'}</button>
       </div>
 
       <div class="m-purify-status-card">
@@ -894,8 +1280,8 @@ function buildPurifyPopoverHtml() {
           ? `<div class="m-settings-group" style="margin-top:8px">
               <div class="m-pop-row">
                 <div>
-                  <div>触控框选擦除 (${rois.length}/2)</div>
-                  <div class="m-pop-hint">支持手指 / Pencil 精准框选水印</div>
+                  <div>触控区域校正 (${rois.length}/2)</div>
+                  <div class="m-pop-hint">支持手指 / Pencil 精准框选叠层</div>
                 </div>
                 <div style="display:flex;gap:6px">
                   <button class="m-chip" type="button" data-m-roi-draw="1">框选</button>
@@ -904,8 +1290,8 @@ function buildPurifyPopoverHtml() {
               </div>
               <div class="m-pop-row">
                 <div>
-                  <div>仅水印出现时擦除</div>
-                  <div class="m-pop-hint">水印消失自动停用 · 防误伤正片</div>
+                  <div>仅叠层出现时校正</div>
+                  <div class="m-pop-hint">叠层消失自动停用 · 防误伤正片</div>
                 </div>
                 <label class="ios-switch sm"><input type="checkbox" data-m-toggle="manual_gate" ${s.player.manualPresenceGate !== false ? 'checked' : ''} /><i></i></label>
               </div>
@@ -913,18 +1299,24 @@ function buildPurifyPopoverHtml() {
           : ''
       }
 
-      <div class="m-settings-group" style="margin-top:8px">
+      </div>
+      </details>
+
+      <div class="m-settings-group mobile-purify-hls" style="margin-top:8px">
         <div class="m-pop-row">
           <div>
-            <div>自动去插播广告</div>
-            <div class="m-pop-hint">切片层无感跳过 · 零耗电</div>
+            <div>按广告标记跳过</div>
+            <div class="m-pop-hint">未标记片段可能保留</div>
           </div>
-          <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_hls" ${pur.clean_hls_ads !== false ? 'checked' : ''} /><i></i></label>
+          <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_hls" /><i></i></label>
         </div>
+        <label class="purify-auto-consent"><input type="checkbox" data-m-purify-proxy-check="purifyHlsAuthorizedCurrent" autocomplete="off"/><span>授权处理当前自有线路</span></label>
+        <p class="purify-auto-status" data-m-purify-mirror-status="purifyAdBadge" role="status" aria-live="polite">等待片单检测</p>
+        <button class="m-chip purify-auto-full" data-m-purify-proxy-button="btnReloadRawStream" type="button" disabled>恢复原始流</button>
         <div class="m-pop-row">
           <div>
             <div>宽屏黑边净化</div>
-            <div class="m-pop-hint">上下黑边硬字无损清零</div>
+            <div class="m-pop-hint">按识别区域处理，注意字幕</div>
           </div>
           <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_lb" ${pur.clean_letterbox_ads !== false ? 'checked' : ''} /><i></i></label>
         </div>
@@ -935,11 +1327,16 @@ function buildPurifyPopoverHtml() {
 
 function renderPurifyPopover(anchorEl, { fromMore = false, replace = false } = {}) {
   popoverBackTarget = fromMore ? 'more' : null;
-  openFloatingPopover('purify', anchorEl, buildPurifyPopoverHtml(), {
+  const html=buildPurifyPopoverHtml();
+  openFloatingPopover('purify', anchorEl, html, {
     width: isIpadShell() ? 318 : 268,
     prefer: 'below',
     replace,
   });
+  const pop=$('#mobilePopover');
+  if(activePopoverKind==='purify'&&pop?.querySelector('#mobilePurifyOwnedAutomation')){
+    pop._purifyMarkup=html;syncMobileOwnedAutomation(pop);
+  }
 }
 
 function renderMorePopover(anchorEl, { replace = false } = {}) {
@@ -1042,7 +1439,7 @@ function buildDecodePopoverHtml() {
   const info = ctx?.getDecodeRouteInfo?.() || {
     route: 'auto',
     active: 'browser_native',
-    reason: '原生硬解',
+    reason: '系统播放',
     telemetry: '',
     caps: null,
     ffmpegReady: false,
@@ -1050,19 +1447,22 @@ function buildDecodePopoverHtml() {
   };
   const caps = info.caps;
   const badge = (label, c) => {
-    const cls = !c ? '' : c.supported && c.powerEfficient ? 'active' : '';
-    const mark = !c ? '·' : c.supported && c.powerEfficient ? '硬解' : c.supported ? '软解' : '无';
-    return `<span class="m-chip ${cls}" style="pointer-events:none;font-size:10px;padding:3px 6px">${label} ${mark}</span>`;
+    const exactEstimate=c?.evidence==='media-capabilities-estimate'&&c.width===3840&&c.height===2160&&c.bitrate===25000000&&c.framerate===60;
+    const predictedEfficient=exactEstimate&&c.configurationSupported===true&&c.supported===true&&c.smooth===true&&c.powerEfficient===true;
+    const mark=!c?'未探测':exactEstimate&&c.configurationSupported===false?'该配置不支持':c.supported!==true?'未确认':predictedEfficient?'支持·预测高效':c.evidence==='mime-only'?'格式支持':exactEstimate&&c.configurationSupported===true&&c.smooth===false?'支持·预测不顺':'支持·待实测';
+    const cls=predictedEfficient?'active':'';
+    const detail=exactEstimate?'4K60 / 25 Mb/s 指定配置预测，非当前实际解码':c?.evidence==='mime-only'?'仅格式声明，当前解码器和码率未验证':'当前解码能力未验证';
+    return `<span class="m-chip ${cls}" style="pointer-events:none;font-size:10px;padding:3px 6px" title="${esc(detail)}" aria-label="${esc(label+' '+mark+' '+detail)}">${esc(label)} ${esc(mark)}</span>`;
   };
   const webcodecsAvail = typeof VideoDecoder === 'function' && info.webcodecsSupported !== false;
   const opts = [
-    { key: 'auto', label: '智能最优', hint: '自动探测 4K 硬解与异常降级' },
-    { key: 'browser_native', label: '原生直解', hint: '系统 VideoToolbox / MediaCodec' },
-    { key: 'hls_mse', label: 'Hls.js MSE', hint: 'Web Worker 多线程硬解' },
+    { key: 'auto', label: '智能最优', hint: '能力探测与异常回退' },
+    { key: 'browser_native', label: '原生直解', hint: '系统播放能力' },
+    { key: 'hls_mse', label: 'Hls.js MSE', hint: 'HLS/MSE 播放' },
     {
       key: 'webcodecs_hw',
-      label: webcodecsAvail ? 'WebCodecs 硬解' : 'WebCodecs (不可用)',
-      hint: 'GPU 硬解 4K HEVC/MKV',
+      label: webcodecsAvail ? 'WebCodecs' : 'WebCodecs (不可用)',
+      hint: '解码设备以实测为准',
       disabled: !webcodecsAvail,
     },
   ];
@@ -1070,19 +1470,18 @@ function buildDecodePopoverHtml() {
     opts.push({ key: 'hls_compat', label: 'AAC HLS', hint: '有声兼容流畅流' });
   }
   if (info.ffmpegReady) {
-    opts.push({ key: 'remux_aac', label: '无损 Remux', hint: '视频直通 + AAC 音频' });
-    opts.push({ key: 'ffmpeg_transcode', label: '全能软解转码', hint: '万能 H.264 + AAC 防黑屏' });
+    opts.push({ key: 'remux_aac', label: '兼容封装', hint: '视频直通 + AAC 音频' });
+    opts.push({ key: 'ffmpeg_transcode', label: '兼容转码', hint: '请求 H.264 / AAC 兼容输出' });
   }
   const activeMap = {
-    browser_native: '原生硬解',
-    hls_mse: 'MSE 硬解',
-    webcodecs_hw: 'WebCodecs 硬解',
+    browser_native: '系统播放',
+    hls_mse: 'Hls.js MSE',
+    webcodecs_hw: 'WebCodecs',
     hls_compat: 'AAC HLS',
     remux_aac: 'Remux',
     ffmpeg_transcode: '软解转码',
   };
   const extraBits = [];
-  if (info.zeroCopy === true || info.zero_copy === true) extraBits.push('零拷贝直通');
   if (typeof info.prefetch === 'string' && info.prefetch) {
     extraBits.push(info.prefetch);
   } else if (info.prefetch && typeof info.prefetch === 'object') {
@@ -1106,7 +1505,7 @@ function buildDecodePopoverHtml() {
         <span class="m-pop-title">解码与引擎</span>
       </div>
 
-      <div class="m-pop-label"><span>本机 4K 编码探测</span></div>
+      <div class="m-pop-label"><span>4K60 / 25 Mb/s 能力探测</span><span class="m-pop-hint">非实际解码</span></div>
       <div class="m-pop-chips" style="margin-bottom:8px">
         ${badge('H.264', caps?.h264_4k)}
         ${badge('HEVC', caps?.hevc_4k)}
@@ -1138,15 +1537,81 @@ function renderDecodePopover(anchorEl, { fromMore = false, replace = false } = {
   });
 }
 
-function applyVideoFitMode(cover) {
-  isFillMode = Boolean(cover);
-  const fit = isFillMode ? 'cover' : 'contain';
-  const v = $('#cinemaVideo');
-  const c = $('#cinemaCanvas');
-  const wc = $('#webcodecsCanvas');
-  if (v) v.style.objectFit = fit;
-  if (c) c.style.objectFit = fit;
-  if (wc) wc.style.objectFit = fit;
+function getMobileVideoFitMode() {
+  const mode=ctx?.getVideoFitMode?.() || ctx?.state?.player?.videoFitMode || 'contain';
+  return ['contain','cover','fill'].includes(mode)?mode:'contain';
+}
+
+
+// Telemetry refreshes repeatedly while playing. Never replace the quality
+// controls or native <details> while the user's pointer/focus is on them.
+function updateMobileQualityPopover(pop) {
+  const enhancement=ctx?.state?.player?.enhancement||{};
+  const srKey=getTouchSrKey(enhancement.super_res);
+  const selections=[
+    ['mSr',srKey],['mLut',enhancement.lut||'none'],
+    ['mAudioDsp',enhancement.audio_dsp||'native'],['mFit',getMobileVideoFitMode()]
+  ];
+  for(const [key,value] of selections){
+    const attr=key.replace(/[A-Z]/g,m=>'-'+m.toLowerCase());
+    for(const button of pop.querySelectorAll('[data-'+attr+']')){
+      const active=button.dataset[key]===value;
+      button.classList.toggle('active',active);
+      const pressed=String(active);
+      if(button.getAttribute('aria-pressed')!==pressed)button.setAttribute('aria-pressed',pressed);
+      if(key==='mSr'){
+        const next=button.dataset.mSr,choice=getMobileAdvancedMode('super_res',next),disabled=!choice.enabled||choice.pending;
+        if(button.disabled!==disabled)button.disabled=disabled;
+        if(button.getAttribute('aria-disabled')!==String(disabled))button.setAttribute('aria-disabled',String(disabled));
+        const label=button.textContent?.trim()||next,hint=choice.pending?'切换中':choice.enabled?'请求 '+label:choice.reason;
+        if(button.getAttribute('aria-label')!==label+'：'+hint)button.setAttribute('aria-label',label+'：'+hint);
+        if(button.getAttribute('title')!==hint)button.setAttribute('title',hint);
+      }
+    }
+  }
+  updateMobileAdvancedModes(pop);
+  const split=pop.querySelector('[data-m-toggle="split_compare"]');
+  if(split && split.checked!==(enhancement.split_compare_ratio!=null))split.checked=enhancement.split_compare_ratio!=null;
+  const hint=getMobileQualityRequestHint(srKey);
+  for(const el of pop.querySelectorAll('[data-m-quality-request]'))if(el.textContent!==hint)el.textContent=hint;
+  const evidence=getMobilePlaybackEvidence();
+  for(const el of pop.querySelectorAll('[data-m-evidence]')){
+    const value=String(evidence[el.dataset.mEvidence]??'');
+    if(el.textContent!==value)el.textContent=value;
+  }
+}
+
+function updateMobileMorePopover(pop) {
+  const info = readMobileMoreState();
+  if (!info || !pop) return;
+  const { s, wmActive, roiCnt, purifySummary, decodeSummary, tracksSummary, dmBadgeText, brightness } = info;
+  const quick = pop.querySelector('[data-m-more-quick]');
+  if (quick) quick.hidden = !isPhonePortrait();
+  const dot = pop.querySelector('[data-m-more-purify-dot]');
+  if (dot) dot.hidden = !(wmActive || roiCnt > 0);
+  const summaries = { purify: `${purifySummary} ›`, decode: `${decodeSummary} ›`, tracks: `${tracksSummary} ›`, danmaku: dmBadgeText };
+  for (const node of pop.querySelectorAll('[data-m-more-summary]')) {
+    const value = summaries[node.dataset.mMoreSummary];
+    if (value !== undefined && node.textContent !== value) node.textContent = value;
+  }
+  for (const button of pop.querySelectorAll('[data-m-sleep]')) button.classList.toggle('active',String(s.player.sleepMode || '0')===button.dataset.mSleep);
+  for (const [selector, checked] of [['[data-m-toggle="vol_boost"]',Boolean(s.player.volumeBoostOn)],['[data-m-toggle="auto_skip"]',Boolean(s.settings?.autoSkipIntro)]]) {
+    const input = pop.querySelector(selector); if (input && input.checked !== checked) input.checked = checked;
+  }
+  const range=pop.querySelector('[data-m-brightness-range]');
+  const value=brightness.display;
+  if (range) {
+    if(range.min!==String(brightness.min))range.min=String(brightness.min);
+    if(range.max!==String(brightness.max))range.max=String(brightness.max);
+    if (range.value !== String(brightness.value)) range.value = String(brightness.value);
+    if (range.disabled !== !brightness.supported) range.disabled = !brightness.supported;
+    if (range.getAttribute('aria-disabled') !== String(!brightness.supported)) range.setAttribute('aria-disabled',String(!brightness.supported));
+    if (range.getAttribute('aria-valuetext') !== value) range.setAttribute('aria-valuetext',value);
+  }
+  const label=pop.querySelector('[data-m-brightness-val]');if (label && label.textContent !== value) label.textContent=value;
+  const hint=pop.querySelector('[data-m-brightness-hint]');
+  const hintText=brightness.hint;
+  if (hint && hint.textContent !== hintText) hint.textContent=hintText;
 }
 
 function refreshActivePopover() {
@@ -1154,15 +1619,26 @@ function refreshActivePopover() {
   const pop = $('#mobilePopover');
   if (!pop) return;
   if (activePopoverKind === 'quality') {
-    pop.innerHTML = buildQualityPopoverHtml();
+    updateMobileQualityPopover(pop);
+  } else if(activePopoverKind==='lines'){
+    refreshMobileLinePopover();
   } else if (activePopoverKind === 'more') {
-    pop.innerHTML = buildMorePopoverHtml();
+    updateMobileMorePopover(pop);
   } else if (activePopoverKind === 'purify') {
-    pop.innerHTML = buildPurifyPopoverHtml();
+    refreshMobilePurifyPopover(pop);
   } else if (activePopoverKind === 'decode') {
     pop.innerHTML = buildDecodePopoverHtml();
   } else if (activePopoverKind === 'tracks') {
     pop.innerHTML = buildTracksPopoverHtml();
+  } else if (activePopoverKind === 'episodes' && !mobileEpCloudMode) {
+    const eps=ctx?.state.player.detail?.episodes||[];
+    const id=String(ctx?.state.player.detail?.item?.id||'');
+    const cur=ctx?.state.player.episodeIdx||0;
+    if(mobileEpisodeListRef!==eps||mobileEpisodeSelection?.mediaId!==id||
+       mobileEpisodeSelection?.currentKey!==episodeIdentity(eps[cur])||
+       mobileEpisodeSelection?.reverse!==Boolean(ctx?.state.player.epReverse)){
+      if(eps.length)renderEpisodesPopover(activeAnchorEl||$('#mQuickEpBtn'),{replace:true});
+    }
   }
 }
 
@@ -1203,11 +1679,8 @@ export function refreshMobilePlayerUi() {
   const qualBtn = $('#mQuickQualityBtn') || $('#mQuickSharpBtn');
   if (qualBtn) {
     qualBtn.classList.toggle('active', qualActive);
-    if (srKey === 'art_cnn_c4_f16') qualBtn.textContent = '✦ 超清';
-    else if (srKey === 'anime4k_medium') qualBtn.textContent = '✦ 动漫';
-    else if (srKey === 'anime4k_medium' || srKey === 'anime4k_small') qualBtn.textContent = '✦ 超分';
-    else if (srKey === 'fsr_easu' || srKey === 'cas_light') qualBtn.textContent = '✦ FSR';
-    else qualBtn.textContent = isIpad ? '✦ 画质' : '画质';
+    const label=srKey==='fsr_easu'?'✦ FSR':srKey!=='off'?'✦ 超分':isIpad?'✦ 画质':'画质';
+    if(qualBtn.textContent!==label)qualBtn.textContent=label;
   }
 
   const eps = s.player.detail?.episodes || [];
@@ -1242,6 +1715,7 @@ export function refreshMobilePlayerUi() {
 /* ==================== Popover Action Handlers ==================== */
 function handlePopoverClick(e) {
   if (!ctx) return;
+  if(handleMobilePurifyClick(e))return;
 
   const backBtn = e.target.closest?.('[data-m-pop-back]');
   if (backBtn) {
@@ -1278,20 +1752,34 @@ function handlePopoverClick(e) {
 
   const lineBtn = e.target.closest?.('[data-m-line]');
   if (lineBtn) {
-    mobileLinesExpanded = false;
-    ctx.switchLine(Number(lineBtn.dataset.mLine));
+    if(lineBtn.disabled)return;
+    // Mouse/touch compatibility click resolves the press-time identity even
+    // if a source response reordered rows; keyboard activation uses focus.
+    const expectedKey=(e.detail!==0?mobileLinePress?.key:null)||mobileRenderedLines[Number(lineBtn.dataset.mLine)];
+    clearMobileLinePress();mobileLineRefreshPending=false;
+    const streams=ctx.getActiveEpisodeStreams();
+    const matches=streams.map((st,idx)=>mobileStreamKey(st)===expectedKey?idx:-1).filter(idx=>idx>=0);
+    if(!expectedKey||matches.length!==1){
+      ctx.showGestureToast?.('线路已更新，请重选',1100);
+      renderLinesPopover(activeAnchorEl||$('#mQuickLineBtn'),{replace:true});
+      return;
+    }
+    mobileLinesExpanded=false;
     closeMobileSheet();
+    ctx.switchLine(matches[0],expectedKey);
     return;
   }
 
   const enrichBtn = e.target.closest?.('[data-m-enrich-lines]');
   if (enrichBtn) {
-    enrichBtn.textContent = '全站补搜中…';
+    if(exactAiPlayerDetail()||enrichBtn.disabled)return;
+    enrichBtn.disabled=true;
+    enrichBtn.textContent = '正在补充线路…';
     const anchor = activeAnchorEl || $('#mQuickLineBtn');
-    Promise.resolve(ctx.enrichLines?.()).then(() => {
-      if (activePopoverKind === 'lines' && anchor) {
-        renderLinesPopover(anchor, { replace: true });
-      }
+    Promise.resolve().then(()=>ctx.enrichLines?.()).catch(()=>{
+      ctx.showGestureToast?.('补充线路失败，请重试',1100);
+    }).finally(()=>{
+      if(activePopoverKind==='lines'&&anchor)renderLinesPopover(anchor,{replace:true});
     });
     return;
   }
@@ -1305,10 +1793,24 @@ function handlePopoverClick(e) {
     return;
   }
 
+  const epPageBtn=e.target.closest?.('[data-m-ep-page]');
+  if(epPageBtn){
+    mobileEpisodePageOverride=Number(epPageBtn.dataset.mEpPage);
+    renderEpisodesPopover(activeAnchorEl||$('#mQuickEpBtn'),{replace:true});return;
+  }
+  if(e.target.closest?.('[data-m-ep-sort]')){
+    ctx.state.player.epReverse=!ctx.state.player.epReverse;
+    mobileEpisodeSelection=null;
+    renderEpisodesPopover(activeAnchorEl||$('#mQuickEpBtn'),{replace:true});return;
+  }
   const epBtn = e.target.closest?.('[data-m-play-ep]');
   if (epBtn) {
+    const eps=ctx.state.player.detail?.episodes||[];
+    const idx=resolveEpisodeIndex(eps,epBtn.dataset.mEpisodeId);
+    if(idx<0){ctx.showGestureToast?.('分集已更新，请重选',1100);renderEpisodesPopover(activeAnchorEl||$('#mQuickEpBtn'),{replace:true});return;}
+    const expectedId=eps[idx]?.id??null;
     closeMobileSheet();
-    ctx.switchEpisode(Number(epBtn.dataset.mPlayEp));
+    ctx.switchEpisode(idx,expectedId);
     return;
   }
 
@@ -1334,8 +1836,37 @@ function handlePopoverClick(e) {
     return;
   }
 
+  const retryAdvancedBtn=e.target.closest?.('[data-m-advanced-retry]');
+  if(retryAdvancedBtn){
+    if(!canRetryMobileAdvancedModes())return;
+    try{
+      Promise.resolve(ctx.retryAdvancedModes()).catch(()=>ctx.showGestureToast?.('检测失败，请重试',1300)).finally(refreshActivePopover);
+    }catch{ctx.showGestureToast?.('检测失败，请重试',1300);}
+    return;
+  }
+  const advancedModeBtn=e.target.closest?.('[data-m-sr-mode],[data-m-interp-mode]');
+  if(advancedModeBtn){
+    if(advancedModeBtn.disabled)return;
+    const field=advancedModeBtn.hasAttribute('data-m-sr-mode')?'super_res':'interp';
+    const key=advancedModeBtn.getAttribute(field==='super_res'?'data-m-sr-mode':'data-m-interp-mode');
+    if(!MOBILE_ADVANCED_MODES[field].some(([id])=>id===key))return;
+    const choice=getMobileAdvancedMode(field,key);
+    if(!choice.enabled||choice.pending){
+      ctx.showGestureToast?.(choice.pending?'切换中':choice.reason,1300);
+      return;
+    }
+    // Shared dispatcher owns the authoritative request and actual evidence.
+    try{
+      Promise.resolve(ctx.requestAdvancedMode?.(field,key)).catch(()=>{
+        ctx.showGestureToast?.('切换失败，请重试',1200);
+      }).finally(refreshActivePopover);
+    }catch{ctx.showGestureToast?.('切换失败，请重试',1200);}
+    return;
+  }
+
   const srBtn = e.target.closest?.('[data-m-sr]');
   if (srBtn) {
+    if(srBtn.disabled)return;
     applyTouchSuperRes(srBtn.dataset.mSr);
     return;
   }
@@ -1367,9 +1898,10 @@ function handlePopoverClick(e) {
 
   const fitBtn = e.target.closest?.('[data-m-fit]');
   if (fitBtn) {
-    applyVideoFitMode(fitBtn.dataset.mFit === 'cover');
-    ctx.showGestureToast(isFillMode ? '已切换满屏铺满' : '已切换比例适应', 1100);
-    refreshActivePopover();
+    const mode=fitBtn.dataset.mFit;
+    if (!['contain','cover','fill'].includes(mode) || typeof ctx.setVideoFitMode!=='function') return;
+    Promise.resolve().then(()=>ctx.setVideoFitMode(mode)).then(()=>refreshActivePopover())
+      .catch(()=>ctx.showGestureToast?.('画面比例暂不可用',1100));
     return;
   }
 
@@ -1385,7 +1917,7 @@ function handlePopoverClick(e) {
     // Phone thermal guard: disable heavy super-res only on phones (iPad allows concurrent SR + P1 deblend!)
     if (targetMode !== 'off' && !isIpadShell() && ctx.state.player.enhancement?.super_res !== 'off') {
       ctx.setEnhancementField('super_res', 'off');
-      ctx.showGestureToast('手机端防发热自动切回原画以运行极速无痕去水印', 1800);
+      ctx.showGestureToast('为减轻负载，已请求原画并暂停超分', 1800);
     }
     ctx.setWatermarkMode(targetMode);
     refreshActivePopover();
@@ -1493,6 +2025,7 @@ function handlePopoverClick(e) {
 
 function handlePopoverChange(e) {
   const input = e.target;
+  if(handleMobilePurifyChange(input))return;
   const key = input?.dataset?.mToggle;
   if (!key || !ctx) return;
 
@@ -1559,24 +2092,21 @@ export function revealMobileLockOverlay() {
 }
 
 function setPlayerLocked(locked) {
-  isScreenLocked = Boolean(locked);
+  const next=Boolean(locked);
+  if(next===isScreenLocked){if(next)revealMobileLockOverlay();return;}
+  isScreenLocked=next;
   haptic('lock');
   const stage = $('#playerStage');
   clearTimeout(lockHintTimer);
   stage?.classList.toggle('is-locked', isScreenLocked);
   if (isScreenLocked) {
     closeMobileSheet();
-    if (ctx?.setOrientation) ctx.setOrientation('lock');
-    else {
-      try { window.__BIRO_NATIVE__?.setOrientation?.('lock'); } catch {}
-    }
+    // Input/HUD lock is NOT an orientation or fullscreen lock.
     revealMobileLockOverlay();
   } else {
     stage?.classList.remove('lock-hint-visible');
-    if (ctx?.setOrientation) ctx.setOrientation('auto');
-    else {
-      try { window.__BIRO_NATIVE__?.setOrientation?.('auto'); } catch {}
-    }
+    lastUnlockAt=performance.now();
+    // Keep the existing landscape/fullscreen/video state untouched.
     ctx?.bumpHud?.();
     ctx?.showGestureToast?.('屏幕已解锁', 1100);
   }
@@ -1586,16 +2116,25 @@ export function isMobilePlayerLocked() {
   return isScreenLocked;
 }
 
+export function isMobilePlayerUnlockGuarded(){return performance.now()-lastUnlockAt<360;}
 export function resetMobilePlayerState() {
-  isScreenLocked = false;
+  isScreenLocked = false;lastUnlockAt=-Infinity;
   clearTimeout(lockHintTimer);
-  applyVideoFitMode(false);
+  // Fit preference and renderer state belong to the shared player, not a mobile reset.
+  mobileEpisodeSelection=null;mobileEpisodePageOverride=null;mobileEpisodeListRef=null;
   const stage = $('#playerStage');
   stage?.classList.remove('is-locked', 'lock-hint-visible');
   closeMobileSheet();
 }
 
 function bindMobilePlayerButtons() {
+  // Isolate trusted touch/pointer sequences from the player's double-tap, seek,
+  // long-press and parent back handling. Click remains keyboard accessible.
+  for(const id of ['#mSideLockBtn','#mUnlockBtn','#mPlayerLockBtn']){
+    const btn=$(id);if(!btn)continue;
+    for(const event of ['pointerdown','pointerup','pointercancel','dblclick'])
+      btn.addEventListener(event,e=>e.stopPropagation());
+  }
   $('#mCenterPlayBtn')?.addEventListener('click', (e) => {
     e.stopPropagation();
     ctx?.togglePlayPause(false);
@@ -1610,15 +2149,15 @@ function bindMobilePlayerButtons() {
     ctx?.seekBy(10);
   });
   $('#mSideLockBtn')?.addEventListener('click', (e) => {
-    e.stopPropagation();
+    e.preventDefault();e.stopPropagation();
     setPlayerLocked(true);
   });
   $('#mUnlockBtn')?.addEventListener('click', (e) => {
-    e.stopPropagation();
+    e.preventDefault();e.stopPropagation();
     setPlayerLocked(false);
   });
   $('#mPlayerLockBtn')?.addEventListener('click', (e) => {
-    e.stopPropagation();
+    e.preventDefault();e.stopPropagation();
     setPlayerLocked(true);
   });
   $('#mPlayerPipBtn')?.addEventListener('click', (e) => {
@@ -1717,8 +2256,21 @@ export function initMobileUi(bridgeCtx) {
   window.addEventListener(
     'resize',
     () => {
-      closeMobileSheet();
-      requestAnimationFrame(() => syncMobileTabBarThumb());
+      requestAnimationFrame(() => {
+        syncMobileTabBarThumb();
+        // Mobile browser chrome/rotation can resize the viewport; keep the
+        // same actionable controls when their live anchor remains visible.
+        if(!isMobilePopoverOpen())return;
+        const pop=$('#mobilePopover');
+        const bounds=activeAnchorEl?.getBoundingClientRect();
+        if(pop && activePopoverLayout && ['quality','speed','lines','more'].includes(activePopoverKind)
+          && ctx?.state?.player?.open && bounds?.width>0 && bounds.height>0){
+          if (activePopoverKind === 'more') updateMobileMorePopover(pop);
+          positionPopover(pop,activeAnchorEl,activePopoverLayout);
+          return;
+        }
+        closeMobileSheet();
+      });
     },
     { passive: true }
   );

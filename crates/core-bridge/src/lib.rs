@@ -35,7 +35,7 @@ use core_sources::stremio::{
     parse_manifest_json, parse_streams_json, StremioAddonClient, StremioManifest,
 };
 use core_sources::webdav_alist::{AlistSource, WebDavSource};
-use core_sources::MediaSource;
+use core_sources::{MediaSource, ScanPolicy, ScanReport};
 use core_storage::cache::{CacheUsageReport, LruCacheManager, DEFAULT_CACHE_QUOTA_BYTES};
 use core_storage::db::LocalDatabase;
 use core_storage::sync::{
@@ -163,14 +163,25 @@ impl CinemaCore {
         dir_path: impl Into<PathBuf>,
         is_smb: bool,
     ) -> Result<Vec<MediaItem>, BridgeError> {
+        Ok(self.scan_local_or_smb_report(source_id, dir_path, is_smb, ScanPolicy::local_default()).await?.into_legacy()?)
+    }
+
+    pub async fn scan_local_or_smb_report(
+        &self,
+        source_id: &str,
+        dir_path: impl Into<PathBuf>,
+        is_smb: bool,
+        policy: ScanPolicy,
+    ) -> Result<ScanReport, BridgeError> {
         let source = if is_smb {
             LocalOrSmbSource::smb_share(source_id, dir_path)
         } else {
             LocalOrSmbSource::local(source_id, dir_path)
         };
-        let items = source.scan_library().await?;
-        self.persist_items(&items)?;
-        Ok(items)
+        let report = source.scan_library_report(policy).await?;
+        // Upsert only: an incomplete or empty scan never deletes earlier valid records.
+        self.persist_items(&report.items)?;
+        Ok(report)
     }
 
     pub async fn scan_webdav(
@@ -180,10 +191,22 @@ impl CinemaCore {
         username: Option<String>,
         password: Option<String>,
     ) -> Result<Vec<MediaItem>, BridgeError> {
+        Ok(self.scan_webdav_report(source_id, base_url, username, password, ScanPolicy::default()).await?.into_legacy()?)
+    }
+
+    pub async fn scan_webdav_report(
+        &self,
+        source_id: &str,
+        base_url: &str,
+        username: Option<String>,
+        password: Option<String>,
+        policy: ScanPolicy,
+    ) -> Result<ScanReport, BridgeError> {
         let src = WebDavSource::new(source_id, base_url, username, password)?;
-        let items = src.scan_library().await?;
-        self.persist_items(&items)?;
-        Ok(items)
+        let report = src.scan_library_report(policy).await?;
+        // Upsert only: an incomplete or empty scan never deletes earlier valid records.
+        self.persist_items(&report.items)?;
+        Ok(report)
     }
 
     pub async fn scan_alist(
@@ -193,10 +216,22 @@ impl CinemaCore {
         root_path: &str,
         token: Option<String>,
     ) -> Result<Vec<MediaItem>, BridgeError> {
+        Ok(self.scan_alist_report(source_id, base_url, root_path, token, ScanPolicy::default()).await?.into_legacy()?)
+    }
+
+    pub async fn scan_alist_report(
+        &self,
+        source_id: &str,
+        base_url: &str,
+        root_path: &str,
+        token: Option<String>,
+        policy: ScanPolicy,
+    ) -> Result<ScanReport, BridgeError> {
         let src = AlistSource::new(source_id, base_url, root_path, token)?;
-        let items = src.scan_library().await?;
-        self.persist_items(&items)?;
-        Ok(items)
+        let report = src.scan_library_report(policy).await?;
+        // Upsert only: an incomplete or empty scan never deletes earlier valid records.
+        self.persist_items(&report.items)?;
+        Ok(report)
     }
 
     pub async fn scan_jellyfin_or_emby(
@@ -207,15 +242,28 @@ impl CinemaCore {
         user_id: &str,
         api_token: &str,
     ) -> Result<Vec<MediaItem>, BridgeError> {
+        Ok(self.scan_jellyfin_or_emby_report(source_id, is_emby, base_url, user_id, api_token, ScanPolicy::default()).await?.into_legacy()?)
+    }
+
+    pub async fn scan_jellyfin_or_emby_report(
+        &self,
+        source_id: &str,
+        is_emby: bool,
+        base_url: &str,
+        user_id: &str,
+        api_token: &str,
+        policy: ScanPolicy,
+    ) -> Result<ScanReport, BridgeError> {
         let flavor = if is_emby {
             MediaServerFlavor::Emby
         } else {
             MediaServerFlavor::Jellyfin
         };
         let src = JellyfinEmbySource::new(source_id, flavor, base_url, user_id, api_token)?;
-        let items = src.scan_library().await?;
-        self.persist_items(&items)?;
-        Ok(items)
+        let report = src.scan_library_report(policy).await?;
+        // Upsert only: an incomplete or empty scan never deletes earlier valid records.
+        self.persist_items(&report.items)?;
+        Ok(report)
     }
 
     pub async fn report_jellyfin_progress(
@@ -293,6 +341,15 @@ impl CinemaCore {
         Ok(())
     }
 
+    pub fn get_media_item(&self,id:&str)->Result<Option<MediaItem>,BridgeError>{Ok(self.db.get_media_item(id)?)}
+    /// Caller holds the mount registry generation gate, after the scan completes.
+    pub fn persist_scoped_mount_items(&self,source_id:&str,items:&[MediaItem])->Result<(),BridgeError>{
+        if items.iter().any(|m|m.source_id!=source_id||!m.id.starts_with(&format!("{}:",source_id))){
+            return Err(core_sources::SourceError::Config("mount item identity mismatch".into()).into());
+        }
+        self.persist_items(items)
+    }
+
     pub fn list_library(
         &self,
         kind: Option<MediaKind>,
@@ -303,6 +360,15 @@ impl CinemaCore {
 
     pub fn record_watch_progress(&self, progress: WatchProgress) -> Result<(), BridgeError> {
         self.db.upsert_watch_progress(&progress)?;
+        self.append_watch_position_oplog(&progress)
+    }
+
+    pub fn record_legacy_watch_progress(&self, progress: WatchProgress) -> Result<(), BridgeError> {
+        self.db.upsert_legacy_watch_position(&progress)?;
+        self.append_watch_position_oplog(&progress)
+    }
+
+    fn append_watch_position_oplog(&self, progress: &WatchProgress) -> Result<(), BridgeError> {
         let hlc = {
             let mut last = self.last_hlc.lock().map_err(|_| BridgeError::LockPoisoned)?;
             let next = HlcTimestamp::now(&self.device_id, last.as_ref());
@@ -326,6 +392,27 @@ impl CinemaCore {
         Ok(self.db.get_watch_progress(media_id)?)
     }
 
+    pub fn record_episode_progress(&self, input: core_storage::episode_progress::EpisodeProgressInput)
+        -> Result<core_storage::episode_progress::EpisodeProgressRecord, BridgeError> {
+        let install_id = self.db.episode_progress_install_id()?;
+        Ok(self.db.save_episode_progress(input, &install_id)?)
+    }
+
+    pub fn get_episode_progress(&self, media_id: &str, episode_id: &str)
+        -> Result<Option<core_storage::episode_progress::EpisodeProgressRecord>, BridgeError> {
+        Ok(self.db.get_episode_progress(media_id, episode_id)?)
+    }
+
+    pub fn list_episode_progress(&self, media_id: Option<&str>)
+        -> Result<Vec<core_storage::episode_progress::EpisodeProgressRecord>, BridgeError> {
+        Ok(self.db.list_episode_progress(media_id)?)
+    }
+
+    pub fn merge_episode_progress_records(&self, records: Vec<core_storage::episode_progress::EpisodeProgressRecord>)
+        -> Result<usize, BridgeError> {
+        Ok(self.db.merge_episode_progress_records(records)?)
+    }
+
     pub async fn run_webdav_oplog_sync(
         &self,
         webdav_url: &str,
@@ -343,6 +430,18 @@ impl CinemaCore {
 
     pub fn set_setting(&self, key: &str, val: &serde_json::Value) -> Result<(), BridgeError> {
         Ok(self.db.set_setting(key, val)?)
+    }
+
+    pub fn import_parallel_migration(&self, package: &[u8], replace_preferences: bool) -> Result<core_storage::migration_core::Plan, BridgeError> {
+        Ok(self.db.import_parallel_migration(package, replace_preferences)?)
+    }
+
+    pub fn rollback_parallel_migration(&self, digest: &str) -> Result<(), BridgeError> {
+        Ok(self.db.rollback_parallel_migration(digest)?)
+    }
+
+    pub fn list_parallel_migration_receipts(&self) -> Result<Vec<serde_json::Value>, BridgeError> {
+        Ok(self.db.list_parallel_migration_receipts()?)
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<serde_json::Value>, BridgeError> {
@@ -514,6 +613,16 @@ impl CinemaCore {
             .lock()
             .map_err(|_| BridgeError::LockPoisoned)?;
         Ok(slot.as_ref().and_then(|s| s.pop_incoming()))
+    }
+
+    pub fn peek_incoming_handoff(&self) -> Result<Option<HandoffPayload>, BridgeError> {
+        let slot = self.handoff_server.lock().map_err(|_| BridgeError::LockPoisoned)?;
+        Ok(slot.as_ref().and_then(|s| s.peek_incoming()))
+    }
+
+    pub fn acknowledge_incoming_handoff(&self, handoff_id: &str) -> Result<bool, BridgeError> {
+        let slot = self.handoff_server.lock().map_err(|_| BridgeError::LockPoisoned)?;
+        Ok(slot.as_ref().is_some_and(|s| s.acknowledge_incoming(handoff_id)))
     }
 
     pub async fn discover_lan_handoff_peers(

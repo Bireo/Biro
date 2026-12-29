@@ -1,7 +1,12 @@
+//!PARAM fsr_strength
+//!TYPE float
+//!MINIMUM 0.5
+//!MAXIMUM 1.5
+1.0
+
 //!HOOK MAIN
 //!BIND HOOKED
-//!SAVE FSR_EASU
-//!DESC AMD FidelityFX Super Resolution 1.0 — EASU (12-tap Edge-Adaptive Spatial Upsampling)
+//!DESC Biro FSR EASU (12-tap) + contrast-bounded detail
 //!WHEN OUTPUT.w HOOKED.w / 1.01 > OUTPUT.h HOOKED.h / 1.01 > +
 //!WIDTH OUTPUT.w
 //!HEIGHT OUTPUT.h
@@ -140,54 +145,25 @@ vec4 hook() {
     fsrEasuTap(aC, aW, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, o);
     fsrEasuTap(aC, aW, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);
 
-    vec3 outCol = clamp(aC / max(aW, 1e-5), min4, max4);
-    return vec4(outCol, 1.0);
+    vec3 up = clamp(aC / max(aW, 1e-5), min4, max4);
+    // Same conservative edge-aware mix and bounded local residual as Biro's
+    // independently validated WebGL fallback. The output replaces MAIN at the
+    // requested render size. It is not stock RCAS.
+    vec3 center = HOOKED_tex(HOOKED_pos).rgb;
+    vec3 N = HOOKED_tex(HOOKED_pos - vec2(0.0, pt.y)).rgb;
+    vec3 E = HOOKED_tex(HOOKED_pos + vec2(pt.x, 0.0)).rgb;
+    vec3 W = HOOKED_tex(HOOKED_pos - vec2(pt.x, 0.0)).rgb;
+    vec3 S = HOOKED_tex(HOOKED_pos + vec2(0.0, pt.y)).rgb;
+    vec3 lo = min(center, min(min(N,E), min(W,S)));
+    vec3 hi = max(center, max(max(N,E), max(W,S)));
+    vec3 lumaWeights = vec3(0.2126,0.7152,0.0722);
+    float contrast = dot(hi-lo,lumaWeights);
+    float amount = clamp(fsr_strength,0.5,1.5);
+    float weight = mix(0.72,0.35,smoothstep(0.10,0.42,contrast))*clamp(amount,0.5,1.0);
+    vec3 recon = mix(center,up,weight);
+    float residual = dot(recon-0.25*(N+E+W+S),lumaWeights);
+    float safeDetail = smoothstep(0.015,0.065,contrast)*(1.0-smoothstep(0.12,0.34,contrast));
+    float delta = clamp(residual*clamp(0.09*amount,0.0,0.14)*safeDetail,-2.0/255.0,2.0/255.0);
+    return vec4(clamp(recon+vec3(delta),lo,hi), HOOKED_tex(HOOKED_pos).a);
 }
 
-//!HOOK MAIN
-//!BIND HOOKED
-//!BIND FSR_EASU
-//!DESC AMD FidelityFX Super Resolution 1.0 — RCAS (Robust Contrast-Adaptive Sharpening)
-
-//!PARAM fsr_sharpness
-//!TYPE float
-//!MINIMUM 0.0
-//!MAXIMUM 1.0
-0.75
-
-vec4 hook() {
-    bool useEasu = FSR_EASU_size.x > 0.0;
-    vec3 b = useEasu ? FSR_EASU_texOff(vec2( 0.0, -1.0)).rgb : HOOKED_texOff(vec2( 0.0, -1.0)).rgb;
-    vec3 d = useEasu ? FSR_EASU_texOff(vec2(-1.0,  0.0)).rgb : HOOKED_texOff(vec2(-1.0,  0.0)).rgb;
-    vec4 center = useEasu ? FSR_EASU_texOff(vec2( 0.0,  0.0)) : HOOKED_texOff(vec2( 0.0,  0.0));
-    vec3 e = center.rgb;
-    vec3 f = useEasu ? FSR_EASU_texOff(vec2( 1.0,  0.0)).rgb : HOOKED_texOff(vec2( 1.0,  0.0)).rgb;
-    vec3 h = useEasu ? FSR_EASU_texOff(vec2( 0.0,  1.0)).rgb : HOOKED_texOff(vec2( 0.0,  1.0)).rgb;
-
-    float bL = b.g + 0.5 * (b.r + b.b);
-    float dL = d.g + 0.5 * (d.r + d.b);
-    float eL = e.g + 0.5 * (e.r + e.b);
-    float fL = f.g + 0.5 * (f.r + f.b);
-    float hL = h.g + 0.5 * (h.r + h.b);
-
-    // Local noise detection (suppresses amplifying film grain / compression noise)
-    float nz = 0.25 * (bL + dL + fL + hL) - eL;
-    float maxL = max(max(bL, dL), max(eL, max(fL, hL)));
-    float minL = min(min(bL, dL), min(eL, min(fL, hL)));
-    nz = clamp(abs(nz) / max(maxL - minL, 1e-5), 0.0, 1.0);
-    nz = -0.5 * nz + 1.0;
-
-    // Min/max of 4-neighbor ring
-    vec3 mn4 = min(min(b, d), min(f, h));
-    vec3 mx4 = max(max(b, d), max(f, h));
-
-    // Per-channel anti-ringing limits
-    vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-5));
-    vec3 hitMax = (1.0 - max(mx4, e)) / max(4.0 * mn4 - 4.0, vec3(-1e-5));
-    vec3 lobeRGB = max(-hitMin, hitMax);
-    float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * clamp(fsr_sharpness, 0.0, 1.0);
-    lobe *= nz;
-
-    vec3 outCol = clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
-    return vec4(outCol, center.a);
-}

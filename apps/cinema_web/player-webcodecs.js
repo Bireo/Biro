@@ -1,9 +1,10 @@
 /**
- * Zero-dependency WebCodecs 4K Hardware Decode Engine + Incremental fMP4 (ISO-BMFF) Demuxer.
+ * Zero-dependency WebCodecs decode engine (hardware preference, actual implementation undisclosed) + Incremental fMP4 (ISO-BMFF) Demuxer.
  * Inspired by mediabunny & libmedia architectures for low-memory 4K GPU decoding in browsers.
  */
 
 const MAX_FRAME_QUEUE = 8;
+const MAX_FMP4_BUFFER_BYTES = 64 * 1024 * 1024;
 const MAX_NON_FRAG_PROBE_BYTES = 2 * 1024 * 1024; // 2 MiB guard for non-fragmented MP4
 const AAC_SAMPLE_RATES = [
   96000, 88200, 64000, 48000, 44100, 32000,
@@ -175,10 +176,10 @@ function iterateBoxes(bytes, start, end, onBox) {
 }
 
 /**
- * Probe real 3840x2160 hardware decoding capabilities via WebCodecs VideoDecoder.
+ * Probe 3840x2160 configuration support, not actual hardware decoding.
  */
 export async function probeWebCodecs4kSupport() {
-  const empty = { supported: false, hardware: false };
+  const empty = { supported: false, hardware: null, hardwarePreferenceAccepted: false, evidence: "configuration-support-only" };
   const available =
     typeof VideoDecoder === 'function' &&
     typeof VideoDecoder.isConfigSupported === 'function';
@@ -202,8 +203,8 @@ export async function probeWebCodecs4kSupport() {
           hardwareAcceleration: 'prefer-hardware',
         });
         if (hw?.supported) {
-          const isHw = hw.config?.hardwareAcceleration !== 'prefer-software';
-          return { supported: true, hardware: isHw };
+          // WebCodecs hardwareAcceleration is a preference, not decoder implementation readback.
+          return { supported: true, hardware: null, hardwarePreferenceAccepted: true, evidence: 'configuration-support-only', codec, codedWidth:3840, codedHeight:2160 };
         }
       } catch {
         // try next profile
@@ -218,13 +219,13 @@ export async function probeWebCodecs4kSupport() {
           hardwareAcceleration: 'no-preference',
         });
         if (sw?.supported) {
-          return { supported: true, hardware: false };
+          return { supported: true, hardware: null, hardwarePreferenceAccepted: false, evidence: 'configuration-support-only', codec, codedWidth:3840, codedHeight:2160 };
         }
       } catch {
         // try next profile
       }
     }
-    return { supported: false, hardware: false };
+    return { ...empty };
   };
 
   const [h264_4k, hevc_4k, av1_4k, vp9_4k] = await Promise.all([
@@ -262,6 +263,10 @@ export class Fmp4Demuxer {
   append(chunk) {
     if (this._failed || !chunk || chunk.byteLength === 0) return;
     const incoming = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+    if (this._buf.byteLength + incoming.byteLength > MAX_FMP4_BUFFER_BYTES) {
+      this._fail(new Error('fMP4 parser input exceeds bounded buffer'));
+      return;
+    }
     this._bytesReceived += incoming.byteLength;
 
     if (this._buf.byteLength === 0) {
@@ -624,6 +629,7 @@ export class Fmp4Demuxer {
         const flags =
           (bytes[pStart + 1] << 16) | (bytes[pStart + 2] << 8) | bytes[pStart + 3];
         const sampleCount = view.getUint32(pStart + 4);
+        if (sampleCount > 100_000) { this._fail(new Error('Fragment sample count exceeds safety limit')); return; }
         let pos = pStart + 8;
         let dataOffset = null;
         let firstSampleFlags = null;
@@ -777,25 +783,15 @@ function buildSeekUrl(baseUrl, startSec) {
 }
 
 /**
- * Production WebCodecs 4K Hardware Decode Player.
+ * Production WebCodecs player; requested hardware preference is not actual implementation.
  */
 export class WebCodecsPlayer {
-  constructor({
-    canvas = null,
-    onTimeUpdate = null,
-    onDurationChange = null,
-    onStateChange = null,
-    onError = null,
-    onReady = null,
-  } = {}) {
+  constructor({ canvas = null, onTimeUpdate = null, onDurationChange = null,
+    onStateChange = null, onError = null, onReady = null } = {}) {
     this._canvas = canvas;
-    this._ctx = canvas ? canvas.getContext('2d', { alpha: false, desynchronized: true }) : null;
-    this._onTimeUpdate = onTimeUpdate;
-    this._onDurationChange = onDurationChange;
-    this._onStateChange = onStateChange;
-    this._onError = onError;
-    this._onReady = onReady;
-
+    this._ctx = canvas?.getContext('2d', { alpha: false, desynchronized: true }) || null;
+    Object.assign(this, { _onTimeUpdate: onTimeUpdate, _onDurationChange: onDurationChange,
+      _onStateChange: onStateChange, _onError: onError, _onReady: onReady });
     this._destroyed = false;
     this._active = false;
     this._playing = false;
@@ -805,606 +801,523 @@ export class WebCodecsPlayer {
     this._playbackRate = 1;
     this._volume = 1;
     this._muted = false;
-
-    this._abortCtrl = null;
-    this._reader = null;
-    this._demuxer = null;
-    this._videoDecoder = null;
-    this._audioDecoder = null;
-    this._videoConfig = null;
-    this._audioConfig = null;
-    this._gotFirstVideoKey = false;
-    this._readyEmitted = false;
-    this._ptsBaseOffsetSec = null;
-    this._skipUntilSec = 0;
-
-    // Bounded decoded VideoFrame queue (always closed immediately on render/drop/flush/destroy)
+    this._loadGen = 0;
+    this._ready = null;
+    this._startTimer = null;
+    this._rafId = 0;
     this._videoQueue = [];
-    this._bpResolvers = [];
-
-    // Audio playback via Web Audio API
-    this._audioCtx = null;
-    this._gainNode = null;
+    this._pendingAudio = [];
     this._audioNodes = new Set();
+    this._bpResolvers = [];
+    this._duration = NaN;
+    this._currentTime = 0;
+    this._clockRunning = false;
+    this._clockAnchorMediaSec = 0;
+    this._clockAnchorPerfMs = 0;
     this._audioAnchorCtxTime = null;
     this._audioAnchorMediaSec = null;
     this._nextAudioCtxTime = 0;
-
-    // Monotonic presentation clock anchor
-    this._clockAnchorPerfMs = 0;
-    this._clockAnchorMediaSec = 0;
-
-    // Telemetry & RAF loop
-    this._rafId = 0;
-    this._codec = '';
-    this._width = 0;
-    this._height = 0;
-    this._decodedFrames = 0;
-    this._droppedFrames = 0;
-    this._fps = 0;
-    this._fpsWindowFrames = 0;
-    this._fpsWindowStartMs = 0;
-    this._currentTime = 0;
-    this._duration = NaN;
-    this._lastTimeEmitMs = 0;
-    this._loadGen = 0;
+    this._audioExhausted = false;
+    this._hasAudio = false;
+    this._decoderFrameInfo=null;this._decoderPreference=null;this._audioCodec=null;
   }
 
-  async load(url, { startSec = 0, playbackRate = 1 } = {}) {
-    if (this._destroyed) return;
-    const gen = ++this._loadGen;
+  // Resolves at the first presented frame, not at network EOF. The pump lives
+  // independently and is cancelled by seek/close/new generation.
+  async load(url, { startSec = 0, autoplay = true, playbackRate = 1, targetSec = null } = {}) {
+    if (this._destroyed) return false;
     this._cleanupPipeline();
-
-    if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
-      this._fail(new Error('WebCodecs VideoDecoder is not supported in this browser'), gen);
-      return;
-    }
-
+    const gen = ++this._loadGen;
     this._url = String(url || '');
     this._startSec = Math.max(0, Number(startSec) || 0);
+    this._targetSec = targetSec == null ? this._startSec : Math.max(0, Number(targetSec) || 0);
     this._playbackRate = Math.max(0.25, Math.min(4, Number(playbackRate) || 1));
     this._active = true;
+    this._playing = Boolean(autoplay);
     this._ended = false;
+    this._inputEof = false;
     this._readyEmitted = false;
+    this._posterDrawn = false;
     this._gotFirstVideoKey = false;
-    this._ptsBaseOffsetSec = null;
-    this._currentTime = this._startSec;
+    this._ptsBaseOffsetSec = 0;
     this._duration = NaN;
+    this._currentTime = this._targetSec;
     this._decodedFrames = 0;
+    this._codec=null;this._width=0;this._height=0;this._decoderFrameInfo=null;this._decoderPreference=null;this._audioCodec=null;
+    this._presentedFrames = 0;
     this._droppedFrames = 0;
+    this._discardedPreroll = 0;
+    this._stallCount = 0;
+    this._buffering = false;
     this._fps = 0;
     this._fpsWindowFrames = 0;
     this._fpsWindowStartMs = performance.now();
-
-    this._anchorClock(this._startSec);
+    this._lastTimeEmitMs = -Infinity;
+    this._lastVideoEndSec = 0;
+    this._hasAudio = false;
+    this._audioExhausted = false;
+    this._anchorClock(this._targetSec);
+    const promise = new Promise(resolve => { this._ready = { gen, resolve }; });
+    this._startTimer = setTimeout(() => this._fail(new Error('WebCodecs first frame timed out'), gen), 18000);
+    this._startTimer?.unref?.();
     this._emitState('loading');
+    if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') {
+      this._fail(new Error('WebCodecs VideoDecoder is not supported in this browser'), gen);
+      return promise;
+    }
+    const ctrl = new AbortController();
+    this._abortCtrl = ctrl;
+    this._consumeStream(gen, ctrl).catch(err => {
+      if (err?.name !== 'AbortError') this._fail(err, gen);
+    });
+    return promise;
+  }
 
-    const abortCtrl = new AbortController();
-    this._abortCtrl = abortCtrl;
-
+  async _consumeStream(gen, ctrl) {
     let pendingSamples = [];
     let moovPromise = null;
-
     this._demuxer = new Fmp4Demuxer({
-      onMoov: (info) => {
-        moovPromise = this._configureDecoders(info, gen);
-      },
-      onSamples: (samples) => {
-        pendingSamples.push(...samples);
-      },
-      onError: (err) => {
-        this._fail(err, gen);
-      },
+      onMoov: info => { moovPromise = this._configureDecoders(info, gen); },
+      onSamples: samples => { pendingSamples.push(...samples); },
+      onError: err => this._fail(err, gen),
     });
-
+    const res = await fetch(this._url, { signal: ctrl.signal });
+    if (!this._isCurrent(gen)) return;
+    if (!res.ok || !res.body) throw new Error('fMP4 fetch failed: HTTP ' + res.status);
+    // A server-seeked fMP4 must explicitly communicate its normalized origin.
+    // Without a verified origin, decode from the source start and skip preroll.
+    const originHeader = res.headers?.get?.('X-Biro-Timeline-Origin-Sec');
+    if (originHeader !== null && originHeader !== undefined && originHeader !== '' && Number.isFinite(Number(originHeader))) {
+      this._ptsBaseOffsetSec = Number(originHeader);
+    } else if (/\/remux(?:\?|#|$)/i.test(this._url) && this._startSec > 0.5) {
+      throw new Error('Server seek did not provide a verified timeline origin');
+    }
+    const durHeader = Number(res.headers?.get?.('X-Biro-Timeline-Duration-Sec'));
+    if (Number.isFinite(durHeader) && durHeader > 0) this._setDuration(durHeader);
+    const reader = res.body.getReader();
+    this._reader = reader;
     try {
-      const res = await fetch(this._url, { signal: abortCtrl.signal });
-      if (gen !== this._loadGen || this._destroyed) return;
-      if (!res.ok || !res.body) {
-        throw new Error(`fMP4 fetch failed: HTTP ${res.status}`);
-      }
-
-      const reader = res.body.getReader();
-      this._reader = reader;
-
-      while (gen === this._loadGen && !this._destroyed) {
+      while (this._isCurrent(gen)) {
         const { done, value } = await reader.read();
-        if (gen !== this._loadGen || this._destroyed) break;
+        if (!this._isCurrent(gen)) break;
         if (done) {
-          if (!this._demuxer?.hasMoof) {
-            throw new Error('Non-fragmented or empty MP4 stream: EOF before any moof box');
+          if (!this._demuxer?.hasMoof || this._demuxer._buf.byteLength > 0 || this._demuxer._pendingMoof) {
+            throw new Error('Incomplete or non-fragmented MP4 stream');
           }
           await this._flushDecoders(gen);
-          this._ended = true;
-          this._emitState('ended');
+          if (!this._isCurrent(gen)) return;
+          if (!this._decodedFrames) throw new Error('No video frames decoded');
+          this._inputEof = true;
+          this._checkDrained();
           break;
         }
-
         this._demuxer.append(value);
-        if (gen !== this._loadGen || this._destroyed || !this._active) break;
-
+        if (!this._isCurrent(gen)) break;
         if (moovPromise) {
           const ok = await moovPromise;
           moovPromise = null;
-          if (!ok || gen !== this._loadGen || this._destroyed) break;
+          if (!ok || !this._isCurrent(gen)) break;
         }
-
-        if (pendingSamples.length > 0) {
-          const batch = pendingSamples;
+        if (pendingSamples.length) {
+          // Preserve per-track decode order and avoid stalling on a long video
+          // traf before audio samples in the same fragment can be submitted.
+          const batch = pendingSamples.sort((a, b) => a.dtsUs - b.dtsUs || (a.trackType === 'audio' ? -1 : 1));
           pendingSamples = [];
           await this._feedSamples(batch, gen);
         }
       }
-    } catch (err) {
-      if (err?.name === 'AbortError' || gen !== this._loadGen || this._destroyed) return;
-      this._fail(err instanceof Error ? err : new Error(String(err)), gen);
+    } finally {
+      if (this._reader === reader) this._reader = null;
+      try { reader.releaseLock?.(); } catch {}
+    }
+  }
+
+  _isCurrent(gen) { return gen === this._loadGen && !this._destroyed && this._active; }
+
+  _setDuration(sec) {
+    if (Number.isFinite(sec) && sec > 0) {
+      this._duration = sec;
+      this._onDurationChange?.(sec);
     }
   }
 
   async _configureDecoders(info, gen) {
-    if (gen !== this._loadGen || this._destroyed) return false;
-    if (Number.isFinite(info.durationSec) && info.durationSec > 0) {
-      this._duration = info.durationSec;
-      this._onDurationChange?.(this._duration);
-    }
-
-    const vTrack = info.videoTrack;
-    if (!vTrack || !vTrack.codec) {
-      this._fail(new Error('fMP4 stream contains no supported video track'), gen);
-      return false;
-    }
-
-    const videoConfig = {
-      codec: vTrack.codec,
-      codedWidth: vTrack.width || undefined,
-      codedHeight: vTrack.height || undefined,
-      hardwareAcceleration: 'prefer-hardware',
-    };
-    if (vTrack.description && vTrack.description.byteLength > 0) {
-      videoConfig.description = vTrack.description;
-    }
-
-    let support = null;
-    try {
-      support = await VideoDecoder.isConfigSupported(videoConfig);
-    } catch (err) {
-      this._fail(new Error(`VideoDecoder config check failed: ${err?.message || err}`), gen);
-      return false;
-    }
-    if (gen !== this._loadGen || this._destroyed) return false;
+    if (!this._isCurrent(gen)) return false;
+    if (!Number.isFinite(this._duration) && this._ptsBaseOffsetSec === 0) this._setDuration(info.durationSec);
+    const v = info.videoTrack;
+    if (!v?.codec) { this._fail(new Error('fMP4 stream contains no supported video track'), gen); return false; }
+    let vc = { codec: v.codec, codedWidth: v.width || undefined, codedHeight: v.height || undefined,
+      hardwareAcceleration: 'prefer-hardware' };
+    if (v.description?.byteLength) vc.description = v.description;
+    let support = await VideoDecoder.isConfigSupported(vc);
+    if (!this._isCurrent(gen)) return false;
     if (!support?.supported) {
-      this._fail(new Error(`VideoDecoder rejected codec "${vTrack.codec}"`), gen);
-      return false;
+      // Preserve compatibility when the preferred configuration is unavailable;
+      // no-preference is still a real supported configuration, never a proof of CPU/GPU.
+      vc={...vc,hardwareAcceleration:'no-preference'};
+      support=await VideoDecoder.isConfigSupported(vc);
+      if(!this._isCurrent(gen))return false;
     }
-
-    this._codec = vTrack.codec;
-    this._width = vTrack.width || 0;
-    this._height = vTrack.height || 0;
-    this._videoConfig = videoConfig;
-
+    if (!support?.supported) throw new Error('VideoDecoder rejected codec "' + v.codec + '"');
+    this._decoderPreference=vc.hardwareAcceleration;
+    this._codec = v.codec; this._width = v.width || 0; this._height = v.height || 0;
     this._videoDecoder = new VideoDecoder({
-      output: (frame) => this._onVideoFrame(frame, gen),
-      error: (err) => this._fail(err instanceof Error ? err : new Error(String(err)), gen),
+      output: frame => this._onVideoFrame(frame, gen),
+      error: err => this._fail(err, gen),
     });
-    try {
-      this._videoDecoder.configure(videoConfig);
-    } catch (err) {
-      this._fail(new Error(`VideoDecoder.configure failed: ${err?.message || err}`), gen);
-      return false;
-    }
-
-    // Optional AudioDecoder for tight A/V sync
-    const aTrack = info.audioTrack;
-    const AudioCtxCtor = globalThis.AudioContext || globalThis.webkitAudioContext;
-    if (
-      aTrack &&
-      aTrack.codec &&
-      typeof AudioDecoder === 'function' &&
-      typeof EncodedAudioChunk === 'function' &&
-      typeof AudioCtxCtor === 'function'
-    ) {
-      const audioConfig = {
-        codec: aTrack.codec,
-        sampleRate: aTrack.sampleRate || 48000,
-        numberOfChannels: aTrack.numberOfChannels || 2,
-      };
-      if (aTrack.description && aTrack.description.byteLength > 0) {
-        audioConfig.description = aTrack.description;
+    this._videoDecoder.configure(vc);
+    this._videoDecoder.addEventListener?.('dequeue', () => this._notifyBackpressure());
+    const a = info.audioTrack;
+    this._hasAudio = Boolean(a?.codec);
+    if (this._hasAudio) {
+      const AudioCtxCtor = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (typeof AudioDecoder !== 'function' || typeof EncodedAudioChunk !== 'function' || !AudioCtxCtor) {
+        throw new Error('Audio track is present but WebCodecs audio decoding is unavailable');
       }
-      try {
-        const aSup = await AudioDecoder.isConfigSupported(audioConfig);
-        if (aSup?.supported && gen === this._loadGen && !this._destroyed) {
-          this._audioConfig = audioConfig;
-          if (!this._audioCtx || this._audioCtx.state === 'closed') {
-            this._audioCtx = new AudioCtxCtor();
-            this._gainNode = this._audioCtx.createGain();
-            this._gainNode.gain.value = this._muted ? 0 : this._volume;
-            this._gainNode.connect(this._audioCtx.destination);
-          }
-          this._audioDecoder = new AudioDecoder({
-            output: (audioData) => this._onAudioData(audioData, gen),
-            error: () => {
-              // Gracefully fall back to monotonic video clock if audio decode errors
-              this._closeAudioDecoderOnly();
-            },
-          });
-          this._audioDecoder.configure(audioConfig);
-        }
-      } catch {
-        // Audio is optional; continue with monotonic clock
+      const ac = { codec: a.codec, sampleRate: a.sampleRate || 48000, numberOfChannels: a.numberOfChannels || 2 };
+      if (a.description?.byteLength) ac.description = a.description;
+      const supported = await AudioDecoder.isConfigSupported(ac);
+      if (!this._isCurrent(gen)) return false;
+      if (!supported?.supported) throw new Error('Unsupported WebCodecs audio track: ' + a.codec);
+      if (!this._audioCtx || this._audioCtx.state === 'closed') {
+        this._audioCtx = new AudioCtxCtor();
+        this._gainNode = this._audioCtx.createGain();
+        this._gainNode.gain.value = this._muted ? 0 : this._volume;
+        this._gainNode.connect(this._audioCtx.destination);
+      }
+      this._audioDecoder = new AudioDecoder({
+        output: data => this._onAudioData(data, gen),
+        error: err => this._fail(err || new Error('Audio decoder failed'), gen),
+      });
+      this._audioDecoder.configure(ac);this._audioCodec=a.codec;
+      this._audioDecoder.addEventListener?.('dequeue', () => this._notifyBackpressure());
+      if (this._playing && this._audioCtx.state === 'suspended') {
+        // A user gesture may be required. Show a poster rather than consuming
+        // the media silently while audio output is suspended.
+        this._audioCtx.resume().then(() => this._notifyBackpressure()).catch(() => {});
       }
     }
-
     this._startRenderLoop();
-    return true;
+    return this._isCurrent(gen);
   }
 
   async _feedSamples(samples, gen) {
     for (const s of samples) {
-      if (gen !== this._loadGen || this._destroyed || !this._active) return;
-
+      if (!this._isCurrent(gen)) return;
       if (s.trackType === 'video' && this._videoDecoder?.state === 'configured') {
         if (!this._gotFirstVideoKey) {
           if (!s.isKey) continue;
           this._gotFirstVideoKey = true;
         }
-
-        // Apply strict bounded queue backpressure so RAM & GPU textures never spike
-        while (
-          gen === this._loadGen &&
-          !this._destroyed &&
-          this._active &&
-          this._videoDecoder?.state === 'configured' &&
-          (this._videoDecoder.decodeQueueSize > MAX_FRAME_QUEUE ||
-            this._videoQueue.length >= MAX_FRAME_QUEUE)
-        ) {
-          await this._waitForBackpressure(12);
+        while (this._isCurrent(gen) &&
+          (this._videoDecoder.decodeQueueSize >= MAX_FRAME_QUEUE || this._videoQueue.length >= MAX_FRAME_QUEUE)) {
+          await this._waitForBackpressure(16);
         }
-        if (gen !== this._loadGen || this._destroyed || this._videoDecoder?.state !== 'configured') {
-          return;
-        }
-
-        try {
-          const chunk = new EncodedVideoChunk({
-            type: s.isKey ? 'key' : 'delta',
-            timestamp: s.ptsUs,
-            duration: s.durationUs > 0 ? s.durationUs : undefined,
-            data: s.data,
-          });
-          this._videoDecoder.decode(chunk);
-        } catch (err) {
-          this._fail(err instanceof Error ? err : new Error(String(err)), gen);
-          return;
-        }
+        if (!this._isCurrent(gen) || this._videoDecoder?.state !== 'configured') return;
+        this._videoDecoder.decode(new EncodedVideoChunk({
+          type: s.isKey ? 'key' : 'delta', timestamp: s.ptsUs,
+          duration: s.durationUs > 0 ? s.durationUs : undefined, data: s.data,
+        }));
       } else if (s.trackType === 'audio' && this._audioDecoder?.state === 'configured') {
-        if (this._audioDecoder.decodeQueueSize > 32) {
-          await this._waitForBackpressure(8);
+        while (this._isCurrent(gen) &&
+          (this._audioDecoder.decodeQueueSize >= 24 || this._audioAheadSec() > 3)) {
+          await this._waitForBackpressure(16);
         }
-        if (gen !== this._loadGen || this._destroyed || this._audioDecoder?.state !== 'configured') {
-          continue;
-        }
-        try {
-          const chunk = new EncodedAudioChunk({
-            type: 'key',
-            timestamp: s.ptsUs,
-            duration: s.durationUs > 0 ? s.durationUs : undefined,
-            data: s.data,
-          });
-          this._audioDecoder.decode(chunk);
-        } catch {
-          this._closeAudioDecoderOnly();
-        }
+        if (!this._isCurrent(gen) || this._audioDecoder?.state !== 'configured') return;
+        this._audioDecoder.decode(new EncodedAudioChunk({
+          type: 'key', timestamp: s.ptsUs,
+          duration: s.durationUs > 0 ? s.durationUs : undefined, data: s.data,
+        }));
       }
     }
   }
 
   _onVideoFrame(frame, gen) {
-    if (gen !== this._loadGen || this._destroyed || !this._active) {
-      frame.close();
-      return;
-    }
-
-    const rawPtsSec = (frame.timestamp || 0) / 1e6;
-    if (this._ptsBaseOffsetSec === null) {
-      // If remux server reset timestamps to ~0 on ?start=X, preserve absolute timeline
-      this._ptsBaseOffsetSec =
-        this._startSec > 2 && rawPtsSec < this._startSec * 0.5
-          ? this._startSec - rawPtsSec
-          : 0;
-      const firstSec = rawPtsSec + this._ptsBaseOffsetSec;
-      this._currentTime = firstSec;
-      this._anchorClock(firstSec);
-    }
-
-    const ptsSec = rawPtsSec + this._ptsBaseOffsetSec;
-    if (this._skipUntilSec > 0 && ptsSec + 0.04 < this._skipUntilSec) {
-      frame.close();
-      this._notifyBackpressure();
-      return;
-    }
-    this._skipUntilSec = 0;
-
+    if (!this._isCurrent(gen)) { frame.close(); return; }
+    const ptsSec = Number(frame.timestamp) / 1e6 + this._ptsBaseOffsetSec;
+    const durationSec = Number(frame.duration) > 0 ? Number(frame.duration) / 1e6 : 0;
+    if (!Number.isFinite(ptsSec)) { frame.close(); this._fail(new Error('Invalid video PTS'), gen); return; }
     this._decodedFrames++;
+    if (ptsSec < this._targetSec - 0.001) {
+      this._discardedPreroll++;
+      frame.close(); this._notifyBackpressure(); return;
+    }
+    // Actual decoded VideoFrame format/geometry/color, not the MP4 header.
+    // Hardware vs software is intentionally unknown; format can also be null for opaque surfaces.
+    const color=frame.colorSpace;
+    this._decoderFrameInfo={codedWidth:frame.codedWidth||null,codedHeight:frame.codedHeight||null,
+      displayWidth:frame.displayWidth||null,displayHeight:frame.displayHeight||null,format:frame.format||null,
+      nominalSurfaceBitDepth:['I420','I422','I444','NV12','RGBA','RGBX','BGRA','BGRX'].includes(frame.format)?8:
+        /^(?:I420|I422|I444)P10$/.test(frame.format||'')?10:/^(?:I420|I422|I444)P12$/.test(frame.format||'')?12:null,
+      color:color?{primaries:color.primaries??null,transfer:color.transfer??null,matrix:color.matrix??null,fullRange:color.fullRange??null}:null};
     if (frame.displayWidth) this._width = frame.displayWidth;
     if (frame.displayHeight) this._height = frame.displayHeight;
-
-    // Hard cap safety: never allow unbounded VideoFrame accumulation
-    while (this._videoQueue.length >= MAX_FRAME_QUEUE) {
-      const evicted = this._videoQueue.shift();
-      evicted?.frame?.close();
-      this._droppedFrames++;
+    if (this._videoQueue.length >= MAX_FRAME_QUEUE * 3) {
+      frame.close(); this._fail(new Error('Decoded frame queue overflow'), gen); return;
     }
-
-    this._videoQueue.push({ frame, ptsSec });
-    // Keep presentation order
-    if (
-      this._videoQueue.length > 1 &&
-      this._videoQueue[this._videoQueue.length - 2].ptsSec > ptsSec
-    ) {
-      this._videoQueue.sort((a, b) => a.ptsSec - b.ptsSec);
-    }
-
-    if (!this._readyEmitted) {
-      this._readyEmitted = true;
-      this._onReady?.({
-        codec: this._codec,
-        width: this._width,
-        height: this._height,
-        duration: this._duration,
-      });
-      this._emitState(this._playing ? 'playing' : 'ready');
-    }
+    this._videoQueue.push({ frame, ptsSec, durationSec });
+    this._videoQueue.sort((a,b) => a.ptsSec - b.ptsSec);
+    this._lastVideoEndSec = Math.max(this._lastVideoEndSec, ptsSec + durationSec);
   }
 
-  _onAudioData(audioData, gen) {
+  _onAudioData(data, gen) {
     try {
-      if (
-        gen !== this._loadGen ||
-        this._destroyed ||
-        !this._active ||
-        !this._audioCtx ||
-        !this._gainNode ||
-        this._audioCtx.state === 'closed'
-      ) {
-        return;
+      if (!this._isCurrent(gen) || !this._audioCtx) return;
+      const count = data.numberOfFrames, channels = data.numberOfChannels, rate = data.sampleRate;
+      if (!count || !channels || !rate) return;
+      const pts = Number(data.timestamp) / 1e6 + this._ptsBaseOffsetSec;
+      if (!Number.isFinite(pts)) throw new Error('Invalid audio PTS');
+      if (pts + count/rate <= this._targetSec) return;
+      const skip = Math.max(0, Math.min(count - 1, Math.ceil((this._targetSec - pts) * rate)));
+      const output = this._audioCtx.createBuffer(channels, count - skip, rate);
+      for (let ch = 0; ch < channels; ch++) {
+        const plane = new Float32Array(count);
+        data.copyTo(plane, { planeIndex: ch, format: 'f32-planar' });
+        output.getChannelData(ch).set(plane.subarray(skip));
       }
+      this._pendingAudio.push({ buffer: output, ptsSec: pts + skip/rate });
+      this._pendingAudio.sort((a,b) => a.ptsSec - b.ptsSec);
+      if (this._audioAheadSec() > 8) throw new Error('Decoded audio queue overflow');
+      this._notifyBackpressure();
+    } catch (err) {
+      this._fail(err, gen);
+    } finally { data.close(); }
+  }
 
-      const numFrames = audioData.numberOfFrames;
-      const numChannels = audioData.numberOfChannels;
-      const sampleRate = audioData.sampleRate;
-      if (!numFrames || !numChannels || !sampleRate) return;
+  _audioAheadSec() {
+    const pending = this._pendingAudio.reduce((sec, entry) => sec + entry.buffer.duration, 0);
+    const scheduled = this._audioCtx ? Math.max(0, this._nextAudioCtxTime - this._audioCtx.currentTime) * this._playbackRate : 0;
+    return pending + scheduled;
+  }
 
-      const rawPtsSec = (audioData.timestamp || 0) / 1e6;
-      const baseOffset = this._ptsBaseOffsetSec ?? 0;
-      const ptsSec = rawPtsSec + baseOffset;
-      if (this._skipUntilSec > 0 && ptsSec + 0.04 < this._skipUntilSec) return;
-
-      const buffer = this._audioCtx.createBuffer(numChannels, numFrames, sampleRate);
-      const fmt = audioData.format || 'f32-planar';
-
-      if (fmt === 'f32-planar') {
-        for (let ch = 0; ch < numChannels; ch++) {
-          audioData.copyTo(buffer.getChannelData(ch), { planeIndex: ch, format: 'f32-planar' });
-        }
-      } else {
-        // Interleaved fallback: convert via f32 buffer
-        const interleaved = new Float32Array(numFrames * numChannels);
-        audioData.copyTo(interleaved, { planeIndex: 0, format: 'f32' });
-        for (let ch = 0; ch < numChannels; ch++) {
-          const out = buffer.getChannelData(ch);
-          for (let i = 0; i < numFrames; i++) {
-            out[i] = interleaved[i * numChannels + ch];
-          }
-        }
-      }
-
-      const nowCtx = this._audioCtx.currentTime;
-      if (this._audioAnchorCtxTime === null) {
-        this._audioAnchorCtxTime = nowCtx + 0.05;
-        this._audioAnchorMediaSec = ptsSec;
-        this._nextAudioCtxTime = this._audioAnchorCtxTime;
-      }
-
-      const targetCtxTime =
-        this._audioAnchorCtxTime +
-        (ptsSec - this._audioAnchorMediaSec) / this._playbackRate;
-      const scheduleAt = Math.max(nowCtx + 0.005, Math.max(this._nextAudioCtxTime, targetCtxTime));
-
-      const src = this._audioCtx.createBufferSource();
-      src.buffer = buffer;
-      src.playbackRate.value = this._playbackRate;
-      src.connect(this._gainNode);
-      this._audioNodes.add(src);
-      src.onended = () => {
-        this._audioNodes.delete(src);
-        try {
-          src.disconnect();
-        } catch {
-          // ignore
-        }
-      };
-      src.start(scheduleAt);
-      this._nextAudioCtxTime = scheduleAt + buffer.duration / this._playbackRate;
-    } catch {
-      // Ignore transient WebAudio scheduling failures; video clock stays active
-    } finally {
-      audioData.close();
+  _scheduleAudio() {
+    if (!this._hasAudio || !this._clockRunning || !this._audioCtx || this._audioCtx.state !== 'running') return;
+    const ctx = this._audioCtx;
+    while (this._pendingAudio.length && this._nextAudioCtxTime - ctx.currentTime < 0.35) {
+      const { buffer, ptsSec } = this._pendingAudio.shift();
+      const intended = this._audioAnchorCtxTime + (ptsSec - this._audioAnchorMediaSec) / this._playbackRate;
+      const at = Math.max(ctx.currentTime + 0.003, intended, this._nextAudioCtxTime);
+      const node = ctx.createBufferSource();
+      node.buffer = buffer; node.playbackRate.value = this._playbackRate;
+      node.connect(this._gainNode);
+      this._audioNodes.add(node);
+      node.onended = () => { this._audioNodes.delete(node); try { node.disconnect(); } catch {} this._notifyBackpressure(); };
+      node.start(at);
+      this._nextAudioCtxTime = at + buffer.duration / this._playbackRate;
     }
+    this._notifyBackpressure();
   }
 
   _startRenderLoop() {
     if (this._rafId || typeof requestAnimationFrame !== 'function') return;
     const tick = () => {
       this._rafId = 0;
-      if (this._destroyed || !this._active) return;
-      this._renderDueFrame();
-      this._rafId = requestAnimationFrame(tick);
+      if (this._destroyed || !this._active || this._ended) return;
+      try { this._renderDueFrame(); } catch(err) { this._fail(err, this._loadGen); return; }
+      if (this._active && !this._ended) this._rafId = requestAnimationFrame(tick);
     };
     this._rafId = requestAnimationFrame(tick);
   }
 
-  _renderDueFrame() {
-    if (this._videoQueue.length === 0) return;
+  _ensureClock() {
+    if (!this._playing) return false;
+    if (this._clockRunning) return true;
+    if (this._hasAudio && !this._audioExhausted) {
+      if (this._audioCtx?.state !== 'running') return false;
+      if (!this._pendingAudio.length && !this._audioNodes.size) {
+        if (!this._inputEof) return false;
+        this._audioExhausted = true;
+      } else {
+        const firstPts = this._pendingAudio[0]?.ptsSec ?? this._currentTime;
+        const anchor = Math.max(this._currentTime, Math.min(firstPts, this._videoQueue[0]?.ptsSec ?? firstPts));
+        this._audioAnchorCtxTime = this._audioCtx.currentTime + 0.05;
+        this._audioAnchorMediaSec = anchor;
+        this._nextAudioCtxTime = Math.max(this._audioAnchorCtxTime, this._nextAudioCtxTime);
+        this._anchorClock(anchor);
+        this._clockRunning = true;
+        this._scheduleAudio();
+      }
+    }
+    if (!this._clockRunning) {
+      this._anchorClock(this._currentTime);
+      this._clockRunning = true;
+    }
+    this._buffering = false;
+    return true;
+  }
 
-    // When paused before first frame is drawn, draw one poster frame immediately
-    if (!this._playing) {
-      if (this._fpsWindowFrames === 0 && this._videoQueue.length > 0) {
+  _renderDueFrame() {
+    if (!this._playing || !this._ensureClock()) {
+      if (!this._posterDrawn && this._videoQueue.length) {
         const first = this._videoQueue.shift();
-        this._drawAndCloseFrame(first.frame, first.ptsSec);
+        this._drawAndCloseFrame(first);
+        this._posterDrawn = true;
         this._notifyBackpressure();
       }
       return;
     }
-
-    const nowSec = this._getMediaClockSec();
-
-    // Drop stale frames if decoder fell behind presentation clock
-    while (
-      this._videoQueue.length > 1 &&
-      this._videoQueue[1].ptsSec <= nowSec
-    ) {
-      const stale = this._videoQueue.shift();
-      stale.frame.close();
-      this._droppedFrames++;
-      this._notifyBackpressure();
+    this._scheduleAudio();
+    if (this._hasAudio && !this._audioExhausted && !this._audioNodes.size && !this._pendingAudio.length) {
+      // Audio starving (or ended). Freeze at the last media clock and anchor
+      // again on refill. When audio is exhausted at EOF use a monotonic clock
+      // for the remainder of the video instead of jumping to the start.
+      const current = this._getMediaClockSec();
+      this._currentTime = Math.max(this._currentTime, current);
+      this._anchorClock(this._currentTime);
+      this._clockRunning = Boolean(this._inputEof);
+      this._audioExhausted = Boolean(this._inputEof);
+      if (!this._inputEof) {
+        if (!this._buffering) { this._stallCount++; this._buffering = true; this._emitState('buffering'); }
+        return;
+      }
     }
-
+    // Without audio, data starvation must not run the clock arbitrarily ahead.
+    if (!this._videoQueue.length && !this._inputEof && (!this._hasAudio || this._audioExhausted) &&
+      this._getMediaClockSec() >= this._lastVideoEndSec) {
+      this._anchorClock(this._currentTime);
+      this._clockRunning = false;
+      if (!this._buffering) { this._stallCount++; this._buffering = true; this._emitState('buffering'); }
+      return;
+    }
+    const nowSec = this._getMediaClockSec();
+    while (this._videoQueue.length > 1 && this._videoQueue[1].ptsSec <= nowSec) {
+      const stale = this._videoQueue.shift();
+      stale.frame.close(); this._droppedFrames++; this._notifyBackpressure();
+    }
     const head = this._videoQueue[0];
     if (head && head.ptsSec <= nowSec + 0.008) {
-      this._videoQueue.shift();
-      this._drawAndCloseFrame(head.frame, head.ptsSec);
-      this._notifyBackpressure();
+      this._videoQueue.shift(); this._drawAndCloseFrame(head); this._notifyBackpressure();
     }
+    this._checkDrained();
   }
 
-  _drawAndCloseFrame(frame, ptsSec) {
+  _drawAndCloseFrame(item) {
+    const { frame, ptsSec, durationSec } = item;
     try {
       if (this._canvas && this._ctx) {
         const w = frame.displayWidth || frame.codedWidth || this._width || 1920;
         const h = frame.displayHeight || frame.codedHeight || this._height || 1080;
         if (this._canvas.width !== w || this._canvas.height !== h) {
-          this._canvas.width = w;
-          this._canvas.height = h;
+          this._canvas.width = w; this._canvas.height = h;
         }
         this._ctx.drawImage(frame, 0, 0, w, h);
       }
-    } finally {
-      // Zero GPU texture leaks: close frame immediately after draw
-      frame.close();
-    }
-
+    } finally { frame.close(); }
     this._currentTime = ptsSec;
-    const nowMs = performance.now();
+    this._lastVideoEndSec = Math.max(this._lastVideoEndSec, ptsSec + durationSec);
+    this._posterDrawn = true;
+    this._presentedFrames++;
+    const now = performance.now();
     this._fpsWindowFrames++;
-    const elapsedMs = nowMs - this._fpsWindowStartMs;
-    if (elapsedMs >= 1000) {
-      this._fps = Number(((this._fpsWindowFrames * 1000) / elapsedMs).toFixed(1));
-      this._fpsWindowFrames = 0;
-      this._fpsWindowStartMs = nowMs;
+    const elapsed = now - this._fpsWindowStartMs;
+    if (elapsed >= 1000) {
+      this._fps = Number((this._fpsWindowFrames * 1000 / elapsed).toFixed(1));
+      this._fpsWindowFrames = 0; this._fpsWindowStartMs = now;
     }
-    if (nowMs - this._lastTimeEmitMs >= 120) {
-      this._lastTimeEmitMs = nowMs;
-      this._onTimeUpdate?.(this._currentTime);
+    if (now - this._lastTimeEmitMs >= 120 || !this._readyEmitted) {
+      this._lastTimeEmitMs = now;
+      this._onTimeUpdate?.(this._currentTime, this._duration);
     }
+    if (!this._readyEmitted) {
+      this._readyEmitted = true;
+      this._settleReady(true);
+      this._onReady?.({ codec: this._codec, width: this._width, height: this._height, duration: this._duration });
+      // If audio resume needs user interaction the first frame is still shown;
+      // make play/pause controls truthful and do not silently run without audio.
+      if (this._hasAudio && this._audioCtx?.state !== 'running') this._playing = false;
+      this._emitState(this._playing ? 'playing' : 'ready');
+    }
+  }
+
+  _checkDrained() {
+    if (!this._inputEof || !this._playing || this._ended || this._videoQueue.length ||
+        this._pendingAudio.length || this._audioNodes.size) return;
+    if (this._clockRunning && this._getMediaClockSec() + 0.002 < this._lastVideoEndSec) return;
+    this._ended = true;
+    this._playing = false;
+    this._clockRunning = false;
+    this._currentTime = Math.max(this._currentTime, this._lastVideoEndSec);
+    if (!Number.isFinite(this._duration)) this._setDuration(this._currentTime);
+    this._onTimeUpdate?.(this._currentTime, this._duration);
+    this._emitState('ended');
   }
 
   _anchorClock(mediaSec) {
     this._clockAnchorMediaSec = mediaSec;
     this._clockAnchorPerfMs = performance.now();
-    if (this._audioCtx && this._audioCtx.state === 'running') {
-      this._audioAnchorCtxTime = this._audioCtx.currentTime;
-      this._audioAnchorMediaSec = mediaSec;
-    }
   }
 
   _getMediaClockSec() {
-    if (!this._playing) return this._clockAnchorMediaSec;
-    if (
-      this._audioCtx &&
-      this._audioCtx.state === 'running' &&
-      this._audioAnchorCtxTime !== null &&
-      this._audioAnchorMediaSec !== null &&
-      this._audioNodes.size > 0
-    ) {
-      const elapsed = Math.max(0, this._audioCtx.currentTime - this._audioAnchorCtxTime);
-      return this._audioAnchorMediaSec + elapsed * this._playbackRate;
+    if (!this._clockRunning || !this._playing) return this._clockAnchorMediaSec;
+    const ctx = this._audioCtx;
+    if (this._hasAudio && !this._audioExhausted && ctx?.state === 'running' && this._audioAnchorCtxTime != null) {
+      const t = ctx.getOutputTimestamp?.();
+      const outputTime = t && Number.isFinite(t.contextTime) && t.contextTime > 0 ? t.contextTime : ctx.currentTime;
+      return this._audioAnchorMediaSec + Math.max(0, outputTime - this._audioAnchorCtxTime) * this._playbackRate;
     }
-    const elapsedSec = Math.max(0, (performance.now() - this._clockAnchorPerfMs) / 1000);
-    return this._clockAnchorMediaSec + elapsedSec * this._playbackRate;
+    return this._clockAnchorMediaSec + Math.max(0, performance.now() - this._clockAnchorPerfMs) / 1000 * this._playbackRate;
   }
 
   play() {
-    if (this._destroyed || !this._active) return;
-    if (this._playing) return;
+    if (this._destroyed || !this._active || this._playing) return;
+    if (this._ended) { this.seek(0, { autoplay: true }).catch(() => {}); return; }
     this._playing = true;
-    this._anchorClock(this._currentTime);
-    if (this._audioCtx && this._audioCtx.state === 'suspended') {
-      this._audioCtx.resume().catch(() => {});
-    }
-    this._startRenderLoop();
-    this._emitState('playing');
+    if (this._audioCtx?.state === 'suspended') this._audioCtx.resume().catch(err => this._fail(err, this._loadGen));
+    if (!this._clockRunning) this._anchorClock(this._currentTime);
+    this._startRenderLoop(); this._emitState('playing');
   }
 
   pause() {
-    if (this._destroyed) return;
+    if (!this._active || this._destroyed || !this._playing) return;
     const cur = this._getMediaClockSec();
     this._playing = false;
-    this._currentTime = cur;
-    this._anchorClock(cur);
-    if (this._audioCtx && this._audioCtx.state === 'running') {
-      this._audioCtx.suspend().catch(() => {});
-    }
+    this._currentTime = cur; this._anchorClock(cur);
+    if (this._audioCtx?.state === 'running') this._audioCtx.suspend().catch(() => {});
+    // AudioContext suspends its own timeline and scheduled nodes. They can
+    // resume in-place; silent media must re-anchor the monotonic clock.
+    if (!this._hasAudio || this._audioExhausted) this._clockRunning = false;
     this._emitState('paused');
   }
 
   setPlaybackRate(rate) {
     const clamped = Math.max(0.25, Math.min(4, Number(rate) || 1));
-    const cur = this._getMediaClockSec();
+    if (clamped === this._playbackRate) return;
+    const cur = this._playing ? this._getMediaClockSec() : this._currentTime;
     this._playbackRate = clamped;
-    this._anchorClock(cur);
-    for (const node of this._audioNodes) {
-      try {
-        node.playbackRate.value = clamped;
-      } catch {
-        // ignore
-      }
-    }
+    // Old AudioBufferSources were scheduled on the previous rate. Do not
+    // mutate them in place; rebuild at the same source position instead.
+    this.seek(cur).catch(err => this._fail(err, this._loadGen));
   }
 
   setVolume(vol, muted = false) {
     this._volume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1));
     this._muted = Boolean(muted);
-    if (this._gainNode) {
-      this._gainNode.gain.value = this._muted ? 0 : this._volume;
-    }
+    if (this._gainNode) this._gainNode.gain.value = this._muted ? 0 : this._volume;
   }
 
-  async seek(sec) {
-    if (this._destroyed || !this._url) return;
-    const targetSec = Math.max(0, Number(sec) || 0);
-    const wasPlaying = this._playing;
-    const { url: nextUrl, serverSeek } = buildSeekUrl(this._url, targetSec);
-    this._skipUntilSec = serverSeek ? 0 : targetSec;
-    this._playing = wasPlaying;
-    await this.load(nextUrl, {
-      startSec: serverSeek ? targetSec : 0,
-      playbackRate: this._playbackRate,
-    });
+  async seek(sec, { autoplay = this._playing } = {}) {
+    if (this._destroyed || !this._url) return false;
+    const target = Math.max(0, Number(sec) || 0);
+    const { url, serverSeek } = buildSeekUrl(this._url, target);
+    return this.load(url, { startSec: serverSeek ? target : 0, targetSec: target,
+      playbackRate: this._playbackRate, autoplay });
   }
 
   getTelemetry() {
-    return {
-      active: this._active,
-      codec: this._codec,
-      width: this._width,
-      height: this._height,
-      decodedFrames: this._decodedFrames,
-      droppedFrames: this._droppedFrames,
-      fps: this._fps,
+    const end = this._videoQueue.reduce((max, x) => Math.max(max, x.ptsSec + x.durationSec), this._currentTime);
+    const videoAhead = Math.max(0, end - this._getMediaClockSec());
+    const audioAhead = this._hasAudio && !this._audioExhausted ? this._audioAheadSec() : videoAhead;
+    return { active: this._active, codec: this._codec, width: this._width, height: this._height,
+      decoderObservation:{status:'unknown',hardwarePreference:this._decoderPreference,
+        selectedCodec:this._codec,selectedAudioCodec:this._audioCodec,
+        decodedFrame:this._decodedFrames>0?this._decoderFrameInfo:null,
+        firstFramePresented:Boolean(this._readyEmitted&&this._presentedFrames>0)},
+      decodedFrames: this._decodedFrames, presentedFrames: this._presentedFrames,
+      droppedFrames: this._droppedFrames, discardedPreroll: this._discardedPreroll,
+      fps: this._fps, stallCount: this._stallCount,
       queueSize: this._videoQueue.length + (this._videoDecoder?.decodeQueueSize || 0),
-      currentTime: this._currentTime,
-      duration: this._duration,
-    };
+      bufferAheadSec: Math.min(videoAhead, audioAhead), videoAheadSec: videoAhead, audioAheadSec: audioAhead,
+      currentTime: this._currentTime, duration: this._duration, ended: this._ended };
   }
 
   destroy() {
@@ -1412,132 +1325,64 @@ export class WebCodecsPlayer {
     this._destroyed = true;
     this._loadGen++;
     this._cleanupPipeline();
-    if (this._audioCtx && this._audioCtx.state !== 'closed') {
-      this._audioCtx.close().catch(() => {});
-    }
-    this._audioCtx = null;
-    this._gainNode = null;
-    this._ctx = null;
-    this._canvas = null;
+    if (this._audioCtx && this._audioCtx.state !== 'closed') this._audioCtx.close().catch(() => {});
+    this._audioCtx = null; this._gainNode = null; this._ctx = null; this._canvas = null;
   }
 
   async _flushDecoders(gen) {
-    try {
-      if (this._videoDecoder?.state === 'configured') {
-        await this._videoDecoder.flush();
-      }
-      if (this._audioDecoder?.state === 'configured') {
-        await this._audioDecoder.flush();
-      }
-    } catch {
-      if (gen !== this._loadGen || this._destroyed) return;
-    }
+    const work = [];
+    if (this._videoDecoder?.state === 'configured') work.push(this._videoDecoder.flush());
+    if (this._audioDecoder?.state === 'configured') work.push(this._audioDecoder.flush());
+    await Promise.all(work);
+    if (!this._isCurrent(gen)) return;
   }
 
-  _closeAudioDecoderOnly() {
-    if (this._audioDecoder) {
-      try {
-        if (this._audioDecoder.state !== 'closed') this._audioDecoder.close();
-      } catch {
-        // ignore
-      }
-      this._audioDecoder = null;
-    }
-  }
-
-  _drainVideoQueue() {
-    while (this._videoQueue.length > 0) {
-      const item = this._videoQueue.shift();
-      try {
-        item?.frame?.close();
-      } catch {
-        // ignore
-      }
-    }
-    this._notifyBackpressure();
-  }
-
-  _stopAudioNodes() {
-    for (const node of this._audioNodes) {
-      try {
-        node.stop();
-        node.disconnect();
-      } catch {
-        // ignore
-      }
-    }
-    this._audioNodes.clear();
-    this._audioAnchorCtxTime = null;
-    this._audioAnchorMediaSec = null;
-    this._nextAudioCtxTime = 0;
+  _settleReady(ok) {
+    if (this._startTimer) { clearTimeout(this._startTimer); this._startTimer = null; }
+    const ready = this._ready; this._ready = null;
+    ready?.resolve(Boolean(ok));
   }
 
   _cleanupPipeline() {
-    this._active = false;
-    if (this._rafId && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this._rafId);
-      this._rafId = 0;
+    this._active = false; this._clockRunning = false;
+    this._decoderFrameInfo=null;this._decoderPreference=null;this._audioCodec=null;
+    this._settleReady(false);
+    if (this._rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this._rafId);
+    this._rafId = 0;
+    this._abortCtrl?.abort(); this._abortCtrl = null;
+    if (this._reader) this._reader.cancel().catch(() => {});
+    this._reader = null;
+    for (const entry of this._videoQueue.splice(0)) { try { entry.frame.close(); } catch {} }
+    this._pendingAudio.length = 0;
+    for (const node of this._audioNodes) { try { node.stop(); node.disconnect(); } catch {} }
+    this._audioNodes.clear(); this._audioAnchorCtxTime = null; this._audioAnchorMediaSec = null; this._nextAudioCtxTime = 0;
+    for (const decoder of [this._videoDecoder, this._audioDecoder]) {
+      try { if (decoder && decoder.state !== 'closed') decoder.close(); } catch {}
     }
-    if (this._abortCtrl) {
-      try {
-        this._abortCtrl.abort();
-      } catch {
-        // ignore
-      }
-      this._abortCtrl = null;
-    }
-    if (this._reader) {
-      try {
-        this._reader.cancel().catch(() => {});
-      } catch {
-        // ignore
-      }
-      this._reader = null;
-    }
-    this._drainVideoQueue();
-    this._stopAudioNodes();
-
-    if (this._videoDecoder) {
-      try {
-        if (this._videoDecoder.state !== 'closed') this._videoDecoder.close();
-      } catch {
-        // ignore
-      }
-      this._videoDecoder = null;
-    }
-    this._closeAudioDecoderOnly();
-    this._demuxer = null;
+    this._videoDecoder = null; this._audioDecoder = null; this._demuxer = null;
+    this._notifyBackpressure();
   }
 
   _waitForBackpressure(ms) {
-    return new Promise((resolve) => {
+    return new Promise(resolve => {
+      const done = () => { clearTimeout(timer); resolve(); };
       const timer = setTimeout(() => {
         const idx = this._bpResolvers.indexOf(done);
         if (idx >= 0) this._bpResolvers.splice(idx, 1);
         resolve();
       }, ms);
-      const done = () => {
-        clearTimeout(timer);
-        resolve();
-      };
       this._bpResolvers.push(done);
     });
   }
-
   _notifyBackpressure() {
-    if (this._bpResolvers.length === 0) return;
-    const list = this._bpResolvers;
-    this._bpResolvers = [];
-    for (const fn of list) fn();
+    const pending = this._bpResolvers.splice(0);
+    for (const fn of pending) fn();
   }
-
-  _emitState(stateName) {
-    this._onStateChange?.(stateName);
-  }
-
+  _emitState(name) { this._onStateChange?.(name); }
   _fail(err, gen) {
-    if (gen !== this._loadGen || this._destroyed) return;
+    if (!this._isCurrent(gen)) return;
     this._cleanupPipeline();
+    this._playing = false;
     this._emitState('error');
     this._onError?.(err instanceof Error ? err : new Error(String(err)));
   }

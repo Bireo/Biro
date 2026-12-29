@@ -346,14 +346,21 @@ pub struct OplogEntry {
 pub enum SuperResMode {
     Off,
     CasLight,
+    /// Edge-adaptive spatial upsampling; not the same algorithm as CAS sharpening.
+    FsrEasu,
     Anime4kSmall,
     Anime4kMedium,
     Anime4kLarge,
+    #[serde(alias = "artcnn_dml_c4f16")]
     ArtCnnC4F16,
+    #[serde(alias = "artcnn_dml_c4f32")]
     ArtCnnC4F32,
     RtxVsr,
     /// L4 Real-World SPAN x2 ONNX (DirectML / VapourSynth)
     SpanOnnx,
+    /// L4 APISR ×2 ONNX (historical identifier; not the original Real-ESRGAN network).
+    #[serde(rename = "real_esrgan_onnx", alias = "apisr_onnx")]
+    RealEsrganOnnx,
     /// L4 Anime 2x-AnimeJaNai / Real-CUGAN ONNX (DirectML / VapourSynth)
     #[serde(rename = "animejanai_onnx", alias = "anime_janai_onnx")]
     AnimeJanaiOnnx,
@@ -374,9 +381,12 @@ pub enum HdrColorMode {
 #[serde(rename_all = "snake_case")]
 pub enum InterpMode {
     Off,
+    #[serde(alias = "display_resample")]
     TemporalSmooth,
     RifeLiteHalfScale,
+    #[serde(alias = "rife_v4_25_lite")]
     RifeLiteFull,
+    #[serde(alias = "rife_v4_26_heavy")]
     RifeHighFull,
 }
 
@@ -410,6 +420,9 @@ pub enum WatermarkPurifyMode {
     Off,
     /// Level 3: Auto-detect top scrolling marquees & corner logos; stroke-level temporal borrowing & alpha unblend.
     AutoTemporal,
+    /// Explicit alpha-matte editing request, separate from automatic temporal restoration.
+    /// A verified, authorized matte is required by the execution adapter.
+    AlphaDeblend,
     /// Level 4 (Windows RTX): Auto-detect + local ROI TensorRT FP16 inpainting for opaque static marks.
     AutoAiInpaint,
 }
@@ -578,5 +591,44 @@ mod tests {
         assert_eq!(cfg.interp, InterpMode::Off);
         assert_eq!(cfg.lut, LutPreset::None);
         assert_eq!(cfg.audio_dsp, AudioDspProfile::Native);
+    }
+}
+
+#[cfg(test)]
+mod enhancement_wire_compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_browser_enhancement_modes_without_breaking_legacy_serialization() {
+        let cfg: EnhancementConfig = serde_json::from_value(serde_json::json!({
+            "super_res": "fsr_easu",
+            "purify": {"watermark_mode": "alpha_deblend"}
+        })).unwrap();
+        assert_eq!(cfg.super_res, SuperResMode::FsrEasu);
+        assert_eq!(cfg.purify.watermark_mode, WatermarkPurifyMode::AlphaDeblend);
+        let legacy: EnhancementConfig = serde_json::from_value(serde_json::json!({
+            "super_res": "cas_light",
+            "purify": {"watermark_mode": "auto_temporal"}
+        })).unwrap();
+        assert_eq!(legacy.super_res, SuperResMode::CasLight);
+        assert_eq!(legacy.purify.watermark_mode, WatermarkPurifyMode::AutoTemporal);
+        assert_ne!(cfg, legacy);
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["super_res"], "fsr_easu");
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["purify"]["watermark_mode"], "alpha_deblend");
+        let r73: EnhancementConfig = serde_json::from_value(serde_json::json!({
+            "super_res": "artcnn_dml_c4f16",
+            "interp": "rife_v4_25_lite"
+        })).unwrap();
+        assert_eq!(r73.super_res, SuperResMode::ArtCnnC4F16);
+        assert_eq!(r73.interp, InterpMode::RifeLiteFull);
+        let r73_heavy: EnhancementConfig = serde_json::from_value(serde_json::json!({
+            "super_res": "artcnn_dml_c4f32",
+            "interp": "rife_v4_26_heavy"
+        })).unwrap();
+        assert_eq!(r73_heavy.super_res, SuperResMode::ArtCnnC4F32);
+        assert_eq!(r73_heavy.interp, InterpMode::RifeHighFull);
+        let ds: InterpMode = serde_json::from_value(serde_json::json!("display_resample")).unwrap();
+        assert_eq!(ds, InterpMode::TemporalSmooth);
+        assert!(serde_json::from_value::<SuperResMode>(serde_json::json!("invalid")).is_err());
     }
 }

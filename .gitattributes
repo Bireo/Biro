@@ -1,0 +1,11 @@
+# Preserve pinned build-owned native-derived shader source and exact notice text.
+assets/shaders/FSR.glsl text eol=lf
+assets/shaders/cas.glsl text eol=lf
+assets/shaders/licenses/biro-native-fsr-cas-20261228-r1/** text eol=lf
+assets/shaders/Biro_Anime_Source.glsl text eol=lf
+assets/shaders/Biro_Anime_Envelope.glsl text eol=lf
+assets/shaders/licenses/biro-anime-source-envelope-20261228-r1/** text eol=lf
+assets/shaders/licenses/biro-cas-linear-envelope-20261228-r2/** text eol=lf
+# Composite includes byte-exact official upstream shader blocks (including original whitespace).
+assets/shaders/Biro_Anime4K_*_Guarded.glsl text eol=lf -whitespace
+assets/shaders/licenses/biro-anime-composite-20261228-r2/** text eol=lf

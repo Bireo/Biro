@@ -23,6 +23,8 @@
 //   4. Tear-Free Edge-Aware Optical Flow MEMC (320x180 bilateral flow + 4-tap joint-bilateral upsample).
 
 import { WebGLNeuralSR } from './player-neural-sr.js';
+import { GpuFrameTimer, interpolationSample } from './gpu-frame-scheduler.js';
+import { getAspectGeometry, normalizeAspectMode } from './player-aspect.js';
 
 const VERT_SRC = `#version 300 es
 in vec2 a_pos;
@@ -55,6 +57,310 @@ void main() {
 // ==================== PASS 0B: Lossless Letterbox + Ghost-Free Wide-Clean Diffusion Purifier ====================
 // Writes vec4(erasedRgb, eraseMask) into fboPurifyMask for Pass 0C post-diffusion polish.
 // Outputs top-down texels matching raw HTMLVideoElement orientation so Pass 0C/1/2/3/4 consume it seamlessly!
+// Authorized local short-clip paired-reference proof. This is NOT blind restoration.
+// Raw video is never modified; only evidence-supported individual samples may be inverted.
+export const OWNED_MASK_LIMITS=Object.freeze({maxPixels:640*360,maxFrames:48,maxDuration:6,maxFileBytes:64*1024*1024,minPairs:20,ptsToleranceUs:1000});
+export async function collectOwnedDynamicFrames(src,{signal}={}) {
+  if(!src||signal?.aborted||document.hidden)throw Error('已取消或页面后台');
+  const url=new URL(src,location.href);
+  if(url.search||url.hash||url.username||url.password||!((url.origin===location.origin&&/^\/api\/media\/[a-f0-9]{64}$/.test(url.pathname))||
+       (url.protocol==='blob:'&&url.origin===location.origin)))throw Error('拒绝读取未绑定本地授权的参考线路');
+  const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='metadata';
+  v.setAttribute('aria-hidden','true');v.style.cssText='position:fixed;left:0;top:0;width:2px;height:2px;opacity:.001;pointer-events:none;z-index:-1';
+  const c=document.createElement('canvas');let cb=0,watch=0,abort=null;
+  document.body.append(v);
+  const cleanup=()=>{clearTimeout(watch);if(cb)v.cancelVideoFrameCallback?.(cb);if(abort)signal?.removeEventListener('abort',abort);v.pause();v.removeAttribute('src');v.load();v.remove();c.width=c.height=1;};
+  try {
+    if(typeof v.requestVideoFrameCallback!=='function')throw Error('当前浏览器无法确认实际视频帧时间');
+    await new Promise((resolve,reject)=>{
+      let metaTimer;const done=(fn,value)=>{clearTimeout(metaTimer);signal?.removeEventListener('abort',cancel);v.removeEventListener('loadedmetadata',loaded);v.removeEventListener('error',err);fn(value)};
+      const loaded=()=>done(resolve);const err=()=>done(reject,Error('不能解码配对素材'));const cancel=()=>done(reject,Error('已取消'));
+      metaTimer=setTimeout(()=>done(reject,Error('配对素材读取超时')),8000);v.addEventListener('loadedmetadata',loaded);v.addEventListener('error',err);signal?.addEventListener('abort',cancel,{once:true});v.src=src;if(signal?.aborted)cancel();
+    });
+    const width=v.videoWidth,height=v.videoHeight,duration=v.duration;
+    if(!width||!height||width>640||height>360||width*height>OWNED_MASK_LIMITS.maxPixels||!Number.isFinite(duration)||duration<=0||duration>OWNED_MASK_LIMITS.maxDuration)throw Error('仅支持不超过640×360、6秒的短片参考校验');
+    c.width=width;c.height=height;const ctx=c.getContext('2d',{willReadFrequently:true});if(!ctx)throw Error('不能读取视频像素');
+    const frames=await new Promise((resolve,reject)=>{
+      const rows=[];let settled=false,last=-1;
+      const finish=(error)=>{if(settled)return;settled=true;clearTimeout(watch);error?reject(error):resolve(rows)};
+      abort=()=>finish(Error('已取消'));signal?.addEventListener('abort',abort,{once:true});
+      watch=setTimeout(()=>finish(Error('配对帧读取超时')),Math.min(35000,duration*4500+6500));
+      v.addEventListener('ended',()=>setTimeout(()=>finish(),80),{once:true});v.addEventListener('error',()=>finish(Error('配对视频解码失败')),{once:true});
+      const frame=(_now,meta)=>{if(settled)return;try{
+        const pts=Math.round(meta.mediaTime*1e6);
+        if(Number.isFinite(pts)&&pts>=0&&pts!==last){
+          if(pts<last||rows.length>=OWNED_MASK_LIMITS.maxFrames){finish(Error('帧数或时间轴超过短片校验上限'));return;}
+          ctx.drawImage(v,0,0,width,height);rows.push({pts,data:ctx.getImageData(0,0,width,height).data});last=pts;
+        }
+        cb=v.requestVideoFrameCallback(frame);
+      }catch(e){finish(e);}};
+      cb=v.requestVideoFrameCallback(frame);v.playbackRate=.25;
+      if(signal?.aborted){abort();return;}v.play().catch(finish);
+    });
+    if(frames.length<OWNED_MASK_LIMITS.minPairs)throw Error('实际解码帧不足，无法做独立跨帧校验');
+    return {width,height,duration,frames};
+  }finally{cleanup();}
+}
+export function pairOwnedDynamicFrames(observed,clean){
+  if(observed?.width!==clean?.width||observed?.height!==clean?.height||
+     Math.abs(observed.duration-clean.duration)>.08)throw Error('原片尺寸或时间轴不匹配');
+  const pairs=[];let j=0;
+  for(const o of observed.frames){
+    while(j<clean.frames.length&&clean.frames[j].pts<o.pts-OWNED_MASK_LIMITS.ptsToleranceUs)j++;
+    const c=clean.frames[j];if(c&&Math.abs(c.pts-o.pts)<=OWNED_MASK_LIMITS.ptsToleranceUs){pairs.push({pts:o.pts,observed:o.data,clean:c.data});j++;}
+  }
+  if(pairs.length<OWNED_MASK_LIMITS.minPairs||pairs.length<Math.ceil(Math.max(observed.frames.length,clean.frames.length)*.85))throw Error('两份视频实际帧时间未充分对应；保持原画');
+  return pairs;
+}
+export function buildOwnedDynamicMaskProof(pairs,width,height,rgb,rollingBudget=null,expectedDecodedRGB=null){
+  const maxTime=rollingBudget==null?OWNED_MASK_LIMITS.maxDuration:OWNED_ROLLING_LIMITS.maxDuration;
+  if(rollingBudget!=null&&(!Number.isSafeInteger(rollingBudget)||rollingBudget<0||rollingBudget>OWNED_ROLLING_LIMITS.maxProofBytes))throw Error('滚动蒙版资源预算无效');
+  const P=width*height;
+  if(!Number.isInteger(width)||!Number.isInteger(height)||width<2||height<2||width>640||height>360||P>OWNED_MASK_LIMITS.maxPixels||
+    !Array.isArray(rgb)||rgb.length!==3||!rgb.every(x=>Number.isFinite(x)&&x>=0&&x<=1)||!Array.isArray(pairs)||pairs.length<OWNED_MASK_LIMITS.minPairs||pairs.length>OWNED_MASK_LIMITS.maxFrames)throw Error('无有效授权配对短片参数');
+  let previous=-1;for(const f of pairs){
+    if(!Number.isSafeInteger(f.pts)||f.pts<0||f.pts>maxTime*1e6|| (previous>=0&&f.pts-previous<=2*OWNED_MASK_LIMITS.ptsToleranceUs)||!((f.observed instanceof Uint8Array)||(f.observed instanceof Uint8ClampedArray))||!((f.clean instanceof Uint8Array)||(f.clean instanceof Uint8ClampedArray))||f.observed.length!==P*4||f.clean.length!==P*4)throw Error('配对帧时间/数据不合法');
+    for(let j=3;j<P*4;j+=4)if(f.observed[j]!==255||f.clean[j]!==255)throw Error('非完整不透明视频像素不能作为配对证据');
+    previous=f.pts;
+  }
+  const declared=rgb.map(x=>Math.round(x*255));
+  if(expectedDecodedRGB!==null&&(!Array.isArray(expectedDecodedRGB)||expectedDecodedRGB.length!==3||!expectedDecodedRGB.every((v,c)=>Number.isInteger(v)&&v>=0&&v<=255&&Math.abs(v-declared[c])<=32)||expectedDecodedRGB.reduce((n,v,c)=>n+Math.abs(v-declared[c]),0)>50))throw Error('校准颜色与本次已知叠层不一致');
+  let color=expectedDecodedRGB?expectedDecodedRGB.slice():declared.slice();const train=10,held=6;
+  const alpha=new Uint8Array(P);let xmin=width,ymin=height,xmax=0,ymax=0,verifiedPixels=0;
+  const cutoff=Math.floor(height*.76);
+  // Fit one time-consistent scalar alpha per pixel with known author layer RGB.
+  // Validate quantized fit on independent withheld frames; no spatial dilation of the support.
+  const fitSupport=()=>{alpha.fill(0);xmin=width;ymin=height;xmax=0;ymax=0;verifiedPixels=0;
+  for(let y=0;y<cutoff;y++)for(let x=0;x<width;x++){
+    const pos=y*width+x,k=pos*4,s=[0,0,0],sq=[0,0,0];let num=0,den=0;
+    for(let i=0;i<train;i++){const f=pairs[i];for(let ch=0;ch<3;ch++){const a=f.clean[k+ch],q=color[ch]-a;num+=q*(f.observed[k+ch]-a);den+=q*q;s[ch]+=a;sq[ch]+=a*a;}}
+    const varied=Math.max(...s.map((z,c)=>sq[c]/train-(z/train)**2));
+    if(den<=1||varied<64)continue;
+    const fit=num/den;if(fit<.055||fit>.645)continue;
+    const aq=Math.round(fit*255),a=aq/255;let valid=true;
+    for(let i=0;i<train+held&&valid;i++){const f=pairs[i];for(let ch=0;ch<3;ch++){const c=f.clean[k+ch],pred=Math.round(c+a*(color[ch]-c));if(Math.abs(pred-f.observed[k+ch])>2){valid=false;break;}}}
+    if(!valid)continue;
+    alpha[pos]=aq;verifiedPixels++;xmin=Math.min(xmin,x);xmax=Math.max(xmax,x+1);ymin=Math.min(ymin,y);ymax=Math.max(ymax,y+1);
+  }
+  };fitSupport();
+  if(verifiedPixels<16&&expectedDecodedRGB===null){
+    // The declared author RGB may undergo an SDR decoder color transform. A known
+    // static layer's decoded RGB is estimable only from the paired originals, not
+    // from observed pixels alone. Require a dense, tightly agreeing color cluster
+    // near the declared color and independently held-out residual <=2. Do not
+    // loosen alpha/mask, scene, or per-frame tests.
+    const estimates=[];
+    for(let y=0;y<cutoff;y+=2)for(let x=0;x<width;x+=2){
+      const k=(y*width+x)*4,s=[0,0,0],o=[0,0,0],sq=[0,0,0],cross=[0,0,0];let varmax=0;
+      for(let i=0;i<train;i++)for(let ch=0;ch<3;ch++){const a=pairs[i].clean[k+ch],b=pairs[i].observed[k+ch];s[ch]+=a;o[ch]+=b;sq[ch]+=a*a;cross[ch]+=a*b;}
+      let cov=0,variance=0;
+      for(let ch=0;ch<3;ch++){const z=sq[ch]-s[ch]*s[ch]/train;variance+=z;varmax=Math.max(varmax,z/train);cov+=cross[ch]-s[ch]*o[ch]/train;}
+      if(varmax<64||variance<1)continue;
+      const a=1-cov/variance;if(a<.1||a>.645)continue;
+      const wc=s.map((v,ch)=>(o[ch]/train-(1-a)*v/train)/a);
+      if(!wc.every((v,ch)=>Number.isFinite(v)&&v>=0&&v<=255&&Math.abs(v-declared[ch])<=32)||wc.reduce((sum,v,ch)=>sum+Math.abs(v-declared[ch]),0)>50)continue;
+      let valid=true;for(let i=0;i<train+held&&valid;i++)for(let ch=0;ch<3;ch++){const c=pairs[i].clean[k+ch],pred=Math.round(c+a*(wc[ch]-c));if(Math.abs(pred-pairs[i].observed[k+ch])>2){valid=false;break;}}
+      if(valid)estimates.push(wc);
+    }
+    if(estimates.length>=32){
+      const center=[0,1,2].map(ch=>{const a=estimates.map(x=>x[ch]).sort((x,y)=>x-y);return Math.round(a[a.length>>1])});
+      const agree=estimates.filter(x=>x.every((v,ch)=>Math.abs(v-center[ch])<=4)).length;
+      if(agree>=Math.ceil(estimates.length*.80)){color=center;fitSupport();}
+    }
+  }
+  if(verifiedPixels<16||verifiedPixels>P*.25)throw Error('无可信最小像素区域，或目标范围超过保护界限');
+  // Reject mismatched reference scenes: outside the learned support, most decoded pixels
+  // must agree (allow small deliberately ineligible opaque or subtitle region).
+  for(const f of pairs){let mismatch=0;for(let p=0;p<P;p++){if(alpha[p])continue;const k=p*4;if(Math.abs(f.observed[k]-f.clean[k])>4||Math.abs(f.observed[k+1]-f.clean[k+1])>4||Math.abs(f.observed[k+2]-f.clean[k+2])>4)mismatch++;}
+    if(mismatch>P*.10)throw Error('参考与当前片源场景不一致；保持原画');
+  }
+  const bw=xmax-xmin,bh=ymax-ymin,frames=[];
+  if(rollingBudget!=null&&bw*bh*4*pairs.length>rollingBudget)throw Error('滚动蒙版纹理缓存超过预算');
+  for(const f of pairs){
+    // For each independently time-matched frame, retain only compatible original target pixels.
+    // Byte texture contains observed expected RGB + the verified alpha (zero outside support).
+    const bytes=new Uint8Array(bw*bh*4);let accepted=0;
+    for(let y=ymin;y<ymax;y++)for(let x=xmin;x<xmax;x++){
+      const p=y*width+x,aq=alpha[p];if(!aq)continue;const a=aq/255,k=p*4;
+      let ok=true;for(let ch=0;ch<3;ch++){const c=f.clean[k+ch],o=f.observed[k+ch],pred=Math.round(c+a*(color[ch]-c)),inverse=(o-a*color[ch])/(1-a);if(Math.abs(pred-o)>2||inverse< -2||inverse>257){ok=false;break;}}
+      if(!ok)continue;const j=((y-ymin)*bw+x-xmin)*4;bytes[j]=f.observed[k];bytes[j+1]=f.observed[k+1];bytes[j+2]=f.observed[k+2];bytes[j+3]=aq;accepted++;
+    }
+    if(accepted>=verifiedPixels*.88)frames.push({pts:f.pts,bytes,accepted});
+  }
+  // Require a real held-out moving target, without promising uncovered frames.
+  if(frames.length<OWNED_MASK_LIMITS.minPairs||frames.length<Math.ceil(pairs.length*.85))throw Error('动态目标未通过足够独立帧验证；保持原画');
+  return {width,height,box:[xmin,ymin,bw,bh],rgb:color.map(c=>c/255),declaredRGB:declared,decodedRGB:color,verifiedPixels,frames,pairedFrames:pairs.length,trainFrames:train,heldoutFrames:held,coverageStart:frames[0].pts/1e6,coverageEnd:frames.at(-1).pts/1e6};
+}
+// Longer, desktop-only paired proof: no full decoded movie is retained.
+// Each independent 24-frame window is fitted and held-out validated by the original
+// physical solver in a worker. Uncertified windows/PTS are never sampled by the shader.
+export const OWNED_ROLLING_LIMITS=Object.freeze({maxDuration:12,maxFrames:384,batch:24,tail:20,maxPending:6,maxProofBytes:48*1024*1024,maxWindows:20});
+export function assembleOwnedRollingProof(windows,width,height,{pairedFrames,sourceFrames,sourceStats=null,windowCount,peakRawBytes=0}={}){
+  const L=OWNED_ROLLING_LIMITS,P=width*height;
+  if(!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<2||height<2||width>640||height>360||!Array.isArray(windows)||!windows.length||windows.length>L.maxWindows||
+    !Number.isSafeInteger(pairedFrames)||pairedFrames<OWNED_MASK_LIMITS.minPairs||pairedFrames>L.maxFrames||!Array.isArray(sourceFrames)||sourceFrames.length!==2||
+    !sourceFrames.every(n=>Number.isSafeInteger(n)&&n>=pairedFrames&&n<=L.maxFrames)||pairedFrames<Math.ceil(Math.max(...sourceFrames)*.85)||
+    !Number.isSafeInteger(windowCount)||windowCount<windows.length||windowCount>L.maxWindows)throw Error('滚动参考时间轴或资源不合规');
+  const stats=sourceStats;
+  if(!Array.isArray(stats)||stats.length!==2||stats.some((st,i)=>!st||!['callbacks','presented','attempted','dropped'].every(k=>Number.isSafeInteger(st[k])&&st[k]>=0&&st[k]<=L.maxFrames)||
+      st.callbacks<pairedFrames||st.presented<st.callbacks||st.attempted<st.callbacks||st.dropped>st.attempted||Math.max(st.callbacks,st.presented,st.attempted,st.presented+st.dropped)!==sourceFrames[i]))throw Error('实际帧尝试计数不一致');
+  const rawLimit=(2*(L.batch+L.tail)+2*L.maxPending)*P*4;
+  if(!Number.isSafeInteger(peakRawBytes)||peakRawBytes<0||peakRawBytes>rawLimit)throw Error('滚动参考缓冲超限');
+  const frames=[];let proofBytes=0,verifiedPixels=0,last=-1,frameCount=0,windowPairCount=0;let declared=null,decoded=null;
+  // Cheap bounds FIRST: do not scan an arbitrarily sized injected texture.
+  for(const w of windows){
+    if(w?.width!==width||w?.height!==height||!Array.isArray(w.frames)||w.frames.length<OWNED_MASK_LIMITS.minPairs||w.frames.length>OWNED_MASK_LIMITS.maxFrames||
+      !Array.isArray(w.box)||w.box.length!==4||!w.box.every(Number.isSafeInteger)||w.box[0]<0||w.box[1]<0||w.box[2]<1||w.box[3]<1||w.box[0]+w.box[2]>width||w.box[1]+w.box[3]>Math.floor(height*.76))throw Error('滚动蒙版窗口几何不合规');
+    frameCount+=w.frames.length;if(frameCount>L.maxFrames||frameCount>pairedFrames)throw Error('累计证据帧数超限');
+    if(!Number.isSafeInteger(w.pairedFrames)||w.pairedFrames<w.frames.length||w.pairedFrames>OWNED_MASK_LIMITS.maxFrames||w.trainFrames!==10||w.heldoutFrames!==6)throw Error('窗口独立训练/留出证据无效');
+    windowPairCount+=w.pairedFrames;if(windowPairCount>pairedFrames)throw Error('窗口配对计数不一致');
+    const quant=x=>Array.isArray(x)&&x.length===3&&x.every(v=>Number.isInteger(v)&&v>=0&&v<=255);
+    if(!quant(w.declaredRGB)||!quant(w.decodedRGB)||!Array.isArray(w.rgb)||w.rgb.length!==3||w.rgb.some((v,c)=>v!==w.decodedRGB[c]/255)||w.decodedRGB.some((v,c)=>Math.abs(v-w.declaredRGB[c])>32)||w.decodedRGB.reduce((n,v,c)=>n+Math.abs(v-w.declaredRGB[c]),0)>50)throw Error('无效已知叠层颜色');
+    if(declared===null){declared=w.declaredRGB.slice();decoded=w.decodedRGB.slice();}
+    else if(w.declaredRGB.some((v,c)=>v!==declared[c])||w.decodedRGB.some((v,c)=>v!==decoded[c]))throw Error('分窗叠层颜色不一致，保持原画');
+    for(const f of w.frames){if(!(f?.bytes instanceof Uint8Array)||f.bytes.length!==w.box[2]*w.box[3]*4)throw Error('滚动蒙版纹理尺寸错误');proofBytes+=f.bytes.byteLength;if(proofBytes>L.maxProofBytes)throw Error('蒙版缓存超过48MiB预算');}
+  }
+  for(const w of windows){
+    if(!validateOwnedProofSegment(w,width,height,L.maxDuration))throw Error('滚动蒙版证据窗口无效');
+    for(const f of w.frames){if(f.pts-last<=2*OWNED_MASK_LIMITS.ptsToleranceUs&&last>=0)throw Error('窗口PTS重叠/重复，保留原画');last=f.pts;frames.push(f);}
+    verifiedPixels=Math.max(verifiedPixels,w.verifiedPixels);
+  }
+  if(frames.length>pairedFrames||frames.length<Math.ceil(Math.max(...sourceFrames)*.85)||frames.length>L.maxFrames)throw Error('可验证帧不足85%，保持原画');
+  return {kind:'owned-rolling-v1',width,height,windows,frames,box:windows[0].box,rgb:windows[0].rgb,verifiedPixels,pairedFrames,sourceFrames:[...sourceFrames],sourceStats:stats.map(st=>({...st})),windowCount,rejectedWindows:windowCount-windows.length,proofBytes,peakRawBytes,coverageStart:frames[0].pts/1e6,coverageEnd:frames.at(-1).pts/1e6};
+}
+export function validateOwnedProofSegment(proof,width,height,maxDuration=OWNED_MASK_LIMITS.maxDuration){
+  const b=proof?.box,P=width*height;
+  if(!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<2||height<2||width>640||height>360||proof?.width!==width||proof?.height!==height||
+    !Number.isInteger(proof.verifiedPixels)||proof.verifiedPixels<16||proof.verifiedPixels>P*.25||
+    !Array.isArray(b)||b.length!==4||!b.every(Number.isSafeInteger)||b[0]<0||b[1]<0||b[2]<1||b[3]<1||b[0]+b[2]>width||b[1]+b[3]>Math.floor(height*.76)||
+    !Array.isArray(proof.rgb)||proof.rgb.length!==3||!proof.rgb.every(x=>Number.isFinite(x)&&x>=0&&x<=1)||
+    !Array.isArray(proof.frames)||proof.frames.length<OWNED_MASK_LIMITS.minPairs||proof.frames.length>OWNED_MASK_LIMITS.maxFrames)return false;
+  let pts=-1;
+  for(const f of proof.frames){
+    if(!Number.isSafeInteger(f?.pts)||f.pts<0||f.pts>maxDuration*1e6||(pts>=0&&f.pts-pts<=2*OWNED_MASK_LIMITS.ptsToleranceUs)||!(f.bytes instanceof Uint8Array)||f.bytes.length!==b[2]*b[3]*4)return false;
+    let n=0;for(let i=3;i<f.bytes.length;i+=4){const a=f.bytes[i];if(a>165||(a>0&&a<14))return false;if(a)n++;}
+    if(n!==f.accepted||n<Math.ceil(proof.verifiedPixels*.88)||n>proof.verifiedPixels)return false;pts=f.pts;
+  }
+  return true;
+}
+export function ownedProofEntryAt(proof,mediaTime){
+  if(!proof||!Number.isFinite(mediaTime)||mediaTime<0)return null;
+  const pts=Math.round(mediaTime*1e6),wins=proof.kind==='owned-rolling-v1'?proof.windows:[proof];
+  if(!Array.isArray(wins)||wins.length>OWNED_ROLLING_LIMITS.maxWindows)return null;
+  let hit=null;
+  for(const w of wins){if(!Array.isArray(w?.frames)||w.frames.length>OWNED_MASK_LIMITS.maxFrames)return null;
+    for(const frame of w.frames){if(Math.abs(frame.pts-pts)<=OWNED_MASK_LIMITS.ptsToleranceUs){if(hit)return null;hit={frame,box:w.box,rgb:w.rgb};}}
+  }
+  return hit;
+}
+export async function collectOwnedRollingMaskProof(observedSrc,referenceSrc,rgb,{signal,isCurrent,onProgress}={}){
+  const L=OWNED_ROLLING_LIMITS,ensure=()=>{if(signal?.aborted||document.hidden||typeof isCurrent!=='function'||!isCurrent())throw Error('片源或本次授权已失效');};
+  ensure();
+  const a=new URL(observedSrc,location.href),b=new URL(referenceSrc,location.href),plain=u=>!u.search&&!u.hash&&!u.username&&!u.password;
+  if(!plain(a)||!plain(b)||a.origin!==location.origin||!/^\/api\/media\/[a-f0-9]{64}$/.test(a.pathname)||b.origin!==location.origin||b.protocol!=='blob:'||a.href===b.href)throw Error('拒绝未绑定的本地原始素材或参考');
+  if(typeof Worker!=='function')throw Error('当前浏览器不支持滚动校验工作线程');
+  const decoders=[],q=[[],[]],pairs=[],windows=[];let worker=null,workerUrl='',cancelMeta=null,abort=null,watch=0,finished=false,workerPairs=0,pairedFrames=0,windowCount=0,proofBytes=0,peakRawBytes=0;
+  const pause=d=>{d.hold=true;d.v.pause();};
+  function cleanup(){
+    clearTimeout(watch);if(abort)signal?.removeEventListener('abort',abort);cancelMeta?.();
+    worker?.terminate();if(workerUrl)URL.revokeObjectURL(workerUrl);
+    for(const d of decoders){if(d.cb)d.v.cancelVideoFrameCallback?.(d.cb);d.v.pause();d.v.removeAttribute('src');d.v.load();d.v.remove();d.c.width=d.c.height=1;}
+    q[0].length=q[1].length=pairs.length=0;
+  }
+  try{
+    for(const u of [a.href,b.href]){
+      const v=document.createElement('video'),c=document.createElement('canvas');v.muted=true;v.playsInline=true;v.preload='metadata';v.setAttribute('aria-hidden','true');v.style.cssText='position:fixed;left:0;top:0;width:2px;height:2px;opacity:.001;pointer-events:none;z-index:-1';document.body.append(v);
+      decoders.push({v,c,ctx:null,src:u,last:-1,count:0,presentFirst:null,presentLast:null,baseTotal:0,baseDropped:0,cb:0,ended:false,hold:true,playing:false});
+    }
+    await new Promise((resolve,reject)=>{
+      let n=0,settled=false;const timers=[],handlers=[];
+      const end=(err)=>{if(settled)return;settled=true;timers.forEach(clearTimeout);signal?.removeEventListener('abort',cancel);for(const [v,loaded,error] of handlers){v.removeEventListener('loadedmetadata',loaded);v.removeEventListener('error',error);}cancelMeta=null;err?reject(err):resolve();};
+      const cancel=()=>end(Error('校准取消'));cancelMeta=cancel;signal?.addEventListener('abort',cancel,{once:true});
+      for(const d of decoders){const loaded=()=>{if(++n===2)end();},error=()=>end(Error('本地参考或观察视频无法解码'));handlers.push([d.v,loaded,error]);d.v.addEventListener('loadedmetadata',loaded,{once:true});d.v.addEventListener('error',error,{once:true});timers.push(setTimeout(()=>end(Error('滚动参考读取超时')),8000));d.v.src=d.src;}
+      if(signal?.aborted)cancel();
+    });
+    ensure();
+    const v=decoders[0].v,ref=decoders[1].v,width=v.videoWidth,height=v.videoHeight,duration=v.duration,P=width*height,frameBytes=P*4;
+    if(!width||!height||width>640||height>360||P>OWNED_MASK_LIMITS.maxPixels||width!==ref.videoWidth||height!==ref.videoHeight||!Number.isFinite(duration)||duration<=0||duration>L.maxDuration||!Number.isFinite(ref.duration)||ref.duration<=0||ref.duration>L.maxDuration||Math.abs(duration-ref.duration)>.08||decoders.some(d=>typeof d.v.requestVideoFrameCallback!=='function'))throw Error('观察/参考尺寸、时长或真实帧接口不匹配');
+    for(const d of decoders){d.c.width=width;d.c.height=height;d.ctx=d.c.getContext('2d',{willReadFrequently:true});if(!d.ctx)throw Error('无法读取视频像素');
+      const q=d.v.getVideoPlaybackQuality?.();d.baseTotal=Number.isSafeInteger(q?.totalVideoFrames)?q.totalVideoFrames:0;d.baseDropped=Number.isSafeInteger(q?.droppedVideoFrames)?q.droppedVideoFrames:0;}
+    // Use the actual renderer submissions and decoder attempts, not only callbacks
+    // received by both streams. Missing frames cannot inflate coverage.
+    const readStats=d=>{const q=d.v.getVideoPlaybackQuality?.(),presented=d.presentFirst==null?d.count:Math.max(d.count,d.presentLast-d.presentFirst+1),attempted=Number.isSafeInteger(q?.totalVideoFrames)?Math.max(d.count,q.totalVideoFrames-d.baseTotal):presented,dropped=Number.isSafeInteger(q?.droppedVideoFrames)?Math.max(0,q.droppedVideoFrames-d.baseDropped):0;return {callbacks:d.count,presented,attempted,dropped};};
+    // No new network or packaged module: the worker imports this same local module.
+    const moduleUrl=new URL('./player-webgl.js',import.meta.url).href;
+    const workerProgram="import {buildOwnedDynamicMaskProof} from "+JSON.stringify(moduleUrl)+";self.onmessage=e=>{try{const {pairs,width,height,rgb,budget,expectedDecodedRGB}=e.data;const proof=buildOwnedDynamicMaskProof(pairs,width,height,rgb,budget,expectedDecodedRGB);self.postMessage({ok:true,proof},proof.frames.map(f=>f.bytes.buffer));}catch(error){self.postMessage({ok:false,error:String(error?.message||error)});}}";
+    workerUrl=URL.createObjectURL(new Blob([workerProgram],{type:'text/javascript'}));worker=new Worker(workerUrl,{type:'module'});
+    return await new Promise((resolve,reject)=>{
+      let busy=false,lastWindowFinal=false,finishTimer=0;
+      function done(error){if(finished)return;finished=true;clearTimeout(finishTimer);clearTimeout(watch);if(error)reject(error);else{try{ensure();const sourceStats=decoders.map(readStats);resolve(assembleOwnedRollingProof(windows,width,height,{pairedFrames,sourceFrames:sourceStats.map(st=>Math.max(st.callbacks,st.presented,st.attempted,st.presented+st.dropped)),sourceStats,windowCount,peakRawBytes}));}catch(e){reject(e);}}}
+      abort=()=>done(Error('校准取消'));signal?.addEventListener('abort',abort,{once:true});
+      watch=setTimeout(()=>done(Error('滚动校准超时，保留原画')),Math.min(120000,Math.ceil(duration*3500+45000)));
+      const track=()=>{const bytes=(q[0].length+q[1].length+2*(pairs.length+workerPairs))*frameBytes;peakRawBytes=Math.max(peakRawBytes,bytes);if(bytes>(2*(L.batch+L.tail)+2*L.maxPending)*frameBytes)throw Error('滚动缓冲超限');};
+      const resume=d=>{if(finished||busy||d.ended||d.hold||!d.v.paused||d.playing)return;d.playing=true;d.v.play().catch(err=>{if(!finished&&!d.hold&&!busy&&!d.ended)done(err);}).finally(()=>{d.playing=false;if(!finished&&!busy&&!d.hold&&d.v.paused&&!d.ended)resume(d);});};
+      const regulate=()=>{if(finished)return;for(let i=0;i<2;i++){const d=decoders[i];if(busy||q[i].length>=L.maxPending||d.ended){pause(d);}else{d.hold=false;resume(d);}}};
+      const schedule=d=>{if(finished||d.ended)return;d.cb=d.v.requestVideoFrameCallback((_t,meta)=>frame(d,meta));};
+      function fit(batch,final=false){
+        if(finished)return;ensure();if(busy||batch.length<OWNED_MASK_LIMITS.minPairs||batch.length>OWNED_MASK_LIMITS.maxFrames||windowCount>=L.maxWindows)throw Error('滚动校准窗口越界');
+        busy=true;lastWindowFinal=final;workerPairs=batch.length;windowCount++;regulate();track();
+        const transfer=[];for(const f of batch)transfer.push(f.observed.buffer,f.clean.buffer);
+        worker.postMessage({pairs:batch,width,height,rgb,budget:L.maxProofBytes-proofBytes,expectedDecodedRGB:windows[0]?.decodedRGB||null},transfer);
+      }
+      function pump(){
+        if(finished)return;try{ensure();if(busy){regulate();return;}
+          while(q[0].length&&q[1].length&&pairs.length<L.batch+L.tail){
+            const o=q[0][0],c=q[1][0],delta=o.pts-c.pts;
+            if(Math.abs(delta)<=OWNED_MASK_LIMITS.ptsToleranceUs){q[0].shift();q[1].shift();pairs.push({pts:o.pts,observed:o.data,clean:c.data});pairedFrames++;}
+            else if(delta<0)q[0].shift();else q[1].shift();
+          }
+          if(decoders[0].ended&&!q[0].length)q[1].length=0;
+          if(decoders[1].ended&&!q[1].length)q[0].length=0;
+          track();
+          if(pairs.length>=L.batch+L.tail){fit(pairs.splice(0,L.batch));return;}
+          if(decoders.every(d=>d.ended)){
+            q[0].length=q[1].length=0;
+            if(pairs.length>=OWNED_MASK_LIMITS.minPairs){fit(pairs.splice(0),true);return;}
+            // Remaining insufficient evidence stays original. Overall coverage still gates arming.
+            pairs.length=0;done();return;
+          }
+          regulate();
+        }catch(e){done(e);}
+      }
+      function frame(d,meta){
+        if(finished)return;d.cb=0;try{ensure();
+          const pts=Math.round(meta.mediaTime*1e6),i=decoders.indexOf(d);
+          if(!Number.isSafeInteger(pts)||pts<0||pts>Math.max(duration,ref.duration)*1e6+1000)throw Error('实际PTS越界');
+          if(pts!==d.last){
+            if(Number.isSafeInteger(meta.presentedFrames)&&meta.presentedFrames>=0){
+              if(d.presentLast!==null&&meta.presentedFrames<=d.presentLast)throw Error('视频呈现帧计数不连续');
+              if(d.presentFirst===null)d.presentFirst=meta.presentedFrames;d.presentLast=meta.presentedFrames;
+            }
+            if(d.last>=0&&pts-d.last<=2*OWNED_MASK_LIMITS.ptsToleranceUs)throw Error('重复或模糊的实际帧时间');
+            if(++d.count>L.maxFrames||q[i].length>=L.maxPending)throw Error('解码帧数/待配对队列超限');
+            d.ctx.drawImage(d.v,0,0,width,height);q[i].push({pts,data:d.ctx.getImageData(0,0,width,height).data});d.last=pts;track();
+          }
+          schedule(d);pump();
+        }catch(e){done(e);}
+      }
+      worker.onerror=()=>done(Error('滚动校验工作线程不可用，保持原画'));
+      worker.onmessage=e=>{
+        if(finished)return;try{ensure();if(!busy)throw Error('意外的滚动窗口结果');
+          busy=false;workerPairs=0;const r=e.data;
+          if(r?.ok===true){const p=r.proof;if(!Array.isArray(p?.frames)||p.frames.length>OWNED_MASK_LIMITS.maxFrames||p.frames.some(f=>!(f?.bytes instanceof Uint8Array))||p.frames.reduce((n,f)=>n+f.bytes.byteLength,0)>L.maxProofBytes-proofBytes||!validateOwnedProofSegment(p,width,height,L.maxDuration))throw Error('无效滚动窗口结果');const bytes=p.frames.reduce((n,f)=>n+f.bytes.byteLength,0);if(proofBytes+bytes>L.maxProofBytes)throw Error('蒙版缓存超限');windows.push(p);proofBytes+=bytes;}
+          // Unsupported/opaque/mismatched windows are intentionally left unprocessed.
+          onProgress?.({pairedFrames,verifiedFrames:windows.reduce((n,w)=>n+w.frames.length,0),windowCount,proofBytes,peakRawBytes});
+          if(lastWindowFinal){done();return;}pump();
+        }catch(error){done(error);}
+      };
+      for(const d of decoders){d.v.addEventListener('ended',()=>{if(finished)return;d.ended=true;clearTimeout(finishTimer);finishTimer=setTimeout(pump,75);},{once:true});d.v.addEventListener('error',()=>done(Error('滚动解码失败')),{once:true});d.v.playbackRate=.25;schedule(d);d.hold=false;}
+      if(signal?.aborted)abort();else{try{ensure();regulate();}catch(e){done(e);}}
+    });
+  }finally{cleanup();}
+}
+
+
+export function ownedProofFrameAt(proof,mediaTime){return ownedProofEntryAt(proof,mediaTime)?.frame||null;}
+
 const PASS_PURIFY_FRAG = `#version 300 es
 precision highp float;
 precision highp sampler2DArray;
@@ -78,7 +384,13 @@ uniform vec2 u_texel;
 uniform float u_aspect;          // videoWidth / videoHeight
 uniform float u_letterboxTop;
 uniform float u_letterboxBottom;
-uniform int u_watermarkMode;     // 0=off, 1=auto_temporal, 2=auto_ai_inpaint
+uniform int u_watermarkMode;     // 0=off, 1/2=legacy estimate, 3=physical matte only
+uniform int u_knownOwnedOverlay;
+uniform vec4 u_knownOwnedBox;
+uniform vec4 u_knownOwnedRGBA;
+uniform sampler2D u_knownOwnedProof;
+uniform vec4 u_knownOwnedProofBox; // integer source px x,y,w,h
+uniform int u_knownOwnedProofValid;
 uniform float u_protectSubs;     // 1.0 protects bottom 78%-100% for auto detectors
 uniform vec4 u_marqueeBand;      // x0, y0, x1, y1 (scrolling marquee)
 uniform vec4 u_ocrBox0;          // x0, y0, x1, y1 (OCR-confirmed sponsor box 1)
@@ -675,7 +987,7 @@ void main() {
   vec3 col = src;
 
   // 1. Level 2: 100% Lossless Widescreen Letterbox Bar Zeroing (0px content crop!)
-  if (u_letterboxTop > 0.004 || u_letterboxBottom > 0.004) {
+  if (u_knownOwnedOverlay != 2 && (u_letterboxTop > 0.004 || u_letterboxBottom > 0.004)) {
     float feather = u_texel.y * 1.5;
     float topKeep = u_letterboxTop > 0.004
       ? smoothstep(u_letterboxTop - feather, u_letterboxTop + feather, uv.y)
@@ -691,7 +1003,46 @@ void main() {
     }
   }
 
-  // 1.5. P1 Highest Priority: Physical Inverse Alpha Compositing (100% lossless on semi-transparent marks!)
+  // Physical, bounded inverse only. Never infer an opaque/unknown original.
+  // The known user-authored layer is specified in the decoded RGB compositing domain;
+  // compression and color-domain mismatches are not guaranteed recoverable.
+  if (u_knownOwnedOverlay != 0 || u_watermarkMode == 3) {
+    if (uv.y >= 0.76) { fragColor = vec4(col, 0.0); return; }
+    vec4 m = vec4(0.0);
+    if (u_knownOwnedOverlay == 2) {
+      // A texture for the exact uploaded video PTS: RGB is the separately verified
+      // observed sample and A is the per-pixel fitted alpha, zero outside the proof.
+      if (u_knownOwnedProofValid != 1) { fragColor = vec4(src, 0.0); return; }
+      ivec2 ip = ivec2(floor(uv / u_texel)) - ivec2(u_knownOwnedProofBox.xy);
+      ivec2 size = ivec2(u_knownOwnedProofBox.zw);
+      if (any(lessThan(ip, ivec2(0))) || any(greaterThanEqual(ip,size))) {
+        fragColor = vec4(src, 0.0); return;
+      }
+      vec4 proof = texelFetch(u_knownOwnedProof,ip,0);
+      if (proof.a <= 0.025 || proof.a > 0.65 ||
+        any(greaterThan(abs(src-proof.rgb), vec3(2.0/255.0)))) {
+        fragColor = vec4(src, 0.0); return;
+      }
+      m = vec4(u_knownOwnedRGBA.rgb,proof.a);
+    } else if (u_knownOwnedOverlay == 1) {
+      if (uv.x >= u_knownOwnedBox.x && uv.y >= u_knownOwnedBox.y && uv.x < u_knownOwnedBox.z && uv.y < u_knownOwnedBox.w) m = u_knownOwnedRGBA;
+    } else if (u_hasAlphaMatte == 1 && inBandX0Y0X1Y1(uv, u_alphaMatteBox)) {
+      vec2 span = max(vec2(0.001), u_alphaMatteBox.zw - u_alphaMatteBox.xy);
+      m = texture(u_alphaMatteTex, clamp((uv-u_alphaMatteBox.xy)/span, vec2(0.002), vec2(0.998)));
+      m.a *= u_alphaStrength;
+    }
+    float a = m.a;
+    if (a <= 0.025 || a > 0.70) { fragColor = vec4(col, 0.0); return; }
+    vec3 estimate = (col - a * m.rgb) / (1.0-a);
+    float eps = (3.0 / 255.0) / (1.0-a);
+    if (any(lessThan(estimate, vec3(-eps))) || any(greaterThan(estimate, vec3(1.0+eps)))) {
+      fragColor = vec4(col, 0.0); return;
+    }
+    // Alpha already encodes edges. Re-feathering creates halos. No synthetic detail injection.
+    fragColor = vec4(clamp(estimate, 0.0, 1.0), 0.0);
+    return;
+  }
+  // Legacy estimate retained for compatibility and explicit independent manual preview.
   if (u_watermarkMode != 0 && u_hasAlphaMatte == 1 && inBandX0Y0X1Y1(uv, u_alphaMatteBox)) {
     vec4 deb = tryAlphaMatteDeblend(uv, col);
     if (deb.a >= 0.0) {
@@ -1170,6 +1521,7 @@ void main() {
   vec3 curr = texture(u_video, srcUv).rgb;
 
   bool doMemc = false;
+  bool usePrev = false;
   vec2 vUv = vec2(0.0);
   float t = 1.0;
   float baseTrust = 0.0;
@@ -1177,17 +1529,24 @@ void main() {
 
   if (u_interpMode > 0) {
     float alpha = clamp(u_interpAlpha, 0.0, 1.0);
-    if (alpha > 0.015 && alpha < 0.985) {
+    // The start slot MUST depict the previous media frame, never the new frame.
+    // Rendering curr at alpha=0 then gradually cross-warping backward caused
+    // repeated backwards motion on every pair boundary at 24 -> 60 cadence.
+    if (alpha <= 0.00001) {
+      usePrev = true;
+      center = texture(u_prev, srcUv).rgb;
+    } else if (alpha < 0.99999) {
       vec4 fl = sampleEdgeAwareFlow(v_uv, curr);
+      t = alpha; // preserve linear media-time velocity; no easing/endpoint plateau
       if (fl.a < 0.5) {
-        vec3 prev = texture(u_prev, srcUv).rgb;
-        if (rgbDist(curr, prev) >= 0.010) {
-          doMemc = true;
-          t = (u_interpMode == 1) ? smoothstep(0.15, 0.85, alpha) : alpha;
-          vUv = (fl.rg * 2.0 - 1.0) * u_maxPx * u_texel;
-          baseTrust = fl.b;
-          center = warpAt(srcUv, vUv, t, baseTrust);
-        }
+        doMemc = true;
+        vUv = (fl.rg * 2.0 - 1.0) * u_maxPx * u_texel;
+        baseTrust = fl.b;
+        center = warpAt(srcUv, vUv, t, baseTrust);
+      } else if (alpha < 0.5) {
+        // Discontinuous pair / unreliable flow: cut once, not motion smear.
+        usePrev = true;
+        center = texture(u_prev, srcUv).rgb;
       }
     }
   }
@@ -1201,10 +1560,10 @@ void main() {
   // while cleanly upgrading 4:2:0 video chroma -> 4:4:4 guided by sharp Luma!
   vec3 cYcc = rgb2ycbcr(center);
   vec2 tx = u_texel;
-  vec3 nN = doMemc ? warpAt(clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999))).rgb;
-  vec3 nS = doMemc ? warpAt(clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999))).rgb;
-  vec3 nW = doMemc ? warpAt(clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
-  vec3 nE = doMemc ? warpAt(clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : texture(u_video, clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb;
+  vec3 nN = doMemc ? warpAt(clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : (usePrev ? texture(u_prev, clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999))).rgb : texture(u_video, clamp(srcUv + vec2(0.0, -tx.y), vec2(0.001), vec2(0.999))).rgb);
+  vec3 nS = doMemc ? warpAt(clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : (usePrev ? texture(u_prev, clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999))).rgb : texture(u_video, clamp(srcUv + vec2(0.0,  tx.y), vec2(0.001), vec2(0.999))).rgb);
+  vec3 nW = doMemc ? warpAt(clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : (usePrev ? texture(u_prev, clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb : texture(u_video, clamp(srcUv + vec2(-tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb);
+  vec3 nE = doMemc ? warpAt(clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999)), vUv, t, baseTrust) : (usePrev ? texture(u_prev, clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb : texture(u_video, clamp(srcUv + vec2( tx.x, 0.0), vec2(0.001), vec2(0.999))).rgb);
 
   vec3 yN = rgb2ycbcr(nN), yS = rgb2ycbcr(nS), yW = rgb2ycbcr(nW), yE = rgb2ycbcr(nE);
   float inv2SigC2 = 1.0 / (2.0 * 0.036 * 0.036);
@@ -1227,6 +1586,7 @@ uniform sampler2D u_rawVideo;
 uniform vec2 u_srcTexel;
 uniform vec2 u_srcSize;
 uniform vec2 u_neuralTexel;
+uniform vec4 u_viewUv; // normalized source crop x,y,width,height
 uniform float u_neuralScale; // baseW / vidW (1.0 on RTX/full-res, <1.0 on iGPU capped budget)
 uniform int u_hasNeural;    // 1 when authentic trained CNN output texture is bound
 uniform int u_superRes;     // 0=off, 1=cas_light(L1), 2=anime4k_l2, 3=fsrcnnx_l2, 4=dual_4k_l2, 5=anime4k_s_l2
@@ -1411,36 +1771,27 @@ vec3 sampleFsrEasu(sampler2D tex, vec2 uv) {
   return clamp(aC / max(aW, 1e-5), min4, max4);
 }
 
-// AMD FidelityFX FSR 1.0: EASU Edge-Adaptive Spatial Upsampling + RCAS Anti-Ringing Sharpening
+// FSR EASU spatial upsampling plus Biro contrast-bounded detail. Not stock RCAS.
 vec3 applyFallbackSR(vec2 uv, float s) {
   vec2 t = u_srcTexel;
-  vec3 e = sampleFsrEasu(u_clean, uv);
-  vec3 b = texture(u_clean, uv + vec2( 0.0, -t.y)).rgb;
-  vec3 d = texture(u_clean, uv + vec2(-t.x,  0.0)).rgb;
-  vec3 f = texture(u_clean, uv + vec2( t.x,  0.0)).rgb;
-  vec3 h = texture(u_clean, uv + vec2( 0.0,  t.y)).rgb;
-
-  // RCAS noise-aware anti-ringing sharpening (zero halos, razor-crisp edges!)
-  float bL = b.g + 0.5 * (b.r + b.b);
-  float dL = d.g + 0.5 * (d.r + d.b);
-  float eL = e.g + 0.5 * (e.r + e.b);
-  float fL = f.g + 0.5 * (f.r + f.b);
-  float hL = h.g + 0.5 * (h.r + h.b);
-  float nz = 0.25 * (bL + dL + fL + hL) - eL;
-  float mxL = max(max(bL, dL), max(eL, max(fL, hL)));
-  float mnL = min(min(bL, dL), min(eL, min(fL, hL)));
-  nz = clamp(abs(nz) / max(mxL - mnL, 1e-5), 0.0, 1.0);
-  nz = -0.45 * nz + 1.0;
-
-  vec3 mn4 = min(min(b, d), min(f, h));
-  vec3 mx4 = max(max(b, d), max(f, h));
-  vec3 hitMin = min(mn4, e) / max(4.0 * mx4, vec3(1e-5));
-  vec3 hitMax = (1.0 - max(mx4, e)) / max(4.0 * mn4 - 4.0, vec3(-1e-5));
-  vec3 lobeRGB = max(-hitMin, hitMax);
-  // Map user strength s in [0.5, 1.5] -> RCAS sharpness in [0.45, 1.0]
-  float sharp = clamp(0.45 + (s - 0.5) * 0.55, 0.35, 1.0);
-  float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * sharp * nz;
-  return clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
+  vec3 center = texture(u_clean, uv).rgb;
+  vec3 up = sampleFsrEasu(u_clean, uv);
+  vec3 n = texture(u_clean,uv+vec2(0.0,-t.y)).rgb;
+  vec3 e = texture(u_clean,uv+vec2(t.x,0.0)).rgb;
+  vec3 w = texture(u_clean,uv-vec2(t.x,0.0)).rgb;
+  vec3 b = texture(u_clean,uv+vec2(0.0,t.y)).rgb;
+  vec3 lo = min(center,min(min(n,e),min(w,b)));
+  vec3 hi = max(center,max(max(n,e),max(w,b)));
+  float contrast = luma(hi)-luma(lo);
+  float amount = clamp(s,0.5,1.5);
+  // Preserve original reconstruction near strong edges; EASU contributes most at moderate detail.
+  float weight = mix(0.72,0.35,smoothstep(0.10,0.42,contrast))*clamp(amount,0.5,1.0);
+  vec3 reconstructed = mix(center,up,weight);
+  float residual = luma(reconstructed)-0.25*luma(n+e+w+b);
+  float safeDetail = smoothstep(0.015,0.065,contrast)*(1.0-smoothstep(0.12,0.34,contrast));
+  float gain = clamp(0.09*amount,0.0,0.14)*safeDetail;
+  float delta = clamp(residual*gain,-2.0/255.0,2.0/255.0);
+  return clamp(reconstructed+vec3(delta),lo,hi);
 }
 
 // Skin-Tone-Protected Perceptual Vibrance (enriches skies/armor/foliage without turning faces orange!)
@@ -1587,12 +1938,13 @@ vec3 applyLut(vec3 c, int lut) {
 
 void main() {
   // Split-screen compare: left of divider is ALWAYS 100% pure untouched native video!
+  vec2 sourceUv = u_viewUv.xy + v_uv * u_viewUv.zw;
   if (u_split > 0.0 && v_uv.x < u_split) {
-    fragColor = vec4(texture(u_rawVideo, v_uv).rgb, 1.0);
+    fragColor = vec4(texture(u_rawVideo, sourceUv).rgb, 1.0);
     return;
   }
 
-  vec2 fboUv = vec2(v_uv.x, 1.0 - v_uv.y);
+  vec2 fboUv = vec2(sourceUv.x, 1.0 - sourceUv.y);
   vec3 col;
   if (u_superRes > 0) {
     float s = clamp(u_srStrength, 0.5, 1.5);
@@ -1731,6 +2083,12 @@ const GRAD_MAP_H = 96;
 export class WebGLCinemaPipeline {
   constructor(canvas, video) {
     this.canvas = canvas;
+    // Enhancement overlay is a frame buffer, not a visual transition layer:
+    // fading a cleared black buffer over a playing video causes luminance flashes.
+    if (this.canvas) {
+      this.canvas.style.transition = 'none';
+      this.canvas.style.opacity = '0';
+    }
     this.video = video;
     // Lazy WebGL2 init: NEVER block initial app boot / UI paint on shader compilation!
     this.gl = null;
@@ -1744,7 +2102,26 @@ export class WebGLCinemaPipeline {
     this.vfcId = null;
     this.lastFrameTs = 0;
     this.fpsEma = 0;
-    this.renderMsEma = 0;
+    this.renderMsEma = null;
+    this.cpuSubmitMsEma = null;
+    this._gpuSampleAt = 0;
+    this._gpuTimer = null;
+    this._drawWindowStart = 0;
+    this._drawWindowCount = 0;
+    this._presentFps = null;
+    this._sourceCadenceSamples = 0;
+    this._prevMediaTime = -1;
+    this._uploadedMediaTime = null;
+    this._uploadedPrevMediaTime = null;
+    this._uploadedPresentedFrames = null;
+    this._lastRenderedMediaTime = null;
+    this._interpolationDiscontinuities = 0;
+    this._duplicateTimedDraws = 0;
+    this._lastInterpolationKey = '';
+    this._nextPresentationAt = 0;
+    this._lastActualSr = null;
+    this._lastActualInterp = 'off';
+    this._textureSizes = new WeakMap();
     this.purifyMsEma = 0;
     this.interpFramesRendered = 0;
     this.uniqueVideoFrames = 0;
@@ -1773,6 +2150,8 @@ export class WebGLCinemaPipeline {
     this.outW = 0;
     this.outH = 0;
     this.viewportCssRect = { x: 0, y: 0, w: 0, h: 0 };
+    this.aspectMode = 'contain';
+    this._drawnAspectMode = null;
 
     // Neural CNN caching (runs strictly ONCE per new clean video frame!)
     this.neuralSr = null;
@@ -1914,6 +2293,7 @@ export class WebGLCinemaPipeline {
 
     this._pendingCleanRef = null;
     this.video?.addEventListener('seeking', () => {
+      this.clearFrame(); // discard stale textures and clock across both directions of seek
       this.hasPrev = false;
       this._hasPurifyPrev = false;
       this.flowValidForPair = false;
@@ -1926,6 +2306,10 @@ export class WebGLCinemaPipeline {
       this._manualMiss1 = 0;
       this._presenceLastProbeTs = 0;
       this._lastAlphaForPair = 0;
+      this._prevMediaTime = -1;
+      this.lastMediaTime = -1;
+      this._sourceCadenceSamples = 0;
+      this._lastInterpolationKey = '';
       this._cachedNeuralKey = '';
       if (this.cleanRefKind === 2) {
         this.hasCleanRef = false;
@@ -1948,15 +2332,29 @@ export class WebGLCinemaPipeline {
       }) || null;
       this.active = Boolean(this.gl);
       if (this.gl) {
-        this.canvas?.addEventListener(
-          'webglcontextlost',
-          (e) => {
+        this._gpuTimer = new GpuFrameTimer(this.gl);
+        if (!this._contextEventsInstalled) {
+          this._contextEventsInstalled = true;
+          this.canvas?.addEventListener('webglcontextlost', e => {
             e.preventDefault();
             this.active = false;
+            this.clearKnownOwnedOverlay();
+            this._gpuTimer = null;
+            this.renderMsEma = null;
+            this._gpuSampleAt = 0;
             if (this.canvas) this.canvas.style.opacity = '0';
-          },
-          { once: true }
-        );
+          });
+          this.canvas?.addEventListener('webglcontextrestored', () => {
+            // Prior handles are invalid after context loss.
+            for (const key of ['fboClean','fboFlowRaw','fboFlowSmooth','fboPurifyMask','fboPurifyTemp','fboPurifyCurr','fboPurifyPrev','texRoiRing','fboRingCopy']) this[key] = null;
+            this.vidW = this.vidH = 0;
+            this.hasAlphaMatte = this.hasStaticGrad = this.hasCleanRef = false;
+            this._textureSizes = new WeakMap();
+            this._glInitialized = false;
+            this.clearFrame();
+            this._ensureGL();
+          });
+        }
         try {
           const dbg = this.gl.getExtension('WEBGL_debug_renderer_info');
           const rStr = dbg
@@ -2020,6 +2418,19 @@ export class WebGLCinemaPipeline {
     return tex;
   }
 
+  _uploadVideoTexture(tex, video) {
+    const gl = this.gl;
+    const width = video.videoWidth, height = video.videoHeight;
+    const last = this._textureSizes.get(tex);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (last && last[0] === width && last[1] === height) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      this._textureSizes.set(tex, [width, height]);
+    }
+  }
+
   _createFboTarget(w, h) {
     const gl = this.gl;
     const tex = this._createTex();
@@ -2028,6 +2439,12 @@ export class WebGLCinemaPipeline {
     const fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+      throw new Error("WebGL framebuffer allocation unsupported");
+    }
     gl.viewport(0, 0, w, h);
     gl.clearColor(0.5, 0.5, 0.0, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
@@ -2181,6 +2598,12 @@ export class WebGLCinemaPipeline {
       gl.UNSIGNED_BYTE,
       new Uint8Array([0, 0, 0, 0])
     );
+    this.texKnownOwnedProof = this._createTex();
+    gl.bindTexture(gl.TEXTURE_2D,this.texKnownOwnedProof);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([0,0,0,0]));
+    this._knownOwnedProofUploaded = null;
     this.texAlphaMatte = this._createTex();
     gl.bindTexture(gl.TEXTURE_2D, this.texAlphaMatte);
     gl.texImage2D(
@@ -2231,6 +2654,12 @@ export class WebGLCinemaPipeline {
       alphaMatteBox: gl.getUniformLocation(this.pPurify, 'u_alphaMatteBox'),
       hasAlphaMatte: gl.getUniformLocation(this.pPurify, 'u_hasAlphaMatte'),
       alphaStrength: gl.getUniformLocation(this.pPurify, 'u_alphaStrength'),
+      knownOwnedOverlay: gl.getUniformLocation(this.pPurify, 'u_knownOwnedOverlay'),
+      knownOwnedBox: gl.getUniformLocation(this.pPurify, 'u_knownOwnedBox'),
+      knownOwnedRGBA: gl.getUniformLocation(this.pPurify, 'u_knownOwnedRGBA'),
+      knownOwnedProof: gl.getUniformLocation(this.pPurify, 'u_knownOwnedProof'),
+      knownOwnedProofBox: gl.getUniformLocation(this.pPurify, 'u_knownOwnedProofBox'),
+      knownOwnedProofValid: gl.getUniformLocation(this.pPurify, 'u_knownOwnedProofValid'),
       staticGradTex: gl.getUniformLocation(this.pPurify, 'u_staticGradTex'),
       staticGradBox: gl.getUniformLocation(this.pPurify, 'u_staticGradBox'),
       hasStaticGrad: gl.getUniformLocation(this.pPurify, 'u_hasStaticGrad'),
@@ -2300,6 +2729,7 @@ export class WebGLCinemaPipeline {
       srcTexel: gl.getUniformLocation(this.pFinal, 'u_srcTexel'),
       srcSize: gl.getUniformLocation(this.pFinal, 'u_srcSize'),
       neuralTexel: gl.getUniformLocation(this.pFinal, 'u_neuralTexel'),
+      viewUv: gl.getUniformLocation(this.pFinal, 'u_viewUv'),
       neuralScale: gl.getUniformLocation(this.pFinal, 'u_neuralScale'),
       hasNeural: gl.getUniformLocation(this.pFinal, 'u_hasNeural'),
       superRes: gl.getUniformLocation(this.pFinal, 'u_superRes'),
@@ -2545,6 +2975,50 @@ export class WebGLCinemaPipeline {
     this.alphaMatteBox = [0, 0, 0, 0];
     this.alphaMatteMeta = null;
     this.dirty = true;
+  }
+
+  // Exact user-specified constant layer, separate from estimated/cached matte.
+  setKnownOwnedOverlay({ authorized, source, rect, alpha, rgb, isCurrent } = {}) {
+    const v = this.video;
+    if (authorized !== true || !v || this.zeroCopyForced || !source || source !== v.currentSrc ||
+        typeof isCurrent !== 'function' || !isCurrent() || !Array.isArray(rect) || rect.length !== 4 ||
+        !rect.every(Number.isSafeInteger) || !v.videoWidth || !v.videoHeight ||
+        !Number.isFinite(alpha) || alpha < 0.05 || alpha > 0.65 ||
+        !Array.isArray(rgb) || rgb.length !== 3 || !rgb.every(c => Number.isFinite(c) && c >= 0 && c <= 1)) {
+      this.clearKnownOwnedOverlay(); return false;
+    }
+    const [x,y,w,h] = rect, vw = v.videoWidth, vh = v.videoHeight;
+    if (x < 0 || y < 0 || w < 2 || h < 2 || x+w > vw || y+h > Math.floor(vh*0.76) ||
+        w*h > vw*vh*0.25) { this.clearKnownOwnedOverlay(); return false; }
+    this._knownOwnedOverlay = {source, vw, vh, isCurrent, box:[x/vw,y/vh,(x+w)/vw,(y+h)/vh], rgba:[...rgb,alpha]};
+    this.dirty = true; this._hasPurifyPrev = false;
+    return true;
+  }
+  setKnownOwnedMask({authorized,source,proof,isCurrent}={}){
+    const v=this.video;
+    if(authorized!==true||!v||!source||this.zeroCopyForced||source!==v.currentSrc||typeof v.requestVideoFrameCallback!=='function'||
+       typeof isCurrent!=='function'||!isCurrent()||proof?.width!==v.videoWidth||proof?.height!==v.videoHeight){this.clearKnownOwnedOverlay();return false;}
+    try{
+      if(proof.kind==='owned-rolling-v1'){
+        // Never trust flattened frames/counts/crop supplied by the caller; rederive
+        // from independently validated windows and total proof byte limit.
+        proof=assembleOwnedRollingProof(proof.windows,v.videoWidth,v.videoHeight,{pairedFrames:proof.pairedFrames,sourceFrames:proof.sourceFrames,sourceStats:proof.sourceStats,windowCount:proof.windowCount,peakRawBytes:proof.peakRawBytes});
+      }else if(!validateOwnedProofSegment(proof,v.videoWidth,v.videoHeight)){this.clearKnownOwnedOverlay();return false;}
+    }catch{this.clearKnownOwnedOverlay();return false;}
+    this._knownOwnedOverlay={source,vw:v.videoWidth,vh:v.videoHeight,isCurrent,proof,rgba:[...proof.rgb,0]};
+    this._knownOwnedProofUploaded=null;this.dirty=true;this._hasPurifyPrev=false;return true;
+  }
+  getKnownOwnedOverlay() {
+    const k = this._knownOwnedOverlay, v = this.video;
+    if (!k) return null;
+    if (!v || v.currentSrc !== k.source || v.videoWidth !== k.vw || v.videoHeight !== k.vh || !k.isCurrent()) {
+      this.clearKnownOwnedOverlay(); return null;
+    }
+    return k;
+  }
+  clearKnownOwnedOverlay() {
+    if (!this._knownOwnedOverlay) return;
+    this._knownOwnedOverlay = null; this._knownOwnedProofUploaded=null; this.dirty = true; this._hasPurifyPrev = false;
   }
 
   resetStaticGradTracker() {
@@ -2949,19 +3423,20 @@ export class WebGLCinemaPipeline {
       (this.activeManualRoi1[2] > 0.005 ? 1 : 0);
   }
 
+  setAspectMode(mode) {
+    const next = normalizeAspectMode(mode);
+    if (next !== this.aspectMode) {
+      this.aspectMode = next;
+      this._drawnAspectMode = null;
+      this.dirty = true;
+    }
+    return this.aspectMode;
+  }
+
   getVideoViewportCssRect() {
     const rect = this.canvas?.getBoundingClientRect();
-    if (!rect || !this.video?.videoWidth || !this.video?.videoHeight) {
-      return { x: 0, y: 0, w: rect?.width || 0, h: rect?.height || 0 };
-    }
-    const videoAspect = this.video.videoWidth / this.video.videoHeight;
-    const viewAspect = rect.width / Math.max(1, rect.height);
-    if (videoAspect > viewAspect) {
-      const h = rect.width / videoAspect;
-      return { x: 0, y: (rect.height - h) * 0.5, w: rect.width, h };
-    }
-    const w = rect.height * videoAspect;
-    return { x: (rect.width - w) * 0.5, y: 0, w, h: rect.height };
+    return getAspectGeometry(this.video?.videoWidth, this.video?.videoHeight,
+      rect?.width, rect?.height, this.aspectMode).imageRect;
   }
 
   setStreamCleanHint(isZeroWatermark) {
@@ -2983,6 +3458,7 @@ export class WebGLCinemaPipeline {
   setZeroCopyBypass(enabled) {
     this.zeroCopyForced = Boolean(enabled);
     if (this.zeroCopyForced) {
+      this.clearKnownOwnedOverlay();
       this.detectedLetterboxTop = 0;
       this.detectedLetterboxBottom = 0;
       this._lbStableCount = 0;
@@ -3021,6 +3497,7 @@ export class WebGLCinemaPipeline {
   // Zero-Touch Idle Bypass: Pass 0 ONLY runs when at least one verified target is actively visible RIGHT NOW!
   _isPurifyPassActive() {
     if (this.zeroCopyForced) return false;
+    if (this.getKnownOwnedOverlay()) return true;
     const p = this.config.purify;
     if (!p) return false;
     const wmEnabled = Boolean(p.watermark_mode && p.watermark_mode !== 'off');
@@ -3041,6 +3518,10 @@ export class WebGLCinemaPipeline {
     const hasActiveManualRoi =
       this.activeManualRoi0[2] > 0.005 || this.activeManualRoi1[2] > 0.005;
     const hasAlphaMatte = wmEnabled && this.hasAlphaMatte;
+    if (p.watermark_mode === 'alpha_deblend') {
+      return hasLetterbox || (hasAlphaMatte && this.alphaMatteMeta?.strategy === 'deblend' &&
+        Number(this.alphaMatteMeta?.confidence) >= 0.38);
+    }
     return hasLetterbox || hasActiveOcr || marqueeLocked || cornerLocked || hasActiveManualRoi || hasAlphaMatte;
   }
 
@@ -3065,7 +3546,7 @@ export class WebGLCinemaPipeline {
   }
 
   needsWebGL() {
-    if (this.zeroCopyForced) return false;
+    if (this.zeroCopyForced || this.active === false) return false;
     if (this.isHardwareRtxDirectActive()) return false;
     const c = this.config;
     return (
@@ -3457,9 +3938,11 @@ export class WebGLCinemaPipeline {
     this.vfcId = this.video.requestVideoFrameCallback((now, meta) => {
       if (!this.running) return;
       if (meta && meta.presentedFrames !== this.lastPresentedFrames) {
+        this._prevMediaTime = this.lastMediaTime;
         if (this.lastMediaTime >= 0 && meta.mediaTime > this.lastMediaTime) {
           const mediaDtMs = (meta.mediaTime - this.lastMediaTime) * 1000;
-          if (mediaDtMs >= 14 && mediaDtMs <= 100) {
+          if (mediaDtMs >= 4 && mediaDtMs <= 500) {
+            this._sourceCadenceSamples += 1;
             this._dtRing[this._dtIdx] = mediaDtMs;
             this._dtIdx = (this._dtIdx + 1) % 5;
             const sorted = this._dtRing.slice().sort((a, b) => a - b);
@@ -3470,6 +3953,7 @@ export class WebGLCinemaPipeline {
         this.lastMediaTime = meta.mediaTime ?? -1;
         this.frameArrivalTs = performance.now();
         this._lastAlphaForPair = 0;
+        this._lastInterpolationKey = '';
         this.pendingVideoFrame = true;
         this.uniqueVideoFrames += 1;
       }
@@ -3500,6 +3984,14 @@ export class WebGLCinemaPipeline {
     this.flowValidForPair = false;
     this._cachedNeuralKey = '';
     this._cachedNeuralOut = null;
+    this._uploadedMediaTime = null;
+    this._uploadedPrevMediaTime = null;
+    this._uploadedPresentedFrames = null;
+    this._lastRenderedMediaTime = null;
+    this._lastInterpolationKey = '';
+    this._nextPresentationAt = 0;
+    this._lastActualSr = null;
+    this._lastActualInterp = 'off';
     this.dirty = true;
     if (this.canvas) {
       this.canvas.style.opacity = '0';
@@ -3518,6 +4010,7 @@ export class WebGLCinemaPipeline {
   }
 
   stop() {
+    this.clearKnownOwnedOverlay();
     this.running = false;
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
@@ -3533,6 +4026,7 @@ export class WebGLCinemaPipeline {
     }
     this.clearFrame();
     this.autoDowngraded4kSr = false;
+    this._platformColorPolicy = "normal"; this._thermalColorHold = false; this._thermalColorRecoveryAt = null; this._thermalColorNoticeSent = false;
     this.resetPurifyDetectors();
     this.lastPresentedFrames = -1;
     this.lastMediaTime = -1;
@@ -3541,15 +4035,135 @@ export class WebGLCinemaPipeline {
     this._lastAlphaForPair = 0;
     this.interpFramesRendered = 0;
     this.uniqueVideoFrames = 0;
+    this._interpolationDiscontinuities = 0;
+    this._duplicateTimedDraws = 0;
     this.maxRafGapMs = 0;
+    this._gpuTimer?.reset();
+    this.neuralSr?.releaseTargets();
+    if (this.gl && !this.gl.isContextLost()) {
+      for (const key of ['fboPurifyMask','fboPurifyTemp','fboPurifyCurr','fboPurifyPrev','fboClean']) {
+        this._destroyFboTarget(this[key]);
+        this[key] = null;
+      }
+      this.vidW = this.vidH = 0;
+    }
+    this.renderMsEma = this.cpuSubmitMsEma = null;
+    this._gpuSampleAt = 0;
+    this._sourceCadenceSamples = 0;
+    this._prevMediaTime = -1;
+    this._presentFps = null;
+    this._drawWindowCount = 0;
+    this._drawWindowStart = 0;
+    this.lastFrameTs = 0;
+    this.fpsEma = 0;
   }
 
   _draw(now) {
+    if (!this.gl || !this.active || this.gl.isContextLost()) return;
+    const timing = this._gpuTimer?.poll();
+    if (timing?.invalidated) {
+      this.renderMsEma = null;
+      this._gpuSampleAt = 0;
+    }
+    for (const sample of timing?.samples || []) {
+      this.renderMsEma = this.renderMsEma == null ? sample.ms : this.renderMsEma * 0.88 + sample.ms * 0.12;
+      this._gpuSampleAt = now;
+      if (sample.meta.neural && this.config.super_res === sample.meta.srKey && this.neuralSr) {
+        this.neuralSr.noteGpuFrameTime(sample.ms, sample.meta.deviceClass, sample.meta.targetFps);
+        if (
+          (sample.meta.deviceClass === 'phone' || sample.meta.deviceClass === 'ipad') &&
+          sample.meta.srKey === 'anime4k_small' &&
+          !sample.meta.compiled
+        ) {
+          if (this._l2WarmupFrames < 15) this._l2WarmupFrames += 1;
+          else {
+            const threshold = 1000 / sample.meta.targetFps * 0.9;
+            if (sample.ms > threshold) {
+              this._l2SlowStreak += 1;
+              this._l2SlowSumMs += sample.ms;
+            } else {
+              this._l2SlowStreak = 0;
+              this._l2SlowSumMs = 0;
+            }
+            if (this._l2SlowStreak >= 12) {
+              const avgMs = Math.round(this._l2SlowSumMs / this._l2SlowStreak);
+              this.config.super_res = 'cas_light';
+              this._cachedNeuralKey = '';
+              this._cachedNeuralOut = null;
+              this.thermalFallbackCount += 1;
+              this._l2SlowStreak = 0;
+              this._l2SlowSumMs = 0;
+              this.dirty = true;
+              this.onThermalFallback?.({ from:'anime4k_small',to:'cas_light',avgMs,cap:'GPU budget' });
+            }
+          }
+        }
+      }
+    }
+    this._frameMeta = { drawn: false };
+    try {
+      this._drawFrame(now);
+    } catch (error) {
+      // Never leave a broken enhanced canvas covering a playable native video.
+      console.warn('[Biro WebGL] fallback to video', error);
+      this.active = false;
+      this._lastActualSr = null;
+      this.canvas.style.opacity = '0';
+    } finally {
+      this._gpuTimer?.end(this._frameMeta);
+    }
+  }
+
+  _drawFrame(now) {
     const gl = this.gl;
     const v = this.video;
     if (!v || v.readyState < 2 || v.videoWidth === 0 || v.videoHeight === 0) return;
-
-    this._probePurifySignals(now, v);
+    const platform = globalThis.window?.BiroPlatformRuntime?.getSnapshot?.();
+    const requestedColor = this.config.hdr_mode !== 'auto_passthrough' || this.config.lut !== 'none';
+    const foreground = platform?.lifecycle === 'active';
+    const critical = platform?.thermal === 'critical';
+    // Foreground low power/serious thermal state can retain lightweight fixed color
+    // instead of toggling between rendered color and unprocessed video.
+    if (critical) {
+      this._thermalColorHold = true; this._thermalColorRecoveryAt = null;
+      if (foreground && requestedColor && !this._thermalColorNoticeSent) {
+        this._thermalColorNoticeSent = true;
+        this.onPlatformColorPolicyChange?.({ mode: 'bypass', reason: 'thermal_critical' });
+      }
+    } else if (this._thermalColorHold && foreground) {
+      if (this._thermalColorRecoveryAt == null) this._thermalColorRecoveryAt = now;
+      if (now - this._thermalColorRecoveryAt >= 2000) {
+        this._thermalColorHold = false; this._thermalColorNoticeSent = false; this._thermalColorRecoveryAt = null;
+      }
+    } else if (this._thermalColorHold) this._thermalColorRecoveryAt = null;
+    const colorOnly = Boolean(platform?.reduceBackgroundWork && foreground && requestedColor
+      && !critical && !this._thermalColorHold && !this.zeroCopyForced);
+    const bypass = Boolean(this._thermalColorHold || (platform?.reduceBackgroundWork && !colorOnly));
+    const policy = bypass ? 'bypass' : colorOnly ? 'color_only' : 'normal';
+    if (this._platformColorPolicy !== policy) {
+      this._platformColorPolicy = policy;
+      this.dirty = true; this.pendingVideoFrame = true; this.hasPrev = false; this.hasCurr = false;
+      this._uploadedMediaTime = this._uploadedPrevMediaTime = this._uploadedPresentedFrames = this._lastRenderedMediaTime = null;
+      this._hasPurifyPrev = false; this.flowValidForPair = false; this._lastInterpolationKey = '';
+      this._cachedNeuralKey = ''; this._cachedNeuralOut = null; this._nextPresentationAt = 0;
+    }
+    if (bypass) {
+      this.canvas.style.opacity = '0';
+      this.pendingVideoFrame = true;
+      this.hasPrev = false;
+      this._hasPurifyPrev = false;
+      this.flowValidForPair = false;
+      this._lastInterpolationKey = '';
+      this._lastActualSr = 'platform_bypass';
+      this._lastActualInterp = 'off';
+      this._platformBypassed = true;
+      return;
+    }
+    if (this._platformBypassed) {
+      this._platformBypassed = false;
+      this.dirty = true;
+    }
+    if (!colorOnly) this._probePurifySignals(now, v);
 
     const showCanvas = this.needsWebGL();
     if (!showCanvas) {
@@ -3569,7 +4183,7 @@ export class WebGLCinemaPipeline {
       return;
     }
 
-    this.canvas.style.opacity = '1';
+    // Do not reveal the canvas until a successful final output draw.
 
     const srMap = {
       off: 0,
@@ -3607,13 +4221,13 @@ export class WebGLCinemaPipeline {
       night_warm: 4,
     };
 
-    let srMode = srMap[this.config.super_res] ?? 0;
+    let srMode = colorOnly ? 0 : (srMap[this.config.super_res] ?? 0);
     this.autoDowngraded4kSr = false;
     if (v.videoWidth >= 3200 && srMode >= 2) {
       srMode = 1; // Auto-downgrade heavy 4K->8K multi-layer CNN upscalers to lightweight CAS
       this.autoDowngraded4kSr = true;
     }
-    const interpMode = v.paused ? 0 : (interpMap[this.config.interp] ?? 0);
+    const requestedInterpMode = colorOnly || v.paused || v.seeking ? 0 : (interpMap[this.config.interp] ?? 0);
     const srStrength = Number(this.config.sr_strength ?? 1.0);
 
     const deviceClass = this._getDeviceClass();
@@ -3621,29 +4235,28 @@ export class WebGLCinemaPipeline {
       deviceClass === 'desktop' &&
       !(typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)')?.matches);
     const allow4kCanvas = isDesktop && v.videoWidth >= 2560;
-    const maxCapW = allow4kCanvas ? 3840 : deviceClass === 'phone' ? 1920 : 2560;
-    const maxCapH = allow4kCanvas ? 2160 : deviceClass === 'phone' ? 1080 : 1440;
+    const maxCapW = colorOnly ? 1280 : allow4kCanvas ? 3840 : deviceClass === 'phone' ? 1920 : 2560;
+    const maxCapH = colorOnly ? 720 : allow4kCanvas ? 2160 : deviceClass === 'phone' ? 1080 : 1440;
 
     const isMobile = deviceClass === 'phone' || deviceClass === 'ipad';
     const isMobileCasCrisp = isMobile && srMode === 1 && v.videoWidth > 0 && v.videoWidth <= 1920;
     const maxDpr = isMobileCasCrisp ? 2.2 : 2.0;
-    const baseDpr = Math.min(window.devicePixelRatio || 1, maxDpr);
-    const srBoost = srMode === 4 ? 1.5 : (srMode >= 2 && srMode <= 3) ? 1.35 : srMode >= 1 ? 1.15 : 1.0;
-    const effScale = Math.min(maxDpr, Math.max(baseDpr, srBoost));
+    const baseDpr = Math.min(window.devicePixelRatio || 1, colorOnly ? 1 : maxDpr);
+    const effScale = baseDpr;
 
     const rect = this.canvas.getBoundingClientRect();
     const rawW = Math.max(2, Math.round(rect.width * effScale));
     const rawH = Math.max(2, Math.round(rect.height * effScale));
-    const videoAspect = v.videoWidth / v.videoHeight;
-    const rawViewAspect = rawW / rawH;
-    const rawVpW = videoAspect > rawViewAspect ? rawW : Math.round(rawH * videoAspect);
-    const rawVpH = videoAspect > rawViewAspect ? Math.round(rawW / videoAspect) : rawH;
-    const capScale = Math.min(1.0, maxCapW / Math.max(2, rawVpW), maxCapH / Math.max(2, rawVpH));
+    // The backing framebuffer always has a bounded stage size, including its black bars.
+    // Cover crops in shader UV space instead of allocating an oversized offscreen viewport.
+    const capScale = Math.min(1.0, maxCapW / rawW, maxCapH / rawH);
     const targetW = Math.max(2, Math.round(rawW * capScale));
     const targetH = Math.max(2, Math.round(rawH * capScale));
 
     let resized = false;
     if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      // Resizing reallocates and clears the drawing buffer. Native video stays visible.
+      this.canvas.style.opacity = '0';
       this.canvas.width = targetW;
       this.canvas.height = targetH;
       resized = true;
@@ -3652,8 +4265,15 @@ export class WebGLCinemaPipeline {
     const hasVfc = typeof v.requestVideoFrameCallback === 'function';
     let isNewVideoFrame = this.pendingVideoFrame || !this.hasCurr;
     if (!hasVfc) {
+      const quality = v.getVideoPlaybackQuality?.();
+      const total = Number(quality?.totalVideoFrames);
+      const hasCounter = Number.isFinite(total) && total > 0;
       const elapsedSec = Math.abs(v.currentTime - this.lastFallbackTime);
-      if (elapsedSec >= 0.036) {
+      if ((hasCounter && total !== this.lastPresentedFrames) || (!hasCounter && elapsedSec >= 0.036)) {
+        const prev = this.lastMediaTime;
+        this._prevMediaTime = prev;
+        this.lastMediaTime = v.currentTime;
+        if (hasCounter) this.lastPresentedFrames = total;
         isNewVideoFrame = true;
         this.lastFallbackTime = v.currentTime;
         this.frameArrivalTs = performance.now();
@@ -3670,28 +4290,67 @@ export class WebGLCinemaPipeline {
     }
     this.lastFrameTs = now;
 
-    if (interpMode === 0 && !isNewVideoFrame && !this.dirty && !resized) {
-      return;
-    }
+    // Evaluate the actual media frame pair, and quantize to the target cadence.
+    // Repeated RAF ticks after alpha reaches 1 must not rerun CNN or clean passes.
+    const playbackRate = Math.max(0.25, Number(v.playbackRate) || 1);
+    const sourceMediaTime = Number.isFinite(this.lastMediaTime) && this.lastMediaTime >= 0
+      ? this.lastMediaTime : Number(v.currentTime);
+    // Metadata can outrun the actual texture upload under a slow GPU or background
+    // tab. Pair ONLY the timestamp of the last uploaded texture with its successor.
+    const pairStart = isNewVideoFrame ? this._uploadedMediaTime : this._uploadedPrevMediaTime;
+    const pairEnd = isNewVideoFrame ? sourceMediaTime : this._uploadedMediaTime;
+    const pairGap = Number.isFinite(pairStart) && Number.isFinite(pairEnd)
+      ? (pairEnd - pairStart) * 1000 : NaN;
+    const skippedSource = isNewVideoFrame && Number.isFinite(this._uploadedPresentedFrames)
+      && Number.isFinite(this.lastPresentedFrames) && this.lastPresentedFrames > this._uploadedPresentedFrames + 1;
+    const pairValid = !skippedSource && Number.isFinite(pairGap) && pairGap > 0.01
+      && pairGap <= Math.max(80, 1.9 * this.frameIntervalMs);
+    const timelineBreak = isNewVideoFrame && Number.isFinite(pairStart) && !pairValid;
+    const interpMode = requestedInterpMode > 0 && pairValid ? requestedInterpMode : 0;
+    const targetFps = requestedInterpMode > 0 ? 60 : (
+      this._sourceCadenceSamples > 0 ? Math.min(60, Math.max(12, 1000 / this.frameIntervalMs * playbackRate)) : 30
+    );
+    const sample = interpMode > 0
+      ? interpolationSample(pairStart, pairEnd,
+          this.frameArrivalTs > 0 ? Math.max(0, now - this.frameArrivalTs) : this.frameIntervalMs,
+          playbackRate, targetFps)
+      : { key: 'off', alpha: 1, synthetic: false, mediaTime: pairEnd };
+    const interpolationKey = interpMode > 0 ? String(pairEnd) + ':' + sample.key : 'off';
+    const changedSample = interpolationKey !== this._lastInterpolationKey;
+    // A new pair's alpha=0 often equals the already-presented old pair endpoint.
+    // Do not submit duplicate media time as a fabricated extra frame. Preserve
+    // pending source upload for the next nonduplicate presentation slot.
+    if (interpMode > 0 && !this.dirty && !resized && Number.isFinite(this._lastRenderedMediaTime)
+        && Number.isFinite(sample.mediaTime) && sample.mediaTime <= this._lastRenderedMediaTime + 1e-6) return;
+    // A pair-local quantization alone can yield 3 renders per 24fps pair (72fps).
+    // Enforce a global drift-corrected cadence while leaving pending source frames
+    // intact, so faster monitors don't trigger extra neural passes.
+    if (requestedInterpMode > 0 && !this.dirty && !resized
+        && this._nextPresentationAt > 0 && now + 0.25 < this._nextPresentationAt) return;
+    if (!isNewVideoFrame && !this.dirty && !resized && !changedSample) return;
 
     const t0 = performance.now();
+    this._gpuTimer?.begin();
 
-    const viewAspect = targetW / targetH;
-    let vpW = targetW, vpH = targetH, vpX = 0, vpY = 0;
-    if (videoAspect > viewAspect) {
-      vpH = Math.round(targetW / videoAspect);
-      vpY = Math.round((targetH - vpH) * 0.5);
-    } else {
-      vpW = Math.round(targetH * videoAspect);
-      vpX = Math.round((targetW - vpW) * 0.5);
-    }
-    vpW = Math.max(2, vpW);
-    vpH = Math.max(2, vpH);
+    const geometry = getAspectGeometry(v.videoWidth, v.videoHeight, targetW, targetH, this.aspectMode);
+    const visible = geometry.viewport;
+    const vpW = Math.max(1, Math.round(visible.w));
+    const vpH = Math.max(1, Math.round(visible.h));
+    const vpX = Math.max(0, Math.round((targetW - vpW) * 0.5));
+    const vpY = Math.max(0, Math.round((targetH - vpH) * 0.5));
     this.outW = vpW;
     this.outH = vpH;
 
     try {
       if (isNewVideoFrame) {
+        // First frame/discontinuity must not warp an old title or stale seek frame.
+        if (timelineBreak) {
+          this._interpolationDiscontinuities += 1;
+          this._lastRenderedMediaTime = null;
+          this.hasPrev = false;
+          this.hasCurr = false;
+          this._hasPurifyPrev = false;
+        }
         if (this.hasCurr) {
           const tmp = this.texPrev;
           this.texPrev = this.texCurr;
@@ -3699,16 +4358,17 @@ export class WebGLCinemaPipeline {
           this.hasPrev = true;
         }
         gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, this.texCurr);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+        this._uploadVideoTexture(this.texCurr, v);
         this.hasCurr = true;
 
         if (!this.hasPrev) {
           gl.activeTexture(gl.TEXTURE1);
-          gl.bindTexture(gl.TEXTURE_2D, this.texPrev);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+          this._uploadVideoTexture(this.texPrev, v);
           this.hasPrev = true;
         }
+        this._uploadedPrevMediaTime = pairValid ? pairStart : null;
+        this._uploadedMediaTime = Number.isFinite(pairEnd) ? pairEnd : null;
+        this._uploadedPresentedFrames = this.lastPresentedFrames >= 0 ? this.lastPresentedFrames : null;
         this.flowValidForPair = false;
         this.pendingVideoFrame = false;
       }
@@ -3717,10 +4377,13 @@ export class WebGLCinemaPipeline {
       return;
     }
 
-    const purifyActive = this._isPurifyPassActive();
+    const purifyActive = !colorOnly && this._isPurifyPassActive();
     const pCfg = this.config.purify || {};
+    const knownOwned = this.getKnownOwnedOverlay();
     const wmModeInt =
-      pCfg.watermark_mode === 'auto_ai_inpaint'
+      pCfg.watermark_mode === 'alpha_deblend'
+        ? 3
+        : pCfg.watermark_mode === 'auto_ai_inpaint'
         ? 2
         : pCfg.watermark_mode === 'auto_temporal'
           ? 1
@@ -3731,7 +4394,7 @@ export class WebGLCinemaPipeline {
     );
     const activeTopOcrMarquee =
       liveOcrList.find((b) => (b[2] - b[0]) > 0.72 && b[3] < 0.42) || liveOcrList[0] || null;
-    const needRing = purifyActive && wmModeInt > 0 && (this.marqueeLocked || Boolean(activeTopOcrMarquee));
+    const needRing = purifyActive && !knownOwned && (wmModeInt === 1 || wmModeInt === 2) && (this.marqueeLocked || Boolean(activeTopOcrMarquee));
     this._ensureFbos(v.videoWidth, v.videoHeight, purifyActive, needRing);
 
     const maxPx = interpMode === 2 ? 12.0 : 7.5;
@@ -3852,8 +4515,29 @@ export class WebGLCinemaPipeline {
           this.alphaMatteBox[2],
           this.alphaMatteBox[3]
         );
-        gl.uniform1i(this.uPurify.hasAlphaMatte, this.hasAlphaMatte ? 1 : 0);
+        const validPhysicalMatte = this.alphaMatteMeta?.strategy === 'deblend' &&
+          Number(this.alphaMatteMeta?.confidence) >= 0.38;
+        gl.uniform1i(this.uPurify.hasAlphaMatte, this.hasAlphaMatte && (wmModeInt !== 3 || validPhysicalMatte) ? 1 : 0);
         gl.uniform1f(this.uPurify.alphaStrength, this.alphaMatteStrength);
+        let proofEntry=null;
+        if(knownOwned?.proof&&!v.seeking&&Number.isFinite(this._uploadedMediaTime)&&
+           Number.isFinite(this.lastMediaTime)&&Math.abs(this.lastMediaTime-this._uploadedMediaTime)<=.001){
+          proofEntry=ownedProofEntryAt(knownOwned.proof,this._uploadedMediaTime);
+        }
+        const provenFrame=proofEntry?.frame;
+        gl.activeTexture(gl.TEXTURE6);
+        gl.bindTexture(gl.TEXTURE_2D,this.texKnownOwnedProof);
+        if(provenFrame&&this._knownOwnedProofUploaded!==provenFrame){
+          const [, ,pw,ph]=proofEntry.box;
+          gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,pw,ph,0,gl.RGBA,gl.UNSIGNED_BYTE,provenFrame.bytes);
+          this._knownOwnedProofUploaded=provenFrame;
+        }
+        gl.uniform1i(this.uPurify.knownOwnedOverlay, knownOwned?.proof ? 2 : knownOwned ? 1 : 0);
+        gl.uniform1i(this.uPurify.knownOwnedProof,6);
+        gl.uniform1i(this.uPurify.knownOwnedProofValid,provenFrame?1:0);
+        gl.uniform4fv(this.uPurify.knownOwnedProofBox,proofEntry?.box||knownOwned?.proof?.box||[0,0,0,0]);
+        gl.uniform4fv(this.uPurify.knownOwnedBox, knownOwned?.box || [0,0,0,0]);
+        gl.uniform4fv(this.uPurify.knownOwnedRGBA, proofEntry?.rgb ? [...proofEntry.rgb,0] : knownOwned?.rgba || [0,0,0,0]);
         gl.uniform1i(this.uPurify.staticGradTex, 5);
         gl.uniform4f(
           this.uPurify.staticGradBox,
@@ -3960,17 +4644,8 @@ export class WebGLCinemaPipeline {
       this.flowValidForPair = true;
     }
 
-    const elapsedSinceFrame =
-      this.frameArrivalTs > 0 ? Math.max(0, performance.now() - this.frameArrivalTs) : this.frameIntervalMs;
-    const rawAlpha = Math.max(0.0, Math.min(1.0, elapsedSinceFrame / Math.max(16, this.frameIntervalMs)));
-    const interpAlpha = Math.max(this._lastAlphaForPair, rawAlpha);
-    this._lastAlphaForPair = interpAlpha;
-    if (interpMode > 0 && interpAlpha > 0.04 && interpAlpha < 0.96) {
-      this.interpFramesRendered += 1;
-    }
-
-    // === PASS 3: Edge-Aware Joint-Bilateral MEMC + 4:2:0->4:4:4 Chroma SR ===
-    const needCleanUpdate = isNewVideoFrame || this.dirty || interpMode > 0;
+    const interpAlpha = sample.alpha;
+    const needCleanUpdate = isNewVideoFrame || this.dirty || changedSample;
     if (needCleanUpdate) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboClean.fbo);
       gl.viewport(0, 0, this.vidW, this.vidH);
@@ -4041,6 +4716,7 @@ export class WebGLCinemaPipeline {
     gl.uniform1i(this.uFinal.rawVideo, 2);
     gl.uniform2f(this.uFinal.srcTexel, 1.0 / this.vidW, 1.0 / this.vidH);
     gl.uniform2f(this.uFinal.srcSize, this.vidW, this.vidH);
+    gl.uniform4f(this.uFinal.viewUv, ...geometry.uv);
     gl.uniform2f(
       this.uFinal.neuralTexel,
       1.0 / (neuralOut?.w || this.vidW),
@@ -4052,55 +4728,55 @@ export class WebGLCinemaPipeline {
     gl.uniform1f(this.uFinal.srStrength, srStrength);
     gl.uniform1i(this.uFinal.hdrMode, hdrMap[this.config.hdr_mode] ?? 0);
     gl.uniform1i(this.uFinal.lut, lutMap[this.config.lut] ?? 0);
-    gl.uniform1i(this.uFinal.deband, this.config.deband ? 1 : 0);
+    gl.uniform1i(this.uFinal.deband, !colorOnly && this.config.deband ? 1 : 0);
     gl.uniform1f(
       this.uFinal.split,
       this.config.split_compare_ratio != null ? this.config.split_compare_ratio : -1.0
     );
     gl.uniform1f(this.uFinal.time, now * 0.001);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
+    if (this.canvas.style.opacity !== '1') {
+      // Initial/resize frame may fail silently on some GL implementations.
+      // Only query error on reveal; avoid a GPU synchronization every frame.
+      if (gl.isContextLost() || gl.getError() !== gl.NO_ERROR) {
+        this.canvas.style.opacity = '0';
+        this.dirty = true;
+        return;
+      }
+      this.canvas.style.opacity = '1';
+    }
 
     this.dirty = false;
+    this._drawnAspectMode = geometry.mode;
+    this._lastInterpolationKey = interpolationKey;
+    if (interpMode > 0) {
+      const period = 1000 / targetFps;
+      const prior = this._nextPresentationAt || now;
+      this._nextPresentationAt = prior > now + 0.25 ? now + period
+        : prior + Math.max(1, Math.floor((now - prior + 0.25) / period) + 1) * period;
+    } else this._nextPresentationAt = 0;
+    const distinctMediaTime = Number.isFinite(sample.mediaTime) &&
+      (!Number.isFinite(this._lastRenderedMediaTime) || sample.mediaTime > this._lastRenderedMediaTime + 1e-6);
+    if (interpMode > 0 && changedSample && sample.synthetic && distinctMediaTime) this.interpFramesRendered += 1;
+    if (requestedInterpMode > 0 && !distinctMediaTime && !timelineBreak) this._duplicateTimedDraws += 1;
+    if (Number.isFinite(sample.mediaTime)) this._lastRenderedMediaTime = sample.mediaTime;
     const elapsed = performance.now() - t0;
-    this.renderMsEma = this.renderMsEma ? this.renderMsEma * 0.88 + elapsed * 0.12 : elapsed;
-
-    // Mobile / iPad Thermal Frame-Time Circuit Breaker for L2 lightweight CNN
-    if (
-      (deviceClass === 'phone' || deviceClass === 'ipad') &&
-      this.config.super_res === 'anime4k_small' &&
-      ranNeuralThisFrame &&
-      !this.neuralSr?._compiledDuringRun
-    ) {
-      if (this._l2WarmupFrames < 15) {
-        this._l2WarmupFrames += 1;
-      } else {
-        const thresholdMs = deviceClass === 'phone' ? 28 : 26;
-        if (elapsed > thresholdMs) {
-          this._l2SlowStreak += 1;
-          this._l2SlowSumMs += elapsed;
-          if (this._l2SlowStreak >= 12) {
-            const avgMs = Math.round(this._l2SlowSumMs / this._l2SlowStreak);
-            this.config.super_res = 'cas_light';
-            this._cachedNeuralKey = '';
-            this._cachedNeuralOut = null;
-            this.thermalFallbackCount += 1;
-            this._l2WarmupFrames = 0;
-            this._l2SlowStreak = 0;
-            this._l2SlowSumMs = 0;
-            this.dirty = true;
-            this.onThermalFallback?.({
-              from: 'anime4k_small',
-              to: 'cas_light',
-              avgMs,
-              cap: deviceClass === 'phone' ? '720p' : '900p',
-            });
-          }
-        } else if (this._l2SlowStreak > 0) {
-          const prevStreak = this._l2SlowStreak;
-          this._l2SlowStreak = Math.max(0, prevStreak - 1);
-          this._l2SlowSumMs = this._l2SlowStreak === 0 ? 0 : this._l2SlowSumMs * (this._l2SlowStreak / prevStreak);
-        }
-      }
+    this.cpuSubmitMsEma = this.cpuSubmitMsEma == null ? elapsed : this.cpuSubmitMsEma * 0.88 + elapsed * 0.12;
+    this._frameMeta = {
+      drawn: true, neural: ranNeuralThisFrame, compiled: Boolean(this.neuralSr?._compiledDuringRun),
+      srKey: this.config.super_res, deviceClass, targetFps
+    };
+    this._lastActualSr = srMode === 0 ? 'off' : neuralOut
+      ? (this.neuralSr.lastActiveModel || 'webgl_cnn')
+      : 'spatial_fsr_fallback';
+    this._lastActualInterp = interpMode > 0 ? 'webgl_optical_flow' : 'off';
+    if (!this._drawWindowStart) this._drawWindowStart = now;
+    this._drawWindowCount += 1;
+    const windowMs = now - this._drawWindowStart;
+    if (windowMs >= 1000) {
+      this._presentFps = this._drawWindowCount * 1000 / windowMs;
+      this._drawWindowCount = 0;
+      this._drawWindowStart = now;
     }
   }
 
@@ -4110,7 +4786,10 @@ export class WebGLCinemaPipeline {
       : null;
     const deviceClass = this._getDeviceClass();
     const isMobile = deviceClass === 'phone' || deviceClass === 'ipad';
-    const rtxDirect = !isMobile && this.isHardwareRtxDirectActive();
+    const rtxDirectEligible = !isMobile && this.isHardwareRtxDirectActive();
+    const rtxDirect = false; // WebGL cannot verify driver RTX Video processing.
+    const validGpuTiming = this.renderMsEma != null && performance.now() - this._gpuSampleAt < 2500;
+    const validPresentation = Boolean(this.running && this._drawWindowStart && performance.now() - this._drawWindowStart < 2500);
     const srKey = this.config.super_res || 'off';
     const isFsrKey = srKey === 'fsr_easu' || srKey === 'cas_light';
     const srTier = rtxDirect
@@ -4148,7 +4827,7 @@ export class WebGLCinemaPipeline {
       srKey === 'off'
         ? '原生直通'
         : isFsrKey
-          ? 'AMD FSR 1.0 (EASU+RCAS)'
+          ? 'FSR EASU + bounded detail'
           : isMobile
             ? `影院超分 (${deviceClass === 'phone' ? '720p' : '900p'} CNN)`
             : rtxDirect
@@ -4160,10 +4839,26 @@ export class WebGLCinemaPipeline {
       (this.ocrBox1Live[2] > this.ocrBox1Live[0] + 0.005 ? 1 : 0);
     const wmEnabled = Boolean(this.config.purify?.watermark_mode && this.config.purify.watermark_mode !== 'off');
     return {
-      fps: Math.round(this.fpsEma || 60),
-      sourceFps: Math.round(1000 / Math.max(16, this.frameIntervalMs || 41.67)),
-      renderMs: Number((this.renderMsEma || 0.7).toFixed(2)),
-      webglActive: this.active && this.needsWebGL(),
+      fps: !validPresentation || this._presentFps == null ? null : Math.round(this._presentFps),
+      presentFps: !validPresentation || this._presentFps == null ? null : Math.round(this._presentFps),
+      rafFps: this.fpsEma > 0 ? Math.round(this.fpsEma) : null,
+      sourceFps: this._sourceCadenceSamples >= 3 ? Math.round(1000 / this.frameIntervalMs) : null,
+      renderMs: validGpuTiming ? Number(this.renderMsEma.toFixed(2)) : null,
+      gpuMs: validGpuTiming ? Number(this.renderMsEma.toFixed(2)) : null,
+      gpuTimingValid: validGpuTiming,
+      cpuSubmitMs: this.cpuSubmitMsEma == null ? null : Number(this.cpuSubmitMsEma.toFixed(2)),
+      effectiveSrMode: this._platformBypassed ? 'platform_bypass' : this.needsWebGL() ? this._lastActualSr : 'native_unconfirmed',
+      effectiveInterp: this.needsWebGL() ? this._lastActualInterp : 'off',
+      spatialDetailPolicy: this._lastActualSr === 'spatial_fsr_fallback' ? 'fsr_easu_contrast_bounded' : null,
+      platformColorMode: this._platformColorPolicy || 'normal',
+      hdrOutputMode: !this._platformBypassed && this.needsWebGL() && this.canvas?.style.opacity === '1' ? 'sdr_canvas' : 'native_unconfirmed',
+      requestedAspectMode: this.aspectMode,
+      effectiveAspectMode: this.running && this.active && !this._platformBypassed && this.needsWebGL() && this.canvas?.style.opacity === '1' ? this._drawnAspectMode : null,
+      syntheticFrames: this.interpFramesRendered,
+      interpolationDiscontinuities: this._interpolationDiscontinuities,
+      duplicateTimedDraws: this._duplicateTimedDraws,
+      interpolationMediaTime: this._lastRenderedMediaTime,
+      webglActive: Boolean(this.running && this.active && !this._platformBypassed && this.needsWebGL()),
       zeroCopyPassthrough: !this.needsWebGL(),
       zeroCopyForced: this.zeroCopyForced,
       isNative4k: this.isNative4kSource(),
@@ -4171,6 +4866,7 @@ export class WebGLCinemaPipeline {
       webglRenderer: this.webglRenderer,
       isNvidiaWebGL: this.isNvidiaWebGL,
       rtxDirectActive: rtxDirect,
+      rtxDirectEligible,
       srTier,
       srLabel,
       mobileResCap,
@@ -4178,7 +4874,9 @@ export class WebGLCinemaPipeline {
       neuralSupported: Boolean(this.neuralSr?.supported),
       neuralActive,
       neuralModel,
-      neuralMs: Number((this.neuralSr?.lastRunMs || 0).toFixed(2)),
+      neuralMs: null,
+      neuralCpuSubmitMs: this.neuralSr?.lastRunMs > 0 ? Number(this.neuralSr.lastRunMs.toFixed(2)) : null,
+      estimatedNeuralAllocationBytes: this.neuralSr?.estimatedAllocatedBytes ?? null,
       neuralW: neuralOut?.w || 0,
       neuralH: neuralOut?.h || 0,
       neuralInputScale: Number((this.neuralSr?.lastInputScale ?? 1.0).toFixed(3)),

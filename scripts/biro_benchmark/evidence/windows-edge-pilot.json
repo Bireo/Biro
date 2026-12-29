@@ -1,0 +1,298 @@
+{
+  "schema": 1,
+  "timestamp_utc": "2026-12-28T08:14:12Z",
+  "base_commit": "5f2679e4231b41142cd2f238e47bcd3659083083",
+  "working_head": "5f2679e4231b41142cd2f238e47bcd3659083083",
+  "base_module_sha256": "7088579e5f20a6b51c52cc4de2aaf61b76c648124e6534e0f8735f0f2e653a16",
+  "working_module_sha256": "56bcec4c32bb34b7ee8992897f7d890bd7c574f2741bd11041fb307808870339",
+  "platform": "Windows-10-10.0.22631-SP0",
+  "processor": "AMD64 Family 25 Model 80 Stepping 0, AuthenticAMD",
+  "python": "3.11.15",
+  "ffmpeg_version": "ffmpeg version 9.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers",
+  "measurement": "Headless real browser using Biro WebCodecs with actual decoded frames submitted to canvas; not physical display, GPU path, full product UI or production video.",
+  "test_scope": "WebCodecs baseline loads and seek are measured independently. HTML video rVFC is a browser capability control, not Biro speedup.",
+  "samples": [
+    {
+      "kind": "drain",
+      "ok": false,
+      "errors": [],
+      "states": [
+        "loading",
+        "playing",
+        "playing",
+        "ended"
+      ],
+      "canvas_first_draw_ms": 223,
+      "canvas_draws": 3,
+      "canvas_draws_at_ended": 3,
+      "last_display_candidate_pts_at_ended": 0.916667,
+      "last_source_pts": 1.458333,
+      "seek_first_draw_ms": null,
+      "seek_first_draw_pts": null,
+      "seek_position_error_ms": null,
+      "timed_out": false,
+      "variant": "baseline",
+      "pair": 1
+    },
+    {
+      "kind": "seek",
+      "ok": false,
+      "errors": [],
+      "states": [
+        "loading",
+        "playing",
+        "playing",
+        "loading",
+        "playing",
+        "ended"
+      ],
+      "canvas_first_draw_ms": 38,
+      "canvas_draws": 2,
+      "canvas_draws_at_ended": null,
+      "last_display_candidate_pts_at_ended": null,
+      "last_source_pts": 1.458333,
+      "seek_first_draw_ms": 975.5,
+      "seek_first_draw_pts": 0.916667,
+      "seek_position_error_ms": 166.667,
+      "timed_out": false,
+      "variant": "baseline",
+      "pair": 1
+    },
+    {
+      "kind": "drain",
+      "ok": true,
+      "errors": [],
+      "states": [
+        "loading",
+        "buffering",
+        "buffering",
+        "buffering",
+        "buffering",
+        "playing",
+        "ended"
+      ],
+      "canvas_first_draw_ms": 37.90000000037253,
+      "canvas_draws": 36,
+      "canvas_draws_at_ended": 36,
+      "last_display_candidate_pts_at_ended": 1.458333,
+      "last_source_pts": 1.458333,
+      "seek_first_draw_ms": null,
+      "seek_first_draw_pts": null,
+      "seek_position_error_ms": null,
+      "timed_out": false,
+      "variant": "working",
+      "pair": 1
+    },
+    {
+      "kind": "seek",
+      "ok": true,
+      "errors": [],
+      "states": [
+        "loading",
+        "buffering",
+        "buffering",
+        "playing",
+        "loading",
+        "buffering",
+        "buffering",
+        "buffering",
+        "buffering",
+        "playing"
+      ],
+      "canvas_first_draw_ms": 28.100000000558794,
+      "canvas_draws": 2,
+      "canvas_draws_at_ended": null,
+      "last_display_candidate_pts_at_ended": null,
+      "last_source_pts": 1.458333,
+      "seek_first_draw_ms": 39.40000000037253,
+      "seek_first_draw_pts": 0.75,
+      "seek_position_error_ms": 0,
+      "timed_out": false,
+      "variant": "working",
+      "pair": 1
+    },
+    {
+      "kind": "drain",
+      "ok": true,
+      "errors": [],
+      "states": [
+        "loading",
+        "buffering",
+        "buffering",
+        "playing",
+        "ended"
+      ],
+      "canvas_first_draw_ms": 30.40000000037253,
+      "canvas_draws": 36,
+      "canvas_draws_at_ended": 36,
+      "last_display_candidate_pts_at_ended": 1.458333,
+      "last_source_pts": 1.458333,
+      "seek_first_draw_ms": null,
+      "seek_first_draw_pts": null,
+      "seek_position_error_ms": null,
+      "timed_out": false,
+      "variant": "working",
+      "pair": 2
+    },
+    {
+      "kind": "seek",
+      "ok": true,
+      "errors": [],
+      "states": [
+        "loading",
+        "buffering",
+        "buffering",
+        "buffering",
+        "playing",
+        "loading",
+        "buffering",
+        "buffering",
+        "buffering",
+        "buffering",
+        "playing"
+      ],
+      "canvas_first_draw_ms": 31.59999999962747,
+      "canvas_draws": 2,
+      "canvas_draws_at_ended": null,
+      "last_display_candidate_pts_at_ended": null,
+      "last_source_pts": 1.458333,
+      "seek_first_draw_ms": 38.5,
+      "seek_first_draw_pts": 0.75,
+      "seek_position_error_ms": 0,
+      "timed_out": false,
+      "variant": "working",
+      "pair": 2
+    },
+    {
+      "kind": "drain",
+      "ok": false,
+      "errors": [],
+      "states": [
+        "loading",
+        "playing",
+        "playing",
+        "ended"
+      ],
+      "canvas_first_draw_ms": 231.40000000037253,
+      "canvas_draws": 2,
+      "canvas_draws_at_ended": 2,
+      "last_display_candidate_pts_at_ended": 0.75,
+      "last_source_pts": 1.458333,
+      "seek_first_draw_ms": null,
+      "seek_first_draw_pts": null,
+      "seek_position_error_ms": null,
+      "timed_out": false,
+      "variant": "baseline",
+      "pair": 2
+    },
+    {
+      "kind": "seek",
+      "ok": false,
+      "errors": [],
+      "states": [
+        "loading",
+        "playing",
+        "playing",
+        "loading",
+        "playing",
+        "ended"
+      ],
+      "canvas_first_draw_ms": 24.799999999813735,
+      "canvas_draws": 2,
+      "canvas_draws_at_ended": null,
+      "last_display_candidate_pts_at_ended": null,
+      "last_source_pts": 1.458333,
+      "seek_first_draw_ms": 935.2000000001863,
+      "seek_first_draw_pts": 0.916667,
+      "seek_position_error_ms": 166.667,
+      "timed_out": false,
+      "variant": "baseline",
+      "pair": 2
+    }
+  ],
+  "native": [
+    {
+      "ok": true,
+      "first_compositor_callback_ms": 26.90000000037253,
+      "seek_compositor_callback_ms": 5.599999999627471,
+      "compositor_callbacks": 20,
+      "compositor_presented": 20,
+      "total_video_frames": 23,
+      "dropped_video_frames": 0,
+      "ended_ms": 852.5
+    },
+    {
+      "ok": true,
+      "first_compositor_callback_ms": 32.299999999813735,
+      "seek_compositor_callback_ms": 2.6000000005587935,
+      "compositor_callbacks": 20,
+      "compositor_presented": 20,
+      "total_video_frames": 23,
+      "dropped_video_frames": 0,
+      "ended_ms": 819.4000000003725
+    }
+  ],
+  "errors": [],
+  "fixture": {
+    "frames": 36,
+    "fps": 24,
+    "sha256": "8110d0c99f1463880e11ab2654f71170963fc5ac81583361e4480dc188c22632",
+    "bytes": 67363
+  },
+  "fixture_contract": "206, stale If-Range 200, and 416 verified (fixture conformance, not product test)",
+  "browser": {
+    "channel": "msedge",
+    "version": "159.0.4402.78",
+    "headless": true
+  },
+  "summary": {
+    "baseline": {
+      "drain": {
+        "total": 2,
+        "passed": 0,
+        "successful_latency": {
+          "n": 0,
+          "p50_ms": null,
+          "p95_ms": null,
+          "min_ms": null,
+          "max_ms": null
+        }
+      },
+      "seek": {
+        "total": 2,
+        "passed": 0,
+        "successful_latency": {
+          "n": 0,
+          "p50_ms": null,
+          "p95_ms": null,
+          "min_ms": null,
+          "max_ms": null
+        }
+      }
+    },
+    "working": {
+      "drain": {
+        "total": 2,
+        "passed": 2,
+        "successful_latency": {
+          "n": 2,
+          "p50_ms": 30.40000000037253,
+          "p95_ms": 37.90000000037253,
+          "min_ms": 30.40000000037253,
+          "max_ms": 37.90000000037253
+        }
+      },
+      "seek": {
+        "total": 2,
+        "passed": 2,
+        "successful_latency": {
+          "n": 2,
+          "p50_ms": 38.5,
+          "p95_ms": 39.40000000037253,
+          "min_ms": 38.5,
+          "max_ms": 39.40000000037253
+        }
+      }
+    }
+  }
+}

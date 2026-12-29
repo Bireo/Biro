@@ -1,0 +1,32 @@
+{
+  "revision": "biro-anime-source-envelope-20261228-r1",
+  "base_raw_sha256": "2cf3886b980df3d391146e378744d77cbafae0e67e4f9d450027bcdc39fdbadf",
+  "native_mpv_sha256": "5da69cd0b3fc614d61402f67a524d08be9926a759cd394664553eb37247e7841",
+  "controller_patch_sha256": "fe5adcaa880922b4e215de26e7fe5ab756f969ca5f5485302a91b998737f6250",
+  "files": {
+    "Biro_Anime_Source.glsl": {
+      "sha256": "ee11ec9058518f008e7a2b863903ff826a58938ec90036070f7ff2bf2a52e816",
+      "bytes": 521,
+      "trust": "biro_original_build_owned",
+      "license": "MIT"
+    },
+    "Biro_Anime_Envelope.glsl": {
+      "sha256": "cecbaac7c205d91bc5f3d2bb8e7d0a55c2249efb910334f464d24d57af01944c",
+      "bytes": 1788,
+      "trust": "biro_original_build_owned",
+      "license": "MIT"
+    },
+    "LICENSE-BIRO-ANIME-ENVELOPE-MIT.txt": {
+      "sha256": "4ad6030d1aea630d2204d811ce300babdafd12defc975e5ea95d398600fe5b06",
+      "bytes": 1082,
+      "trust": "biro_original_build_owned",
+      "license": "MIT"
+    },
+    "PROVENANCE.md": {
+      "sha256": "a66495cd765f4fe164cd17478b0fb3932b5ae4a12afb08044585a18b395ee3ea",
+      "bytes": 1702,
+      "trust": "biro_original_build_owned",
+      "license": "MIT"
+    }
+  }
+}

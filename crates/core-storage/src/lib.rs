@@ -2,6 +2,10 @@
 
 pub mod cache;
 pub mod db;
+pub mod episode_progress;
+pub mod migration_core;
+pub mod migration_store;
+#[cfg(test)] mod migration_store_tests;
 pub mod sync;
 
 use thiserror::Error;

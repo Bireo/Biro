@@ -6,8 +6,8 @@
 
 const ENGINE_TIE_ORDER = [
   'mobile_native',
-  'mpv_vulkan',
   'mpv_d3d11',
+  'mpv_vulkan',
   'browser_native',
   'hls_mse',
   'webcodecs_hw',
@@ -59,6 +59,8 @@ export function buildOptimalDecodeLadder({
   const isHevc = Boolean(streamProfile?.isHevc);
   const isAv1 = Boolean(streamProfile?.isAv1);
   const is10bit = Boolean(streamProfile?.is10bit);
+  const isHdr = Boolean(streamProfile?.isHdr);
+  const isHighBitOrHdr = is10bit || isHdr;
   const isMkvOrRemux = Boolean(streamProfile?.isMkvOrRemux);
   const hasAudioRisk = Boolean(streamProfile?.hasAudioRisk || streamProfile?.isDolby);
 
@@ -73,13 +75,13 @@ export function buildOptimalDecodeLadder({
   const codecKey = selectTargetCodecKey(streamProfile);
   const browserCap = codecCaps?.[codecKey] || null;
   const browserSupported = browserCap ? Boolean(browserCap.supported) : !isHevc && !isAv1;
-  const browserCanHw = Boolean(
-    browserSupported && (browserCap ? browserCap.powerEfficient !== false && browserCap.smooth !== false : true),
-  );
+  // Capability estimates are routing hints only, never active decoder proof.
+  const browserEfficientCandidate = Boolean(browserSupported && browserCap?.powerEfficient===true && browserCap?.smooth===true);
+  const browserKnownInefficient = Boolean(browserSupported && (browserCap?.powerEfficient===false || browserCap?.smooth===false));
 
   const wcCap = webCodecsCaps?.[codecKey] || null;
   const wcAvailable = Boolean(webCodecsReady && webCodecsCaps?.available && wcCap?.supported);
-  const wcHw = Boolean(wcAvailable && wcCap?.hardware);
+  // isConfigSupported('prefer-hardware') can echo a preference even when the implementation is unknown.
 
   const needsHeavyNative = is4k || isMkvOrRemux || isHevc || is10bit || hasAudioRisk;
   const browserIncompatible = isMkvOrRemux || !browserSupported || hasAudioRisk;
@@ -90,6 +92,7 @@ export function buildOptimalDecodeLadder({
     candidates.push({
       engine,
       score: Math.round((rawScore - penalty) * 10) / 10,
+      rawScore: Number(rawScore),
       reason: penalty > 0 ? `${reason} (penalized -${penalty})` : reason,
     });
   };
@@ -105,24 +108,24 @@ export function buildOptimalDecodeLadder({
     add(
       'mobile_native',
       score,
-      isAppleMobile ? 'iOS/iPadOS VideoToolbox 原生硬解' : 'Android MediaCodec 原生硬解',
+      isAppleMobile ? 'iOS/iPadOS 系统播放桥接候选（实际解码未确认）' : 'Android 系统播放桥接候选（实际解码未确认）',
     );
   }
 
-  // 2. Desktop mpv zero-copy Vulkan / D3D11 / SW
+  // 2. Desktop embedded mpv: D3D11 direct-surface candidate / Vulkan copy / CPU.
   if (mpvReady) {
-    let vulkanScore = 78;
-    if (isPcDesktop) vulkanScore += 16;
-    if (is4k) vulkanScore += 18;
-    if (isMkvOrRemux) vulkanScore += 14;
-    if (isHevc || is10bit || isAv1) vulkanScore += 10;
-    if (hasAudioRisk) vulkanScore += 12;
-    if (isHls && !needsHeavyNative) vulkanScore -= 10;
-    add('mpv_vulkan', vulkanScore, 'mpv Vulkan gpu-next + libplacebo 零拷贝硬解');
-
-    let d3d11Score = vulkanScore - 4;
-    add('mpv_d3d11', d3d11Score, 'mpv D3D11 硬件解码');
-
+    let nativeScore = 78;
+    if (isPcDesktop) nativeScore += 16;
+    if (is4k) nativeScore += 18;
+    if (isMkvOrRemux) nativeScore += 14;
+    if (isHevc || is10bit || isAv1) nativeScore += 10;
+    if (hasAudioRisk) nativeScore += 12;
+    if (isHls && !needsHeavyNative) nativeScore -= 10;
+    // On our Windows embedded host, the D3D11 plan may keep decoder surfaces
+    // on GPU; the Vulkan plan explicitly requests d3d11va-copy. Prefer D3D11
+    // for equivalent native candidates; actual fallback/interop is read back.
+    add('mpv_d3d11',nativeScore+2,'mpv D3D11 解码候选（实际待读回）');
+    add('mpv_vulkan',nativeScore-2,'mpv Vulkan 渲染 / D3D11VA-copy 候选');
     let swScore = 44;
     if (isMkvOrRemux) swScore += 8;
     if (hasAudioRisk) swScore += 8;
@@ -133,49 +136,46 @@ export function buildOptimalDecodeLadder({
   // 3. HLS MSE (Hls.js)
   if (isHls) {
     let mseScore = 94;
-    if (browserCanHw) mseScore += 6;
+    if (browserEfficientCandidate) mseScore += 6;
     if (!browserSupported) mseScore -= 30;
     if (isAppleMobile) mseScore -= 16; // Safari prefers native HLS
     if (hasAudioRisk) mseScore -= 18;
-    add('hls_mse', mseScore, 'Hls.js MSE 硬解直通');
+    add('hls_mse', mseScore, 'Hls.js MSE（浏览器实际解码未知）');
   }
 
   // 4. Browser native <video>
   {
     let nativeScore = 98;
-    let reason = '浏览器原生零拷贝叠加层直解';
+    let reason = '原生视频直显（浏览器实际解码未知）';
     if (isHls) {
       if (isAppleMobile) {
         nativeScore = 104;
-        reason = 'Safari 原生 HLS 硬件解码';
+        reason = 'Safari 原生 HLS（实际解码未知）';
       } else {
         nativeScore = 66;
         reason = '浏览器原生 HLS 尝试';
       }
     } else {
-      if (is4k && browserCanHw && !browserIncompatible) nativeScore += 6;
+      if (is4k && browserEfficientCandidate && !browserIncompatible) nativeScore += 6;
       if (isMkvOrRemux) nativeScore -= 56;
       if (!browserSupported) nativeScore -= 52;
-      else if (!browserCanHw) nativeScore -= 20;
+      else if (browserKnownInefficient) nativeScore -= 20;
       if (hasAudioRisk) nativeScore -= 34;
     }
     add('browser_native', nativeScore, reason);
   }
 
-  // 5. WebCodecs 4K HW Decode (fMP4 Remux + GPU VideoDecoder)
+  // 5. WebCodecs configuration support only (fMP4 + browser VideoDecoder).
   if (wcAvailable && !isHls && ((ffmpegReady && hasProxyToken) || !isMkvOrRemux)) {
     let wcScore = 76;
-    if (wcHw) wcScore += 16;
-    else wcScore -= 16;
+    // Unknown implementation is neither a proven hardware boost nor a software penalty.
     if (browserIncompatible) {
       wcScore += 20;
-      if (is4k && wcHw) wcScore += 6;
-      if ((isHevc || isAv1) && wcHw) wcScore += 4;
     }
     add(
       'webcodecs_hw',
       wcScore,
-      wcHw ? 'fMP4 无损封装 + WebCodecs GPU 硬解' : 'fMP4 无损封装 + WebCodecs 解码',
+      'fMP4 + WebCodecs（硬件优先，实际解码未知）',
     );
   }
 
@@ -188,23 +188,24 @@ export function buildOptimalDecodeLadder({
     add('hls_compat', compatScore, '兼容 AAC HLS 流');
   }
 
-  // 7. FFmpeg lossless fMP4/AAC remux (no video re-encode)
+  // 7. FFmpeg lossless fMP4/AAC remux (no video re-encode, preserves 10-bit/HDR & original resolution)
   if (ffmpegReady && hasProxyToken && !isHls) {
-    let remuxScore = 74;
-    if (isMkvOrRemux) remuxScore += 14;
+    let remuxScore = 76;
+    if (isMkvOrRemux) remuxScore += 16;
     if (hasAudioRisk) remuxScore += 14;
-    if (!browserSupported) remuxScore -= 22;
-    add('remux_aac', remuxScore, '无损视频 Remux + AAC 音频转码');
+    if (isHighBitOrHdr) remuxScore += 10;
+    if (!browserSupported && !isHighBitOrHdr) remuxScore -= 20;
+    add('remux_aac', remuxScore, '无损视频 Remux + AAC 音频转码（不改变视频画质）');
   }
 
-  // 8. FFmpeg full transcode (universal last resort on web)
-  if (ffmpegReady && hasProxyToken) {
-    let tcScore = 60;
+  // 8. FFmpeg full transcode (8-bit H.264 compat fallback — NEVER auto-selected for HDR/10-bit streams!)
+  if (ffmpegReady && hasProxyToken && !isHighBitOrHdr) {
+    let tcScore = 58;
     if (!browserSupported) tcScore += 22;
-    if (isMkvOrRemux) tcScore += 8;
-    if (hasAudioRisk) tcScore += 8;
-    if (is4k) tcScore -= 6;
-    add('ffmpeg_transcode', tcScore, 'FFmpeg 全能转码兜底');
+    if (isMkvOrRemux) tcScore += 6;
+    if (hasAudioRisk) tcScore += 6;
+    if (is4k) tcScore -= 8;
+    add('ffmpeg_transcode', tcScore, 'FFmpeg 兼容转码兜底（8位）');
   }
 
   candidates.sort((a, b) => {
@@ -349,7 +350,8 @@ export class DecodeArbiter {
     for (const item of this._ladder) {
       const eng = typeof item === 'string' ? item : item?.engine;
       if (!eng || eng === this._activeEngine || this._triedEngines.has(eng)) continue;
-      const baseScore = typeof item === 'object' && Number.isFinite(item.score) ? item.score : 50;
+      const baseScore = typeof item === 'object' && Number.isFinite(item.rawScore) ? item.rawScore :
+        (typeof item === 'object' && Number.isFinite(item.score) ? item.score : 50);
       const effective = baseScore - (this.penalties.get(eng) || 0);
       if (effective > bestScore) {
         bestScore = effective;
@@ -422,18 +424,18 @@ export class DecodeArbiter {
       return this._lastSnapshot;
     }
 
-    const deltaTotal = this._hasBaseline ? Math.max(0, totalFrames - this._prevTotalFrames) : totalFrames;
+    const deltaTotal = this._hasBaseline ? Math.max(0, totalFrames - this._prevTotalFrames) : 0;
     const deltaDropped = this._hasBaseline
       ? Math.max(0, droppedFrames - this._prevDroppedFrames)
-      : droppedFrames;
-    const stallDelta = this._hasBaseline ? Math.max(0, stallCount - this._prevStallCount) : stallCount;
+      : 0;
+    const stallDelta = this._hasBaseline ? Math.max(0, stallCount - this._prevStallCount) : 0;
 
     this._prevTotalFrames = totalFrames;
     this._prevDroppedFrames = droppedFrames;
     this._prevStallCount = stallCount;
     this._hasBaseline = true;
 
-    const dropRate = deltaTotal > 0 ? deltaDropped / deltaTotal : 0;
+    const dropRate = deltaTotal > 0 ? Math.min(1, deltaDropped / deltaTotal) : 0;
     const fps = Number.isFinite(m.fps)
       ? m.fps
       : deltaTotal > 0
@@ -464,7 +466,7 @@ export class DecodeArbiter {
       this._webglReliefRequested = true;
       this._decoderBadStreak = 0;
       this._lastSnapshot.bottleneck = 'webgl_overhead';
-      const reason = `4K WebGL2 渲染掉帧 ${(dropRate * 100).toFixed(0)}%，降级为零拷贝直通`;
+      const reason = `4K WebGL2 渲染掉帧 ${(dropRate * 100).toFixed(0)}%，降级为原生视频直显`;
       this._onStatusChange?.({
         type: 'webgl_relief',
         dropRate,
@@ -530,7 +532,7 @@ export class DecodeArbiter {
 
   getDiagnosticSummary() {
     const s = this._lastSnapshot;
-    const parts = [s.webglActive ? 'WebGL2' : '零拷贝直通'];
+    const parts = [s.webglActive ? 'WebGL2' : '原生视频直显'];
     if (s.bottleneck === 'network_bound') {
       parts.push('网络受限');
     } else if (s.bottleneck === 'decoder_bound') {

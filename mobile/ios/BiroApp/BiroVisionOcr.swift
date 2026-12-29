@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import CoreImage
+import ImageIO
 import Vision
 
 /// Hardware-accelerated Apple Vision Neural Engine Chinese+English OCR engine.
@@ -9,6 +10,26 @@ import Vision
 enum BiroVisionOcr {
     private static let ocrQueue = DispatchQueue(label: "io.biro.cinema.vision.ocr", qos: .userInitiated)
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static let admission = NSLock()
+    private static var inFlight = false
+    private static let maxEncoded = 2_800_000
+    private static let maxBytes = 2 * 1024 * 1024
+    private static let maxAxis = 2048
+    private static let maxPixels = 2_097_152
+
+    private static func tryBegin() -> Bool {
+        admission.lock()
+        defer { admission.unlock() }
+        guard !inFlight else { return false }
+        inFlight = true
+        return true
+    }
+
+    private static func release() {
+        admission.lock()
+        inFlight = false
+        admission.unlock()
+    }
 
     private static func boostContrast(_ cgImage: CGImage) -> CGImage {
         let ciImage = CIImage(cgImage: cgImage)
@@ -27,9 +48,13 @@ enum BiroVisionOcr {
     static func recognize(
         base64Image: String,
         crop: [Double]?,
-        completion: @escaping ([[String: Any]]) -> Void
+        completion: @escaping ([[String: Any]]?) -> Void
     ) {
+        // Nil means unavailable/busy/error, not successful "no text".
+        guard base64Image.utf8.count <= maxEncoded, tryBegin() else { completion(nil); return }
         ocrQueue.async {
+            defer { release() }
+            autoreleasepool {
             let payload: String
             if let comma = base64Image.firstIndex(of: ",") {
                 payload = String(base64Image[base64Image.index(after: comma)...])
@@ -37,10 +62,20 @@ enum BiroVisionOcr {
                 payload = base64Image
             }
 
-            guard let data = Data(base64Encoded: payload, options: .ignoreUnknownCharacters),
-                  let image = UIImage(data: data),
-                  let cgImage = image.cgImage else {
-                completion([])
+            let options = [kCGImageSourceShouldCache as String: false] as CFDictionary
+            guard !payload.isEmpty, payload.utf8.count <= maxEncoded,
+                  let data = Data(base64Encoded: payload, options: []),
+                  !data.isEmpty, data.count <= maxBytes,
+                  let source = CGImageSourceCreateWithData(data as CFData, options),
+                  CGImageSourceGetCount(source) == 1,
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [String: Any],
+                  let width = (properties[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue,
+                  let height = (properties[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue,
+                  width > 0, height > 0, width <= maxAxis, height <= maxAxis,
+                  width * height <= maxPixels,
+                  let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options),
+                  cgImage.width == width, cgImage.height == height else {
+                completion(nil)
                 return
             }
 
@@ -52,11 +87,13 @@ enum BiroVisionOcr {
             let hasCrop = (crop?.count == 4)
 
             // Physically crop before Vision to cut pixel work by ~70% and avoid ROI quirks
-            if let c = crop, c.count == 4 {
-                let x0 = max(0.0, min(1.0, c[0]))
-                let y0 = max(0.0, min(1.0, c[1]))
-                let x1 = max(x0 + 0.01, min(1.0, c[2]))
-                let y1 = max(y0 + 0.01, min(1.0, c[3]))
+            if let c = crop {
+                guard c.count == 4, c.allSatisfy({ $0.isFinite && (0.0...1.0).contains($0) }),
+                      c[2] > c[0], c[3] > c[1] else { completion(nil); return }
+                let x0 = c[0]
+                let y0 = c[1]
+                let x1 = c[2]
+                let y1 = c[3]
 
                 let imgW = Double(cgImage.width)
                 let imgH = Double(cgImage.height)
@@ -66,14 +103,13 @@ enum BiroVisionOcr {
                 let ph = max(1.0, min(imgH - py, ceil((y1 - y0) * imgH)))
                 let pixelRect = CGRect(x: px, y: py, width: pw, height: ph)
 
-                if let cropped = cgImage.cropping(to: pixelRect),
-                   cropped.width > 0 && cropped.height > 0 {
-                    workingCG = cropped
-                    cropX0 = px / imgW
-                    cropY0 = py / imgH
-                    cropW = Double(cropped.width) / imgW
-                    cropH = Double(cropped.height) / imgH
-                }
+                guard let cropped = cgImage.cropping(to: pixelRect),
+                      cropped.width > 0, cropped.height > 0 else { completion(nil); return }
+                workingCG = cropped
+                cropX0 = px / imgW
+                cropY0 = py / imgH
+                cropW = Double(cropped.width) / imgW
+                cropH = Double(cropped.height) / imgH
             }
 
             // Fast GPU contrast boost so low-contrast / semi-transparent watermarks pop out
@@ -89,18 +125,18 @@ enum BiroVisionOcr {
             do {
                 try handler.perform([req])
             } catch {
-                completion([])
+                completion(nil)
                 return
             }
 
             guard let observations = req.results else {
-                completion([])
+                completion(nil)
                 return
             }
 
             var lines: [[String: Any]] = []
-            lines.reserveCapacity(observations.count)
-            for obs in observations {
+            lines.reserveCapacity(min(observations.count, 512))
+            for obs in observations.prefix(512) {
                 guard let top = obs.topCandidates(1).first else { continue }
                 let text = top.string.trimmingCharacters(in: .whitespacesAndNewlines)
                 if text.isEmpty { continue }
@@ -118,7 +154,7 @@ enum BiroVisionOcr {
                 let y1 = max(0.0, min(1.0, cropY0 + localY1 * cropH))
                 if x1 > x0 && y1 > y0 {
                     lines.append([
-                        "text": text,
+                        "text": String(text.prefix(512)),
                         "x0": x0,
                         "y0": y0,
                         "x1": x1,
@@ -127,6 +163,7 @@ enum BiroVisionOcr {
                 }
             }
             completion(lines)
+            }
         }
     }
 }

@@ -13,6 +13,7 @@
 //! - Real-time progress tracking (`downloaded_bytes`, `total_bytes`, `speed_bps`, `active_mirror`) and clean cancellation.
 
 use core_player::orchestrator::verify_pack_sha256;
+use crate::pack_runtime_trust::RuntimeSeal;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,39 @@ const PACK_UA: &str =
 
 const BUNDLED_CAS_GLSL: &str = include_str!("../../../assets/shaders/cas.glsl");
 const BUNDLED_FSR_GLSL: &str = include_str!("../../../assets/shaders/FSR.glsl");
+// Build-owned derived GLSL, not publisher archive hashes. Restrict canonical LF
+// only for these source-controlled, independently pinned local artifacts.
+const NATIVE_DERIVED_SHADER_REVISION: &str = "embedded-glsl-biro-fsr-cas-linear-anime-composite-20261228-r2";
+const BUNDLED_ANIME_COMPOSITE_S: &str=include_str!("../../../assets/shaders/Biro_Anime4K_S_Guarded.glsl");
+const NATIVE_ANIME_COMPOSITE_S_SHA: &str="c9caf5a06475d6ee8e506f881cefed5f02aac97edb9522ec75b32df9fe455b4b";
+const BUNDLED_ANIME_COMPOSITE_M: &str=include_str!("../../../assets/shaders/Biro_Anime4K_M_Guarded.glsl");
+const NATIVE_ANIME_COMPOSITE_M_SHA: &str="6fec4437240c7e773866d5d99aec95660dc3523cdc2b7cae255d81205f78182b";
+const BUNDLED_ANIME_COMPOSITE_L: &str=include_str!("../../../assets/shaders/Biro_Anime4K_L_Guarded.glsl");
+const NATIVE_ANIME_COMPOSITE_L_SHA: &str="a966e7ca1afbbca9ea7eb7e488a40bfc153aa4e1382f1e806eac2e384db3bc17";
+const NATIVE_ANIME_COMPOSITE_LICENSE_ROOT: &str="licenses/biro-anime-composite-20261228-r2";
+const ANIME_COMPOSITE_LICENSE: &str=include_str!("../../../assets/shaders/licenses/biro-anime-composite-20261228-r2/LICENSE-BIRO-ANIME-ENVELOPE-MIT.txt");
+const ANIME_COMPOSITE_MANIFEST: &str=include_str!("../../../assets/shaders/licenses/biro-anime-composite-20261228-r2/manifest.json");
+const ANIME_COMPOSITE_PROVENANCE: &str=include_str!("../../../assets/shaders/licenses/biro-anime-composite-20261228-r2/PROVENANCE.md");
+const BUNDLED_ANIME_SOURCE: &str=include_str!("../../../assets/shaders/Biro_Anime_Source.glsl");
+const BUNDLED_ANIME_ENVELOPE: &str=include_str!("../../../assets/shaders/Biro_Anime_Envelope.glsl");
+const NATIVE_ANIME_SOURCE_SHA: &str="ee11ec9058518f008e7a2b863903ff826a58938ec90036070f7ff2bf2a52e816";
+const NATIVE_ANIME_ENVELOPE_SHA: &str="cecbaac7c205d91bc5f3d2bb8e7d0a55c2249efb910334f464d24d57af01944c";
+const NATIVE_ANIME_LICENSE_ROOT: &str="licenses/biro-anime-source-envelope-20261228-r1";
+const ANIME_BIRO_LICENSE: &str=include_str!("../../../assets/shaders/licenses/biro-anime-source-envelope-20261228-r1/LICENSE-BIRO-ANIME-ENVELOPE-MIT.txt");
+const ANIME_BIRO_PROVENANCE: &str=include_str!("../../../assets/shaders/licenses/biro-anime-source-envelope-20261228-r1/PROVENANCE.md");
+const ANIME_BIRO_MANIFEST: &str=include_str!("../../../assets/shaders/licenses/biro-anime-source-envelope-20261228-r1/manifest.json");
+const NATIVE_FSR_DERIVED_SHA: &str = "8b6f54e43ed35ffc16c1aa9c0c959e37e126355e184724525cb028f85485303a";
+const NATIVE_CAS_DERIVED_SHA: &str = "48dd19b4403b6c3718723e720a0839253b06433856d37519235918e6aa3f6343";
+const NATIVE_CAS_LICENSE_ROOT: &str="licenses/biro-cas-linear-envelope-20261228-r2";
+const CAS_R2_LICENSE: &str=include_str!("../../../assets/shaders/licenses/biro-cas-linear-envelope-20261228-r2/CAS-AMD-MIT-LICENSE.txt");
+const CAS_R2_PROVENANCE: &str=include_str!("../../../assets/shaders/licenses/biro-cas-linear-envelope-20261228-r2/PROVENANCE.md");
+const CAS_R2_MANIFEST: &str=include_str!("../../../assets/shaders/licenses/biro-cas-linear-envelope-20261228-r2/manifest.json");
+const NATIVE_DERIVED_LICENSE_ROOT: &str = "licenses/biro-native-fsr-cas-20261228-r1";
+const FSR_AMD_LICENSE: &str=include_str!("../../../assets/shaders/licenses/biro-native-fsr-cas-20261228-r1/FSR-AMD-MIT-LICENSE.txt");
+const CAS_AMD_LICENSE: &str=include_str!("../../../assets/shaders/licenses/biro-native-fsr-cas-20261228-r1/CAS-AMD-MIT-LICENSE.txt");
+const DERIVED_PROVENANCE: &str=include_str!("../../../assets/shaders/licenses/biro-native-fsr-cas-20261228-r1/PROVENANCE.md");
+const DERIVED_MANIFEST: &str=include_str!("../../../assets/shaders/licenses/biro-native-fsr-cas-20261228-r1/manifest.json");
+const DERIVED_UPSTREAM_NOTICES: &str=include_str!("../../../assets/shaders/licenses/biro-native-fsr-cas-20261228-r1/upstream-license-manifest.json");
 const BUNDLED_LETTERBOX_GLSL: &str = include_str!("../../../assets/shaders/letterbox_purify.glsl");
 const BUNDLED_ALPHA_DEBLEND_GLSL: &str =
     include_str!("../../../assets/shaders/alpha_deblend_purify.glsl");
@@ -46,6 +80,9 @@ pub struct PackDownloadConfig {
     pub custom_hf_mirror: String,
     /// Optional developer custom remote manifest JSON URL (overrides or extends built-in packs)
     pub custom_manifest_url: String,
+    /// SHA-256 obtained independently from the trusted manifest publisher.
+    /// The downloaded manifest cannot establish its own trust.
+    pub custom_manifest_sha256: String,
     /// Optional custom storage directory for AI/Stage 2 enhancer packs (empty = `<data_dir>/enhancer-pack`)
     pub custom_pack_dir: String,
     /// Per-request network timeout in seconds (10..300)
@@ -61,6 +98,7 @@ impl Default for PackDownloadConfig {
             custom_github_mirror: String::new(),
             custom_hf_mirror: String::new(),
             custom_manifest_url: String::new(),
+            custom_manifest_sha256: String::new(),
             custom_pack_dir: String::new(),
             timeout_sec: 45,
             auto_failover: true,
@@ -159,6 +197,12 @@ pub struct PackStatusView {
     pub total_files: usize,
     pub installed_bytes: u64,
     pub has_manifest: bool,
+    /// Presence and a local, self-created file manifest are not provenance.
+    pub trust_status: String,
+    pub new_install_allowed: bool,
+    /// This session has a receipt derived from a clean verified extraction; execution rechecks contents.
+    #[serde(default)]
+    pub runtime_verified: bool,
     pub progress: Option<PackInstallProgress>,
 }
 
@@ -167,6 +211,11 @@ pub struct PackVerifyReport {
     pub pack_id: String,
     pub ok: bool,
     pub verified_files: usize,
+    pub integrity_verified_files: usize,
+    #[serde(default)]
+    pub runtime_verified: bool,
+    pub trust_status: String,
+    pub unpinned_files: Vec<String>,
     pub missing_files: Vec<String>,
     pub mismatched_files: Vec<String>,
     pub manifest_path: String,
@@ -188,6 +237,20 @@ pub struct PackManager {
     cancels: Arc<RwLock<HashMap<String, Arc<AtomicBool>>>>,
     last_probes: Arc<RwLock<Vec<MirrorProbeResult>>>,
     remote_packs: Arc<RwLock<Vec<PackDefinition>>>,
+    // Ephemeral receipts only; editable manifests and startup legacy files
+    // never create authority. Every executable lookup revalidates its scope.
+    verified_runtime: Arc<RwLock<HashMap<String, RuntimeSeal>>>,
+    install_gate: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Default, Debug)]
+pub struct DmlLaunchPaths{
+    pub runtime:Option<PathBuf>,
+    pub art:Option<PathBuf>,
+    pub apisr:Option<PathBuf>,
+    pub heavy:Option<PathBuf>,
+    pub lite:Option<PathBuf>,
+    pub span:Option<PathBuf>,
 }
 
 impl PackManager {
@@ -198,6 +261,11 @@ impl PackManager {
             .read_timeout(Duration::from_secs(30))
             .tcp_nodelay(true)
             .pool_max_idle_per_host(12)
+            .redirect(reqwest::redirect::Policy::custom(|attempt|{
+                let u=attempt.url();
+                if attempt.previous().len()>=6||u.scheme()!="https"||!u.host_str().is_some_and(official_pack_host)
+                    ||!u.username().is_empty()||u.password().is_some(){attempt.error("非可信 HTTPS 发布重定向")}else{attempt.follow()}
+            }))
             .build()
             .expect("pack http client");
         let mgr = Self {
@@ -208,10 +276,263 @@ impl PackManager {
             cancels: Arc::new(RwLock::new(HashMap::new())),
             last_probes: Arc::new(RwLock::new(default_mirror_stubs())),
             remote_packs: Arc::new(RwLock::new(Vec::new())),
+            verified_runtime: Arc::new(RwLock::new(HashMap::new())),
+            install_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         mgr.ensure_bundled_shaders();
-        mgr.normalize_installed_vapoursynth();
+        if tokio::runtime::Handle::try_current().is_ok(){mgr.schedule_cached_restore();}
         mgr
+    }
+
+    fn clear_runtime_trust(&self) {
+        if let Ok(mut map)=self.verified_runtime.write(){map.clear();}
+    }
+
+    fn verified_runtime_base(&self)->PathBuf{
+        self.enhancer_dir().join(".biro_verified_runtime_v2")
+    }
+
+    fn definition_identity(def:&PackDefinition)->String{
+        let bytes=serde_json::to_vec(def).unwrap_or_default();
+        format!("{:x}",Sha256::digest(bytes))
+    }
+
+    fn clean_generation(&self,label:&str)->Result<PathBuf,String>{
+        let root=self.verified_runtime_base();
+        if !root.is_absolute(){return Err("可信运行时必须使用明确绝对路径".into());}
+        // Never traverse a junction/symlink or create under a non-directory.
+        for parent in root.ancestors().collect::<Vec<_>>().into_iter().rev(){
+            if parent.as_os_str().is_empty(){continue;}
+            match std::fs::symlink_metadata(parent){
+                Ok(m) if m.is_dir()&&!unsafe_link(&m)=>{},
+                Ok(_)=>return Err("可信运行时根路径包含链接或非法目录".into()),
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>std::fs::create_dir(parent).map_err(|e|e.to_string())?,
+                Err(e)=>return Err(e.to_string()),
+            }
+        }
+        let next=root.join(format!("{}-{}",label,uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir(&next).map_err(|e|e.to_string())?;
+        Ok(next)
+    }
+
+    fn active_seal(&self,id:&str)->Option<RuntimeSeal>{
+        let seal=self.verified_runtime.read().ok()?.get(id).cloned()?;
+        if seal.root().parent()!=Some(self.verified_runtime_base().as_path()){return None;}
+        if id!="__bundled_shaders"{
+            let def=self.find_definition(id)?;
+            if validate_trusted_definition(&def).is_err()||seal.source_id()!=Self::definition_identity(&def){return None;}
+        }
+        Some(seal)
+    }
+
+    fn verified_runtime_hint(&self,id:&str)->bool{self.active_seal(id).is_some()}
+
+    fn candidate_asset_roots(&self,def:&PackDefinition)->Vec<PathBuf>{
+        let mut list=vec![self.resolve_pack_dir(&def.install_target)];
+        if let Some(seal)=self.active_seal(&def.id){list.insert(0,seal.root().to_path_buf());}
+        let base=self.verified_runtime_base();
+        if std::fs::symlink_metadata(&base).ok().is_some_and(|m|m.is_dir()&&!unsafe_link(&m)){
+            if let Ok(rd)=std::fs::read_dir(&base){
+                let prefix=format!("{}-",def.id);
+                for entry in rd.flatten().take(256){
+                    let path=entry.path();
+                    if entry.file_name().to_string_lossy().starts_with(&prefix)
+                        && std::fs::symlink_metadata(&path).ok().is_some_and(|m|m.is_dir()&&!unsafe_link(&m))
+                        && !list.contains(&path){list.push(path);}
+                }
+            }
+        }
+        list
+    }
+
+    fn display_asset_root(&self,def:&PackDefinition)->PathBuf{
+        if let Some(seal)=self.active_seal(&def.id){return seal.root().to_path_buf();}
+        self.candidate_asset_roots(def).into_iter().max_by_key(|root|{
+            def.assets.iter().filter(|a|scoped_install_path(root,&a.rel_path).ok()
+                .and_then(|p|std::fs::symlink_metadata(p).ok())
+                .is_some_and(|m|m.is_file()&&!unsafe_link(&m)&&m.len()>=a.min_bytes.max(1))).count()
+        }).unwrap_or_else(||self.resolve_pack_dir(&def.install_target))
+    }
+
+    fn copy_verified_source(&self,def:&PackDefinition,asset:&PackAssetSpec,dst:&Path)->Option<(String,u64)>{
+        let expected=asset.expected_sha256.as_deref().filter(|h|valid_sha256(h))?;
+        for root in self.candidate_asset_roots(def){
+            let Ok(src)=crate::pack_runtime_trust::checked_path(&root,Path::new(&asset.rel_path))else{continue;};
+            if src==dst||!src.is_file(){continue;}
+            if !verify_pack_sha256(&src,expected).unwrap_or(false){continue;}
+            // Fresh destination only, source unchanged. Verify copied bytes
+            // again: mutable historical cache is never an authority.
+            if std::fs::copy(&src,dst).is_ok()&&verify_pack_sha256(dst,expected).unwrap_or(false){
+                if let Ok(m)=std::fs::symlink_metadata(dst){
+                    if m.is_file()&&!unsafe_link(&m)&&m.len()>=asset.min_bytes.max(1){
+                        return Some((expected.to_ascii_lowercase(),m.len()));
+                    }
+                }
+            }
+            let _=std::fs::remove_file(dst);
+        }
+        None
+    }
+
+    fn automatic_restore_supported(id:&str)->bool{
+        // The DML/TRT generated scripts embed their generation path, and those
+        // combinations are not actual-runtime validated. Keep disabled until
+        // independent composite enrollment is implemented and verified.
+        matches!(id,"native-mpv-gpu"|"ffmpeg-core"|"whisper-ai-sub")
+    }
+    fn restore_intent_path(&self,id:&str)->PathBuf{
+        self.verified_runtime_base().join(format!("active-{id}.json"))
+    }
+    fn write_restore_intent(&self,def:&PackDefinition,root:&Path)->Result<(),String>{
+        if !Self::automatic_restore_supported(&def.id){return Ok(());}
+        let base=self.verified_runtime_base();let path=self.restore_intent_path(&def.id);
+        if root.parent()!=Some(base.as_path()){return Err("历史运行目录范围不符".into());}
+        let generation=root.file_name().and_then(|x|x.to_str()).ok_or("历史代际名称无效")?;
+        let body=serde_json::to_vec(&serde_json::json!({"version":1,"source_id":Self::definition_identity(def),"generation":generation}))
+            .map_err(|e|e.to_string())?;
+        if let Ok(m)=std::fs::symlink_metadata(&path){
+            if !m.is_file()||unsafe_link(&m){return Err("本地启用意图文件不安全".into());}
+        }
+        let temp=base.join(format!(".intent-{}.tmp",uuid::Uuid::new_v4().simple()));
+        use std::io::Write;
+        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e|e.to_string())?;
+        if file.write_all(&body).and_then(|()|file.sync_all()).is_err(){
+            let _=std::fs::remove_file(&temp);return Err("写入启用意图失败".into());
+        }
+        drop(file);
+        if path.exists(){std::fs::remove_file(&path).map_err(|e|e.to_string())?;}
+        std::fs::rename(&temp,&path).map_err(|e|e.to_string())?;
+        Ok(())
+    }
+    fn read_restore_intent(&self,def:&PackDefinition)->Option<PathBuf>{
+        if !Self::automatic_restore_supported(&def.id){return None;}
+        let path=self.restore_intent_path(&def.id);
+        let m=std::fs::symlink_metadata(&path).ok()?;
+        if !m.is_file()||unsafe_link(&m)||m.len()>4096{return None;}
+        let raw=std::fs::read(&path).ok()?;
+        let value:serde_json::Value=serde_json::from_slice(&raw).ok()?;
+        if value["version"].as_u64()!=Some(1)||value["source_id"].as_str()!=Some(Self::definition_identity(def).as_str()){return None;}
+        let generation=value["generation"].as_str()?;
+        let suffix=generation.strip_prefix(&format!("{}-",def.id))?;
+        if suffix.len()!=32||!suffix.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+        let root=self.verified_runtime_base().join(generation);
+        let m=std::fs::symlink_metadata(&root).ok()?;
+        if !m.is_dir()||unsafe_link(&m){return None;}
+        Some(root)
+    }
+    fn schedule_cached_restore(&self){
+        for def in builtin_pack_definitions(){
+            if validate_trusted_definition(&def).is_err(){continue;}
+            if let Some(old)=self.read_restore_intent(&def){
+                // The local marker is merely previous user intent and a path
+                // hint. Never use it as publisher trust or permit a download.
+                let _=self.start_install_inner(&def.id,Some(old));
+            }
+        }
+    }
+
+    fn register_verified_install(&self,def:&PackDefinition,dir:&Path,cancel:&AtomicBool,restore_from:Option<&Path>)->Result<(),String>{
+        validate_trusted_definition(def)?;
+        if dir.parent()!=Some(self.verified_runtime_base().as_path()){return Err("安装期间可信目录已改变".into());}
+        let current=self.find_definition(&def.id).ok_or("资源定义失效")?;
+        let id=Self::definition_identity(def);
+        if Self::definition_identity(&current)!=id{return Err("安装期间可信定义已改变".into());}
+        let mut pins=def.assets.iter().map(|a|(PathBuf::from(&a.rel_path),a.expected_sha256.clone().unwrap_or_default())).collect::<Vec<_>>();
+        if matches!(def.id.as_str(),"native-mpv-gpu"|"shaders-pro"){
+            // Fresh deployed tree must include exact current Biro-derived payloads.
+            // External archive/Anime/ArtCNN pins are untouched and still mandatory.
+            pins.extend(Self::compiled_shader_payloads()?.into_iter().map(|(rel,_,hash)|(rel,hash)));
+        }
+        if def.id=="ai-sr-rife-dml" {
+            pins.extend(compiled_r73_derived_payloads()?.into_iter().map(|(rel,_,hash)|(rel,hash.to_string())));
+        }
+        let fresh=RuntimeSeal::from_clean_verified_install(dir,id.clone(),&pins)?;
+        let seal=if let Some(old)=restore_from{fresh.rebind_existing(old,&pins)?}else{fresh};
+        let mut runtime=self.verified_runtime.write().map_err(|_|"运行时注册失败")?;
+        if cancel.load(Ordering::SeqCst)||dir.parent()!=Some(self.verified_runtime_base().as_path())
+            ||self.find_definition(&def.id).is_none_or(|current|Self::definition_identity(&current)!=id){
+            return Err("安装已取消，或可信代际/定义已变化".into());
+        }
+        self.write_restore_intent(def,seal.root())?;
+        runtime.insert(def.id.clone(),seal);
+        Ok(())
+    }
+
+    fn revoke_runtime(&self,id:&str){
+        if let Ok(mut map)=self.verified_runtime.write(){map.remove(id);}
+    }
+
+    fn verified_file(&self,id:&str,relative:&str)->Option<PathBuf>{
+        let seal=self.active_seal(id)?;let rel=Path::new(relative);
+        let file=seal.file(rel);
+        if file.is_none()&&seal.contains(rel){self.revoke_runtime(id);}
+        file
+    }
+
+    fn verified_tree(&self,id:&str,relative:&str)->Option<PathBuf>{
+        let seal=self.active_seal(id)?;
+        if seal.verify_scope(Path::new(relative)).is_err(){self.revoke_runtime(id);return None;}
+        Some(seal.root().join(relative))
+    }
+
+    fn trusted_file_named(&self,id:&str,scope:&str,name:&str)->Option<PathBuf>{
+        let seal=self.active_seal(id)?;
+        match seal.find_verified_unique(Path::new(scope),name){
+            Ok(result)=>result.filter(|_|self.active_seal(id).is_some_and(|active|active.root()==seal.root()&&active.source_id()==seal.source_id())),
+            Err(_)=>{
+                if let Ok(mut runtime)=self.verified_runtime.write(){
+                    if runtime.get(id).is_some_and(|active|active.root()==seal.root()){runtime.remove(id);}
+                }
+                None
+            }
+        }
+    }
+
+    /// Cheap, explicitly historical deployment evidence. No executable is
+    /// loaded or hashed by a status poll. Every real launch uses checked methods.
+    pub fn deployment_ai_hints(&self)->crate::ai_engine::AiStatusInputs{
+        use crate::ai_engine::AiStatusInputs;
+        let file=|id:&str,rel:&str|self.active_seal(id).and_then(|seal|seal.hint_file(Path::new(rel)));
+        let tree=|id:&str,rel:&str|self.active_seal(id).and_then(|seal|seal.hint_tree(Path::new(rel)));
+        let named=|id:&str,scope:&str,name:&str|self.active_seal(id).and_then(|seal|seal.hint_unique(Path::new(scope),name));
+        let dml="ai-sr-rife-dml";
+        let vapoursynth_ready=self.builtin_r73_selected()&&tree(dml,"vapoursynth").is_some()
+            &&file(dml,"vapoursynth/python312.dll").is_some()
+            &&["vapoursynth/vapoursynth.dll","vapoursynth/libvapoursynth.dll","vapoursynth/vapoursynth.cp312-win_amd64.pyd"].into_iter().any(|p|file(dml,p).is_some())
+            &&["vapoursynth/VSScript.dll","vapoursynth/vsscript.dll"].into_iter().any(|p|file(dml,p).is_some())
+            &&file(dml,"vapoursynth/vs-plugins/vsort.dll").is_some()
+            &&file(dml,"vapoursynth/vs-plugins/vsort/DirectML.dll").is_some()
+            &&file(dml,"scripts/vsmlrt.py").is_some();
+        let rife_script=if vapoursynth_ready&&file(dml,"vapoursynth/vs-plugins/models/rife_v2/rife_v4.25_lite.onnx").is_some(){
+            file(dml,"scripts/rife_v4_25_lite.vpy")
+        }else{None};
+        let span=if vapoursynth_ready&&file(dml,"models/span_nomosuni_x2_fp32.onnx").is_some(){
+            file(dml,"scripts/sr_l4_span_nomosuni.vpy")
+        }else{None};
+        let rife_heavy_script=if vapoursynth_ready&&["vapoursynth/vs-plugins/models/rife/rife_v4.26_heavy.onnx","vapoursynth/vs-plugins/models/rife_v2/rife_v4.26_heavy.onnx"].into_iter().all(|p|file(dml,p).is_some()){
+            file(dml,"scripts/rife_v4_26_heavy.vpy")
+        }else{None};
+        let apisr=if vapoursynth_ready&&file(dml,"models/apisr_rrdb_gan_x2_fp16.onnx").is_some(){file(dml,"scripts/sr_l4_apisr.vpy")}else{None};
+        AiStatusInputs{
+            dll_path:["ai-inpaint-pro","migan-roi-onnx","lama-roi-onnx"].into_iter().find_map(|id|named(id,"runtime","onnxruntime.dll")),
+            slbr_path:["slbr_decomp.onnx","denet_decomp.onnx","slbr_v1.onnx"].into_iter().find_map(|n|file("ai-inpaint-pro",&format!("models/{n}"))),
+            migan_path:["migan_512.onnx","migan_core.onnx","migan_pipeline_v2.onnx"].into_iter().find_map(|n|["migan-roi-onnx","ai-inpaint-pro"].into_iter().find_map(|id|file(id,&format!("models/{n}")))),
+            lama_path:None,
+            tspan_path:["tspan_x2_fp16.onnx","tspan_x2.onnx"].into_iter().find_map(|n|file("sr-l4-onnx",&format!("models/{n}"))),
+            propainter_dir:["propainter","alpha-aware-watermark"].into_iter().find_map(|n|tree("ai-inpaint-pro",n)),
+            mpv_path:named("native-mpv-gpu","mpv","mpv.exe"),
+            rife_pack_installed:false,rife_script,rife_heavy_script,
+            shaders_installed:file("native-mpv-gpu","shaders/ArtCNN_C4F32.glsl").is_some()&&file("native-mpv-gpu","shaders/Anime4K_Upscale_CNN_x2_L.glsl").is_some(),
+            l4_span_script:span,
+            artcnn_deployed:ARTCNN_DML_ASSETS.map(|(m,s)|vapoursynth_ready&&file(dml,m).is_some()&&file(dml,s).is_some()),
+            l4_realesrgan_script:apisr,
+            l4_animejanai_script:None,
+            vapoursynth_ready,tensorrt_ready:false,
+            whisper_ready:["whisper-cli.exe","main.exe"].into_iter().any(|name|named("whisper-ai-sub","whisper",name).is_some())
+                &&file("whisper-ai-sub","models/ggml-large-v3-turbo-q5_0.bin").is_some(),
+            ffmpeg_path:named("ffmpeg-core","ffmpeg","ffmpeg.exe").or_else(||named("native-mpv-gpu","mpv","ffmpeg.exe")),
+            ..AiStatusInputs::default()
+        }
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -225,8 +546,9 @@ impl PackManager {
         if let Ok(mut g) = self.data_dir.write() {
             *g = next;
         }
+        self.clear_runtime_trust();
+        crate::stop_native_mpv();
         self.ensure_bundled_shaders();
-        self.normalize_installed_vapoursynth();
     }
 
     pub fn get_config(&self) -> PackDownloadConfig {
@@ -241,330 +563,308 @@ impl PackManager {
         next.custom_github_mirror = next.custom_github_mirror.trim().to_string();
         next.custom_hf_mirror = next.custom_hf_mirror.trim().to_string();
         next.custom_manifest_url = next.custom_manifest_url.trim().to_string();
+        next.custom_manifest_sha256 = next.custom_manifest_sha256.trim().to_ascii_lowercase();
+        let previous = self.get_config();
+        if previous.custom_manifest_url != next.custom_manifest_url
+            || previous.custom_manifest_sha256 != next.custom_manifest_sha256 {
+            if let Ok(mut remote) = self.remote_packs.write() {
+                remote.clear();
+            }
+        }
         next.custom_pack_dir = next.custom_pack_dir.trim().to_string();
         next.timeout_sec = next.timeout_sec.clamp(10, 300);
         if let Ok(mut g) = self.config.write() {
             *g = next.clone();
         }
+        if previous.custom_pack_dir!=next.custom_pack_dir
+            ||previous.custom_manifest_url!=next.custom_manifest_url
+            ||previous.custom_manifest_sha256!=next.custom_manifest_sha256 {self.clear_runtime_trust();crate::stop_native_mpv();}
         self.ensure_bundled_shaders();
-        self.normalize_installed_vapoursynth();
         next
     }
 
-    pub fn shaders_dir(&self) -> PathBuf {
-        self.resolve_pack_dir("shaders")
+    pub fn shaders_dir(&self)->PathBuf{
+        if let Some(p)=self.verified_tree("native-mpv-gpu","shaders"){return p;}
+        self.ensure_bundled_shaders();
+        self.verified_tree("__bundled_shaders","shaders").unwrap_or_else(||self.verified_runtime_base().join(format!("disabled-shaders-{}",uuid::Uuid::new_v4().simple())))
     }
 
-    /// Ensures bundled GLSL shaders (`FSR.glsl`, `cas.glsl`, `letterbox_purify.glsl`,
-    /// `alpha_deblend_purify.glsl`, `split_compare.glsl`) are always present in `shaders_dir()`,
-    /// and mirrors any neural shaders installed inside `enhancer/shaders/`.
-    pub fn ensure_bundled_shaders(&self) {
-        let dir = self.shaders_dir();
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
+    fn compiled_shader_payloads()->Result<Vec<(PathBuf,Vec<u8>,String)>,String>{
+        let mut files=Vec::new();
+        for (name,body,local_pin) in [
+            ("FSR.glsl",BUNDLED_FSR_GLSL,Some(NATIVE_FSR_DERIVED_SHA)),("cas.glsl",BUNDLED_CAS_GLSL,Some(NATIVE_CAS_DERIVED_SHA)),
+            ("letterbox_purify.glsl",BUNDLED_LETTERBOX_GLSL,None),("alpha_deblend_purify.glsl",BUNDLED_ALPHA_DEBLEND_GLSL,None),
+            ("split_compare.glsl",BUNDLED_SPLIT_COMPARE_GLSL,None),
+            ("Biro_Anime_Source.glsl",BUNDLED_ANIME_SOURCE,Some(NATIVE_ANIME_SOURCE_SHA)),
+            ("Biro_Anime_Envelope.glsl",BUNDLED_ANIME_ENVELOPE,Some(NATIVE_ANIME_ENVELOPE_SHA)),
+            ("Biro_Anime4K_S_Guarded.glsl",BUNDLED_ANIME_COMPOSITE_S,Some(NATIVE_ANIME_COMPOSITE_S_SHA)),
+            ("Biro_Anime4K_M_Guarded.glsl",BUNDLED_ANIME_COMPOSITE_M,Some(NATIVE_ANIME_COMPOSITE_M_SHA)),
+            ("Biro_Anime4K_L_Guarded.glsl",BUNDLED_ANIME_COMPOSITE_L,Some(NATIVE_ANIME_COMPOSITE_L_SHA))]{
+            let payload=if local_pin.is_some(){body.replace("\r\n","\n").into_bytes()}else{body.as_bytes().to_vec()};
+            let sha=format!("{:x}",Sha256::digest(&payload));
+            if local_pin.is_some_and(|expected|expected!=sha){return Err("Biro 派生着色器本地固定指纹不一致".into());}
+            files.push((PathBuf::from("shaders").join(name),payload,sha));
         }
-        for (name, body) in [
-            ("FSR.glsl", BUNDLED_FSR_GLSL),
-            ("cas.glsl", BUNDLED_CAS_GLSL),
-            ("letterbox_purify.glsl", BUNDLED_LETTERBOX_GLSL),
-            ("alpha_deblend_purify.glsl", BUNDLED_ALPHA_DEBLEND_GLSL),
-            ("split_compare.glsl", BUNDLED_SPLIT_COMPARE_GLSL),
-        ] {
-            let p = dir.join(name);
-            let needs_write = std::fs::metadata(&p)
-                .map(|m| !m.is_file() || m.len() == 0)
-                .unwrap_or(true);
-            if needs_write {
-                let _ = std::fs::write(&p, body);
+        // Preserve exact MIT notices and independently versioned local provenance.
+        for (name,body,expected) in [
+            ("FSR-AMD-MIT-LICENSE.txt",FSR_AMD_LICENSE,"db089274ce766da70f5b7d791029c3486f9f9e27c8c79c652689603d3192e802"),
+            ("CAS-AMD-MIT-LICENSE.txt",CAS_AMD_LICENSE,"e008031a95f6f655def9eaf914118531c9e1055b8ea201eb98b9f95f1af9bec4"),
+            ("PROVENANCE.md",DERIVED_PROVENANCE,"9608ec18f26453adfdbeadd6568908b41d4ad2ba467316c06b9ef99ca93814ae"),
+            ("manifest.json",DERIVED_MANIFEST,"65b264d90da17f3742fab0cead5022fe7232c72d291d1237fd09518056c8fb49"),
+            ("upstream-license-manifest.json",DERIVED_UPSTREAM_NOTICES,"51a9283ab8320ec41c410370a8897f09ce67eaac18f063e847e42fad063d0b86")]{
+            let payload=body.replace("\r\n","\n").into_bytes();
+            let sha=format!("{:x}",Sha256::digest(&payload));
+            if sha!=expected{return Err("Biro 派生着色器许可/来源清单指纹不一致".into());}
+            files.push((PathBuf::from("shaders").join(NATIVE_DERIVED_LICENSE_ROOT).join(name),payload,sha));
+        }
+        for (name,body,expected) in [
+            ("LICENSE-BIRO-ANIME-ENVELOPE-MIT.txt",ANIME_BIRO_LICENSE,"4ad6030d1aea630d2204d811ce300babdafd12defc975e5ea95d398600fe5b06"),
+            ("PROVENANCE.md",ANIME_BIRO_PROVENANCE,"a66495cd765f4fe164cd17478b0fb3932b5ae4a12afb08044585a18b395ee3ea"),
+            ("manifest.json",ANIME_BIRO_MANIFEST,"4b54487652fe382a3199e3299bbd0cce249c8c0a8e71234ac0249b348be1d817")]{
+            let payload=body.replace("\r\n","\n").into_bytes();
+            let sha=format!("{:x}",Sha256::digest(&payload));
+            if !sha.eq_ignore_ascii_case(expected){return Err("Biro Anime 原创着色器许可/来源清单指纹不一致".into());}
+            files.push((PathBuf::from("shaders").join(NATIVE_ANIME_LICENSE_ROOT).join(name),payload,sha));
+        }
+        // Keep the earlier source history and pin this distinct new Biro CAS derivative.
+        for (name,body,expected) in [
+            ("CAS-AMD-MIT-LICENSE.txt",CAS_R2_LICENSE,"e008031a95f6f655def9eaf914118531c9e1055b8ea201eb98b9f95f1af9bec4"),
+            ("PROVENANCE.md",CAS_R2_PROVENANCE,"864ca070f0154bd62903ee40ae6c3132198f3e59a28bbf8a48eaa6b0d723d8c8"),
+            ("manifest.json",CAS_R2_MANIFEST,"e80dd469127f15f8be6d68b344009219e1cab0cdf518b2910e4f1ca365452a9e")]{
+            let payload=body.replace("\r\n","\n").into_bytes();
+            let sha=format!("{:x}",Sha256::digest(&payload));
+            if sha!=expected{return Err("Biro CAS r2 provenance fingerprint mismatch".into());}
+            files.push((PathBuf::from("shaders").join(NATIVE_CAS_LICENSE_ROOT).join(name),payload,sha));
+        }
+        // The official original components are preserved exactly inside each independently pinned Biro composite.
+        for (name,body,expected) in [
+            ("LICENSE-BIRO-ANIME-ENVELOPE-MIT.txt",ANIME_COMPOSITE_LICENSE,"4ad6030d1aea630d2204d811ce300babdafd12defc975e5ea95d398600fe5b06"),
+            ("manifest.json",ANIME_COMPOSITE_MANIFEST,"67a29f3470795e95a502c36026b8180f8b485ed1ed86677e465a3fc79c61ef5b"),
+            ("PROVENANCE.md",ANIME_COMPOSITE_PROVENANCE,"fd222440b4fe8b99426bc3c7b6b2779faaf5b25d055de4190ca6f7733a73ecb8")]{
+            let payload=body.replace("\r\n","\n").into_bytes();
+            let sha=format!("{:x}",Sha256::digest(&payload));
+            if sha!=expected{return Err("Biro Anime composite provenance fingerprint mismatch".into());}
+            files.push((PathBuf::from("shaders").join(NATIVE_ANIME_COMPOSITE_LICENSE_ROOT).join(name),payload,sha));
+        }
+        Ok(files)
+    }
+
+    fn write_compiled_shaders(dir:&Path)->Result<Vec<(PathBuf,String)>,String>{
+        let files=Self::compiled_shader_payloads()?;
+        for rel in [PathBuf::from("shaders"),PathBuf::from("shaders/licenses"),PathBuf::from("shaders").join(NATIVE_DERIVED_LICENSE_ROOT),PathBuf::from("shaders").join(NATIVE_ANIME_LICENSE_ROOT),PathBuf::from("shaders").join(NATIVE_CAS_LICENSE_ROOT),PathBuf::from("shaders").join(NATIVE_ANIME_COMPOSITE_LICENSE_ROOT)]{
+            let dest=dir.join(rel);
+            match std::fs::symlink_metadata(&dest){
+                Ok(m) if m.is_dir()&&!unsafe_link(&m)=>{},
+                Ok(_)=>return Err("可信着色器目录包含链接或非法项".into()),
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>std::fs::create_dir(&dest).map_err(|e|e.to_string())?,
+                Err(e)=>return Err(e.to_string()),
             }
         }
-        // Mirror downloaded neural GLSL shaders from unified `native-mpv-gpu` (`enhancer/shaders/*.glsl`) into `shaders_dir()`
-        let enh_shaders = self.enhancer_dir().join("shaders");
-        if let Ok(rd) = std::fs::read_dir(&enh_shaders) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension()
-                    .and_then(|x| x.to_str())
-                    .map(|x| x.eq_ignore_ascii_case("glsl"))
-                    .unwrap_or(false)
-                {
-                    if let Some(name) = p.file_name() {
-                        copy_if_missing_or_diff_size(&p, &dir.join(name));
-                    }
+        let mut pins=Vec::new();
+        for (rel,body,sha) in files{
+            let dest=dir.join(&rel);
+            if let Ok(m)=std::fs::symlink_metadata(&dest){if !m.is_file()||unsafe_link(&m){return Err("可信着色器文件路径不安全".into());}}
+            std::fs::write(&dest,body).map_err(|e|e.to_string())?;
+            if !verify_pack_sha256(&dest,&sha).map_err(|e|e.to_string())?{return Err("Biro 内置着色器部署指纹不一致".into());}
+            pins.push((rel,sha));
+        }
+        Ok(pins)
+    }
+
+    /// The bundled shader source is compile-time trusted. Never normalize or
+    /// mirror legacy GLSL; write a fresh isolated generation instead.
+    pub fn ensure_bundled_shaders(&self){
+        if self.verified_tree("__bundled_shaders","shaders").is_some(){return;}
+        let Ok(dir)=self.clean_generation("bundled-shaders")else{return;};
+        let Ok(pins)=Self::write_compiled_shaders(&dir)else{return;};
+        let Ok(seal)=RuntimeSeal::from_clean_verified_install(&dir,NATIVE_DERIVED_SHADER_REVISION.into(),&pins)else{return;};
+        if let Ok(mut map)=self.verified_runtime.write(){map.insert("__bundled_shaders".into(),seal);}
+    }
+
+    pub fn has_pro_shaders_installed(&self)->bool{
+        self.verified_tree("native-mpv-gpu","shaders").is_some()
+            &&self.verified_file("native-mpv-gpu","shaders/ArtCNN_C4F32.glsl").is_some()
+            &&self.verified_file("native-mpv-gpu","shaders/Anime4K_Upscale_CNN_x2_L.glsl").is_some()
+    }
+
+    /// Old user storage is an untrusted cache; never return it as a loader path.
+    pub fn enhancer_dir(&self)->PathBuf{self.resolve_pack_dir("enhancer")}
+    pub fn vapoursynth_dir(&self)->Option<PathBuf>{
+        self.verified_tree("ai-sr-rife-dml","vapoursynth")
+    }
+    pub fn normalize_installed_vapoursynth(&self){
+        // Normalization is allowed only while building a fresh verified stage.
+        // Existing archives/scripts and completed sealed directories are not mutated.
+    }
+
+    pub fn find_mpv_exe(&self)->Option<PathBuf>{self.trusted_file_named("native-mpv-gpu","mpv","mpv.exe")}
+    pub fn find_onnxruntime_dll(&self)->Option<PathBuf>{
+        ["ai-inpaint-pro","migan-roi-onnx","lama-roi-onnx"].into_iter()
+            .find_map(|id|self.trusted_file_named(id,"runtime","onnxruntime.dll"))
+    }
+    pub fn find_slbr_model(&self)->Option<PathBuf>{
+        ["slbr_decomp.onnx","denet_decomp.onnx","slbr_v1.onnx"].into_iter()
+            .find_map(|name|self.verified_file("ai-inpaint-pro",&format!("models/{name}")))
+    }
+    pub fn find_tspan_model(&self)->Option<PathBuf>{
+        ["tspan_x2_fp16.onnx","tspan_x2.onnx"].into_iter()
+            .find_map(|name|self.verified_file("sr-l4-onnx",&format!("models/{name}")))
+    }
+    pub fn find_propainter_dir(&self)->Option<PathBuf>{
+        ["propainter","alpha-aware-watermark"].into_iter()
+            .find_map(|name|self.verified_tree("ai-inpaint-pro",name))
+    }
+    pub fn find_lama_model(&self)->Option<PathBuf>{
+        ["lama-roi-onnx","ai-inpaint-pro"].into_iter().find_map(|id|self.verified_file(id,"models/lama_roi_fp16.onnx"))
+    }
+    pub fn find_migan_model(&self)->Option<PathBuf>{
+        ["migan_512.onnx","migan_core.onnx","migan_pipeline_v2.onnx"].into_iter()
+            .find_map(|name|["migan-roi-onnx","ai-inpaint-pro"].into_iter().find_map(|id|self.verified_file(id,&format!("models/{name}"))))
+    }
+    // Cheap opaque generation identity, not an executable-trust assertion. Actual worker
+    // must call find_ffmpeg_exe for full scope hash verification before launching.
+    pub(crate) fn ffmpeg_probe_generation(&self)->Option<String>{
+        let mut h=Sha256::new();let mut any=false;
+        for id in ["ffmpeg-core","native-mpv-gpu"]{
+            if let Some(seal)=self.active_seal(id){any=true;h.update(id.as_bytes());h.update(seal.root().to_string_lossy().as_bytes());h.update(seal.source_id().as_bytes());}
+        }
+        any.then(||format!("{:x}",h.finalize()))
+    }
+    pub fn find_ffmpeg_exe(&self)->Option<PathBuf>{
+        self.trusted_file_named("ffmpeg-core","ffmpeg","ffmpeg.exe")
+        .or_else(||self.trusted_file_named("native-mpv-gpu","mpv","ffmpeg.exe"))
+    }
+    pub(crate) fn verified_remux_tools(&self,need_ffmpeg:bool,need_ffprobe:bool)->Option<(Option<PathBuf>,Option<PathBuf>)>{
+        if need_ffmpeg&&need_ffprobe{
+            for (id,scope) in [("ffmpeg-core","ffmpeg"),("native-mpv-gpu","mpv")]{
+                let Some(seal)=self.active_seal(id)else{continue;};
+                match seal.find_verified_many_unique(Path::new(scope),&["ffmpeg.exe","ffprobe.exe"]){
+                    Ok(Some(paths)) if paths.len()==2&&self.active_seal(id).is_some_and(|a|a.root()==seal.root()&&a.source_id()==seal.source_id())=>return Some((Some(paths[0].clone()),Some(paths[1].clone()))),
+                    Err(_)=>{if let Ok(mut runtime)=self.verified_runtime.write(){if runtime.get(id).is_some_and(|a|a.root()==seal.root()){runtime.remove(id);}}},
+                    _=>{},
                 }
             }
         }
+        // Rare split bundles remain individually verified; do not use untrusted PATH/tools.
+        let ffmpeg=if need_ffmpeg{Some(self.find_ffmpeg_exe()?)}else{None};
+        let ffprobe=if need_ffprobe{Some(self.find_ffprobe_exe()?)}else{None};
+        Some((ffmpeg,ffprobe))
     }
-
-    pub fn has_pro_shaders_installed(&self) -> bool {
-        let sdir = self.shaders_dir();
-        let esdir = self.enhancer_dir().join("shaders");
-        (sdir.join("ArtCNN_C4F32.glsl").is_file() || esdir.join("ArtCNN_C4F32.glsl").is_file())
-            && (sdir.join("Anime4K_Upscale_CNN_x2_L.glsl").is_file()
-                || esdir.join("Anime4K_Upscale_CNN_x2_L.glsl").is_file())
+    pub fn find_ffprobe_exe(&self)->Option<PathBuf>{
+        self.trusted_file_named("ffmpeg-core","ffmpeg","ffprobe.exe")
+        .or_else(||self.trusted_file_named("native-mpv-gpu","mpv","ffprobe.exe"))
     }
-
-    pub fn enhancer_dir(&self) -> PathBuf {
-        self.resolve_pack_dir("enhancer")
+    pub fn find_rife_model(&self)->Option<PathBuf>{
+        if !self.builtin_r73_selected(){return None;}
+        self.verified_file("ai-sr-rife-dml","vapoursynth/vs-plugins/models/rife_v2/rife_v4.25_lite.onnx")
     }
-
-    pub fn vapoursynth_dir(&self) -> Option<PathBuf> {
-        let vs_dir = self.enhancer_dir().join("vapoursynth");
-        if vs_dir.is_dir() {
-            Some(vs_dir)
-        } else {
-            None
+    pub fn find_rife_script(&self)->Option<PathBuf>{
+        if self.find_rife_model().is_none()||!self.has_vapoursynth_runtime(){return None;}
+        self.verified_tree("ai-sr-rife-dml","scripts")?;
+        self.verified_file("ai-sr-rife-dml","scripts/rife_v4_25_lite.vpy")
+    }
+    pub fn is_pack_installed(&self,pack_id:&str)->bool{
+        self.verified_runtime_hint(pack_id)
+    }
+    fn builtin_r73_selected(&self)->bool{
+        if !cfg!(target_os="windows"){return false;}
+        let current=self.find_definition("ai-sr-rife-dml");
+        let fixed=builtin_pack_definitions().into_iter().find(|p|p.id=="ai-sr-rife-dml");
+        matches!((current,fixed),(Some(c),Some(f)) if c.version==R73_DML_VERSION&&Self::definition_identity(&c)==Self::definition_identity(&f))
+    }
+    pub fn has_vapoursynth_runtime(&self)->bool{
+        if !self.builtin_r73_selected(){return false;}
+        let Some(seal)=self.active_seal("ai-sr-rife-dml")else{return false;};
+        if seal.verify_scope(Path::new("vapoursynth")).is_err()||seal.verify_scope(Path::new("scripts")).is_err(){
+            self.revoke_runtime("ai-sr-rife-dml");return false;
         }
+        ["vapoursynth/python312.dll","vapoursynth/python3.dll","vapoursynth/vapoursynth.dll","vapoursynth/vapoursynth.pyd","vapoursynth/VSScript.dll","vapoursynth/vs-plugins/vsort.dll","vapoursynth/vs-plugins/vsort/DirectML.dll","vapoursynth/vs-plugins/vsort/onnxruntime.dll","scripts/vsmlrt.py"]
+            .into_iter().all(|rel|seal.hint_file(Path::new(rel)).is_some())
     }
-
-    pub fn normalize_installed_vapoursynth(&self) {
-        normalize_vapoursynth_layout(&self.enhancer_dir());
+    pub fn find_l4_span_model(&self)->Option<PathBuf>{
+        if !self.builtin_r73_selected(){return None;}
+        self.verified_file("ai-sr-rife-dml","models/span_nomosuni_x2_fp32.onnx")
     }
-
-    pub fn find_mpv_exe(&self) -> Option<PathBuf> {
-        let base = self.enhancer_dir().join("mpv");
-        let direct = base.join("mpv.exe");
-        if direct.is_file() {
-            return Some(direct);
+    pub fn find_l4_realesrgan_model(&self)->Option<PathBuf>{
+        if !self.builtin_r73_selected(){return None;}
+        self.verified_file("ai-sr-rife-dml","models/apisr_rrdb_gan_x2_fp16.onnx")
+    }
+    pub fn find_l4_animejanai_model(&self)->Option<PathBuf>{None} // creator NC-SA, never in general package
+    pub fn find_l4_span_script(&self)->Option<PathBuf>{
+        if self.find_l4_span_model().is_none()||!self.has_vapoursynth_runtime(){return None;}
+        self.verified_file("ai-sr-rife-dml","scripts/sr_l4_span_nomosuni.vpy")
+    }
+    pub fn find_l4_realesrgan_script(&self)->Option<PathBuf>{
+        if self.find_l4_realesrgan_model().is_none()||!self.has_vapoursynth_runtime(){return None;}
+        self.verified_file("ai-sr-rife-dml","scripts/sr_l4_apisr.vpy")
+    }
+    pub fn find_l4_animejanai_script(&self)->Option<PathBuf>{None}
+    /// Actual launch closure, separately gated from historical deployment status.
+    /// Ordinary MPV playback never hashes unused DML models/runtime.
+    pub fn verified_dml_launch_paths(&self,want_apisr:bool,want_heavy:bool,want_span:bool,want_lite:bool,want_art:Option<usize>)->DmlLaunchPaths{
+        if !want_apisr&&!want_heavy&&!want_span&&!want_lite&&want_art.is_none(){return DmlLaunchPaths::default();}
+        if !self.builtin_r73_selected(){return DmlLaunchPaths::default();}
+        let id="ai-sr-rife-dml";
+        let Some(seal)=self.active_seal(id)else{return DmlLaunchPaths::default();};
+        if seal.verify_scope(Path::new("vapoursynth")).is_err()||seal.verify_scope(Path::new("scripts")).is_err(){
+            self.revoke_runtime(id);return DmlLaunchPaths::default();
         }
-        find_file_recursive(&base, "mpv.exe", 3)
-    }
-
-    pub fn find_onnxruntime_dll(&self) -> Option<PathBuf> {
-        let base = self.enhancer_dir().join("runtime");
-        let direct = base.join("onnxruntime.dll");
-        if direct.is_file() {
-            return Some(direct);
-        }
-        find_file_recursive(&base, "onnxruntime.dll", 5)
-    }
-
-    pub fn find_slbr_model(&self) -> Option<PathBuf> {
-        let models = self.enhancer_dir().join("models");
-        for name in ["slbr_decomp.onnx", "denet_decomp.onnx", "slbr_v1.onnx"] {
-            let p = models.join(name);
-            if p.is_file() {
-                return Some(p);
+        let required=["vapoursynth/python312.dll","vapoursynth/python3.dll","vapoursynth/vapoursynth.dll","vapoursynth/vapoursynth.pyd","vapoursynth/VSScript.dll","vapoursynth/vs-plugins/vsort.dll","vapoursynth/vs-plugins/vsort/DirectML.dll","vapoursynth/vs-plugins/vsort/onnxruntime.dll","scripts/vsmlrt.py"];
+        if !required.into_iter().all(|p|seal.hint_file(Path::new(p)).is_some()){return DmlLaunchPaths::default();}
+        let art=if let Some(i)=want_art{
+            let Some((model,script))=ARTCNN_DML_ASSETS.get(i)else{return DmlLaunchPaths::default();};
+            if seal.file(Path::new(model)).is_none(){self.revoke_runtime(id);return DmlLaunchPaths::default();}
+            seal.hint_file(Path::new(script))
+        }else{None};
+        let apisr=if want_apisr{
+            let expected=Path::new("models/apisr_rrdb_gan_x2_fp16.onnx");
+            if seal.file(expected).is_none(){
+                self.revoke_runtime(id);return DmlLaunchPaths::default();
             }
-        }
-        None
-    }
-
-    pub fn find_tspan_model(&self) -> Option<PathBuf> {
-        let models = self.enhancer_dir().join("models");
-        for name in ["tspan_x2_fp16.onnx", "tspan_x2.onnx"] {
-            let p = models.join(name);
-            if p.is_file() {
-                return Some(p);
+            seal.hint_file(Path::new("scripts/sr_l4_apisr.vpy"))
+        }else{None};
+        let heavy=if want_heavy&&["vapoursynth/vs-plugins/models/rife/rife_v4.26_heavy.onnx","vapoursynth/vs-plugins/models/rife_v2/rife_v4.26_heavy.onnx"].into_iter().all(|p|seal.hint_file(Path::new(p)).is_some()){
+            seal.hint_file(Path::new("scripts/rife_v4_26_heavy.vpy"))
+        }else{None};
+        let lite=if want_lite&&seal.hint_file(Path::new("vapoursynth/vs-plugins/models/rife_v2/rife_v4.25_lite.onnx")).is_some(){
+            seal.hint_file(Path::new("scripts/rife_v4_25_lite.vpy"))
+        }else{None};
+        let span=if want_span{
+            if seal.file(Path::new("models/span_nomosuni_x2_fp32.onnx")).is_none(){
+                self.revoke_runtime(id);return DmlLaunchPaths::default();
             }
+            seal.hint_file(Path::new("scripts/sr_l4_span_nomosuni.vpy"))
+        }else{None};
+        if !self.active_seal(id).is_some_and(|current|current.root()==seal.root()&&current.source_id()==seal.source_id()){
+            return DmlLaunchPaths::default();
         }
-        None
+        DmlLaunchPaths{runtime:if art.is_some()||apisr.is_some()||heavy.is_some()||span.is_some()||lite.is_some(){seal.hint_tree(Path::new("vapoursynth"))}else{None},apisr,heavy,span,lite,art}
     }
-
-    pub fn find_propainter_dir(&self) -> Option<PathBuf> {
-        let enh = self.enhancer_dir();
-        for sub in ["propainter", "alpha-aware-watermark"] {
-            let d = enh.join(sub);
-            if d.is_dir() && (d.join("inference_propainter.py").is_file() || d.join("cli.py").is_file()) {
-                return Some(d);
-            }
-        }
-        None
+    pub fn find_rife_heavy_script(&self)->Option<PathBuf>{
+        if !self.has_vapoursynth_runtime(){return None;}
+        let seal=self.active_seal("ai-sr-rife-dml")?;
+        if !["vapoursynth/vs-plugins/models/rife/rife_v4.26_heavy.onnx","vapoursynth/vs-plugins/models/rife_v2/rife_v4.26_heavy.onnx"].into_iter().all(|r|seal.hint_file(Path::new(r)).is_some()){return None;}
+        seal.hint_file(Path::new("scripts/rife_v4_26_heavy.vpy"))
     }
-
-    pub fn find_lama_model(&self) -> Option<PathBuf> {
-        let p = self.enhancer_dir().join("models").join("lama_roi_fp16.onnx");
-        if p.is_file() { Some(p) } else { None }
+    pub fn has_tensorrt_runtime(&self)->bool{
+        // The standalone publisher-verified TRT generation is not yet a
+        // verified composite VapourSynth+TRT runtime. Fail closed rather than
+        // adding an unknown DLL/search directory into a running process.
+        false
     }
-
-    pub fn find_migan_model(&self) -> Option<PathBuf> {
-        let models = self.enhancer_dir().join("models");
-        for name in ["migan_512.onnx", "migan_core.onnx", "migan_pipeline_v2.onnx"] {
-            let p = models.join(name);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-        None
+    pub fn find_whisper_cli(&self)->Option<PathBuf>{
+        ["whisper-cli.exe","main.exe"].into_iter().find_map(|name|self.trusted_file_named("whisper-ai-sub","whisper",name))
     }
-
-    pub fn find_ffmpeg_exe(&self) -> Option<PathBuf> {
-        let ff_dir = self.enhancer_dir().join("ffmpeg");
-        let direct = ff_dir.join("ffmpeg.exe");
-        if direct.is_file() {
-            return Some(direct);
-        }
-        if let Some(found) = find_file_recursive(&ff_dir, "ffmpeg.exe", 4) {
-            return Some(found);
-        }
-        let mpv_dir = self.enhancer_dir().join("mpv");
-        let mpv_direct = mpv_dir.join("ffmpeg.exe");
-        if mpv_direct.is_file() {
-            return Some(mpv_direct);
-        }
-        find_file_recursive(&mpv_dir, "ffmpeg.exe", 3)
+    pub fn find_whisper_model(&self)->Option<PathBuf>{
+        let seal=self.active_seal("whisper-ai-sub")?;
+        if seal.verify_scope(Path::new("models")).is_err(){self.revoke_runtime("whisper-ai-sub");return None;}
+        seal.hint_file(Path::new("models/ggml-large-v3-turbo-q5_0.bin"))
     }
-
-    pub fn find_rife_model(&self) -> Option<PathBuf> {
-        let enh = self.enhancer_dir();
-        let vs_models = enh.join("vapoursynth").join("vs-plugins").join("models");
-        [
-            enh.join("models").join("rife_v4.25_lite.onnx"),
-            vs_models.join("rife").join("rife_v4.25_lite.onnx"),
-            vs_models.join("rife_v2").join("rife_v4.25_lite.onnx"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file())
-    }
-
-    pub fn find_rife_script(&self) -> Option<PathBuf> {
-        let vpy = self.enhancer_dir().join("scripts").join("rife_60fps.vpy");
-        if self.find_rife_model().is_some() && vpy.is_file() && self.has_vapoursynth_runtime() {
-            Some(vpy)
-        } else {
-            None
-        }
-    }
-
-    pub fn is_pack_installed(&self, pack_id: &str) -> bool {
-        let Some(def) = self.find_definition(pack_id) else {
-            return false;
-        };
-        if def.assets.is_empty() {
-            return false;
-        }
-        let dir = self.resolve_pack_dir(&def.install_target);
-        def.assets.iter().all(|a| {
-            std::fs::metadata(dir.join(&a.rel_path))
-                .map(|m| m.is_file() && m.len() >= a.min_bytes.max(1))
-                .unwrap_or(false)
-        })
-    }
-
-    pub fn has_vapoursynth_runtime(&self) -> bool {
-        let vs_dir = self.enhancer_dir().join("vapoursynth");
-        if !vs_dir.is_dir() {
-            return false;
-        }
-        let has_py = vs_dir.join("python312.dll").is_file();
-        let has_vs = vs_dir.join("vapoursynth.dll").is_file()
-            || vs_dir.join("libvapoursynth.dll").is_file()
-            || vs_dir.join("vapoursynth.cp312-win_amd64.pyd").is_file();
-        let has_vsscript =
-            vs_dir.join("VSScript.dll").is_file() || vs_dir.join("vsscript.dll").is_file();
-        let plugins_dir = vs_dir.join("vs-plugins");
-        let has_vsort = plugins_dir.join("vsort.dll").is_file();
-        let has_dml = plugins_dir.join("vsort").join("DirectML.dll").is_file();
-        has_py && has_vs && has_vsscript && has_vsort && has_dml
-    }
-
-    pub fn find_l4_span_model(&self) -> Option<PathBuf> {
-        let p = self.enhancer_dir().join("models").join("span_x2_fp16.onnx");
-        if p.is_file() { Some(p) } else { None }
-    }
-
-    pub fn find_l4_realesrgan_model(&self) -> Option<PathBuf> {
-        let p = self.enhancer_dir().join("models").join("real_esrgan_x2.onnx");
-        if p.is_file() { Some(p) } else { None }
-    }
-
-    pub fn find_l4_animejanai_model(&self) -> Option<PathBuf> {
-        let p = self.enhancer_dir().join("models").join("animejanai_x2.onnx");
-        if p.is_file() { Some(p) } else { None }
-    }
-
-    pub fn find_l4_span_script(&self) -> Option<PathBuf> {
-        let vpy = self.enhancer_dir().join("scripts").join("sr_l4_span.vpy");
-        if self.find_l4_span_model().is_some() && vpy.is_file() && self.has_vapoursynth_runtime() {
-            Some(vpy)
-        } else {
-            None
-        }
-    }
-
-    pub fn find_l4_realesrgan_script(&self) -> Option<PathBuf> {
-        let vpy = self
-            .enhancer_dir()
-            .join("scripts")
-            .join("sr_l4_realesrgan.vpy");
-        if self.find_l4_realesrgan_model().is_some()
-            && vpy.is_file()
-            && self.has_vapoursynth_runtime()
-        {
-            Some(vpy)
-        } else {
-            None
-        }
-    }
-
-    pub fn find_l4_animejanai_script(&self) -> Option<PathBuf> {
-        let vpy = self
-            .enhancer_dir()
-            .join("scripts")
-            .join("sr_l4_animejanai.vpy");
-        if self.find_l4_animejanai_model().is_some()
-            && vpy.is_file()
-            && self.has_vapoursynth_runtime()
-        {
-            Some(vpy)
-        } else {
-            None
-        }
-    }
-
-    pub fn has_tensorrt_runtime(&self) -> bool {
-        let plugins = self.enhancer_dir().join("vapoursynth").join("vs-plugins");
-        if !plugins.is_dir() {
-            return false;
-        }
-        let has_vstrt = plugins.join("vstrt.dll").is_file()
-            || find_file_recursive(&plugins, "vstrt.dll", 3).is_some();
-        let has_trtexec = plugins.join("vstrt").join("trtexec.exe").is_file()
-            || plugins.join("trtexec.exe").is_file()
-            || find_file_recursive(&plugins, "trtexec.exe", 4).is_some();
-        has_vstrt && has_trtexec
-    }
-
-    pub fn find_whisper_cli(&self) -> Option<PathBuf> {
-        let base = self.enhancer_dir().join("whisper");
-        for name in ["whisper-cli.exe", "main.exe"] {
-            let direct = base.join(name);
-            if direct.is_file() {
-                return Some(direct);
-            }
-            if let Some(found) = find_file_recursive(&base, name, 4) {
-                return Some(found);
-            }
-        }
-        None
-    }
-
-    pub fn find_whisper_model(&self) -> Option<PathBuf> {
-        let models = self.enhancer_dir().join("models");
-        for name in [
-            "ggml-large-v3-turbo-q5_0.bin",
-            "ggml-small.bin",
-            "ggml-base.bin",
-        ] {
-            let p = models.join(name);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-        None
-    }
-
-    pub fn resolve_pack_dir(&self, install_target: &str) -> PathBuf {
-        let cfg = self.get_config();
-        match install_target {
-            "shaders" => self.data_dir().join("assets").join("shaders"),
-            _ => {
-                if !cfg.custom_pack_dir.is_empty() {
-                    PathBuf::from(&cfg.custom_pack_dir)
-                } else {
-                    self.data_dir().join("enhancer-pack")
-                }
-            }
+    pub fn resolve_pack_dir(&self,install_target:&str)->PathBuf{
+        let cfg=self.get_config();
+        match install_target{
+            "shaders"=>self.data_dir().join("assets").join("shaders"),
+            _=>if !cfg.custom_pack_dir.is_empty(){PathBuf::from(&cfg.custom_pack_dir)}else{self.data_dir().join("enhancer-pack")},
         }
     }
 
@@ -595,17 +895,21 @@ impl PackManager {
 
     /// Loads optional developer custom manifest JSON (`custom_manifest_url`) if configured.
     pub async fn sync_custom_manifest(&self) -> Result<usize, String> {
-        let url = self.get_config().custom_manifest_url;
+        let cfg = self.get_config();
+        let url = cfg.custom_manifest_url;
         if url.is_empty() {
             if let Ok(mut r) = self.remote_packs.write() {
                 r.clear();
             }
             return Ok(0);
         }
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            return Err("自定义清单 URL 必须以 http:// 或 https:// 开头".into());
+        if !url.starts_with("https://") {
+            return Err("自定义资源清单必须使用 HTTPS".into());
         }
-        let resp = self
+        if !valid_sha256(&cfg.custom_manifest_sha256) {
+            return Err("资源清单缺少通过可信渠道独立取得的 SHA-256，禁止加载".into());
+        }
+        let mut resp = self
             .http
             .get(&url)
             .timeout(Duration::from_secs(12))
@@ -615,10 +919,29 @@ impl PackManager {
         if !resp.status().is_success() {
             return Err(format!("自定义资源清单返回 HTTP {}", resp.status()));
         }
-        let parsed: RemotePackManifest = resp
-            .json()
-            .await
+        const MANIFEST_LIMIT: usize = 1024 * 1024;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("读取自定义资源清单失败: {e}"))? {
+            if bytes.len().saturating_add(chunk.len()) > MANIFEST_LIMIT {
+                return Err("自定义资源清单超过 1MiB 限制".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if !hex::encode(Sha256::digest(&bytes)).eq_ignore_ascii_case(&cfg.custom_manifest_sha256) {
+            return Err("自定义资源清单 SHA-256 与可信值不符".into());
+        }
+        let parsed: RemotePackManifest = serde_json::from_slice(&bytes)
             .map_err(|e| format!("解析自定义资源清单 JSON 失败: {e}"))?;
+        let mut ids = std::collections::HashSet::new();
+        for def in &parsed.packs {
+            validate_trusted_definition(def)?;
+            if !ids.insert(def.id.clone()) { return Err("自定义资源清单存在重复包名".into()); }
+        }
+        // Do not install a response from an old manifest when user config changes in flight.
+        let active = self.get_config();
+        if active.custom_manifest_url != url || active.custom_manifest_sha256 != cfg.custom_manifest_sha256 {
+            return Err("资源清单配置已更新，请重新加载".into());
+        }
         let n = parsed.packs.len();
         if let Ok(mut r) = self.remote_packs.write() {
             *r = parsed.packs;
@@ -631,7 +954,8 @@ impl PackManager {
         let prog_map = self.progress.read().ok().map(|g| g.clone()).unwrap_or_default();
         defs.into_iter()
             .map(|def| {
-                let dir = self.resolve_pack_dir(&def.install_target);
+                let dir=self.display_asset_root(&def);
+                let runtime_verified=self.verified_runtime_hint(&def.id);
                 let mut installed_files = 0usize;
                 let mut installed_bytes = 0u64;
                 for a in &def.assets {
@@ -647,6 +971,10 @@ impl PackManager {
                     || dir.join("manifest.sha256").is_file();
                 let total_files = def.assets.len();
                 let installed = total_files > 0 && installed_files == total_files;
+                let new_install_allowed = validate_trusted_definition(&def).is_ok();
+                let trust_status = if installed {
+                    if runtime_verified {"trusted_verified"} else if new_install_allowed {"pinned_unverified"} else {"legacy_unverified"}
+                } else if installed_files > 0 { "incomplete" } else { "missing" };
                 PackStatusView {
                     id: def.id.clone(),
                     name: def.name,
@@ -662,6 +990,9 @@ impl PackManager {
                     total_files,
                     installed_bytes,
                     has_manifest,
+                    trust_status: trust_status.to_string(),
+                    new_install_allowed,
+                    runtime_verified,
                     progress: prog_map.get(&def.id).cloned(),
                 }
             })
@@ -803,53 +1134,55 @@ impl PackManager {
 
     /// Starts an asynchronous background streaming download for `pack_id` with automatic mirror failover.
     pub fn start_install(&self, pack_id: &str) -> Result<PackInstallProgress, String> {
+        self.start_install_inner(pack_id,None)
+    }
+
+    fn start_install_inner(&self,pack_id:&str,restore_from:Option<PathBuf>)->Result<PackInstallProgress,String>{
         let def = self
             .find_definition(pack_id)
             .ok_or_else(|| format!("未知资源包: {pack_id}"))?;
-
-        if let Ok(g) = self.progress.read() {
-            if let Some(cur) = g.get(pack_id) {
-                if cur.status == "downloading" || cur.status == "verifying" {
-                    return Ok(cur.clone());
-                }
-            }
+        // Refuse unpinned downloads and updates before any I/O or background task.
+        validate_trusted_definition(&def)?;
+        // Do not require an old user cache to be writable or safe; a fresh
+        // isolated generation is the only install destination.
+        let mut progress=self.progress.write().map_err(|_|"无法进入核验队列")?;
+        if let Some(cur)=progress.get(&def.id){
+            if matches!(cur.status.as_str(),"downloading"|"verifying"|"merging"|"extracting"){return Ok(cur.clone());}
         }
-
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut c) = self.cancels.write() {
-            c.insert(pack_id.to_string(), cancel_flag.clone());
-        }
+        let cancel_flag=Arc::new(AtomicBool::new(false));
+        self.cancels.write().map_err(|_|"无法建立取消状态")?.insert(def.id.clone(),cancel_flag.clone());
+        let cached_only=restore_from.is_some();
 
         let initial = PackInstallProgress {
             pack_id: def.id.clone(),
-            status: "downloading".into(),
+            status: if cached_only{"verifying"}else{"downloading"}.into(),
             current_file: def
                 .assets
                 .first()
                 .map(|a| a.rel_path.clone())
                 .unwrap_or_default(),
-            active_mirror: "正在选择最优线路…".into(),
+            active_mirror: "核对可信源与本地缓存…".into(),
             files_done: 0,
             files_total: def.assets.len(),
             downloaded_bytes: 0,
             total_bytes: def.approx_total_bytes,
             speed_bps: 0,
-            message: format!("准备下载 {}…", def.name),
+            message: if cached_only{format!("后台核验已安装的 {}（不联网）…",def.name)}else{format!("准备下载 {}…",def.name)},
             error: None,
         };
-        self.set_progress(initial.clone());
-
+        progress.insert(def.id.clone(),initial.clone());drop(progress);
         let mgr = self.clone();
         tokio::spawn(async move {
-            mgr.run_install_task(def, cancel_flag).await;
+            mgr.run_install_task(def, cancel_flag, restore_from).await;
         });
 
         Ok(initial)
     }
 
     pub fn cancel_install(&self, pack_id: &str) -> bool {
+        let id=self.find_definition(pack_id).map(|d|d.id).unwrap_or_else(||pack_id.to_string());
         if let Ok(c) = self.cancels.read() {
-            if let Some(flag) = c.get(pack_id) {
+            if let Some(flag) = c.get(&id) {
                 flag.store(true, Ordering::SeqCst);
                 return true;
             }
@@ -857,188 +1190,79 @@ impl PackManager {
         false
     }
 
-    pub fn uninstall_pack(&self, pack_id: &str) -> Result<usize, String> {
-        let def = self
-            .find_definition(pack_id)
-            .ok_or_else(|| format!("未知资源包: {pack_id}"))?;
-        let dir = self.resolve_pack_dir(&def.install_target);
-
-        // Protect shared runtime assets (e.g. VapourSynth / VS-ORT / vsmlrt.py shared between RIFE and L4 SR)
-        // that are still referenced by another installed pack in the same install_target.
-        let mut protected_rel_paths = std::collections::HashSet::new();
-        let mut sibling_installed = std::collections::HashSet::new();
-        for other in self.all_definitions() {
-            if other.id == def.id || other.install_target != def.install_target {
-                continue;
-            }
-            let other_manifest = dir.join(manifest_filename(&other.id));
-            if other_manifest.is_file() {
-                sibling_installed.insert(other.id.clone());
-                for oa in &other.assets {
-                    protected_rel_paths.insert(oa.rel_path.clone());
-                }
-            }
-        }
-
-        let mut removed = 0usize;
-        for a in &def.assets {
-            if protected_rel_paths.contains(&a.rel_path) {
-                continue;
-            }
-            let p = dir.join(&a.rel_path);
-            if p.is_file() && std::fs::remove_file(&p).is_ok() {
-                removed += 1;
-            }
-            let part = part_path(&p);
-            let _ = std::fs::remove_file(&part);
-            if def.id == "ffmpeg-core" && a.extract_to.as_deref() == Some("ffmpeg") {
-                let _ = std::fs::remove_dir_all(dir.join("ffmpeg"));
-                removed += 1;
-            } else if def.id == "whisper-ai-sub" && a.extract_to.as_deref() == Some("whisper") {
-                let _ = std::fs::remove_dir_all(dir.join("whisper"));
-                removed += 1;
-            }
-        }
-        // Clean extracted runtime directories & normalized model copies owned by each pack.
-        let vs_dir = dir.join("vapoursynth");
-        let plugins = vs_dir.join("vs-plugins");
-        if def.id == "native-mpv-gpu" {
-            let mpv_dir = dir.join("mpv");
-            if mpv_dir.exists() && std::fs::remove_dir_all(&mpv_dir).is_ok() {
-                removed += 1;
-            }
-        } else if def.id == "ai-sr-rife-dml" {
-            for rel in [
-                "models/rife_v4.25_lite.onnx",
-                "models/animejanai_x2.onnx",
-                "models/span_x2_fp16.onnx",
-                "models/real_esrgan_x2.onnx",
-                "scripts/vsmlrt.py",
-                "scripts/rife_60fps.vpy",
-                "scripts/sr_l4_span.vpy",
-                "scripts/sr_l4_realesrgan.vpy",
-                "scripts/sr_l4_animejanai.vpy",
-            ] {
-                let p = dir.join(rel);
-                if p.is_file() && std::fs::remove_file(&p).is_ok() {
-                    removed += 1;
-                }
-            }
-            if !sibling_installed.contains("nvidia-tensorrt-pro") {
-                if vs_dir.exists() && std::fs::remove_dir_all(&vs_dir).is_ok() {
-                    removed += 1;
-                }
-            } else {
-                for sub in ["vsort", "vsov", "models"] {
-                    let sd = plugins.join(sub);
-                    if sd.exists() {
-                        let _ = std::fs::remove_dir_all(&sd);
-                        removed += 1;
-                    }
-                }
-                for f in ["vsort.dll", "vsov.dll", "vsncnn.dll"] {
-                    let fp = plugins.join(f);
-                    if fp.is_file() && std::fs::remove_file(&fp).is_ok() {
-                        removed += 1;
-                    }
-                }
-            }
-        } else if def.id == "nvidia-tensorrt-pro" {
-            for f in ["vstrt.dll", "vstrt_rtx.dll"] {
-                let fp = plugins.join(f);
-                if fp.is_file() && std::fs::remove_file(&fp).is_ok() {
-                    removed += 1;
-                }
-            }
-            for sd in [
-                plugins.join("vstrt"),
-                plugins.join("vsmlrt-cuda"),
-                dir.join("trt_cache"),
-            ] {
-                if sd.exists() && std::fs::remove_dir_all(&sd).is_ok() {
-                    removed += 1;
-                }
-            }
-            if !sibling_installed.contains("ai-sr-rife-dml") && vs_dir.exists() {
-                let _ = std::fs::remove_dir_all(&vs_dir);
-                removed += 1;
-            }
-        }
-        // Always sweep retired legacy inpaint/staging leftovers so upgrades never leave GBs behind.
-        let runtime_dir = dir.join("runtime");
-        if runtime_dir.exists() && std::fs::remove_dir_all(&runtime_dir).is_ok() {
-            removed += 1;
-        }
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                let p = e.path();
-                if p.is_dir() && name.starts_with(".biro_stage_") {
-                    let _ = std::fs::remove_dir_all(&p);
-                } else if p.is_file()
-                    && matches!(
-                        name.as_str(),
-                        "manifest.ai-inpaint-pro.sha256"
-                            | "manifest.migan-roi-onnx.sha256"
-                            | "manifest.lama-roi-onnx.sha256"
-                            | "manifest.rife-lite-onnx.sha256"
-                            | "manifest.sr-l4-onnx.sha256"
-                    )
-                {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-        }
-        let mpath = dir.join(manifest_filename(&def.id));
-        let _ = std::fs::remove_file(&mpath);
-        if let Ok(mut p) = self.progress.write() {
-            p.remove(pack_id);
-        }
-        Ok(removed)
+    pub fn uninstall_pack(&self,pack_id:&str)->Result<usize,String>{
+        let def=self.find_definition(pack_id).ok_or_else(||format!("未知资源包: {pack_id}"))?;
+        self.cancel_install(&def.id);
+        // Disable future cache restoration as well as the in-memory receipt.
+        // Never remove previous installed/downloaded runtime files.
+        let mut runtime=self.verified_runtime.write().map_err(|_|"运行时停用失败")?;
+        let revoked=runtime.remove(&def.id).is_some();
+        let path=self.restore_intent_path(&def.id);
+        let intent_result=if let Ok(m)=std::fs::symlink_metadata(&path){
+            if !m.is_file()||unsafe_link(&m){Ok(())} // startup also ignores this invalid marker
+            else{std::fs::remove_file(&path).map_err(|e|format!("已停用本次会话，但无法清除重启意图: {e}"))}
+        }else{Ok(())};
+        drop(runtime);
+        if let Ok(mut p)=self.progress.write(){p.remove(&def.id);}
+        if matches!(def.id.as_str(),"native-mpv-gpu"|"ai-sr-rife-dml"|"nvidia-tensorrt-pro"){crate::stop_native_mpv();}
+        intent_result?;
+        Ok(usize::from(revoked))
     }
 
     pub fn verify_pack(&self, pack_id: &str) -> Result<PackVerifyReport, String> {
         let def = self
             .find_definition(pack_id)
             .ok_or_else(|| format!("未知资源包: {pack_id}"))?;
-        let dir = self.resolve_pack_dir(&def.install_target);
+        let dir=self.display_asset_root(&def);
         let mpath = dir.join(manifest_filename(&def.id));
         let expected_map = parse_sha256_manifest(&mpath);
 
+        validate_definition_paths(&def)?;
         let mut verified_files = 0usize;
+        let mut integrity_verified_files = 0usize;
+        let mut unpinned_files = Vec::new();
         let mut missing_files = Vec::new();
         let mut mismatched_files = Vec::new();
 
         for a in &def.assets {
-            let p = dir.join(&a.rel_path);
+            let p = scoped_install_path(&dir, &a.rel_path)?;
             if !p.is_file() {
                 missing_files.push(a.rel_path.clone());
                 continue;
             }
-            let expected = a
-                .expected_sha256
-                .as_deref()
-                .or_else(|| expected_map.get(&a.rel_path).map(|s| s.as_str()));
-            if let Some(hex_hash) = expected {
+            if let Some(hex_hash) = a.expected_sha256.as_deref().filter(|h| valid_sha256(h)) {
                 match verify_pack_sha256(&p, hex_hash) {
-                    Ok(true) => verified_files += 1,
+                    Ok(true) => { verified_files += 1; integrity_verified_files += 1; }
                     _ => mismatched_files.push(a.rel_path.clone()),
                 }
-            } else if std::fs::metadata(&p)
-                .map(|m| m.len() >= a.min_bytes.max(1))
-                .unwrap_or(false)
-            {
-                verified_files += 1;
             } else {
-                mismatched_files.push(a.rel_path.clone());
+                unpinned_files.push(a.rel_path.clone());
+                // A locally written manifest only reports integrity against a prior copy,
+                // not whether its source was trusted.
+                if let Some(local) = expected_map.get(&a.rel_path).filter(|h| valid_sha256(h)) {
+                    match verify_pack_sha256(&p, local) {
+                        Ok(true) => integrity_verified_files += 1,
+                        _ => mismatched_files.push(a.rel_path.clone()),
+                    }
+                }
             }
         }
 
-        let ok = missing_files.is_empty() && mismatched_files.is_empty();
+        let ok = !def.assets.is_empty() && unpinned_files.is_empty() && missing_files.is_empty() && mismatched_files.is_empty();
+        let runtime_verified=ok&&self.active_seal(&def.id).is_some_and(|seal|seal.root()==dir&&seal.verify_scope(Path::new("")).is_ok());
+        if !runtime_verified&&self.verified_runtime_hint(&def.id){if let Ok(mut m)=self.verified_runtime.write(){m.remove(&def.id);}}
+        let trust_status = if ok { "trusted_verified" }
+            else if !mismatched_files.is_empty() { "invalid" }
+            else if !missing_files.is_empty() { "incomplete" }
+            else { "legacy_unverified" };
         Ok(PackVerifyReport {
             pack_id: def.id,
             ok,
             verified_files,
+            integrity_verified_files,
+            runtime_verified,
+            trust_status: trust_status.to_string(),
+            unpinned_files,
             missing_files,
             mismatched_files,
             manifest_path: mpath.to_string_lossy().to_string(),
@@ -1113,10 +1337,12 @@ impl PackManager {
         }
     }
 
-    async fn run_install_task(&self, def: PackDefinition, cancel: Arc<AtomicBool>) {
-        let cfg = self.get_config();
-        let dir = self.resolve_pack_dir(&def.install_target);
-        if let Err(e) = std::fs::create_dir_all(&dir) {
+    async fn run_install_task(&self, def: PackDefinition, cancel: Arc<AtomicBool>,restore_from:Option<PathBuf>) {
+        let Ok(_permit)=self.install_gate.acquire().await else{return;};
+        let cfg=self.get_config();
+        let dir=match self.clean_generation(&def.id){
+            Ok(path)=>path,
+            Err(e)=>{
             self.set_progress(PackInstallProgress {
                 pack_id: def.id,
                 status: "failed".into(),
@@ -1131,9 +1357,10 @@ impl PackManager {
                 error: Some(e.to_string()),
             });
             return;
-        }
+            }
+        };
 
-        let probes = self.last_mirror_probes();
+        let _restore_stage=restore_from.as_ref().map(|_|OwnedRestoreStage{path:dir.clone(),parent:self.verified_runtime_base()});
         let protected_paths = self.protected_asset_paths_for_other_packs(&dir, &def);
         let mut newly_written_files: Vec<PathBuf> = Vec::new();
         let mut manifest_lines: Vec<(String, String)> = Vec::new();
@@ -1159,7 +1386,19 @@ impl PackManager {
                 return;
             }
 
-            let dst = dir.join(&asset.rel_path);
+            let dst = match scoped_install_path(&dir, &asset.rel_path) {
+                Ok(path) => path,
+                Err(error) => {
+                    self.set_progress(PackInstallProgress {
+                        pack_id: def.id.clone(), status: "failed".into(),
+                        current_file: asset.rel_path.clone(), active_mirror: String::new(),
+                        files_done: idx, files_total, downloaded_bytes: completed_bytes,
+                        total_bytes: def.approx_total_bytes, speed_bps: 0,
+                        message: "资源路径安全检查失败".into(), error: Some(error),
+                    });
+                    return;
+                }
+            };
             if let Some(parent) = dst.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
@@ -1167,41 +1406,39 @@ impl PackManager {
             let mut last_err = String::from("未配置可用下载线路");
             let mut asset_hash: Option<String> = None;
             let mut asset_size: u64 = 0;
-            let mut reused_local = false;
 
-            // Reuse already-installed valid shared components (e.g. VapourSynth + VS-ORT shared by RIFE & L4 SR)
-            if let Ok(meta) = std::fs::metadata(&dst) {
-                if meta.is_file() && meta.len() >= asset.min_bytes.max(1) {
-                    if let Ok(existing_sha) = compute_file_sha256(&dst) {
-                        let sha_ok = asset
-                            .expected_sha256
-                            .as_deref()
-                            .map(|exp| existing_sha.eq_ignore_ascii_case(exp.trim()))
-                            .unwrap_or(true);
-                        if sha_ok {
-                            asset_hash = Some(existing_sha);
-                            asset_size = meta.len();
-                            reused_local = true;
-                            self.set_progress(PackInstallProgress {
-                                pack_id: def.id.clone(),
-                                status: "verifying".into(),
-                                current_file: asset.rel_path.clone(),
-                                active_mirror: "复用本地已安装共享组件".into(),
-                                files_done: idx,
-                                files_total,
-                                downloaded_bytes: completed_bytes + asset_size,
-                                total_bytes: def.approx_total_bytes.max(completed_bytes + asset_size),
-                                speed_bps: 0,
-                                message: format!("已复用本地共享组件 {}", asset.rel_path),
-                                error: None,
-                            });
-                        }
-                    }
-                }
+
+            // SHA of source and copied destination are both mandatory. Run the
+            // disk/CPU work on the blocking pool (one install-gate permit holds),
+            // never on HTTP worker threads. The result is the already verified
+            // exact hash of our immutable fresh staged object; no third duplicate
+            // hash until final enrollment/execution rechecks.
+            self.set_progress(PackInstallProgress {
+                pack_id:def.id.clone(),status:"verifying".into(),current_file:asset.rel_path.clone(),
+                active_mirror:"本地缓存核验".into(),files_done:idx,files_total,downloaded_bytes:completed_bytes,
+                total_bytes:def.approx_total_bytes.max(completed_bytes),speed_bps:0,
+                message:format!("正在核对本地可信资源 {}",asset.rel_path),error:None,
+            });
+            let manager=self.clone();let task_def=def.clone();let task_asset=asset.clone();let task_dst=dst.clone();
+            if let Ok(Some((hash,size)))=tokio::task::spawn_blocking(move||manager.copy_verified_source(&task_def,&task_asset,&task_dst)).await{
+                asset_hash=Some(hash);asset_size=size;
+                self.set_progress(PackInstallProgress {
+                    pack_id:def.id.clone(),status:"verifying".into(),current_file:asset.rel_path.clone(),
+                    active_mirror:"已核验本地组件".into(),files_done:idx,files_total,
+                    downloaded_bytes:completed_bytes+asset_size,total_bytes:def.approx_total_bytes.max(completed_bytes+asset_size),
+                    speed_bps:0,message:format!("已复用本地可信组件 {}",asset.rel_path),error:None,
+                });
+            }
+            if cancel.load(Ordering::SeqCst){
+                self.cleanup_failed_install(&dir,&def,&newly_written_files);
+                self.set_progress(PackInstallProgress{pack_id:def.id,status:"cancelled".into(),current_file:String::new(),active_mirror:String::new(),files_done:idx,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:"已取消核验安装".into(),error:None});
+                return;
             }
 
-            if asset_hash.is_none() {
-                let candidates = build_candidate_urls(asset, &cfg, &probes);
+            if asset_hash.is_none() && restore_from.is_some(){
+                last_err="历史本地缓存缺失或发布摘要不匹配；后台核验不会联网，请手动核验安装".into();
+            } else if asset_hash.is_none() {
+                let candidates = trusted_asset_urls(asset);
                 for (mirror_label, url) in &candidates {
                     if cancel.load(Ordering::SeqCst) {
                         break;
@@ -1275,27 +1512,10 @@ impl PackManager {
                     manifest_lines.push((h, asset.rel_path.clone()));
                     if let Some(extract_rel) = asset.extract_to.as_deref().filter(|s| !s.trim().is_empty()) {
                         let target_dir = dir.join(extract_rel);
-                        let skip_reextract = reused_local
-                            && (((extract_rel == "vapoursynth"
-                                || extract_rel == "vapoursynth/vs-plugins")
-                                && self.has_vapoursynth_runtime())
-                                || (extract_rel == "runtime"
-                                    && self.find_onnxruntime_dll().is_some()));
+                        let skip_reextract = false; // each generation is extracted afresh
                         if !skip_reextract {
-                            // Stop any active embedded mpv.exe before overwriting mpv / VapourSynth / FFmpeg files
-                            // so Windows never refuses with `Can't unlink already-existing object: Permission denied`.
-                            if matches!(
-                                def.id.as_str(),
-                                "native-mpv-gpu"
-                                    | "ai-sr-rife-dml"
-                                    | "nvidia-tensorrt-pro"
-                                    | "rife-lite-onnx"
-                                    | "sr-l4-onnx"
-                                    | "ffmpeg-core"
-                            ) {
-                                crate::stop_native_mpv();
-                                tokio::time::sleep(Duration::from_millis(180)).await;
-                            }
+                            // A clean sealed generation never overwrites live runtime files.
+                            // Preserve current playback while a new pack deploys.
                             self.set_progress(PackInstallProgress {
                                 pack_id: def.id.clone(),
                                 status: "extracting".into(),
@@ -1383,8 +1603,6 @@ impl PackManager {
 
         // Assemble and safely extract multi-volume `.7z.001` + `.7z.002` TensorRT runtime archive
         if def.id == "nvidia-tensorrt-pro" {
-            crate::stop_native_mpv();
-            tokio::time::sleep(Duration::from_millis(180)).await;
             let p1 = dir.join("downloads/vsmlrt-windows-x64-tensorrt.v15.16.7z.001");
             let p2 = dir.join("downloads/vsmlrt-windows-x64-tensorrt.v15.16.7z.002");
             let target_plugins = dir.join("vapoursynth").join("vs-plugins");
@@ -1468,11 +1686,25 @@ impl PackManager {
             let _ = std::fs::write(dir.join("manifest.sha256"), &manifest_body);
         }
 
-        if def.id == "native-mpv-gpu" || def.id == "shaders-pro" {
-            self.ensure_bundled_shaders();
+        if def.id=="native-mpv-gpu"||def.id=="shaders-pro"{
+            if let Err(e)=Self::write_compiled_shaders(&dir){
+                self.set_progress(PackInstallProgress{pack_id:def.id,status:"failed".into(),current_file:String::new(),active_mirror:String::new(),files_done:files_total,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:"内置着色器部署失败".into(),error:Some(e)});
+                return;
+            }
         }
 
-        if def.generate_vpy {
+        if def.id=="ai-sr-rife-dml" {
+            if def.version!=R73_DML_VERSION{
+                self.set_progress(PackInstallProgress{pack_id:def.id,status:"failed".into(),current_file:String::new(),active_mirror:String::new(),files_done:files_total,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:"AI运行时版本未获实际验证".into(),error:Some("需要固定R73发布定义".into())});
+                return;
+            }
+            let stage_dir=dir.clone();
+            let result=tokio::task::spawn_blocking(move||compose_r73_dml_runtime(&stage_dir)).await.map_err(|e|e.to_string()).and_then(|r|r);
+            if let Err(e)=result{
+                self.set_progress(PackInstallProgress{pack_id:def.id,status:"failed".into(),current_file:String::new(),active_mirror:String::new(),files_done:files_total,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:"R73可信运行目录组装失败".into(),error:Some(e)});
+                return;
+            }
+        } else if def.generate_vpy {
             normalize_vapoursynth_layout(&dir);
             let scripts_dir = dir.join("scripts");
             let _ = std::fs::create_dir_all(&scripts_dir);
@@ -1504,6 +1736,14 @@ impl PackManager {
             }
         }
 
+        self.set_progress(PackInstallProgress{pack_id:def.id.clone(),status:"verifying".into(),current_file:String::new(),active_mirror:"隔离运行目录".into(),files_done:files_total,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:"正在核验运行目录文件".into(),error:None});
+        let mgr=self.clone();let task_def=def.clone();let task_dir=dir.clone();let task_cancel=cancel.clone();let prior=restore_from.clone();
+        let result=tokio::task::spawn_blocking(move||mgr.register_verified_install(&task_def,&task_dir,&task_cancel,prior.as_deref()))
+            .await.map_err(|e|format!("后台核验任务失败: {e}")).and_then(|result|result);
+        if let Err(e)=result{
+            self.set_progress(PackInstallProgress{pack_id:def.id,status:if cancel.load(Ordering::SeqCst){"cancelled"}else{"failed"}.into(),current_file:String::new(),active_mirror:String::new(),files_done:files_total,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:"运行时可信部署未通过".into(),error:Some(e)});
+            return;
+        }
         self.set_progress(PackInstallProgress {
             pack_id: def.id.clone(),
             status: "completed".into(),
@@ -1514,7 +1754,7 @@ impl PackManager {
             downloaded_bytes: completed_bytes,
             total_bytes: completed_bytes,
             speed_bps: 0,
-            message: format!("{} 安装完成并已通过完整性校验", def.name),
+            message: if restore_from.is_some(){format!("{} 本地重新核验通过，保留既有运行目录",def.name)}else{format!("{} 来源核验与隔离部署完成；运行前重新核验，实际能力待测试",def.name)},
             error: None,
         });
     }
@@ -1751,6 +1991,100 @@ impl PackManager {
 
         Ok((sha_hex, written))
     }
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn safe_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > 512 || path.contains('\\') || path.contains(':') || path.starts_with('/') {
+        return false;
+    }
+    path.split('/').all(|part| {
+        let upper = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+        !part.is_empty() && part != "." && part != ".."
+            && !part.ends_with(' ') && !part.ends_with('.')
+            && !part.chars().any(|c| c.is_control() || matches!(c,'<' | '>' | '"' | '|' | '?' | '*'))
+            && !matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            && !upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT"))
+                .is_some_and(|suffix| matches!(suffix, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+    })
+}
+
+fn scoped_install_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if !safe_relative_path(rel) { return Err("非法资源目标路径".into()); }
+    let mut path = root.to_path_buf();
+    if std::fs::symlink_metadata(&path).ok().is_some_and(|m| unsafe_link(&m)) {
+        return Err("资源目录是文件系统链接，禁止部署".into());
+    }
+    for part in rel.split('/') {
+        path.push(part);
+        if std::fs::symlink_metadata(&path).ok().is_some_and(|m| unsafe_link(&m)) {
+            return Err("资源目标路径包含文件系统链接，禁止部署".into());
+        }
+    }
+    Ok(path)
+}
+
+fn validate_definition_paths(def: &PackDefinition) -> Result<(), String> {
+    if def.id.is_empty() || def.id.len() > 80 || !def.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err("不合法的资源包标识".into());
+    }
+    if !matches!(def.install_target.as_str(), "enhancer" | "shaders") || def.assets.is_empty() || def.assets.len() > 128 {
+        return Err("不合法的资源包安装范围".into());
+    }
+    let mut paths = std::collections::HashSet::new();
+    for asset in &def.assets {
+        if !safe_relative_path(&asset.rel_path)
+            || !paths.insert(asset.rel_path.to_ascii_lowercase())
+            || asset.extract_to.as_ref().is_some_and(|p| !safe_relative_path(p)) {
+            return Err(format!("资源目标路径非法或重复: {}", asset.rel_path));
+        }
+    }
+    Ok(())
+}
+
+fn official_pack_host(host:&str)->bool{
+    let h=host.to_ascii_lowercase();
+    matches!(h.as_str(),"github.com"|"raw.githubusercontent.com"|"release-assets.githubusercontent.com"|"objects.githubusercontent.com"|"www.python.org"|"python.org"|"huggingface.co")
+        ||h.ends_with(".hf.co")||h.ends_with(".xethub.hf.co")
+}
+fn trusted_asset_urls(asset:&PackAssetSpec)->Vec<(String,String)>{
+    let url=match asset.source_kind{
+        AssetSourceKind::GithubRepoFile=>{
+            let Some((repo,tail))=asset.source_spec.split_once('@')else{return Vec::new();};
+            let Some((rev,file))=tail.split_once('/')else{return Vec::new();};
+            if rev.len()!=40||!rev.bytes().all(|b|b.is_ascii_hexdigit())||repo.split('/').count()!=2||file.is_empty(){
+                return Vec::new();
+            }
+            format!("https://raw.githubusercontent.com/{repo}/{rev}/{file}")
+        }
+        AssetSourceKind::DirectUrl=>asset.source_spec.clone(),
+        // This legacy format resolves mutable main. Use a fixed-commit
+        // HTTPS DirectUrl with upstream LFS SHA-256 for approved model assets.
+        AssetSourceKind::HuggingFaceFile=>return Vec::new(),
+    };
+    let Ok(parsed)=reqwest::Url::parse(&url)else{return Vec::new();};
+    let Some(host)=parsed.host_str()else{return Vec::new();};
+    if parsed.scheme()!="https"||!official_pack_host(host)||!parsed.username().is_empty()||parsed.password().is_some()
+        ||parsed.query().is_some()||parsed.fragment().is_some()||parsed.path().contains("/latest/")
+        ||parsed.path().contains("/resolve/main/")||parsed.path().contains("/resolve/master/"){
+        return Vec::new();
+    }
+    vec![("官方固定发布源".into(),url)]
+}
+
+fn validate_trusted_definition(def: &PackDefinition) -> Result<(), String> {
+    if def.id=="ai-sr-rife-dml"&&!cfg!(target_os="windows"){return Err("R73 DirectML 仅用于 Windows 桌面可选扩展".into());}
+    validate_definition_paths(def)?;
+    for asset in &def.assets {
+        if !asset.expected_sha256.as_deref().is_some_and(valid_sha256) {
+            return Err(format!("资源 {} 缺少独立可信 SHA-256；已阻止新安装/更新，现有文件仅标为未验证", asset.rel_path));
+        }
+        if trusted_asset_urls(asset).is_empty(){return Err(format!("资源 {} 缺少官方 HTTPS 固定发布地址",asset.rel_path));}
+    }
+    Ok(())
 }
 
 fn compute_file_sha256(path: &Path) -> Result<String, std::io::Error> {
@@ -2065,8 +2399,23 @@ fn find_file_recursive(root: &Path, filename: &str, max_depth: usize) -> Option<
     None
 }
 
+struct OwnedRestoreStage{path:PathBuf,parent:PathBuf}
+impl Drop for OwnedRestoreStage{
+    fn drop(&mut self){
+        if self.path.parent()!=Some(self.parent.as_path()){return;}
+        let Ok(m)=std::fs::symlink_metadata(&self.path)else{return;};
+        if !m.is_dir()||unsafe_link(&m){return;}
+        let Ok(target)=self.path.canonicalize()else{return;};
+        let Ok(parent)=self.parent.canonicalize()else{return;};
+        if target.parent()!=Some(parent.as_path()){return;}
+        clear_readonly_recursive(&target);
+        let _=std::fs::remove_dir_all(&target);
+    }
+}
+
 fn clear_readonly_recursive(path: &Path) {
-    if let Ok(meta) = std::fs::metadata(path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if unsafe_link(&meta) { return; }
         let mut perms = meta.permissions();
         if perms.readonly() {
             perms.set_readonly(false);
@@ -2113,15 +2462,6 @@ fn replace_file_safely(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
 
-    // If destination is still held open by an existing process/scanner but has identical byte size,
-    // treat it as already up-to-date rather than aborting extraction of the whole pack.
-    if let (Ok(sm), Ok(dm)) = (std::fs::metadata(src), std::fs::metadata(dst)) {
-        if sm.is_file() && dm.is_file() && sm.len() == dm.len() && sm.len() > 0 {
-            let _ = std::fs::remove_file(src);
-            return Ok(());
-        }
-    }
-
     Err(format!(
         "写入 {} 失败: {}",
         dst.display(),
@@ -2131,12 +2471,25 @@ fn replace_file_safely(src: &Path, dst: &Path) -> Result<(), String> {
     ))
 }
 
+fn unsafe_link(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() { return true; }
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 { return true; } // reparse point
+    }
+    false
+}
+
 fn merge_dir_safely(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
     let rd = std::fs::read_dir(src_dir).map_err(|e| format!("读取临时解压目录失败: {e}"))?;
     for entry in rd.flatten() {
         let sp = entry.path();
         let dp = dst_dir.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&sp).map_err(|e| e.to_string())?;
+        if unsafe_link(&meta) || std::fs::symlink_metadata(&dp).ok().is_some_and(|m| unsafe_link(&m)) {
+            return Err("归档包含链接或目标路径是链接，禁止部署".into());
+        }
         if sp.is_dir() {
             merge_dir_safely(&sp, &dp)?;
         } else if sp.is_file() {
@@ -2146,7 +2499,191 @@ fn merge_dir_safely(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+const ARCHIVE_MEMBER_LIMIT: usize = 100_000;
+const ARCHIVE_FILE_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+const ARCHIVE_TOTAL_LIMIT: u64 = 24 * 1024 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct ArchiveManifest {
+    files: std::collections::BTreeMap<String, u64>,
+    dirs: std::collections::BTreeSet<String>,
+}
+
+fn archive_rows(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    // Do not trim actual names: reject unsafe whitespace/path bytes, not decode locale text.
+    bytes.strip_suffix(b"\n").unwrap_or(bytes).split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+}
+
+fn archive_detail_size(prefix: &[u8]) -> Result<u64, String> {
+    // BSD tar on Windows prints locale-dependent date bytes (e.g. GBK 月).
+    // GNU/BSD numeric fields are ASCII. ONLY decode the unambiguously selected size token.
+    let mut tokens = prefix.split(|b| b.is_ascii_whitespace()).filter(|v| !v.is_empty());
+    let mode = tokens.next().ok_or("缺少归档成员类型")?;
+    if mode.len() < 10 || !matches!(mode[0], b'-' | b'd') {
+        return Err("归档包含非普通文件/目录条目，禁止部署".into());
+    }
+    let second = tokens.next().ok_or("缺少归档成员属性")?;
+    let size = if second.contains(&b'/') { // GNU tar: mode owner/group size ...
+        tokens.next()
+    } else { // BSD tar: mode links owner group size ...
+        if second.is_empty() || !second.iter().all(u8::is_ascii_digit) {
+            return Err("无法确认归档成员清单格式".into());
+        }
+        tokens.nth(2)
+    }.ok_or("缺少归档成员大小")?;
+    if size.is_empty() || !size.iter().all(u8::is_ascii_digit) {
+        return Err("归档成员大小格式无效".into());
+    }
+    let size = std::str::from_utf8(size).map_err(|_| "归档成员大小编码无效")?
+        .parse::<u64>().map_err(|_| "归档成员大小超出限制")?;
+    if size > ARCHIVE_FILE_LIMIT { return Err("归档单个文件超出大小限制".into()); }
+    Ok(size)
+}
+
+fn validate_archive_listing(names: &str, detail: &[u8]) -> Result<ArchiveManifest, String> {
+    let mut manifest = ArchiveManifest::default();
+    let mut canonical = std::collections::BTreeMap::<String, String>::new();
+    let mut explicit = std::collections::BTreeSet::<String>::new();
+    let mut detail_rows = archive_rows(detail);
+    let mut total = 0u64;
+    for (index, raw_bytes) in archive_rows(names.as_bytes()).enumerate() {
+        if index >= ARCHIVE_MEMBER_LIMIT { return Err("归档条目超过限制".into()); }
+        let row = detail_rows.next().ok_or("归档详细清单条目不一致")?;
+        let prefix = row.strip_suffix(raw_bytes).ok_or("归档详细清单成员不一致")?;
+        if raw_bytes.is_empty() || !prefix.last().is_some_and(u8::is_ascii_whitespace) {
+            return Err("归档详细清单路径边界无效".into());
+        }
+        let kind = row.first().copied();
+        if !matches!(kind, Some(b'-' | b'd')) {
+            return Err("归档包含非普通文件/目录条目，禁止部署".into());
+        }
+        let size = archive_detail_size(prefix)?;
+        let raw = std::str::from_utf8(raw_bytes).map_err(|_| "归档清单包含非 UTF-8 路径")?;
+        let mut name = raw;
+        while let Some(relative) = name.strip_prefix("./") { name = relative; }
+        let trailing_slash = name.ends_with('/');
+        if trailing_slash { name = name.strip_suffix('/').unwrap_or(name); }
+        if (name == "." || name.is_empty()) && kind == Some(b'd') &&
+            matches!(raw, "." | "./") {
+            if !explicit.insert(String::new()) { return Err("归档包含重复根目录".into()); }
+            continue;
+        }
+        if !safe_relative_path(name) || (trailing_slash && kind != Some(b'd')) {
+            return Err("归档包含不安全路径".into());
+        }
+        if !explicit.insert(name.to_uppercase()) {
+            return Err("归档包含重复或大小写冲突的成员".into());
+        }
+        for (offset, ch) in name.char_indices() {
+            if ch != '/' { continue; }
+            let parent = &name[..offset];
+            let previous = canonical.insert(parent.to_uppercase(), parent.to_string());
+            if previous.is_some_and(|v| v != parent) || manifest.files.contains_key(parent) {
+                return Err("归档包含冲突的父目录".into());
+            }
+            manifest.dirs.insert(parent.to_string());
+            if manifest.dirs.len() + manifest.files.len() > ARCHIVE_MEMBER_LIMIT {
+                return Err("归档目录展开超过条目限制".into());
+            }
+        }
+        let previous = canonical.insert(name.to_uppercase(), name.to_string());
+        if previous.is_some_and(|v| v != name) { return Err("归档包含大小写冲突的成员".into()); }
+        match kind {
+            Some(b'd') => {
+                if manifest.files.contains_key(name) { return Err("归档目录与文件冲突".into()); }
+                manifest.dirs.insert(name.to_string());
+            }
+            Some(b'-') => {
+                if manifest.dirs.contains(name) { return Err("归档文件与目录冲突".into()); }
+                total = total.checked_add(size).ok_or("归档总大小溢出")?;
+                if total > ARCHIVE_TOTAL_LIMIT { return Err("归档解压大小超过限制".into()); }
+                manifest.files.insert(name.to_string(), size);
+            }
+            _ => unreachable!(),
+        }
+        if manifest.dirs.len() + manifest.files.len() > ARCHIVE_MEMBER_LIMIT {
+            return Err("归档目录展开超过条目限制".into());
+        }
+    }
+    if detail_rows.next().is_some() || manifest.files.is_empty() {
+        return Err("归档详细清单条目不一致或没有可部署文件".into());
+    }
+    Ok(manifest)
+}
+
+fn verify_extracted_archive(stage: &Path, expected: &ArchiveManifest) -> Result<(), String> {
+    let stage_meta = std::fs::symlink_metadata(stage).map_err(|e| e.to_string())?;
+    if unsafe_link(&stage_meta) || !stage_meta.is_dir() { return Err("解压目录不可信".into()); }
+    let mut actual = ArchiveManifest::default();
+    let mut stack = vec![(stage.to_path_buf(), String::new())];
+    while let Some((path, prefix)) = stack.pop() {
+        for entry in std::fs::read_dir(&path).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().into_string().map_err(|_| "解压路径编码无效")?;
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if !safe_relative_path(&rel) { return Err("解压路径不安全".into()); }
+            let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+            if unsafe_link(&meta) { return Err("解压结果中发现文件系统链接".into()); }
+            if meta.is_dir() && expected.dirs.contains(&rel) {
+                actual.dirs.insert(rel.clone());
+                stack.push((entry.path(), rel));
+            } else if meta.is_file() && expected.files.get(&rel) == Some(&meta.len()) {
+                actual.files.insert(rel, meta.len());
+            } else { return Err("解压结果超出归档清单或大小不匹配".into()); }
+            if actual.dirs.len() + actual.files.len() > ARCHIVE_MEMBER_LIMIT {
+                return Err("解压结果条目超过限制".into());
+            }
+        }
+    }
+    if actual.files != expected.files || actual.dirs != expected.dirs {
+        return Err("解压结果缺少预期成员".into());
+    }
+    Ok(())
+}
+
+fn trusted_system_tar()->Result<PathBuf,String>{
+    #[cfg(windows)]
+    let path=crate::pack_runtime_trust::trusted_os_search_dirs()?.into_iter().next()
+        .ok_or("系统 tar 路径不可用")?.join("tar.exe");
+    #[cfg(not(windows))]
+    let path=PathBuf::from("/usr/bin/tar");
+    let m=std::fs::symlink_metadata(&path).map_err(|e|format!("系统 tar 不可用: {e}"))?;
+    if !m.is_file()||unsafe_link(&m){return Err("系统 tar 路径不可信".into());}
+    Ok(path)
+}
+fn archive_list(archive: &Path, mode: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let tool=trusted_system_tar()?;let mut command=crate::pack_runtime_trust::verified_tool_command(&tool)?;
+    command.arg(mode).arg(archive).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)] {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().map_err(|e| format!("无法读取归档清单: {e}"))?;
+    let mut out = Vec::new();
+    let limit = 16 * 1024 * 1024;
+    let read = child.stdout.take().ok_or("归档清单输出不可用")?
+        .take(limit + 1).read_to_end(&mut out);
+    if read.is_err() || out.len() as u64 > limit {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("归档清单读取失败或超过大小限制".into());
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() { return Err("归档清单校验失败".into()); }
+    Ok(out)
+}
+
 fn extract_archive_to(archive_path: &Path, target_dir: &Path) -> Result<(), String> {
+    let names = String::from_utf8(archive_list(archive_path, "-tf")?)
+        .map_err(|_| "归档清单包含非 UTF-8 路径")?;
+    let detail = archive_list(archive_path, "-tvf")?;
+    let expected = validate_archive_listing(&names, &detail)?;
+    if std::fs::symlink_metadata(target_dir).ok().is_some_and(|m| unsafe_link(&m)) {
+        return Err("归档目标是文件系统链接，禁止部署".into());
+    }
     std::fs::create_dir_all(target_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
 
     // Extract into an isolated staging directory first, then clear Windows Read-Only flags and
@@ -2158,9 +2695,9 @@ fn extract_archive_to(archive_path: &Path, target_dir: &Path) -> Result<(), Stri
         .unwrap_or(target_dir);
     let stage_name = format!(".biro_stage_{}", uuid::Uuid::new_v4().simple());
     let stage_dir = stage_parent.join(stage_name);
-    std::fs::create_dir_all(&stage_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+    std::fs::create_dir(&stage_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
 
-    let mut cmd = std::process::Command::new("tar");
+    let tool=trusted_system_tar()?;let mut cmd=crate::pack_runtime_trust::verified_tool_command(&tool)?;
     cmd.arg("-xf").arg(archive_path).arg("-C").arg(&stage_dir);
     #[cfg(target_os = "windows")]
     {
@@ -2174,10 +2711,10 @@ fn extract_archive_to(archive_path: &Path, target_dir: &Path) -> Result<(), Stri
             let stderr = String::from_utf8_lossy(&o.stderr);
             Err(format!("tar 解压返回异常: {}", stderr.trim()))
         }
-        Ok(_) => {
+        Ok(_) => verify_extracted_archive(&stage_dir, &expected).and_then(|()| {
             clear_readonly_recursive(&stage_dir);
             merge_dir_safely(&stage_dir, target_dir)
-        }
+        }),
     };
 
     clear_readonly_recursive(&stage_dir);
@@ -2247,36 +2784,10 @@ fn post_extract_normalize(pack_id: &str, pack_root: &Path, target_dir: &Path) {
                 }
             }
         }
-    } else if pack_id == "ffmpeg-core" {
-        // Promote nested bin/ffmpeg.exe & ffprobe.exe into enhancer_dir/ffmpeg/
-        for exe in ["ffmpeg.exe", "ffprobe.exe"] {
-            if let Some(found) = find_file_recursive(target_dir, exe, 4) {
-                let dst = target_dir.join(exe);
-                if found != dst {
-                    let _ = std::fs::copy(&found, &dst);
-                }
-            }
-        }
-    } else if pack_id == "whisper-ai-sub" {
-        // Promote nested whisper-cli.exe & sibling runtime DLLs into enhancer_dir/whisper/
-        if let Some(found_cli) = find_file_recursive(target_dir, "whisper-cli.exe", 4)
-            .or_else(|| find_file_recursive(target_dir, "main.exe", 4))
-        {
-            if let Some(parent) = found_cli.parent() {
-                if parent != target_dir {
-                    if let Ok(rd) = std::fs::read_dir(parent) {
-                        for e in rd.flatten() {
-                            let p = e.path();
-                            if p.is_file() {
-                                if let Some(name) = p.file_name() {
-                                    copy_if_missing_or_diff_size(&p, &target_dir.join(name));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    } else if pack_id == "ffmpeg-core" || pack_id == "whisper-ai-sub" {
+        // Keep the verified publisher archive layout exactly once. Executable
+        // lookup uses its unique sealed nested path and rechecks the actual
+        // sibling execution directory. Never duplicate PE/DLLs into another bin.
     } else if pack_id == "nvidia-tensorrt-pro" {
         // Promote nested `vstrt.dll` + `vstrt/` (trtexec.exe & TRT/CUDA DLLs) into `vapoursynth/vs-plugins/`
         if let Some(found_vstrt) = find_file_recursive(target_dir, "vstrt.dll", 4) {
@@ -2291,9 +2802,8 @@ fn post_extract_normalize(pack_id: &str, pack_root: &Path, target_dir: &Path) {
         }
         let _ = std::fs::create_dir_all(pack_root.join("trt_cache"));
         normalize_vapoursynth_layout(pack_root);
-    } else if pack_id == "ai-sr-rife-dml" || pack_id == "rife-lite-onnx" || pack_id == "sr-l4-onnx"
-    {
-        normalize_vapoursynth_layout(pack_root);
+    } else if pack_id == "ai-sr-rife-dml" {
+        // Compose the exact R73 input manifests only after all publisher assets pass.
     }
 }
 
@@ -2325,93 +2835,173 @@ fn copy_if_missing_or_diff_size(src: &Path, dst: &Path) {
 }
 
 /// Normalizes an installed Portable VapourSynth R70 + Python 3.12.10 + VSORT DirectML runtime:
-/// - Extracts `vapoursynth/wheel/VapourSynth-70-cp312-cp312-win_amd64.whl` into `vapoursynth/`
+/// - Does not automatically extract cached archives; installs require pinned hashes.
+/// - Previously extracted layout only: `vapoursynth/wheel/VapourSynth-70-cp312-cp312-win_amd64.whl` into `vapoursynth/`
 /// - Copies `Lib/site-packages/vapoursynth.dll` -> `vapoursynth/vapoursynth.dll`
-/// - Removes `vs-plugins/vsort/onnxruntime_providers_cuda.dll` so `vsort.dll` never logs CUDA error 126
+/// - Preserves existing DLLs, including optional provider `vs-plugins/vsort/onnxruntime_providers_cuda.dll` so `vsort.dll` never logs CUDA error 126
 /// - Writes `portable.vs` marker & `python312._pth` and mirrors `scripts/vsmlrt.py` -> `vapoursynth/vsmlrt.py`
 /// - Mirrors `rife_v4.25_lite.onnx` & `animejanaiV3-HD-L3.onnx` into `models/` for legacy & status checks
-/// - Regenerates hardware-verified `.vpy` scripts (`rife_60fps.vpy`, `sr_l4_span.vpy`, `sr_l4_animejanai.vpy`)
-pub fn normalize_vapoursynth_layout(pack_root: &Path) {
+/// - Regenerates bundled `.vpy` scripts (`rife_60fps.vpy`, `sr_l4_span.vpy`, `sr_l4_animejanai.vpy`)
+pub const ARTCNN_DML_ASSETS:[(&str,&str);2]=[
+    ("models/ArtCNN_C4F16.onnx","scripts/artcnn_dml_c4f16.vpy"),
+    ("models/ArtCNN_C4F32.onnx","scripts/artcnn_dml_c4f32.vpy"),
+];
+pub fn artcnn_dml_id(s:&str)->Option<usize>{match s{"artcnn_dml_c4f16"=>Some(0),"artcnn_dml_c4f32"=>Some(1),_=>None}}
+pub const R73_DML_VERSION:&str="4.2-r73-dml-apisr-span-rife-artcnn-win";
+const R73_WHEEL:&str="r73-inputs/r73/wheel/vapoursynth-73-cp312-abi3-win_amd64.whl";
+const R73_WHEEL_SHA256:&str="f1aa9cf4d015856c1f2f42a22a9d321e02127bc78291c50e193611f91a4747b0";
+#[derive(Deserialize)]
+struct DerivedR73File{from:String,to:String,sha256:String,bytes:u64}
+
+// The small, independently checked derived models are compiled into Windows
+// only, and deployed only on an explicitly requested enhancer-pack install.
+// iOS/Android/macOS do not embed these weights or offer a Windows DML install.
+#[cfg(target_os="windows")]
+fn compiled_r73_derived_payloads()->Result<Vec<(PathBuf,&'static [u8],&'static str)>,String>{
+    let values:&[(&str,&[u8],&str)]=&[
+        ("models/span_nomosuni_x2_fp32.onnx",include_bytes!("../../../assets/models/windows-r73/span_nomosuni_x2_fp32.onnx").as_slice(),"81355ea6ffaae853582a5afc4c9f20ad4628ecc562e6ab6a6a9335b943aca7a6"),
+        ("vapoursynth/vs-plugins/models/rife_v2/rife_v4.25_lite.onnx",include_bytes!("../../../assets/models/windows-r73/rife_v4.25_lite.onnx").as_slice(),"3c70afd31871bc8c86c14c298fdedbad53ab2b1ebdb83b33ac357b327ab4f647"),
+        ("vapoursynth/licenses/BIRO-DERIVED-MODEL-PROVENANCE.json",include_bytes!("../../../assets/models/windows-r73/BIRO-DERIVED-MODEL-PROVENANCE.json").as_slice(),"ac8c700bafbfa8408b4aaf701c63ac6b3925f1a03e524cfc3b8058a904b03d1d"),
+        ("vapoursynth/licenses/RIFE-MIT-LICENSE.txt",include_bytes!("../../../assets/models/windows-r73/RIFE-MIT-LICENSE.txt").as_slice(),"7932fb49341512b959b1744a6d9cbb39e5a1ec89da438a34d0454d5d8df9fecd"),
+        ("vapoursynth/licenses/SPAN-CC-BY-4.0-NOTICE.txt",include_bytes!("../../../assets/models/windows-r73/SPAN-CC-BY-4.0-NOTICE.txt").as_slice(),"91f3c5dc5f27be9e669628406929cf32f76d10b846a1712ce610798dedd0859d"),
+    ];
+    let mut result=Vec::with_capacity(values.len());
+    for (relative,data,expected) in values{
+        if !valid_sha256(expected)||hex::encode(Sha256::digest(data))!=*expected{return Err("内置派生模型或许可证固定摘要不符".into());}
+        result.push((PathBuf::from(relative),*data,*expected));
+    }
+    Ok(result)
+}
+#[cfg(not(target_os="windows"))]
+fn compiled_r73_derived_payloads()->Result<Vec<(PathBuf,&'static [u8],&'static str)>,String>{
+    Err("R73 派生模型仅用于 Windows 桌面".into())
+}
+fn write_r73_derived_payloads(pack_root:&Path)->Result<(),String>{
+    use std::io::Write;
+    for (relative,data,hash) in compiled_r73_derived_payloads()?{
+        let dst=scoped_install_path(pack_root,relative.to_str().ok_or("派生模型路径编码无效")?)?;
+        if let Some(parent)=dst.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
+        let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&dst).map_err(|e|e.to_string())?;
+        file.write_all(data).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;drop(file);
+        if !verify_pack_sha256(&dst,hash).unwrap_or(false){return Err("派生模型/许可部署后摘要不符".into());}
+    }
+    Ok(())
+}
+
+fn compose_r73_dml_runtime(pack_root:&Path)->Result<(),String>{
+    // All top-level downloads were checked against independent publisher pins,
+    // and extracted in separate fresh subtrees. The nested wheel and each
+    // exact derived runtime member are independently checked again here.
+    let source=pack_root.join("r73-inputs");
+    let target=pack_root.join("vapoursynth");
+    if target.exists(){return Err("R73部署目标非空，拒绝合并既有运行目录".into());}
+    let wheel=scoped_install_path(pack_root,R73_WHEEL)?;
+    if !verify_pack_sha256(&wheel,R73_WHEEL_SHA256).unwrap_or(false){
+        return Err("R73嵌套ABI3 wheel摘要与官方固定归档不符".into());
+    }
+    extract_archive_to(&wheel,&source.join("wheel"))?;
+    let entries:Vec<DerivedR73File>=serde_json::from_str(include_str!("vpy/r73_runtime_layout.json"))
+        .map_err(|e|format!("内置R73派生清单无效: {e}"))?;
+    if entries.is_empty()||entries.len()>128{return Err("R73派生清单数量无效".into());}
+    std::fs::create_dir(&target).map_err(|e|e.to_string())?;
+    let mut destinations=std::collections::HashSet::new();
+    for entry in entries{
+        if !entry.to.starts_with("vapoursynth/")||!valid_sha256(&entry.sha256)||!destinations.insert(entry.to.to_uppercase()){
+            return Err("R73派生清单包含不安全或重复目标".into());
+        }
+        let src=scoped_install_path(pack_root,&entry.from)?;
+        let dst=scoped_install_path(pack_root,&entry.to)?;
+        let m=std::fs::symlink_metadata(&src).map_err(|e|e.to_string())?;
+        if !m.is_file()||unsafe_link(&m)||m.len()!=entry.bytes||!verify_pack_sha256(&src,&entry.sha256).unwrap_or(false){
+            return Err(format!("R73派生成员来源校验失败: {}",entry.from));
+        }
+        if let Some(parent)=dst.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
+        if dst.exists(){return Err("R73派生目标冲突".into());}
+        std::fs::copy(&src,&dst).map_err(|e|e.to_string())?;
+        if !verify_pack_sha256(&dst,&entry.sha256).unwrap_or(false){return Err("R73派生成员复制后摘要不符".into());}
+    }
+    // Match tested embedded Python isolation, no pip, no registry, no user site.
+    std::fs::write(target.join("python312._pth"),b"python312.zip\r\n.\r\nLib\\site-packages\r\n").map_err(|e|e.to_string())?;
+    std::fs::create_dir_all(target.join("vs-coreplugins")).map_err(|e|e.to_string())?;
+    std::fs::create_dir_all(target.join("vs-plugins")).map_err(|e|e.to_string())?;
+    std::fs::create_dir_all(target.join("licenses")).map_err(|e|e.to_string())?;
+    std::fs::write(target.join("licenses/vs-mlrt-GPL3.txt"),include_bytes!("vpy/vsmlrt-GPL3.txt")).map_err(|e|e.to_string())?;
+    std::fs::write(target.join("licenses/BIRO_MODEL_PROVENANCE.txt"),concat!(
+        "APISR x2: Xenova/2x_APISR_RRDB_GAN_generator-onnx commit 6361f81701564a71fe9aed63b1f1a150e0340e8f, upstream model card GPL-3.0 (FLOAT32 pixel_values input, internal FP16 model).\n",
+        "RIFE4.26 Heavy: AmusementClub/vs-mlrt external-models fixed archive, Practical-RIFE original models MIT, both rife/rife_v2 versions. Not RIFE4.25 Lite.\n",
+        "VapourSynth R73 LGPL; Python3.12.10 PSF; VSORT v15.16 GPL3 with ORT/DirectML dependencies. Downloaded publisher assets remain individually licensed; no unknown CUDA provider, no AnimeJaNai NC model in general pack.\n"
+    )).map_err(|e|e.to_string())?;
+    let scripts=pack_root.join("scripts");
+    std::fs::write(scripts.join("sr_l4_apisr.vpy"),generate_r73_l4_vpy(pack_root)).map_err(|e|e.to_string())?;
+    std::fs::write(scripts.join("rife_v4_26_heavy.vpy"),generate_r73_heavy_vpy(pack_root)).map_err(|e|e.to_string())?;
+    write_r73_derived_payloads(pack_root)?;
+    for (model,script) in ARTCNN_DML_ASSETS{
+        let name=Path::new(model).file_name().and_then(|n|n.to_str()).ok_or("ArtCNN model name")?;
+        let pack=serde_json::to_string(&pack_root.to_string_lossy().replace('\\',"/")).map_err(|e|e.to_string())?;
+        let code=include_str!("vpy/artcnn_luma_r73.vpy").replace("__PACK_DIR_JSON__",&pack)
+            .replace("__MODEL_NAME_JSON__",&serde_json::to_string(name).map_err(|e|e.to_string())?);
+        std::fs::write(scoped_install_path(pack_root,script)?,code).map_err(|e|e.to_string())?;
+    }
+    std::fs::write(scripts.join("sr_l4_span_nomosuni.vpy"),generate_r73_span_vpy(pack_root)).map_err(|e|e.to_string())?;
+    std::fs::write(scripts.join("rife_v4_25_lite.vpy"),generate_r73_lite_vpy(pack_root)).map_err(|e|e.to_string())?;
+    // Drop only the explicitly owned temporary input subtree inside this
+    // generation after canonical-path containment, never older user caches.
+    let verified_source=source.canonicalize().map_err(|e|e.to_string())?;
+    let verified_root=pack_root.canonicalize().map_err(|e|e.to_string())?;
+    if verified_source.parent()!=Some(verified_root.as_path())||unsafe_link(&std::fs::symlink_metadata(&source).map_err(|e|e.to_string())?){
+        return Err("R73临时归档目录范围不符".into());
+    }
+    clear_readonly_recursive(&verified_source);
+    std::fs::remove_dir_all(verified_source).map_err(|e|format!("清理本次R73派生临时目录失败: {e}"))?;
+    Ok(())
+}
+
+fn generate_r73_lite_vpy(root:&Path)->String{
+    let pack=root.to_string_lossy().replace('\\',"/");
+    // Exact packed third-party adapter requires default VSMLRT input and explicit v2
+    // path; external pad128, full flow only. The existing Heavy script is unchanged.
+    include_str!("vpy/rife_r73_selectable.vpy")
+        .replace("__PACK_DIR_JSON__",&serde_json::to_string(&pack).expect("pack path"))
+        .replace("__RIFE_MODEL_JSON__","\"v4_25_lite\"")
+        .replace("__RIFE_FLOW_SCALE__","1.0")
+        .replace("(64 - w % 64) % 64","(128 - w % 128) % 128")
+        .replace("(64 - h % 64) % 64","(128 - h % 128) % 128")
+        .replace("video_player=True)","video_player=True, _implementation=2)")
+}
+fn generate_r73_span_vpy(root:&Path)->String{
+    let pack=root.to_string_lossy().replace('\\',"/");
+    include_str!("vpy/l4_sr_r73.vpy")
+        .replace("__PACK_DIR_JSON__",&serde_json::to_string(&pack).expect("pack path"))
+        .replace("__MODEL_FILENAME_JSON__","\"span_nomosuni_x2_fp32.onnx\"")
+        .replace("__LABEL__","Phips NomosUni SPAN x2 (Biro derived ONNX, CC BY 4.0)")
+}
+fn generate_r73_heavy_vpy(root:&Path)->String{
+    let pack=root.to_string_lossy().replace('\\',"/");
+    include_str!("vpy/rife_r73_selectable.vpy")
+        .replace("__PACK_DIR_JSON__",&serde_json::to_string(&pack).expect("pack path"))
+        .replace("__RIFE_MODEL_JSON__","\"v4_26_heavy\"")
+        .replace("__RIFE_FLOW_SCALE__","1.0")
+}
+fn generate_r73_l4_vpy(root:&Path)->String{
+    let pack=root.to_string_lossy().replace('\\',"/");
+    include_str!("vpy/l4_sr_r73.vpy")
+        .replace("__PACK_DIR_JSON__",&serde_json::to_string(&pack).expect("pack path"))
+        .replace("__MODEL_FILENAME_JSON__","\"apisr_rrdb_gan_x2_fp16.onnx\"")
+        .replace("__LABEL__","APISR RRDB-GAN x2")
+}
+
+fn normalize_vapoursynth_layout(pack_root: &Path) {
     let vs_dir = pack_root.join("vapoursynth");
-    let downloads_dir = pack_root.join("downloads");
-    if !vs_dir.is_dir() && !downloads_dir.join("VapourSynth64-Portable-R70.zip").is_file() {
+    if !vs_dir.is_dir() {
         return;
     }
     let _ = std::fs::create_dir_all(&vs_dir);
 
-    // 0. Auto-upgrade from legacy v1.0.8 VapourSynth R82 to hardware-verified R70 + Python 3.12.10:
-    //    R82 left a `vapoursynth/vapoursynth/` package dir that shadows R70's `vapoursynth.cp312-win_amd64.pyd`
-    //    and rejects `vsort.dll` (API 3). Clean R82 leftovers whenever R70 is present or cached in downloads/.
-    let r70_zip = downloads_dir.join("VapourSynth64-Portable-R70.zip");
-    let py312_zip = downloads_dir.join("python-3.12.10-embed-amd64.zip");
-    let vsort_7z = downloads_dir.join("VSORT-Windows-x64.v15.16.7z");
-    let wheel_dir = vs_dir.join("wheel");
-    let preferred_whl = wheel_dir.join("VapourSynth-70-cp312-cp312-win_amd64.whl");
-    let has_r70_source = preferred_whl.is_file() || r70_zip.is_file();
-    if has_r70_source {
-        let r82_pkg_dir = vs_dir.join("vapoursynth");
-        if r82_pkg_dir.is_dir() {
-            let _ = std::fs::remove_dir_all(&r82_pkg_dir);
-        }
-        let r82_dist = vs_dir.join("vapoursynth-82.dist-info");
-        if r82_dist.is_dir() {
-            let _ = std::fs::remove_dir_all(&r82_dist);
-        }
-        if let Ok(rd) = std::fs::read_dir(&wheel_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|n| n.contains("vapoursynth-82") && n.ends_with(".whl"))
-                    .unwrap_or(false)
-                {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-        }
-        if !vs_dir.join("python312.dll").is_file() && py312_zip.is_file() {
-            let _ = extract_archive_to(&py312_zip, &vs_dir);
-        }
-        if !preferred_whl.is_file() && r70_zip.is_file() {
-            let _ = extract_archive_to(&r70_zip, &vs_dir);
-        }
-        let plugins_dir_pre = vs_dir.join("vs-plugins");
-        if !plugins_dir_pre.join("vsort.dll").is_file() && vsort_7z.is_file() {
-            let _ = std::fs::create_dir_all(&plugins_dir_pre);
-            let _ = extract_archive_to(&vsort_7z, &plugins_dir_pre);
-        }
-    }
-
-    // 1. Extract VapourSynth R70 cp312 wheel into vapoursynth/ if vapoursynth.dll or .pyd is missing
-    let whl_path = if preferred_whl.is_file() {
-        Some(preferred_whl)
-    } else if let Ok(rd) = std::fs::read_dir(&wheel_dir) {
-        rd.flatten()
-            .map(|e| e.path())
-            .find(|p| {
-                p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|n| n.contains("cp312") && n.ends_with(".whl"))
-                        .unwrap_or(false)
-            })
-    } else {
-        None
-    };
-
-    let has_pyd = vs_dir.join("vapoursynth.cp312-win_amd64.pyd").is_file()
-        || vs_dir
-            .join("Lib")
-            .join("site-packages")
-            .join("vapoursynth.cp312-win_amd64.pyd")
-            .is_file();
-    if let Some(whl) = whl_path {
-        let has_root_vs = vs_dir.join("vapoursynth.dll").is_file()
-            || vs_dir.join("libvapoursynth.dll").is_file();
-        if !has_root_vs || !has_pyd {
-            let _ = extract_archive_to(&whl, &vs_dir);
-        }
-    }
+    // Existing already-extracted files may be normalized for compatibility. Do
+    // not automatically unpack cached archives or remove existing runtimes on
+    // startup/status queries. Fresh installs must come through the pinned
+    // installer; any nested wheel required by the manifest must be an explicitly
+    // verified/extracted asset.
 
     // Copy vapoursynth/Lib/site-packages/vapoursynth.dll -> vapoursynth/vapoursynth.dll
     let sp_vs_dll = vs_dir
@@ -2435,7 +3025,7 @@ pub fn normalize_vapoursynth_layout(pack_root: &Path) {
     }
 
     // 2. Keep vsort/DirectML.dll, vsort/onnxruntime.dll, vsort/onnxruntime_providers_shared.dll
-    //    and remove onnxruntime_providers_cuda.dll so vsort.dll never logs CUDA error 126.
+    //    without deleting existing provider DLLs during a status check.
     let plugins_dir = vs_dir.join("vs-plugins");
     if plugins_dir.is_dir() {
         if !plugins_dir.join("vsort.dll").is_file() {
@@ -2443,14 +3033,7 @@ pub fn normalize_vapoursynth_layout(pack_root: &Path) {
                 copy_if_missing_or_diff_size(&found, &plugins_dir.join("vsort.dll"));
             }
         }
-        for cuda_dll in [
-            plugins_dir.join("vsort").join("onnxruntime_providers_cuda.dll"),
-            plugins_dir.join("onnxruntime_providers_cuda.dll"),
-        ] {
-            if cuda_dll.is_file() {
-                let _ = std::fs::remove_file(&cuda_dll);
-            }
-        }
+
     }
 
     // 3. Write portable.vs marker, python312._pth, and mirror scripts/vsmlrt.py -> vapoursynth/vsmlrt.py
@@ -2470,19 +3053,6 @@ pub fn normalize_vapoursynth_layout(pack_root: &Path) {
     // 4. Normalize extracted vs-mlrt ONNX models into both vs-plugins/models/ and pack_root/models/
     let vs_models = plugins_dir.join("models");
     let pack_models = pack_root.join("models");
-    let rife_7z = downloads_dir.join("rife_v4.25_lite.7z");
-    if rife_7z.is_file()
-        && !vs_models.join("rife").join("rife_v4.25_lite.onnx").is_file()
-        && !vs_models.join("rife_v2").join("rife_v4.25_lite.onnx").is_file()
-    {
-        let _ = std::fs::create_dir_all(&vs_models);
-        let _ = extract_archive_to(&rife_7z, &vs_models);
-    }
-    let contrib_7z = downloads_dir.join("contrib-models.v15.16.7z");
-    if contrib_7z.is_file() && !pack_models.join("animejanai_x2.onnx").is_file() {
-        let _ = std::fs::create_dir_all(&vs_models);
-        let _ = extract_archive_to(&contrib_7z, &vs_models);
-    }
     if vs_models.is_dir() {
         // Ensure vsmlrt.RIFE(model=v4_25_lite) ALWAYS finds vs-plugins/models/rife/rife_v4.25_lite.onnx
         let rife_src = [
@@ -2531,7 +3101,7 @@ pub fn normalize_vapoursynth_layout(pack_root: &Path) {
         }
     }
 
-    // 5. Write fresh hardware-verified .vpy scripts
+    // 5. Write bundled .vpy templates (syntax checked independently).
     let scripts_dir = pack_root.join("scripts");
     write_if_changed(
         &scripts_dir.join("cinema_pipeline.vpy"),
@@ -2557,207 +3127,24 @@ pub fn normalize_vapoursynth_layout(pack_root: &Path) {
 
 fn generate_rife_60fps_vpy(pack_dir: &Path) -> String {
     let pack_str = pack_dir.to_string_lossy().replace('\\', "/");
-    format!(
-        "# Auto-generated by Biro Real GPU RIFE v4.25 Lite Pipeline (SCDetect + Fraction + Dynamic H.273 + 10-bit + mod-64)\n\
-         import sys, os\n\
-         from fractions import Fraction\n\
-         _PACK_DIR = r\"{pack_str}\"\n\
-         for _d in (\n\
-             _PACK_DIR + \"/vapoursynth\",\n\
-             _PACK_DIR + \"/vapoursynth/vs-plugins\",\n\
-             _PACK_DIR + \"/vapoursynth/vs-plugins/vsort\",\n\
-             _PACK_DIR + \"/vapoursynth/vs-plugins/vstrt\",\n\
-         ):\n\
-             if os.path.isdir(_d) and hasattr(os, \"add_dll_directory\"):\n\
-                 os.add_dll_directory(_d)\n\
-         sys.path.insert(0, _PACK_DIR + \"/scripts\")\n\
-         sys.path.insert(0, _PACK_DIR + \"/vapoursynth\")\n\
-         import vapoursynth as vs\n\
-         import vsmlrt\n\
-         core = vs.core\n\
-         core.num_threads = 4\n\
-         _GPU_ID = int(os.environ.get('BIRO_GPU_DEVICE_ID', '0') or '0')\n\
-         _TARGET_FPS = max(48, min(240, int(os.environ.get('BIRO_TARGET_FPS', '60') or '60')))\n\
-         _ENABLE_IVTC = os.environ.get('BIRO_ENABLE_IVTC', '0').strip() in ('1', 'true', 'yes')\n\
-         def _read_color_props(c):\n\
-             try:\n\
-                 props = c.get_frame(0).props\n\
-             except Exception:\n\
-                 props = {{}}\n\
-             matrix = int(props.get('_Matrix', 2))\n\
-             primaries = int(props.get('_Primaries', 2))\n\
-             transfer = int(props.get('_Transfer', 2))\n\
-             color_range = int(props.get('_ColorRange', 1))\n\
-             if matrix in (0, 2, 3):\n\
-                 matrix = 6 if c.height <= 576 else 1\n\
-             if primaries in (0, 2, 3):\n\
-                 primaries = 6 if c.height <= 576 else (9 if matrix == 9 else 1)\n\
-             if transfer in (0, 2, 3):\n\
-                 transfer = 1\n\
-             return matrix, primaries, transfer, color_range\n\
-         def _pick_backend():\n\
-             pref = os.environ.get('BIRO_VS_BACKEND', 'auto').strip().lower()\n\
-             has_trt = os.path.isfile(_PACK_DIR + '/vapoursynth/vs-plugins/vstrt.dll')\n\
-             if pref in ('auto', 'tensorrt', 'trt') and has_trt and hasattr(vsmlrt.Backend, 'TRT'):\n\
-                 os.makedirs(_PACK_DIR + '/trt_cache', exist_ok=True)\n\
-                 return vsmlrt.Backend.TRT(fp16=True, device_id=_GPU_ID, num_streams=2, use_cuda_graph=True, output_format=0)\n\
-             return vsmlrt.Backend.ORT_DML(fp16=True, device_id=_GPU_ID, num_streams=2)\n\
-         clip = globals().get('video_in')\n\
-         if clip is not None:\n\
-             if _ENABLE_IVTC and hasattr(core, 'vivtc'):\n\
-                 try:\n\
-                     clip = core.vivtc.VFM(clip, order=1)\n\
-                     clip = core.vivtc.VDecimate(clip)\n\
-                 except Exception:\n\
-                     pass\n\
-             if clip.fps_num > 0 and clip.fps_den > 0:\n\
-                 src_fps = float(clip.fps_num) / float(clip.fps_den)\n\
-             else:\n\
-                 src_fps = float(globals().get('container_fps', 24.0) or 24.0)\n\
-             if src_fps < _TARGET_FPS * 0.92:\n\
-                 src_bits = clip.format.bits_per_sample if clip.format else 8\n\
-                 out_fmt = vs.YUV420P10 if src_bits >= 10 else vs.YUV420P8\n\
-                 matrix, primaries, transfer, color_range = _read_color_props(clip)\n\
-                 w, h = clip.width, clip.height\n\
-                 if h > 1080:\n\
-                     nw = int(round(w * 1080 / h)) & ~1\n\
-                     clip = clip.resize.Spline36(nw, 1080)\n\
-                     w, h = clip.width, clip.height\n\
-                 if hasattr(core, 'misc') and hasattr(core.misc, 'SCDetect'):\n\
-                     clip = core.misc.SCDetect(clip, threshold=0.12)\n\
-                 rgb = clip.resize.Bicubic(format=vs.RGBH, matrix_in=matrix, range_in=1 if color_range == 1 else 0)\n\
-                 pad_r = (64 - w % 64) % 64\n\
-                 pad_b = (64 - h % 64) % 64\n\
-                 if pad_r > 0 or pad_b > 0:\n\
-                     rgb = core.std.AddBorders(rgb, right=pad_r, bottom=pad_b)\n\
-                 ratio = Fraction(_TARGET_FPS / max(src_fps, 1.0)).limit_denominator(100)\n\
-                 f_num = max(2, min(400, ratio.numerator))\n\
-                 f_den = max(1, min(100, ratio.denominator))\n\
-                 if f_num / f_den > 4.0:\n\
-                     f_num, f_den = 4, 1\n\
-                 def _run_rife(bk):\n\
-                     try:\n\
-                         return vsmlrt.RIFE(rgb, factor_num=f_num, factor_den=f_den, model=vsmlrt.RIFEModel.v4_25_lite, backend=bk, video_player=True)\n\
-                     except TypeError:\n\
-                         return vsmlrt.RIFE(rgb, multi=max(2, round(_TARGET_FPS / max(src_fps, 1.0))), model=vsmlrt.RIFEModel.v4_25_lite, backend=bk)\n\
-                 try:\n\
-                     interp = _run_rife(_pick_backend())\n\
-                 except Exception:\n\
-                     interp = _run_rife(vsmlrt.Backend.ORT_DML(fp16=True, device_id=_GPU_ID, num_streams=2))\n\
-                 if pad_r > 0 or pad_b > 0:\n\
-                     interp = core.std.Crop(interp, right=pad_r, bottom=pad_b)\n\
-                 clip = interp.resize.Bicubic(format=out_fmt, matrix=matrix, primaries=primaries, transfer=transfer, range=1 if color_range == 1 else 0)\n\
-                 clip = core.std.SetFrameProps(clip, _Matrix=matrix, _Primaries=primaries, _Transfer=transfer, _ColorRange=color_range)\n\
-             clip.set_output()\n"
+    include_str!("vpy/rife_60fps.vpy").replace(
+        "__PACK_DIR_JSON__",
+        &serde_json::to_string(&pack_str).expect("serialize pack path"),
     )
 }
 
 fn generate_l4_sr_vpy(pack_dir: &Path, model_filename: &str, label: &str) -> String {
     let pack_str = pack_dir.to_string_lossy().replace('\\', "/");
-    format!(
-        "# Auto-generated by Biro AI Flagship Super-Resolution ({label}, Dynamic H.273 + 10-bit + TRT/DML)\n\
-         import sys, os\n\
-         _PACK_DIR = r\"{pack_str}\"\n\
-         for _d in (\n\
-             _PACK_DIR + \"/vapoursynth\",\n\
-             _PACK_DIR + \"/vapoursynth/vs-plugins\",\n\
-             _PACK_DIR + \"/vapoursynth/vs-plugins/vsort\",\n\
-             _PACK_DIR + \"/vapoursynth/vs-plugins/vstrt\",\n\
-         ):\n\
-             if os.path.isdir(_d) and hasattr(os, \"add_dll_directory\"):\n\
-                 os.add_dll_directory(_d)\n\
-         sys.path.insert(0, _PACK_DIR + \"/scripts\")\n\
-         sys.path.insert(0, _PACK_DIR + \"/vapoursynth\")\n\
-         import vapoursynth as vs\n\
-         import vsmlrt\n\
-         core = vs.core\n\
-         core.num_threads = 4\n\
-         _GPU_ID = int(os.environ.get('BIRO_GPU_DEVICE_ID', '0') or '0')\n\
-         MODEL_PATH = _PACK_DIR + \"/models/{model_filename}\"\n\
-         def _read_color_props(c):\n\
-             try:\n\
-                 props = c.get_frame(0).props\n\
-             except Exception:\n\
-                 props = {{}}\n\
-             matrix = int(props.get('_Matrix', 2))\n\
-             primaries = int(props.get('_Primaries', 2))\n\
-             transfer = int(props.get('_Transfer', 2))\n\
-             color_range = int(props.get('_ColorRange', 1))\n\
-             if matrix in (0, 2, 3):\n\
-                 matrix = 6 if c.height <= 576 else 1\n\
-             if primaries in (0, 2, 3):\n\
-                 primaries = 6 if c.height <= 576 else (9 if matrix == 9 else 1)\n\
-             if transfer in (0, 2, 3):\n\
-                 transfer = 1\n\
-             return matrix, primaries, transfer, color_range\n\
-         def _is_fp16_onnx(path):\n\
-             # Heuristic: inspect ONNX filename/metadata; avoid blind RGBH failure on FP32 SPAN exports.\n\
-             low = os.path.basename(path).lower()\n\
-             if 'span_x2_fp16' in low:\n\
-                 # Current upstream 2xNomosUni_span_multijpg export may be FP32 (~1.65MB); check first 64KB graph elem_type.\n\
-                 try:\n\
-                     with open(path, 'rb') as f:\n\
-                         head = f.read(65536)\n\
-                     if b'fp32' in head.lower() or b'float32' in head.lower():\n\
-                         return False\n\
-                 except Exception:\n\
-                     pass\n\
-             return 'fp32' not in low\n\
-         clip = globals().get('video_in')\n\
-         if clip is not None:\n\
-             w, h = clip.width, clip.height\n\
-             if os.path.isfile(MODEL_PATH) and h <= 1080 and w <= 1920:\n\
-                 src_bits = clip.format.bits_per_sample if clip.format else 8\n\
-                 out_fmt = vs.YUV420P10 if src_bits >= 10 else vs.YUV420P8\n\
-                 matrix, primaries, transfer, color_range = _read_color_props(clip)\n\
-                 range_arg = 1 if color_range == 1 else 0\n\
-                 tiles = (640, 360) if h > 720 else None\n\
-                 ov = (16, 16) if tiles is not None else (0, 0)\n\
-                 pref = os.environ.get('BIRO_VS_BACKEND', 'auto').strip().lower()\n\
-                 has_trt = os.path.isfile(_PACK_DIR + '/vapoursynth/vs-plugins/vstrt.dll')\n\
-                 sr = None\n\
-                 if pref in ('auto', 'tensorrt', 'trt') and has_trt and hasattr(vsmlrt.Backend, 'TRT'):\n\
-                     try:\n\
-                         os.makedirs(_PACK_DIR + '/trt_cache', exist_ok=True)\n\
-                         rgb_h = clip.resize.Bicubic(format=vs.RGBH, matrix_in=matrix, range_in=range_arg)\n\
-                         sr = vsmlrt.inference(\n\
-                             rgb_h,\n\
-                             network_path=MODEL_PATH,\n\
-                             overlap=ov,\n\
-                             tilesize=tiles,\n\
-                             backend=vsmlrt.Backend.TRT(fp16=True, device_id=_GPU_ID, num_streams=2, use_cuda_graph=True),\n\
-                         )\n\
-                     except Exception:\n\
-                         sr = None\n\
-                 if sr is None and _is_fp16_onnx(MODEL_PATH):\n\
-                     try:\n\
-                         rgb_h = clip.resize.Bicubic(format=vs.RGBH, matrix_in=matrix, range_in=range_arg)\n\
-                         sr = vsmlrt.inference(\n\
-                             rgb_h,\n\
-                             network_path=MODEL_PATH,\n\
-                             overlap=ov,\n\
-                             tilesize=tiles,\n\
-                             backend=vsmlrt.Backend.ORT_DML(fp16=True, device_id=_GPU_ID, num_streams=2),\n\
-                         )\n\
-                     except Exception:\n\
-                         sr = None\n\
-                 if sr is None:\n\
-                     try:\n\
-                         rgb_s = clip.resize.Bicubic(format=vs.RGBS, matrix_in=matrix, range_in=range_arg)\n\
-                         sr = vsmlrt.inference(\n\
-                             rgb_s,\n\
-                             network_path=MODEL_PATH,\n\
-                             overlap=ov,\n\
-                             tilesize=tiles,\n\
-                             backend=vsmlrt.Backend.ORT_DML(fp16=False, device_id=_GPU_ID, num_streams=2),\n\
-                         )\n\
-                     except Exception:\n\
-                         sr = None\n\
-                 if sr is not None:\n\
-                     clip = sr.resize.Bicubic(format=out_fmt, matrix=matrix, primaries=primaries, transfer=transfer, range=range_arg)\n\
-                     clip = core.std.SetFrameProps(clip, _Matrix=matrix, _Primaries=primaries, _Transfer=transfer, _ColorRange=color_range)\n\
-             clip.set_output()\n"
-    )
+    include_str!("vpy/l4_sr.vpy")
+        .replace("__LABEL__", label)
+        .replace(
+            "__MODEL_FILENAME_JSON__",
+            &serde_json::to_string(model_filename).expect("serialize model filename"),
+        )
+        .replace(
+            "__PACK_DIR_JSON__",
+            &serde_json::to_string(&pack_str).expect("serialize pack path"),
+        )
 }
 
 fn generate_l4_span_vpy(pack_dir: &Path) -> String {
@@ -2768,7 +3155,7 @@ fn generate_l4_realesrgan_vpy(pack_dir: &Path) -> String {
     generate_l4_sr_vpy(
         pack_dir,
         "real_esrgan_x2.onnx",
-        "Real-ESRGAN / APISR RRDB-GAN x2",
+        "APISR Anime RRDB-GAN x2 (legacy compatibility ID)",
     )
 }
 
@@ -2805,7 +3192,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
             name: "原生 GPU-Next 影院内核与旗舰着色器包".into(),
             version: "2026.12-pro".into(),
             category: "核心引擎".into(),
-            description: "一体化桌面渲染底座：内含 mpv libplacebo 引擎、AMD FSR 1.0、ArtCNN C4F32 实拍超分与 Anime4K v4 L 动漫超分，并直通 NVIDIA RTX 硬件超分与 HDR。".into(),
+            description: "固定来源 mpv/libplacebo、Anime4K/ArtCNN 着色器。实际渲染路径与设备支持需本次播放核验。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 2048,
             approx_total_bytes: 34_910_000,
@@ -2817,174 +3204,171 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     source_spec: "https://github.com/zhongfly/mpv-winbuild/releases/download/2026-12-25-af4a2cd749/mpv-x86_64-20261225-git-af4a2cd749.7z".into(),
                     approx_bytes: 34_623_732,
                     min_bytes: 10_000_000,
-                    expected_sha256: None,
+                    expected_sha256: Some("2d89a9d53a96156c6c9f9653073260bd20355e55a28d743c1a715aebcb7bca56".into()),
                     extract_to: Some("mpv".into()),
                 },
                 PackAssetSpec {
                     rel_path: "shaders/Anime4K_Clamp_Highlights.glsl".into(),
                     source_kind: AssetSourceKind::GithubRepoFile,
-                    source_spec: "bloc97/Anime4K@v4.0.1/glsl/Restore/Anime4K_Clamp_Highlights.glsl".into(),
+                    source_spec: "bloc97/Anime4K@4029bf701ecaa15f163cdc49cffe5501c1acf410/glsl/Restore/Anime4K_Clamp_Highlights.glsl".into(),
                     approx_bytes: 1_300,
                     min_bytes: 400,
-                    expected_sha256: None,
+                    expected_sha256: Some("a2a9bf7fbc1d75d09660ca2e701e4d7fb0cf5457b94da47e1825032fa2b3671a".into()),
                     extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "shaders/Anime4K_Restore_CNN_S.glsl".into(),
                     source_kind: AssetSourceKind::GithubRepoFile,
-                    source_spec: "bloc97/Anime4K@v4.0.1/glsl/Restore/Anime4K_Restore_CNN_S.glsl".into(),
+                    source_spec: "bloc97/Anime4K@4029bf701ecaa15f163cdc49cffe5501c1acf410/glsl/Restore/Anime4K_Restore_CNN_S.glsl".into(),
                     approx_bytes: 4_800,
                     min_bytes: 1_500,
-                    expected_sha256: None,
+                    expected_sha256: Some("97c24dc370ab300c108bfaa09db7f175aeff343674842c299cf3940a3d330427".into()),
                     extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "shaders/Anime4K_Restore_CNN_M.glsl".into(),
                     source_kind: AssetSourceKind::GithubRepoFile,
-                    source_spec: "bloc97/Anime4K@v4.0.1/glsl/Restore/Anime4K_Restore_CNN_M.glsl".into(),
+                    source_spec: "bloc97/Anime4K@4029bf701ecaa15f163cdc49cffe5501c1acf410/glsl/Restore/Anime4K_Restore_CNN_M.glsl".into(),
                     approx_bytes: 10_300,
                     min_bytes: 4_000,
-                    expected_sha256: None,
+                    expected_sha256: Some("67ea3ed26539e8de3b7d307688535d2ff17e8d147e11dda0247da7770dbecf41".into()),
                     extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "shaders/Anime4K_Restore_CNN_L.glsl".into(),
                     source_kind: AssetSourceKind::GithubRepoFile,
-                    source_spec: "bloc97/Anime4K@v4.0.1/glsl/Restore/Anime4K_Restore_CNN_L.glsl".into(),
+                    source_spec: "bloc97/Anime4K@4029bf701ecaa15f163cdc49cffe5501c1acf410/glsl/Restore/Anime4K_Restore_CNN_L.glsl".into(),
                     approx_bytes: 22_800,
                     min_bytes: 8_000,
-                    expected_sha256: None,
+                    expected_sha256: Some("d6efe215e6ee8af1ec560478a91afc1df83fac4ba43b2c806ee61ca2267ed674".into()),
                     extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "shaders/Anime4K_Upscale_CNN_x2_S.glsl".into(),
                     source_kind: AssetSourceKind::GithubRepoFile,
-                    source_spec: "bloc97/Anime4K@v4.0.1/glsl/Upscale/Anime4K_Upscale_CNN_x2_S.glsl".into(),
+                    source_spec: "bloc97/Anime4K@4029bf701ecaa15f163cdc49cffe5501c1acf410/glsl/Upscale/Anime4K_Upscale_CNN_x2_S.glsl".into(),
                     approx_bytes: 5_200,
                     min_bytes: 1_500,
-                    expected_sha256: None,
+                    expected_sha256: Some("4c53ec2e287908f7ee7bcb266b0170421626d663576468b7d7dafc62962649a4".into()),
                     extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "shaders/Anime4K_Upscale_CNN_x2_M.glsl".into(),
                     source_kind: AssetSourceKind::GithubRepoFile,
-                    source_spec: "bloc97/Anime4K@v4.0.1/glsl/Upscale/Anime4K_Upscale_CNN_x2_M.glsl".into(),
+                    source_spec: "bloc97/Anime4K@4029bf701ecaa15f163cdc49cffe5501c1acf410/glsl/Upscale/Anime4K_Upscale_CNN_x2_M.glsl".into(),
                     approx_bytes: 12_400,
                     min_bytes: 4_000,
-                    expected_sha256: None,
+                    expected_sha256: Some("716e02098a68f0d648761f2b96b4dd139e1cb09b174bb369fca3aa34328fff7e".into()),
                     extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "shaders/Anime4K_Upscale_CNN_x2_L.glsl".into(),
                     source_kind: AssetSourceKind::GithubRepoFile,
-                    source_spec: "bloc97/Anime4K@v4.0.1/glsl/Upscale/Anime4K_Upscale_CNN_x2_L.glsl".into(),
+                    source_spec: "bloc97/Anime4K@4029bf701ecaa15f163cdc49cffe5501c1acf410/glsl/Upscale/Anime4K_Upscale_CNN_x2_L.glsl".into(),
                     approx_bytes: 23_800,
                     min_bytes: 8_000,
-                    expected_sha256: None,
+                    expected_sha256: Some("db1fedf7be82f6fd9034e6bf39b64daf2b7576988bb584ec38f24f5236b1cd97".into()),
                     extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "shaders/ArtCNN_C4F16.glsl".into(),
                     source_kind: AssetSourceKind::GithubRepoFile,
-                    source_spec: "Artoriuz/ArtCNN@main/GLSL/ArtCNN_C4F16.glsl".into(),
+                    source_spec: "Artoriuz/ArtCNN@0837e5326e710f49e2ab0a8d995da0708047442e/GLSL/ArtCNN_C4F16.glsl".into(),
                     approx_bytes: 52_000,
                     min_bytes: 10_000,
-                    expected_sha256: None,
+                    expected_sha256: Some("03d0b3d31cb82c898a94a46663021a3e8f02c5a21d69c5cfdf0208de4bfd453e".into()),
                     extract_to: None,
                 },
                 PackAssetSpec {
                     rel_path: "shaders/ArtCNN_C4F32.glsl".into(),
                     source_kind: AssetSourceKind::GithubRepoFile,
-                    source_spec: "Artoriuz/ArtCNN@main/GLSL/ArtCNN_C4F32.glsl".into(),
+                    source_spec: "Artoriuz/ArtCNN@0837e5326e710f49e2ab0a8d995da0708047442e/GLSL/ArtCNN_C4F32.glsl".into(),
                     approx_bytes: 138_000,
                     min_bytes: 20_000,
-                    expected_sha256: None,
+                    expected_sha256: Some("f773bce6cf5fe7e5e5d599a695edd40df5cd7a20c3d08c4d164d07591d5bead3".into()),
                     extract_to: None,
                 },
             ],
         },
         PackDefinition {
             id: "ai-sr-rife-dml".into(),
-            name: "AI 旗舰超分与 60 帧补帧包（Real-ESRGAN + SPAN + AnimeJaNai + RIFE）".into(),
-            version: "3.0-r70-dml".into(),
+            name: "AI 超分与补帧包（R73 / APISR / SPAN / RIFE）".into(),
+            version: R73_DML_VERSION.into(),
             category: "AI 超分补帧".into(),
-            description: "A/I/N 全独显通用：一站式挂载 Real-ESRGAN(APISR) x2、SPAN x2、2x-AnimeJaNai V3 HD 与 RIFE v4.25 真 60 帧光流补帧（含 VapourSynth R70 DirectML 运行时）。".into(),
+            description: "Windows 可选固定 R73/VSORT DirectML；ArtCNN C4F16/C4F32 中性亮度 2×（仅本机已验证手动 320×180 / 24fps H.264 SDR 范围），APISR ×2、Phips SPAN ×2 派生 ONNX、RIFE 4.25 Lite 全流（第三方转换）与官方发布 RIFE 4.26 Heavy。旧半流与 AnimeJaNai 仍锁定；部署不等于当前画面生效。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 4096,
-            approx_total_bytes: 141_942_000,
+            approx_total_bytes: 114521118,
             generate_vpy: true,
             assets: vec![
                 PackAssetSpec {
-                    rel_path: "models/span_x2_fp16.onnx".into(),
-                    source_kind: AssetSourceKind::HuggingFaceFile,
-                    source_spec: "nesaorg/2xNomosUni_span_multijpg_fp32_opset17/2xNomosUni_span_multijpg_fp32_opset17.onnx".into(),
-                    approx_bytes: 1_655_053,
-                    min_bytes: 500_000,
-                    expected_sha256: None,
-                    extract_to: None,
+                    rel_path: "models/ArtCNN_C4F16.onnx".into(), source_kind: AssetSourceKind::GithubRepoFile,
+                    source_spec: "Artoriuz/ArtCNN@0837e5326e710f49e2ab0a8d995da0708047442e/ONNX/ArtCNN_C4F16.onnx".into(),
+                    approx_bytes:51559, min_bytes:51559,expected_sha256:Some("7a6436299b8c757dbb7084ac39a25c310db1941133e73d1ee3e74c8b3bddc1ca".into()),extract_to:None,
                 },
                 PackAssetSpec {
-                    rel_path: "models/real_esrgan_x2.onnx".into(),
-                    source_kind: AssetSourceKind::HuggingFaceFile,
-                    source_spec: "Xenova/2x_APISR_RRDB_GAN_generator-onnx/onnx/model_fp16.onnx".into(),
-                    approx_bytes: 9_034_931,
-                    min_bytes: 3_000_000,
-                    expected_sha256: None,
-                    extract_to: None,
+                    rel_path: "models/ArtCNN_C4F32.onnx".into(), source_kind: AssetSourceKind::GithubRepoFile,
+                    source_spec: "Artoriuz/ArtCNN@0837e5326e710f49e2ab0a8d995da0708047442e/ONNX/ArtCNN_C4F32.onnx".into(),
+                    approx_bytes:193085, min_bytes:193085,expected_sha256:Some("b1a1130469a0538d4484fc3d6ca39854ef3906a3a01df8799997b6ed0408f6ea".into()),extract_to:None,
                 },
                 PackAssetSpec {
-                    rel_path: "downloads/contrib-models.v15.16.7z".into(),
-                    source_kind: AssetSourceKind::DirectUrl,
-                    source_spec: "https://github.com/AmusementClub/vs-mlrt/releases/download/v15.16/contrib-models.v15.16.7z".into(),
-                    approx_bytes: 8_733_073,
-                    min_bytes: 2_000_000,
-                    expected_sha256: None,
-                    extract_to: Some("vapoursynth/vs-plugins/models".into()),
-                },
-                PackAssetSpec {
-                    rel_path: "downloads/rife_v4.25_lite.7z".into(),
-                    source_kind: AssetSourceKind::DirectUrl,
-                    source_spec: "https://github.com/AmusementClub/vs-mlrt/releases/download/external-models/rife_v4.25_lite.7z".into(),
-                    approx_bytes: 20_936_472,
-                    min_bytes: 5_000_000,
-                    expected_sha256: None,
-                    extract_to: Some("vapoursynth/vs-plugins/models".into()),
-                },
-                PackAssetSpec {
-                    rel_path: "scripts/vsmlrt.py".into(),
-                    source_kind: AssetSourceKind::GithubRepoFile,
-                    source_spec: "AmusementClub/vs-mlrt@master/scripts/vsmlrt.py".into(),
-                    approx_bytes: 75_000,
-                    min_bytes: 5_000,
-                    expected_sha256: None,
-                    extract_to: None,
+                    rel_path: "licenses/ArtCNN-MIT.txt".into(), source_kind: AssetSourceKind::GithubRepoFile,
+                    source_spec: "Artoriuz/ArtCNN@0837e5326e710f49e2ab0a8d995da0708047442e/LICENSE".into(),
+                    approx_bytes:1075, min_bytes:1075,expected_sha256:Some("285055c4b8b8bcb891685ca9cc6047baf25a8c1cf56e8ab2cbcdecaea0437c0b".into()),extract_to:None,
                 },
                 PackAssetSpec {
                     rel_path: "downloads/python-3.12.10-embed-amd64.zip".into(),
                     source_kind: AssetSourceKind::DirectUrl,
-                    source_spec: "https://mirrors.huaweicloud.com/python/3.12.10/python-3.12.10-embed-amd64.zip".into(),
-                    approx_bytes: 11_500_000,
-                    min_bytes: 5_000_000,
-                    expected_sha256: None,
-                    extract_to: Some("vapoursynth".into()),
+                    source_spec: "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip".into(),
+                    approx_bytes: 11133606,
+                    min_bytes: 5000000,
+                    expected_sha256: Some("4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3".into()),
+                    extract_to: Some("r73-inputs/python".into()),
                 },
                 PackAssetSpec {
-                    rel_path: "downloads/VapourSynth64-Portable-R70.zip".into(),
+                    rel_path: "downloads/VapourSynth64-Portable-R73.zip".into(),
                     source_kind: AssetSourceKind::DirectUrl,
-                    source_spec: "https://github.com/vapoursynth/vapoursynth/releases/download/R70/VapourSynth64-Portable-R70.zip".into(),
-                    approx_bytes: 29_500_000,
-                    min_bytes: 5_000_000,
-                    expected_sha256: None,
-                    extract_to: Some("vapoursynth".into()),
+                    source_spec: "https://github.com/vapoursynth/vapoursynth/releases/download/R73/VapourSynth64-Portable-R73.zip".into(),
+                    approx_bytes: 13580181,
+                    min_bytes: 5000000,
+                    expected_sha256: Some("3326f10d0fdcdec45649a474cbc9810795ab3da422634d0f134bca6089afbb91".into()),
+                    extract_to: Some("r73-inputs/r73".into()),
                 },
                 PackAssetSpec {
                     rel_path: "downloads/VSORT-Windows-x64.v15.16.7z".into(),
                     source_kind: AssetSourceKind::DirectUrl,
                     source_spec: "https://github.com/AmusementClub/vs-mlrt/releases/download/v15.16/VSORT-Windows-x64.v15.16.7z".into(),
-                    approx_bytes: 59_149_293,
-                    min_bytes: 5_000_000,
-                    expected_sha256: None,
-                    extract_to: Some("vapoursynth/vs-plugins".into()),
+                    approx_bytes: 59149293,
+                    min_bytes: 5000000,
+                    expected_sha256: Some("cf515d852b5b61445ddedc53d4275a372d71edbed7ba7a2c64c8c3fbb5e95a89".into()),
+                    extract_to: Some("r73-inputs/vsort".into()),
+                },
+                PackAssetSpec {
+                    rel_path: "downloads/rife_v4.26_heavy.7z".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://github.com/AmusementClub/vs-mlrt/releases/download/external-models/rife_v4.26_heavy.7z".into(),
+                    approx_bytes: 21261063,
+                    min_bytes: 5000000,
+                    expected_sha256: Some("1e472e3f0309902440c2c9a6cb006ff44307248ace58c30a0ce87834c3670776".into()),
+                    extract_to: Some("r73-inputs/rife".into()),
+                },
+                PackAssetSpec {
+                    rel_path: "models/apisr_rrdb_gan_x2_fp16.onnx".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://huggingface.co/Xenova/2x_APISR_RRDB_GAN_generator-onnx/resolve/6361f81701564a71fe9aed63b1f1a150e0340e8f/onnx/model_fp16.onnx".into(),
+                    approx_bytes: 9034931,
+                    min_bytes: 3000000,
+                    expected_sha256: Some("658eb8808a80e4904f1e3c6845b1917cf1e88b6a0594e2013b583741a6f8aa79".into()),
+                    extract_to: None,
+                },
+                PackAssetSpec {
+                    rel_path: "scripts/vsmlrt.py".into(),
+                    source_kind: AssetSourceKind::GithubRepoFile,
+                    source_spec: "AmusementClub/vs-mlrt@885e8bb827fc431fce8e3109e7d60b0c38aa2035/scripts/vsmlrt.py".into(),
+                    approx_bytes: 116325,
+                    min_bytes: 5000,
+                    expected_sha256: Some("a9bff9b859e5813dca5e2d466e6c13050cca4383d2a2623d53916bc34045058b".into()),
+                    extract_to: None,
                 },
             ],
         },
@@ -2993,7 +3377,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
             name: "NVIDIA TensorRT FP16 旗舰加速包（N 卡发烧专享 · 约 2.5GB）".into(),
             version: "15.16-trt".into(),
             category: "TensorRT 加速".into(),
-            description: "官方 VS-TRT TensorRT 10 + CUDA 引擎：安装后自动将 Real-ESRGAN / SPAN / AnimeJaNai / RIFE 全部切换至 RTX Tensor Core FP16 推理，吞吐暴涨 3–5 倍。".into(),
+            description: "VS-TRT/TensorRT 固定发布分卷；需可信 VapourSynth 与兼容 NVIDIA 环境，未完成联合推理验收。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 6144,
             approx_total_bytes: 2_676_014_172,
@@ -3005,7 +3389,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     source_spec: "https://github.com/AmusementClub/vs-mlrt/releases/download/v15.16/vsmlrt-windows-x64-tensorrt.v15.16.7z.001".into(),
                     approx_bytes: 2_147_483_647,
                     min_bytes: 500_000_000,
-                    expected_sha256: None,
+                    expected_sha256: Some("9fe674f62b9d33a369e7bd6584052986af4c81b12a82b75e5d82aad7c06733cb".into()),
                     extract_to: None,
                 },
                 PackAssetSpec {
@@ -3014,7 +3398,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     source_spec: "https://github.com/AmusementClub/vs-mlrt/releases/download/v15.16/vsmlrt-windows-x64-tensorrt.v15.16.7z.002".into(),
                     approx_bytes: 528_530_525,
                     min_bytes: 100_000_000,
-                    expected_sha256: None,
+                    expected_sha256: Some("387b295726bd159f5b4965d0ee8d55bb377f1d8a2add7f623324c60cece44a16".into()),
                     extract_to: None,
                 },
             ],
@@ -3022,20 +3406,20 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
         PackDefinition {
             id: "ffmpeg-core".into(),
             name: "全能解码与无损转封装包（FFmpeg GPL x64）".into(),
-            version: "latest-gpl".into(),
+            version: "2026.12.27-gpl".into(),
             category: "解码兼容".into(),
-            description: "提供独立 FFmpeg 媒体转封装、硬件转码、离线无痕去水印导出与 AI 字幕音轨提取核心，兼容 MKV / HEVC 10bit / 杜比 DDP / DTS。".into(),
+            description: "固定 FFmpeg GPL 构建，支持转封装、兼容解码/转码及已授权导出；具体编码器和画质由实际运行结果确认。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 0,
-            approx_total_bytes: 145 * 1024 * 1024,
+            approx_total_bytes: 208_029_571,
             generate_vpy: false,
             assets: vec![PackAssetSpec {
-                rel_path: "downloads/ffmpeg-master-latest-win64-gpl.zip".into(),
+                rel_path: "downloads/ffmpeg-N-130976-g4bb3912254-win64-gpl.zip".into(),
                 source_kind: AssetSourceKind::DirectUrl,
-                source_spec: "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip".into(),
-                approx_bytes: 145_000_000,
+                source_spec: "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-27-12-42/ffmpeg-N-130976-g4bb3912254-win64-gpl.zip".into(),
+                approx_bytes: 208_029_571,
                 min_bytes: 20_000_000,
-                expected_sha256: None,
+                expected_sha256: Some("ae909812df796c5df57ada303423e672dae82475b28d04a63663f03925b14a71".into()),
                 extract_to: Some("ffmpeg".into()),
             }],
         },
@@ -3044,7 +3428,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
             name: "Whisper 本地 AI 实时字幕与翻译包（large-v3-turbo）".into(),
             version: "1.8.4-turbo".into(),
             category: "AI 字幕".into(),
-            description: "内置官方 whisper.cpp OpenBLAS 加速引擎与 574MB large-v3-turbo-q5_0 多语种模型，生肉英/日/韩影视一键本地生成精准时间轴与中文/双语字幕。".into(),
+            description: "固定 whisper.cpp OpenBLAS 与 large-v3-turbo-q5_0 本地转录；翻译需单独授权，不保证实时或全部语言准确。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 0,
             approx_total_bytes: 590_686_849,
@@ -3056,16 +3440,16 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
                     source_spec: "https://github.com/ggml-org/whisper.cpp/releases/download/v1.8.4/whisper-blas-bin-x64.zip".into(),
                     approx_bytes: 16_645_654,
                     min_bytes: 3_000_000,
-                    expected_sha256: None,
+                    expected_sha256: Some("d85e60bdba2dcb35cf42fd07c0cd1481ef6ca631f81872c1f2204ea8cdb7d001".into()),
                     extract_to: Some("whisper".into()),
                 },
                 PackAssetSpec {
                     rel_path: "models/ggml-large-v3-turbo-q5_0.bin".into(),
-                    source_kind: AssetSourceKind::HuggingFaceFile,
-                    source_spec: "ggerganov/whisper.cpp/ggml-large-v3-turbo-q5_0.bin".into(),
+                    source_kind: AssetSourceKind::DirectUrl,
+                    source_spec: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin".into(),
                     approx_bytes: 574_041_195,
                     min_bytes: 100_000_000,
-                    expected_sha256: None,
+                    expected_sha256: Some("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2".into()),
                     extract_to: None,
                 },
             ],
@@ -3078,77 +3462,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn candidate_urls_honor_custom_mirrors_and_auto_failover() {
-        let asset = PackAssetSpec {
-            rel_path: "Anime4K_Restore_CNN_S.glsl".into(),
-            source_kind: AssetSourceKind::GithubRepoFile,
-            source_spec: "bloc97/Anime4K@v4.0.1/glsl/Restore/Anime4K_Restore_CNN_S.glsl".into(),
-            approx_bytes: 4000,
-            min_bytes: 500,
-            expected_sha256: None,
-            extract_to: None,
+    fn trusted_download_urls_never_expose_mutable_or_unofficial_mirrors() {
+        let mut asset=PackAssetSpec{
+            rel_path:"shaders/Anime4K_Restore_CNN_S.glsl".into(),
+            source_kind:AssetSourceKind::GithubRepoFile,
+            source_spec:"bloc97/Anime4K@v4.0.1/glsl/Restore/Anime4K_Restore_CNN_S.glsl".into(),
+            approx_bytes:4000,min_bytes:500,expected_sha256:Some("a".repeat(64)),extract_to:None,
         };
-        let mut cfg = PackDownloadConfig::default();
-        cfg.custom_github_mirror = "https://cdn.my-r2.dev/gh".into();
-        let urls = build_candidate_urls(&asset, &cfg, &[]);
-        assert!(urls.len() >= 5);
-        assert!(
-            urls[0].1.starts_with("https://cdn.my-r2.dev/gh/https://raw.githubusercontent.com/"),
-            "custom mirror must take priority: {:?}",
-            urls[0]
-        );
-        assert!(urls.iter().any(|(_, u)| u.contains("cdn.jsdelivr.net")));
-        assert!(urls.iter().any(|(_, u)| u.contains("gh-proxy.com")));
-
-        // HuggingFace model routes
-        let hf_asset = PackAssetSpec {
-            rel_path: "models/rife_v4.25_lite.onnx".into(),
-            source_kind: AssetSourceKind::HuggingFaceFile,
-            source_spec: "t9749/rife-4.25-lite-onnx/rife_v425lite.onnx".into(),
-            approx_bytes: 20_000_000,
-            min_bytes: 100_000,
-            expected_sha256: None,
-            extract_to: None,
-        };
-        let hf_urls = build_candidate_urls(&hf_asset, &PackDownloadConfig::default(), &[]);
-        assert_eq!(hf_urls.len(), 2);
-        assert!(hf_urls[0].1.starts_with("https://hf-mirror.com/"));
-        assert!(hf_urls[1].1.starts_with("https://huggingface.co/"));
-
-        // Huawei Cloud Python embed mirror: never wrapped in gh-proxy; Huawei -> npmmirror -> python.org
-        let py_asset = PackAssetSpec {
-            rel_path: "downloads/python-3.12.10-embed-amd64.zip".into(),
-            source_kind: AssetSourceKind::DirectUrl,
-            source_spec: "https://mirrors.huaweicloud.com/python/3.12.10/python-3.12.10-embed-amd64.zip".into(),
-            approx_bytes: 11_500_000,
-            min_bytes: 5_000_000,
-            expected_sha256: None,
-            extract_to: Some("vapoursynth".into()),
-        };
-        let py_urls = build_candidate_urls(&py_asset, &cfg, &default_mirror_stubs());
-        assert_eq!(py_urls.len(), 3);
-        assert_eq!(
-            py_urls[0].1,
-            "https://mirrors.huaweicloud.com/python/3.12.10/python-3.12.10-embed-amd64.zip"
-        );
-        assert_eq!(
-            py_urls[1].1,
-            "https://npmmirror.com/mirrors/python/3.12.10/python-3.12.10-embed-amd64.zip"
-        );
-        assert_eq!(
-            py_urls[2].1,
-            "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip"
-        );
-        assert!(!py_urls.iter().any(|(_, u)| u.contains("gh-proxy.com")));
-
-        // FFmpeg pack must include HK mirror & gyan.dev fallback so BtbN nightly 404 never bricks install
-        let defs = builtin_pack_definitions();
-        let ff_pack = defs.iter().find(|p| p.id == "ffmpeg-core").unwrap();
-        let ff_urls = build_candidate_urls(&ff_pack.assets[0], &PackDownloadConfig::default(), &[]);
-        assert!(ff_urls.iter().any(|(_, u)| u.contains("hk.gh-proxy.org")));
-        assert!(ff_urls.iter().any(|(_, u)| u.contains("gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip")));
+        assert!(trusted_asset_urls(&asset).is_empty());
+        asset.source_spec="bloc97/Anime4K@4029bf701ecaa15f163cdc49cffe5501c1acf410/glsl/Restore/Anime4K_Restore_CNN_S.glsl".into();
+        let routes=trusted_asset_urls(&asset);
+        assert_eq!(routes.len(),1);
+        assert!(routes[0].1.starts_with("https://raw.githubusercontent.com/bloc97/Anime4K/4029bf701ecaa15f163cdc49cffe5501c1acf410/"));
+        asset.source_kind=AssetSourceKind::HuggingFaceFile;
+        asset.source_spec="t9749/rife-4.25-lite-onnx/rife_v425lite.onnx".into();
+        assert!(trusted_asset_urls(&asset).is_empty());
+        asset.source_kind=AssetSourceKind::DirectUrl;
+        for url in ["https://gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip","http://github.com/release/file.zip","https://github.com/user/repo/releases/latest/download/file.zip","https://huggingface.co/user/repo/resolve/main/model.onnx","https://evil.invalid/file.zip","https://github.com@evil.invalid/file.zip"]{
+            asset.source_spec=url.into();assert!(trusted_asset_urls(&asset).is_empty(),"accepted {url}");
+        }
+        let ff=builtin_pack_definitions().into_iter().find(|p|p.id=="ffmpeg-core").unwrap();
+        assert_eq!(trusted_asset_urls(&ff.assets[0]).len(),1);
+        assert!(trusted_asset_urls(&ff.assets[0])[0].1.contains("autobuild-2026-12-27-12-42"));
     }
-
     #[test]
     fn safe_merge_overwrites_readonly_existing_files_without_permission_denied() {
         let tmp_dir = std::env::temp_dir().join(format!("biro-merge-ro-{}", uuid::Uuid::new_v4()));
@@ -3198,15 +3534,18 @@ mod tests {
         std::fs::write(dir.join(manifest_filename("whisper-ai-sub")), &manifest).unwrap();
 
         let ok_rep = mgr.verify_pack("whisper-ai-sub").unwrap();
-        assert!(ok_rep.ok, "expected clean verification: {ok_rep:?}");
-        assert_eq!(ok_rep.verified_files, whisper_pack.assets.len());
+        assert!(!ok_rep.ok, "local manifest cannot establish provenance: {ok_rep:?}");
+        assert_eq!(ok_rep.trust_status, "invalid");
+        assert_eq!(ok_rep.verified_files, 0);
+        assert_eq!(ok_rep.integrity_verified_files, 0);
+        assert_eq!(ok_rep.mismatched_files.len(),whisper_pack.assets.len());
 
         // Corrupt one file and ensure verification catches it
         let first_path = dir.join(&whisper_pack.assets[0].rel_path);
         std::fs::write(&first_path, b"corrupted").unwrap();
         let bad_rep = mgr.verify_pack("whisper-ai-sub").unwrap();
         assert!(!bad_rep.ok);
-        assert_eq!(bad_rep.mismatched_files.len(), 1);
+        assert_eq!(bad_rep.mismatched_files.len(),whisper_pack.assets.len());
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
@@ -3218,12 +3557,18 @@ mod tests {
         assert_eq!(l4.install_target, "enhancer");
         assert_eq!(l4.min_vram_mb, 4096);
         assert!(l4.generate_vpy);
-        assert!(l4.assets.iter().any(|a| a.rel_path == "models/span_x2_fp16.onnx"));
-        assert!(l4.assets.iter().any(|a| a.rel_path == "models/real_esrgan_x2.onnx"));
-        assert!(l4.assets.iter().any(|a| a.rel_path == "downloads/contrib-models.v15.16.7z"));
-        assert!(l4.assets.iter().any(|a| a.rel_path == "downloads/rife_v4.25_lite.7z"));
+        assert!(!l4.assets.iter().any(|a| a.rel_path == "models/span_x2_fp16.onnx"),"unverified SPAN not in general trusted pack");
+        assert!(l4.assets.iter().any(|a| a.rel_path == "models/apisr_rrdb_gan_x2_fp16.onnx"));
+        assert!(!l4.assets.iter().any(|a| a.rel_path == "downloads/contrib-models.v15.16.7z"),"NC model not default");
+        assert!(l4.assets.iter().any(|a| a.rel_path == "downloads/rife_v4.26_heavy.7z"));
         assert!(l4.assets.iter().any(|a| a.rel_path == "downloads/python-3.12.10-embed-amd64.zip"));
-        assert!(l4.assets.iter().any(|a| a.rel_path == "downloads/VapourSynth64-Portable-R70.zip"));
+        assert!(l4.assets.iter().any(|a| a.rel_path == "downloads/VapourSynth64-Portable-R73.zip"));
+        assert!(validate_trusted_definition(l4).is_ok());
+        let heavy=generate_r73_heavy_vpy(Path::new("E:/synthetic"));
+        assert!(heavy.contains("v4_26_heavy")&&heavy.contains("multi=ratio")&&heavy.contains("video_player=True")&&heavy.contains("_DLL_DIR_HANDLES")&&heavy.contains("PlaneStats"));
+        assert!(!heavy.contains("factor_num="));
+        let apisr=generate_r73_l4_vpy(Path::new("E:/synthetic"));
+        assert!(apisr.contains("apisr_rrdb_gan_x2_fp16.onnx")&&apisr.contains("input_name=input_name")&&apisr.contains("range_in_s"));
 
         let trt = defs.iter().find(|p| p.id == "nvidia-tensorrt-pro").expect("nvidia-tensorrt-pro pack");
         assert_eq!(trt.assets.len(), 2);
@@ -3235,10 +3580,22 @@ mod tests {
         // Bundled FSR.glsl & cas.glsl must be auto-seeded into shaders_dir
         let fsr_path = mgr.shaders_dir().join("FSR.glsl");
         assert!(fsr_path.is_file(), "FSR.glsl should be seeded on PackManager startup");
+        assert!(verify_pack_sha256(&fsr_path,NATIVE_FSR_DERIVED_SHA).unwrap());
+        assert!(verify_pack_sha256(&mgr.shaders_dir().join(NATIVE_DERIVED_LICENSE_ROOT).join("FSR-AMD-MIT-LICENSE.txt"),"db089274ce766da70f5b7d791029c3486f9f9e27c8c79c652689603d3192e802").unwrap());
         let fsr_body = std::fs::read_to_string(&fsr_path).unwrap();
-        assert!(fsr_body.contains("//!SAVE FSR_EASU") && fsr_body.contains("RCAS"));
+        assert!(fsr_body.contains("//!PARAM fsr_strength") && fsr_body.contains("Biro FSR EASU (12-tap)") && fsr_body.contains("//!WIDTH OUTPUT.w") && fsr_body.contains("not stock RCAS"));
         let cas_path = mgr.shaders_dir().join("cas.glsl");
         assert!(cas_path.is_file(), "cas.glsl should be seeded on PackManager startup");
+        assert!(verify_pack_sha256(&cas_path,NATIVE_CAS_DERIVED_SHA).unwrap());
+        let cas_body=std::fs::read_to_string(&cas_path).unwrap();
+        assert!(cas_body.contains("//!HOOK LINEAR")&&cas_body.contains("//!HOOK SCALED")&&cas_body.contains("Biro CAS linear source-reference"));
+        assert!(verify_pack_sha256(&mgr.shaders_dir().join(NATIVE_CAS_LICENSE_ROOT).join("manifest.json"),"e80dd469127f15f8be6d68b344009219e1cab0cdf518b2910e4f1ca365452a9e").unwrap());
+        assert!(verify_pack_sha256(&mgr.shaders_dir().join("Biro_Anime_Source.glsl"),NATIVE_ANIME_SOURCE_SHA).unwrap());
+        assert!(verify_pack_sha256(&mgr.shaders_dir().join("Biro_Anime_Envelope.glsl"),NATIVE_ANIME_ENVELOPE_SHA).unwrap());
+        assert!(verify_pack_sha256(&mgr.shaders_dir().join(NATIVE_ANIME_LICENSE_ROOT).join("LICENSE-BIRO-ANIME-ENVELOPE-MIT.txt"),"4ad6030d1aea630d2204d811ce300babdafd12defc975e5ea95d398600fe5b06").unwrap());
+        for (name,hash) in [("Biro_Anime4K_S_Guarded.glsl",NATIVE_ANIME_COMPOSITE_S_SHA),("Biro_Anime4K_M_Guarded.glsl",NATIVE_ANIME_COMPOSITE_M_SHA),("Biro_Anime4K_L_Guarded.glsl",NATIVE_ANIME_COMPOSITE_L_SHA)]{
+            assert!(verify_pack_sha256(&mgr.shaders_dir().join(name),hash).unwrap());
+        }
         let deblend_path = mgr.shaders_dir().join("alpha_deblend_purify.glsl");
         assert!(deblend_path.is_file(), "alpha_deblend_purify.glsl should be seeded on PackManager startup");
 
@@ -3256,8 +3613,9 @@ mod tests {
         std::fs::write(enh.join("models").join("real_esrgan_x2.onnx"), b"fake-esrgan").unwrap();
         std::fs::write(enh.join("scripts").join("vsmlrt.py"), b"# vsmlrt").unwrap();
 
-        assert!(mgr.find_l4_span_model().is_some());
-        assert!(mgr.find_l4_realesrgan_model().is_some());
+        assert!(mgr.find_l4_span_model().is_none(), "new unknown models not activated");
+        assert!(mgr.find_l4_span_model().is_none(),"legacy cannot establish provenance");
+        assert!(mgr.find_l4_realesrgan_model().is_none());
         assert!(mgr.find_l4_span_script().is_none());
         assert!(mgr.find_rife_script().is_none());
 
@@ -3309,17 +3667,15 @@ mod tests {
         assert!(!mgr.has_vapoursynth_runtime());
 
         mgr.normalize_installed_vapoursynth();
-        assert!(mgr.has_vapoursynth_runtime());
-        assert!(!vsort_dir.join("onnxruntime_providers_cuda.dll").exists());
-        assert!(vs_dir.join("portable.vs").is_file());
-        assert!(vs_dir.join("vsmlrt.py").is_file());
-        assert!(enh.join("models").join("rife_v4.25_lite.onnx").is_file());
-        assert!(mgr.find_l4_animejanai_model().is_some());
-        assert!(mgr.find_l4_span_script().is_some());
-        assert!(mgr.find_l4_realesrgan_script().is_some());
-        assert!(mgr.find_l4_animejanai_script().is_some());
+        assert!(!mgr.has_vapoursynth_runtime(), "new DLLs not activated during status normalization");
+        assert!(!mgr.has_vapoursynth_runtime(),"legacy runtime is never activated");
+        assert!(!vs_dir.join("portable.vs").is_file(),"legacy tree must not be normalized");
+        assert!(mgr.find_l4_animejanai_model().is_none());
+        assert!(mgr.find_l4_span_script().is_none());
+        assert!(mgr.find_l4_realesrgan_script().is_none());
+        assert!(mgr.find_l4_animejanai_script().is_none());
 
-        let rife_vpy_src = std::fs::read_to_string(mgr.find_rife_script().unwrap()).unwrap();
+        let rife_vpy_src=generate_rife_60fps_vpy(&enh);
         assert!(rife_vpy_src.contains("BIRO_VS_BACKEND"));
         assert!(rife_vpy_src.contains("BIRO_GPU_DEVICE_ID"));
         assert!(rife_vpy_src.contains("vsmlrt.Backend.TRT"));
@@ -3329,7 +3685,7 @@ mod tests {
         assert!(rife_vpy_src.contains("vs.YUV420P10"));
         assert!(!rife_vpy_src.contains("matrix_in_s='709'"));
 
-        let esrgan_vpy_src = std::fs::read_to_string(mgr.find_l4_realesrgan_script().unwrap()).unwrap();
+        let esrgan_vpy_src=generate_l4_realesrgan_vpy(&enh);
         assert!(esrgan_vpy_src.contains("real_esrgan_x2.onnx"));
         assert!(esrgan_vpy_src.contains("BIRO_VS_BACKEND"));
         assert!(esrgan_vpy_src.contains("vs.YUV420P10"));
@@ -3339,7 +3695,8 @@ mod tests {
         std::fs::create_dir_all(vs_dir.join("vs-plugins").join("vstrt")).unwrap();
         std::fs::write(vs_dir.join("vs-plugins").join("vstrt.dll"), b"trt").unwrap();
         std::fs::write(vs_dir.join("vs-plugins").join("vstrt").join("trtexec.exe"), b"exe").unwrap();
-        assert!(mgr.has_tensorrt_runtime());
+        assert!(!mgr.has_tensorrt_runtime(), "unknown new TensorRT runtime is not activated");
+        assert!(!mgr.has_tensorrt_runtime(),"legacy or standalone TRT is not a verified composite");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -3376,12 +3733,13 @@ mod tests {
         std::fs::write(enh.join(manifest_filename("nvidia-tensorrt-pro")), format!("{h}  downloads/vsmlrt-windows-x64-tensorrt.v15.16.7z.001\n")).unwrap();
 
         mgr.uninstall_pack("nvidia-tensorrt-pro").unwrap();
-        assert!(!trt1.exists());
-        assert!(!vstrt.exists());
-        assert!(!cuda_dir.exists(), "vsmlrt-cuda must be removed when uninstalling TensorRT");
-        assert!(!runtime_dir.exists(), "retired runtime/ leftover must be swept");
-        assert!(!stage_dir.exists(), "stale .biro_stage_* dir must be swept");
-        assert!(!legacy_manifest.exists(), "retired legacy manifest must be removed");
+        assert!(trt1.exists());
+        assert!(vstrt.exists());
+        assert!(cuda_dir.exists(), "disable must preserve user's previous runtime files");
+        assert!(runtime_dir.exists(), "never sweep user legacy runtime on disable");
+        assert!(stage_dir.exists(), "never sweep unowned stale directories");
+        assert!(legacy_manifest.exists(), "legacy receipt can be preserved but is not trusted");
+        assert!(!mgr.has_tensorrt_runtime());
         assert!(span.exists(), "ai-sr-rife-dml model must survive TensorRT uninstall");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3392,7 +3750,7 @@ mod tests {
         let defs = builtin_pack_definitions();
         assert!(defs.iter().all(|p| p.id != "ai-inpaint-pro"));
         let ff = defs.iter().find(|p| p.id == "ffmpeg-core").expect("ffmpeg-core pack");
-        assert_eq!(ff.version, "latest-gpl");
+        assert_eq!(ff.version, "2026.12.27-gpl");
 
         let dir_a = std::env::temp_dir().join(format!("biro-migan-a-{}", uuid::Uuid::new_v4()));
         let dir_b = std::env::temp_dir().join(format!("biro-migan-b-{}", uuid::Uuid::new_v4()));
@@ -3404,14 +3762,19 @@ mod tests {
 
         std::fs::create_dir_all(enh_b.join("models")).unwrap();
         std::fs::write(enh_b.join("models/migan_512.onnx"), b"m512").unwrap();
-        assert_eq!(mgr.find_migan_model(), Some(enh_b.join("models/migan_512.onnx")));
+        assert!(mgr.find_migan_model().is_none(),"legacy model never becomes trusted");
 
         let nested_bin = enh_b.join("ffmpeg/ffmpeg-master-latest-win64-gpl/bin");
         std::fs::create_dir_all(&nested_bin).unwrap();
         std::fs::write(nested_bin.join("ffmpeg.exe"), b"ff").unwrap();
         std::fs::write(nested_bin.join("ffprobe.exe"), b"fp").unwrap();
         post_extract_normalize("ffmpeg-core", &enh_b, &enh_b.join("ffmpeg"));
-        assert_eq!(mgr.find_ffmpeg_exe(), Some(enh_b.join("ffmpeg/ffmpeg.exe")));
+        assert_eq!(mgr.find_ffmpeg_exe(), None, "new unknown executable is not activated");
+        // Simulate a subsequent legacy startup with files already present.
+        let mgr = PackManager::new(dir_b.clone(), None);
+        assert!(mgr.find_ffmpeg_exe().is_none(),"restart cannot trust legacy cache");
+        assert!(!enh_b.join("ffmpeg/ffmpeg.exe").exists(),"normalizer must not clone publisher bin");
+        assert_eq!(std::fs::read(nested_bin.join("ffmpeg.exe")).unwrap(),b"ff");
 
         // Whisper CLI + model discovery
         let nested_w = enh_b.join("whisper/Release");
@@ -3419,8 +3782,11 @@ mod tests {
         std::fs::write(nested_w.join("whisper-cli.exe"), b"wcli").unwrap();
         std::fs::write(enh_b.join("models/ggml-large-v3-turbo-q5_0.bin"), b"wmodel").unwrap();
         post_extract_normalize("whisper-ai-sub", &enh_b, &enh_b.join("whisper"));
-        assert_eq!(mgr.find_whisper_cli(), Some(enh_b.join("whisper/whisper-cli.exe")));
-        assert_eq!(mgr.find_whisper_model(), Some(enh_b.join("models/ggml-large-v3-turbo-q5_0.bin")));
+        assert_eq!(mgr.find_whisper_cli(), None);
+        let mgr = PackManager::new(dir_b.clone(), None);
+        assert!(mgr.find_whisper_cli().is_none());
+        assert!(mgr.find_whisper_model().is_none());
+        assert!(!enh_b.join("whisper/whisper-cli.exe").exists());
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
@@ -3451,14 +3817,14 @@ mod tests {
         std::fs::create_dir_all(enh.join("models")).unwrap();
 
         // Mark `ai-sr-rife-dml` as already installed with a shared VapourSynth file
-        let shared_vs = enh.join("downloads/VapourSynth64-Portable-R70.zip");
-        let shared_span = enh.join("models/span_x2_fp16.onnx");
+        let shared_vs = enh.join("downloads/VapourSynth64-Portable-R73.zip");
+        let shared_span = enh.join("models/apisr_rrdb_gan_x2_fp16.onnx");
         std::fs::write(&shared_vs, b"shared-vs-zip").unwrap();
         std::fs::write(&shared_span, b"shared-span-model").unwrap();
         let h = compute_file_sha256(&shared_vs).unwrap();
         std::fs::write(
             enh.join(manifest_filename("ai-sr-rife-dml")),
-            format!("{h}  downloads/VapourSynth64-Portable-R70.zip\n"),
+            format!("{h}  downloads/VapourSynth64-Portable-R73.zip\n"),
         )
         .unwrap();
 
@@ -3513,5 +3879,72 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+
+#[cfg(test)]
+mod trust_gate_tests {
+    use super::*;
+    #[test]
+    fn paths_reject_traversal_and_windows_special_names() {
+        for path in ["../file", "/absolute", "C:/file", "a/../b", "a\\b", "a//b", "COM1.bin", "x/a.", "a:x"] {
+            assert!(!safe_relative_path(path), "accepted {path}");
+        }
+        assert!(safe_relative_path("downloads/verified.7z"));
+        assert!(!valid_sha256(&"x".repeat(64)));
+        assert!(valid_sha256(&"a".repeat(64)));
+    }
+    #[test]
+    fn archive_listing_rejects_traversal_and_links() {
+        let actual = validate_archive_listing("./dir/\r\n./dir/test.bin\r\n",
+            b"drwxr-xr-x 0 0 0 0 12\xd4\xc2 25 20:26 ./dir/\r\n-rw-r--r-- 0 0 0 2 12\xd4\xc2 25 20:26 ./dir/test.bin\r\n").unwrap();
+        assert_eq!(actual.files.get("dir/test.bin"), Some(&2));
+        assert!(actual.dirs.contains("dir"));
+        assert!(validate_archive_listing("../escape\n", b"-rw-r--r-- 0 0 0 0 Jan 1 00:00 ../escape\n").is_err());
+        assert!(validate_archive_listing("safe/path\n", b"lrwxrwxrwx 0 0 0 0 Jan 1 00:00 safe/path -> ../escape\n").is_err());
+        assert!(validate_archive_listing("safe/path\n", b"hrw-r--r-- 0 0 0 0 Jan 1 00:00 safe/path\n").is_err());
+        assert!(validate_archive_listing("file\n", b"-rw-r--r-- 0 0 0 0 Jan 1 00:00 other\n").is_err());
+        assert!(validate_archive_listing("file\n", b"-rw-r--r-- 0 0 0 0 Jan 1 00:00 file\n-rw-r--r-- 0 0 0 0 Jan 1 00:00 extra\n").is_err());
+        assert!(validate_archive_listing("a\nA\n", b"-rw-r--r-- 0 0 0 0 Jan 1 00:00 a\n-rw-r--r-- 0 0 0 0 Jan 1 00:00 A\n").is_err());
+        assert!(validate_archive_listing("file\nfile/child\n", b"-rw-r--r-- 0 0 0 0 Jan 1 00:00 file\n-rw-r--r-- 0 0 0 0 Jan 1 00:00 file/child\n").is_err());
+        assert!(validate_archive_listing("huge\n", b"-rw-r--r-- 0 0 0 8589934593 Jan 1 00:00 huge\n").is_err());
+        assert!(validate_archive_listing("one\ntwo\nthree\nfour\n", b"-rw-r--r-- 0 0 0 8589934592 Jan 1 00:00 one\n-rw-r--r-- 0 0 0 8589934592 Jan 1 00:00 two\n-rw-r--r-- 0 0 0 8589934592 Jan 1 00:00 three\n-rw-r--r-- 0 0 0 1 Jan 1 00:00 four\n").is_err());
+        assert!(validate_archive_listing("normal\n", b"-rw-r--r-- root/root 123 2026-01-01 00:00 normal\n").is_ok());
+        assert!(!safe_relative_path("CONIN$.exe"));
+        assert!(!safe_relative_path("LPT\u{00b2}.exe"));
+    }
+    #[test]
+    fn archive_extracted_tree_must_match_manifest_exactly() {
+        let root = std::env::temp_dir().join(format!("biro-archive-manifest-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("folder")).unwrap();
+        let expected = validate_archive_listing("folder/file\n", b"-rw-r--r-- 0 0 0 2 Jan 1 00:00 folder/file\n").unwrap();
+        std::fs::write(root.join("folder/file"),b"ok").unwrap();
+        assert!(verify_extracted_archive(&root,&expected).is_ok());
+        std::fs::write(root.join("extra.dll"),b"x").unwrap();
+        assert!(verify_extracted_archive(&root,&expected).is_err());
+        std::fs::remove_file(root.join("extra.dll")).unwrap();
+        std::fs::write(root.join("folder/file"),b"wrong").unwrap();
+        assert!(verify_extracted_archive(&root,&expected).is_err());
+        std::fs::remove_file(root.join("folder/file")).unwrap();
+        assert!(verify_extracted_archive(&root,&expected).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn missing_digest_or_mutable_source_is_not_installable() {
+        let mut def=builtin_pack_definitions().into_iter().find(|d|d.id=="ai-sr-rife-dml").unwrap();
+        assert!(validate_trusted_definition(&def).is_ok());
+        def.assets[0].expected_sha256=None;
+        assert!(validate_trusted_definition(&def).is_err());
+        def.assets[0].expected_sha256=Some("a".repeat(64));
+        def.assets[0].source_kind=AssetSourceKind::HuggingFaceFile;
+        def.assets[0].source_spec="example/model/file.onnx".into();
+        assert!(validate_trusted_definition(&def).is_err());
+        def.assets[0].source_kind=AssetSourceKind::DirectUrl;
+        def.assets[0].source_spec="https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip".into();
+        assert!(validate_trusted_definition(&def).is_ok(),"syntax-only fixture, never execution");
+        def.assets[0].rel_path="../escape.exe".into();
+        assert!(validate_trusted_definition(&def).is_err());
     }
 }

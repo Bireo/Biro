@@ -1,0 +1,174 @@
+{
+  "revision": "biro-anime-composite-20261228-r2",
+  "scope": "Single libplacebo hook file for source SAVE and later envelope. Official source components exact unchanged bytes including MIT headers; independent local composite, not publisher asset.",
+  "files": {
+    "Biro_Anime4K_S_Guarded.glsl": {
+      "bytes": 41493,
+      "sha256": "c9caf5a06475d6ee8e506f881cefed5f02aac97edb9522ec75b32df9fe455b4b",
+      "components_in_order": [
+        {
+          "path": "Biro_Anime_Source.glsl",
+          "sha256": "ee11ec9058518f008e7a2b863903ff826a58938ec90036070f7ff2bf2a52e816",
+          "license": "Biro local MIT",
+          "start": 144,
+          "end_exclusive": 665,
+          "bytes": 521
+        },
+        {
+          "path": "glsl/Restore/Anime4K_Clamp_Highlights.glsl",
+          "commit": "4029bf701ecaa15f163cdc49cffe5501c1acf410",
+          "git_blob": "71dcf7344a7757c82867949164c650095a7b9735",
+          "sha256": "a2a9bf7fbc1d75d09660ca2e701e4d7fb0cf5457b94da47e1825032fa2b3671a",
+          "license": "MIT official original exact bytes",
+          "start": 768,
+          "end_exclusive": 3563,
+          "bytes": 2795
+        },
+        {
+          "path": "glsl/Restore/Anime4K_Restore_CNN_S.glsl",
+          "commit": "4029bf701ecaa15f163cdc49cffe5501c1acf410",
+          "git_blob": "209bfbb6bd31331b09a7090e91f65be6f8b68dcf",
+          "sha256": "97c24dc370ab300c108bfaa09db7f175aeff343674842c299cf3940a3d330427",
+          "license": "MIT official original exact bytes",
+          "start": 3670,
+          "end_exclusive": 20806,
+          "bytes": 17136
+        },
+        {
+          "path": "glsl/Upscale/Anime4K_Upscale_CNN_x2_S.glsl",
+          "commit": "4029bf701ecaa15f163cdc49cffe5501c1acf410",
+          "git_blob": "e6ad7c218452014eaf70170cb5160e9ff427ffbe",
+          "sha256": "4c53ec2e287908f7ee7bcb266b0170421626d663576468b7d7dafc62962649a4",
+          "license": "MIT official original exact bytes",
+          "start": 20913,
+          "end_exclusive": 39551,
+          "bytes": 18638
+        },
+        {
+          "path": "Biro_Anime_Envelope.glsl",
+          "sha256": "cecbaac7c205d91bc5f3d2bb8e7d0a55c2249efb910334f464d24d57af01944c",
+          "license": "Biro local MIT",
+          "start": 39656,
+          "end_exclusive": 41444,
+          "bytes": 1788
+        }
+      ]
+    },
+    "Biro_Anime4K_M_Guarded.glsl": {
+      "bytes": 79320,
+      "sha256": "6fec4437240c7e773866d5d99aec95660dc3523cdc2b7cae255d81205f78182b",
+      "components_in_order": [
+        {
+          "path": "Biro_Anime_Source.glsl",
+          "sha256": "ee11ec9058518f008e7a2b863903ff826a58938ec90036070f7ff2bf2a52e816",
+          "license": "Biro local MIT",
+          "start": 144,
+          "end_exclusive": 665,
+          "bytes": 521
+        },
+        {
+          "path": "glsl/Restore/Anime4K_Clamp_Highlights.glsl",
+          "commit": "4029bf701ecaa15f163cdc49cffe5501c1acf410",
+          "git_blob": "71dcf7344a7757c82867949164c650095a7b9735",
+          "sha256": "a2a9bf7fbc1d75d09660ca2e701e4d7fb0cf5457b94da47e1825032fa2b3671a",
+          "license": "MIT official original exact bytes",
+          "start": 768,
+          "end_exclusive": 3563,
+          "bytes": 2795
+        },
+        {
+          "path": "glsl/Restore/Anime4K_Restore_CNN_M.glsl",
+          "commit": "4029bf701ecaa15f163cdc49cffe5501c1acf410",
+          "git_blob": "7f5ea9d87da38b7db82a5e115c5fd0980ed72f5e",
+          "sha256": "67ea3ed26539e8de3b7d307688535d2ff17e8d147e11dda0247da7770dbecf41",
+          "license": "MIT official original exact bytes",
+          "start": 3670,
+          "end_exclusive": 39586,
+          "bytes": 35916
+        },
+        {
+          "path": "glsl/Upscale/Anime4K_Upscale_CNN_x2_M.glsl",
+          "commit": "4029bf701ecaa15f163cdc49cffe5501c1acf410",
+          "git_blob": "156c6bdd3b80a6c784ddf6655493bb35337cc0ec",
+          "sha256": "716e02098a68f0d648761f2b96b4dd139e1cb09b174bb369fca3aa34328fff7e",
+          "license": "MIT official original exact bytes",
+          "start": 39693,
+          "end_exclusive": 77378,
+          "bytes": 37685
+        },
+        {
+          "path": "Biro_Anime_Envelope.glsl",
+          "sha256": "cecbaac7c205d91bc5f3d2bb8e7d0a55c2249efb910334f464d24d57af01944c",
+          "license": "Biro local MIT",
+          "start": 77483,
+          "end_exclusive": 79271,
+          "bytes": 1788
+        }
+      ]
+    },
+    "Biro_Anime4K_L_Guarded.glsl": {
+      "bytes": 149083,
+      "sha256": "a966e7ca1afbbca9ea7eb7e488a40bfc153aa4e1382f1e806eac2e384db3bc17",
+      "components_in_order": [
+        {
+          "path": "Biro_Anime_Source.glsl",
+          "sha256": "ee11ec9058518f008e7a2b863903ff826a58938ec90036070f7ff2bf2a52e816",
+          "license": "Biro local MIT",
+          "start": 144,
+          "end_exclusive": 665,
+          "bytes": 521
+        },
+        {
+          "path": "glsl/Restore/Anime4K_Clamp_Highlights.glsl",
+          "commit": "4029bf701ecaa15f163cdc49cffe5501c1acf410",
+          "git_blob": "71dcf7344a7757c82867949164c650095a7b9735",
+          "sha256": "a2a9bf7fbc1d75d09660ca2e701e4d7fb0cf5457b94da47e1825032fa2b3671a",
+          "license": "MIT official original exact bytes",
+          "start": 768,
+          "end_exclusive": 3563,
+          "bytes": 2795
+        },
+        {
+          "path": "glsl/Restore/Anime4K_Restore_CNN_L.glsl",
+          "commit": "4029bf701ecaa15f163cdc49cffe5501c1acf410",
+          "git_blob": "ab59a7cb96110ac87b15902a693b8bcd4dac9570",
+          "sha256": "d6efe215e6ee8af1ec560478a91afc1df83fac4ba43b2c806ee61ca2267ed674",
+          "license": "MIT official original exact bytes",
+          "start": 3670,
+          "end_exclusive": 73591,
+          "bytes": 69921
+        },
+        {
+          "path": "glsl/Upscale/Anime4K_Upscale_CNN_x2_L.glsl",
+          "commit": "4029bf701ecaa15f163cdc49cffe5501c1acf410",
+          "git_blob": "034de41f14e731c676124b78f74587d461abf14f",
+          "sha256": "db1fedf7be82f6fd9034e6bf39b64daf2b7576988bb584ec38f24f5236b1cd97",
+          "license": "MIT official original exact bytes",
+          "start": 73698,
+          "end_exclusive": 147141,
+          "bytes": 73443
+        },
+        {
+          "path": "Biro_Anime_Envelope.glsl",
+          "sha256": "cecbaac7c205d91bc5f3d2bb8e7d0a55c2249efb910334f464d24d57af01944c",
+          "license": "Biro local MIT",
+          "start": 147246,
+          "end_exclusive": 149034,
+          "bytes": 1788
+        }
+      ]
+    },
+    "LICENSE-BIRO-ANIME-ENVELOPE-MIT.txt": {
+      "bytes": 1082,
+      "sha256": "4ad6030d1aea630d2204d811ce300babdafd12defc975e5ea95d398600fe5b06",
+      "license": "MIT"
+    },
+    "PROVENANCE.md": {
+      "bytes": 1667,
+      "sha256": "fd222440b4fe8b99426bc3c7b6b2779faaf5b25d055de4190ca6f7733a73ecb8",
+      "license": "MIT"
+    }
+  },
+  "base_native_mpv_raw_sha256": "691f1705114a6833510c3f40e368b1eb2cdb9e3890236b2a0aa0640f3ecfa24d",
+  "controller_patch_sha256": "012b371e4b6eccbea2a7b36aee0eb8e711bec8f8f2636c8e7866b833fe838a74"
+}

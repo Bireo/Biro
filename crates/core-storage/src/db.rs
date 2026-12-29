@@ -41,6 +41,25 @@ CREATE TABLE IF NOT EXISTS watch_progress (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS episode_progress (
+    media_id TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    hlc_physical_ms INTEGER NOT NULL,
+    hlc_logical INTEGER NOT NULL,
+    hlc_device_id TEXT NOT NULL,
+    PRIMARY KEY(media_id,episode_id)
+);
+CREATE TABLE IF NOT EXISTS episode_progress_sessions (
+    media_id TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    last_seq INTEGER NOT NULL,
+    active INTEGER NOT NULL,
+    PRIMARY KEY(media_id,episode_id,device_id,session_id)
+);
+
 CREATE TABLE IF NOT EXISTS oplog (
     op_id TEXT PRIMARY KEY,
     entity_type TEXT NOT NULL,
@@ -165,6 +184,13 @@ impl LocalDatabase {
         })
     }
 
+    pub fn get_media_item(&self, id: &str) -> Result<Option<MediaItem>, StorageError> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn.query_row("SELECT payload_json FROM media_items WHERE id=?1",params![id],|row|row.get(0)).optional()?;
+            raw.map(|v|serde_json::from_str(&v).map_err(StorageError::from)).transpose()
+        })
+    }
+
     pub fn list_media_items(
         &self,
         kind: Option<MediaKind>,
@@ -220,6 +246,29 @@ impl LocalDatabase {
                     progress.selected_subtitle_track,
                     progress.updated_at.to_rfc3339()
                 ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Compatibility progress has only a media-level identity. Never infer a
+    /// source/episode track selection from a position-only legacy write.
+    /// SQLite preserves existing track columns atomically on conflict.
+    pub fn upsert_legacy_watch_position(&self, progress: &WatchProgress) -> Result<(), StorageError> {
+        self.with_conn(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO watch_progress(media_id, position_ms, duration_ms, completed,
+                    selected_audio_track, selected_subtitle_track, updated_at)
+                VALUES(?1, ?2, ?3, ?4, NULL, NULL, ?5)
+                ON CONFLICT(media_id) DO UPDATE SET
+                    position_ms=excluded.position_ms,
+                    duration_ms=excluded.duration_ms,
+                    completed=excluded.completed,
+                    updated_at=excluded.updated_at
+                "#,
+                params![progress.media_id, progress.position_ms as i64, progress.duration_ms as i64,
+                    if progress.completed { 1i64 } else { 0i64 }, progress.updated_at.to_rfc3339()],
             )?;
             Ok(())
         })
@@ -312,6 +361,7 @@ impl LocalDatabase {
             };
 
             if should_apply {
+                crate::episode_progress::apply_episode_oplog(&tx, entry)?;
                 tx.execute(
                     r#"
                     INSERT INTO lww_state(

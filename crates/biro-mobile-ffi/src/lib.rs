@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 struct RunningServer {
     port: u16,
+    migration_nonce: Option<String>,
     handle: tokio::task::JoinHandle<()>,
     _runtime: tokio::runtime::Runtime,
 }
@@ -39,19 +40,34 @@ fn init_tracing_once() {
     });
 }
 
+fn may_use_ephemeral_fallback(preferred_port: u16, strict_preferred_port: bool) -> bool {
+    preferred_port != 0 && !strict_preferred_port
+}
+fn port_matches_policy(preferred_port: u16, actual_port: u16, strict_preferred_port: bool) -> bool {
+    !strict_preferred_port || (preferred_port != 0 && actual_port == preferred_port)
+}
+
 fn start_server_inner(
     data_dir: &str,
     web_root: &str,
     preferred_port: u16,
     device_name: &str,
+    strict_preferred_port: bool,
+    migration_nonce: Option<String>,
 ) -> Result<u16, String> {
     init_tracing_once();
+    if strict_preferred_port && preferred_port == 0 { return Err("fixed migration port required".into()); }
+    if migration_nonce.is_some() && !strict_preferred_port { return Err("migration needs strict port".into()); }
 
     let mut guard = server_slot()
         .lock()
         .map_err(|_| "server mutex poisoned".to_string())?;
     if let Some(existing) = guard.as_ref() {
         if !existing.handle.is_finished() {
+            if !port_matches_policy(preferred_port, existing.port, strict_preferred_port) ||
+                existing.migration_nonce.as_deref() != migration_nonce.as_deref() {
+                return Err("existing server session does not match requested migration origin".into());
+            }
             return Ok(existing.port);
         }
     }
@@ -70,17 +86,18 @@ fn start_server_inner(
         device_name.to_string()
     };
 
+    let nonce_for_server=migration_nonce.clone();
     let (addr, handle) = runtime.block_on(async move {
-        match cinema_server::start_embedded_server(
-            data_path.clone(),
-            web_path.clone(),
-            preferred_port,
-            &dev_name,
-        )
-        .await
-        {
+        let started=if let Some(nonce)=nonce_for_server {
+            cinema_server::start_embedded_server_with_migration_nonce(
+                data_path.clone(),web_path.clone(),preferred_port,&dev_name,nonce
+            ).await
+        } else {
+            cinema_server::start_embedded_server(data_path.clone(),web_path.clone(),preferred_port,&dev_name).await
+        };
+        match started {
             Ok(v) => Ok(v),
-            Err(_) if preferred_port != 0 => {
+            Err(_) if may_use_ephemeral_fallback(preferred_port, strict_preferred_port) => {
                 cinema_server::start_embedded_server(data_path, web_path, 0, &dev_name).await
             }
             Err(e) => Err(e),
@@ -88,8 +105,12 @@ fn start_server_inner(
     })?;
 
     let bound_port = addr.port();
+    if !port_matches_policy(preferred_port, bound_port, strict_preferred_port) {
+        handle.abort(); return Err("fixed migration port not bound".into());
+    }
     *guard = Some(RunningServer {
         port: bound_port,
+        migration_nonce,
         handle,
         _runtime: runtime,
     });
@@ -139,7 +160,7 @@ pub unsafe extern "C" fn biro_mobile_start_server(
             .unwrap_or("Biro-iOS")
     };
 
-    match start_server_inner(data_str, web_str, preferred_port, dev_str) {
+    match start_server_inner(data_str, web_str, preferred_port, dev_str, false, None) {
         Ok(port) => {
             set_last_error("");
             port
@@ -197,12 +218,37 @@ mod android_jni {
             .unwrap_or_else(|_| "Biro-Android".to_string());
         let port_u16 = u16::try_from(preferred_port.max(0)).unwrap_or(0);
 
-        match start_server_inner(&data_str, &web_str, port_u16, &dev_str) {
+        // Existing JNI ABI for the legacy package remains unchanged; only
+        // the distinct migration method below can configure the migration API.
+        match start_server_inner(&data_str, &web_str, port_u16, &dev_str, false, None) {
             Ok(port) => port as jint,
             Err(err) => {
                 tracing::error!("nativeStartServer failed: {err}");
                 0
             }
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_io_biro_cinema_BiroNative_nativeStartServerWithMigrationNonce(
+        mut env: JNIEnv,
+        _class: JClass,
+        data_dir: JString,
+        web_root: JString,
+        preferred_port: jint,
+        device_name: JString,
+        migration_nonce: JString,
+    ) -> jint {
+        const ANDROID_MIGRATION_PORT: jint=18790;
+        if preferred_port!=ANDROID_MIGRATION_PORT{return 0;}
+        let data_str:String=match env.get_string(&data_dir){Ok(s)=>s.into(),Err(_)=>return 0};
+        let web_str:String=match env.get_string(&web_root){Ok(s)=>s.into(),Err(_)=>return 0};
+        let dev_str:String=match env.get_string(&device_name){Ok(s)=>s.into(),Err(_)=>return 0};
+        let nonce:String=match env.get_string(&migration_nonce){Ok(s)=>s.into(),Err(_)=>return 0};
+        if nonce.len()!=43||!nonce.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return 0;}
+        match start_server_inner(&data_str,&web_str,ANDROID_MIGRATION_PORT as u16,&dev_str,true,Some(nonce)){
+            Ok(port)=>port as jint,
+            Err(_)=>{tracing::error!("migration backend failed to start");0}
         }
     }
 

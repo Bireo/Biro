@@ -1,0 +1,33 @@
+{
+  "span": {
+    "author": "Phips",
+    "license": "CC-BY-4.0",
+    "original": "Phips/2xNomosUni_span_multijpg@ed6111c4cabdaf42b75e6535600d5370cce9e4e2",
+    "original_safetensors_sha256": "bee2a9c082f2b8f6e7f5db504b36593c24a1a959511f587114c399ca58b9c92c",
+    "original_bytes": 4461056,
+    "derived_sha256": "81355ea6ffaae853582a5afc4c9f20ad4628ecc562e6ab6a6a9335b943aca7a6",
+    "derived_bytes": 1650832,
+    "modification": "Official original safetensors F16 values promoted FP32, exact 20 Conv3XC rep-parameterization verified against all intermediate layers and four full original unfused source graphs; deterministic opset17 FP32 x2 output export. No retraining; cannot claim official original ONNX.",
+    "tools": "spandrel 0.4.2 MIT architecture, NumPy 2.4.6, ONNX 1.19.0, ORT CPU 1.23.0",
+    "verification": "Full ONNX checker; 20 fusion/layer reference and four full inputs max diff3.576e-6, actual VSORT DML max diff1.192e-6 for four test patterns. Low 320x180 warm74.67fps; 640x36014.05fps. No HD real-time claim.",
+    "reproducible_export_script_sha256": "903d356a847549ac37eb4c05575c294f23d5c6b1f8199920a9b732c5abe568b4"
+  },
+  "rife_lite": {
+    "original_author": "hzwer / Practical-RIFE",
+    "original_project": "https://github.com/hzwer/Practical-RIFE",
+    "original_license": "MIT, Copyright (c) 2021 hzwer",
+    "third_party_converter": "t9749",
+    "conversion_source": "https://huggingface.co/t9749/rife-4.25-lite-onnx/tree/8d1488a82e19fd2f2ca5b3ee1d1bfacd6787b9df",
+    "conversion_license": "MIT declared by converter",
+    "original_thirdparty_onnx_sha256": "702802d0862ab78f2d72133c6bc3768e7e89b81756f7cd51d1055a2fe3d06577",
+    "original_thirdparty_onnx_bytes": 22677513,
+    "export_py_git_blob": "16b7d6935dc2e3c7b9e836b339edf17ebfd0a860",
+    "derived_sha256": "3c70afd31871bc8c86c14c298fdedbad53ab2b1ebdb83b33ac357b327ab4f647",
+    "derived_bytes": 22678549,
+    "modification": "Preserve all original 1598 graph nodes and 158 weights. Add exactly 3 ONNX Slice nodes, input [1,7,H,W] packed RGB/RGB/constant time; input name input for VSMLRT. Explicit full-flow scale=1, external padding128, no silent half-flow or official upstream ONNX claim.",
+    "tools": "NumPy 2.4.6, ONNX 1.19.0, ORT CPU1.23.0, pinned LFS file only; converter reviewed but never executed.",
+    "verification": "Full checker original/derived standard opset17, zero external tensors/customops/subgraphs. Seven original-vs-packed CPU tests exact pixel equality. Actual RTX3060/R73/VSORT DML FP32 and FP16 128x96 12@24→30@60, anchor/cut hold MAE0, limited range16–235 preserved. 320x180 warm104.9fps,640x36054.98fps not true60.",
+    "reproducible_export_script_sha256": "a118aa8a4f60b04b0c79a6d4a9da2857c10d240a2b2e96d510dba7c5852c5fef"
+  },
+  "distribution": "Windows-only opt-in Biro enhancer pack payload; exact byte hashes in code and RuntimeSeal. Original licenses/attribution retained; no remote execution or user-side Torch/pip. Original third-party converter is not represented as official upstream model. Build reproducibility audit uses independently pinned source SHA and scripts below, not user runtime."
+}

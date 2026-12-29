@@ -6,6 +6,27 @@ pub mod handoff;
 pub mod proxy;
 
 use thiserror::Error;
+use std::net::IpAddr;
+
+/// Restrict direct renderer/control connections to local numeric addresses.
+/// No redirects or credential-bearing URLs are accepted by the adapters.
+pub(crate) fn local_control_url(value: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(value) else { return false; };
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else { return false; };
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    host.parse::<IpAddr>().is_ok_and(local_ip)
+}
+
+pub(crate) fn local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+            || ip.to_ipv4_mapped().is_some_and(|mapped| mapped.is_private() || mapped.is_loopback() || mapped.is_link_local()),
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum CastError {
@@ -195,6 +216,8 @@ mod tests {
             protocol_version: 1,
             sender_device_id: "ios-phone".into(),
             media_id: "tmdb:693134".into(),
+            episode_id: Some("episode:1".into()),
+            handoff_id: Some("handoff-test-1".into()),
             title: "Dune: Part Two".into(),
             candidate: StreamCandidate {
                 id: "s1".into(),
@@ -217,7 +240,12 @@ mod tests {
         let endpoint = format!("http://127.0.0.1:{}", server.local_addr().port());
         send_lan_handoff(&endpoint, &payload).await.unwrap();
 
+        // Retry the same request; the inbox must remain idempotent until acknowledged.
+        send_lan_handoff(&endpoint, &payload).await.unwrap();
+        let pending = server.peek_incoming().expect("handoff queued");
+        assert_eq!(pending.episode_id.as_deref(), Some("episode:1"));
         let received = server.pop_incoming().expect("handoff queued");
+        assert!(server.pop_incoming().is_none());
         assert_eq!(received.position_ms, 1_542_300);
         assert_eq!(received.sender_device_id, "ios-phone");
         assert_eq!(received.title, "Dune: Part Two");

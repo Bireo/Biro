@@ -1,6 +1,9 @@
 //! Local disk & NAS SMB (Windows UNC / mounted share) recursive scanner + sidecar subtitle matcher.
 
-use crate::{MediaSource, SourceError};
+use crate::{MediaSource, SourceError,ScanPolicy,ScanReport};
+use crate::scan_policy::Collector;
+use std::sync::{Arc,Mutex,OnceLock,atomic::{AtomicBool,Ordering}};
+use std::collections::HashSet;
 use async_trait::async_trait;
 use chrono::Utc;
 use core_domain::{
@@ -13,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 /// Supports both local directories and NAS SMB shares (e.g. `\\192.168.1.10\Media` on Windows
 /// or OS-mounted SMB volumes on macOS/Linux/Android/iOS).
+#[derive(Clone)]
 pub struct LocalOrSmbSource {
     source_id: String,
     kind: SourceKind,
@@ -55,25 +59,56 @@ impl LocalOrSmbSource {
         Ok(PathBuf::from(format!(r"\\{host}\{rel}")))
     }
 
-    fn walk_videos(&self, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), SourceError> {
-        if depth > self.max_depth || !dir.exists() {
-            return Ok(());
+
+    fn link_or_reparse(meta:&std::fs::Metadata)->bool{
+        if meta.file_type().is_symlink(){return true;}
+        #[cfg(windows)] {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {return true;}
         }
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                self.walk_videos(&path, depth + 1, out)?;
-            } else if path
-                .to_str()
-                .is_some_and(is_video_file)
-            {
-                out.push(path);
-            }
-        }
-        Ok(())
+        false
     }
 
+    fn scan_worker(&self, shared:&Arc<Mutex<Collector>>,cancel:&AtomicBool) {
+        let issue=|code|{if let Ok(mut c)=shared.lock(){c.issue(code);}};
+        let active=||!cancel.load(Ordering::Acquire)&&shared.lock().is_ok_and(|mut c|c.remaining().is_some());
+        let meta=match std::fs::symlink_metadata(&self.root_path){Ok(v)=>v,Err(_)=>{issue("root_unavailable");return;}};
+        if !meta.is_dir()||Self::link_or_reparse(&meta){issue("root_not_regular_directory");return;}
+        let root=match std::fs::canonicalize(&self.root_path){Ok(v)=>v,Err(_)=>{issue("root_unavailable");return;}};
+        let policy=shared.lock().map(|c|c.policy).unwrap_or(ScanPolicy::local_default());
+        let mut visited=HashSet::new();let mut stack=vec![(self.root_path.clone(),0usize)];
+        'walk: while let Some((dir,depth))=stack.pop(){
+            if !active(){break;}
+            let canonical=match std::fs::canonicalize(&dir){Ok(v)=>v,Err(_)=>{issue("directory_unavailable");continue;}};
+            if !canonical.starts_with(&root){issue("outside_root");continue;}
+            if !visited.insert(canonical){issue("directory_cycle");continue;}
+            if !shared.lock().is_ok_and(|mut c|c.begin_directory()){break;}
+            let entries=match std::fs::read_dir(&dir){Ok(v)=>v,Err(_)=>{issue("directory_unavailable");continue;}};
+            if !active(){break;}
+            if let Ok(mut c)=shared.lock(){c.success();}
+            for entry in entries{
+                if !active(){break 'walk;}
+                if !shared.lock().is_ok_and(|mut c|c.count_raw(1)==1){break 'walk;}
+                let entry=match entry{Ok(v)=>v,Err(_)=>{issue("entry_unavailable");continue;}};
+                let path=entry.path();let meta=match std::fs::symlink_metadata(&path){Ok(v)=>v,Err(_)=>{issue("entry_unavailable");continue;}};
+                if Self::link_or_reparse(&meta){issue("link_or_reparse_skipped");continue;}
+                if meta.is_dir(){
+                    if policy.include_subfolders&&depth<policy.max_depth{stack.push((path,depth+1));}
+                    else if policy.include_subfolders{issue("depth_limit");}
+                    continue;
+                }
+                if !meta.is_file(){continue;}
+                let Some(path_str)=path.to_str().filter(|s|is_video_file(s))else{continue;};
+                let parsed=parse_media_filename(path_str);
+                let item=MediaItem{id:stable_id(&self.source_id,path_str),kind:parsed.inferred_kind,title:parsed.clean_title,
+                    original_title:None,year:parsed.year,overview:None,genres:Vec::new(),rating:None,external_ids:ExternalIds::default(),
+                    artwork:ArtworkSet::default(),season_number:parsed.season,episode_number:parsed.episode,runtime_sec:None,
+                    source_id:self.source_id.clone(),source_path:path_str.to_owned(),updated_at:Utc::now()};
+                if !active(){break 'walk;}
+                if !shared.lock().is_ok_and(|mut c|c.add(item)){break 'walk;}
+            }
+        }
+    }
     fn find_sidecar_subtitles(video_path: &Path) -> Vec<SubtitleTrack> {
         let Some(parent) = video_path.parent() else {
             return Vec::new();
@@ -87,9 +122,8 @@ impl LocalOrSmbSource {
         };
         for entry in entries.flatten() {
             let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
+            let Ok(meta)=std::fs::symlink_metadata(&p)else{continue;};
+            if !meta.is_file()||Self::link_or_reparse(&meta){continue;}
             let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
@@ -147,39 +181,38 @@ impl MediaSource for LocalOrSmbSource {
         self.kind
     }
 
-    async fn scan_library(&self) -> Result<Vec<MediaItem>, SourceError> {
-        let mut files = Vec::new();
-        self.walk_videos(&self.root_path, 0, &mut files)?;
-        files.sort();
+    fn default_scan_policy(&self)->ScanPolicy{ScanPolicy{max_depth:self.max_depth,..ScanPolicy::local_default()}}
 
-        let mut items = Vec::with_capacity(files.len());
-        for file in files {
-            let path_str = file.to_string_lossy().to_string();
-            let parsed = parse_media_filename(&path_str);
-            items.push(MediaItem {
-                id: stable_id(&self.source_id, &path_str),
-                kind: parsed.inferred_kind,
-                title: parsed.clean_title,
-                original_title: None,
-                year: parsed.year,
-                overview: None,
-                genres: Vec::new(),
-                rating: None,
-                external_ids: ExternalIds::default(),
-                artwork: ArtworkSet::default(),
-                season_number: parsed.season,
-                episode_number: parsed.episode,
-                runtime_sec: None,
-                source_id: self.source_id.clone(),
-                source_path: path_str,
-                updated_at: Utc::now(),
-            });
+    async fn scan_library_report(&self,policy:ScanPolicy)->Result<ScanReport,SourceError>{
+        static SCANNERS:OnceLock<Arc<tokio::sync::Semaphore>>=OnceLock::new();
+        let policy=policy.bounded();let shared=Arc::new(Mutex::new(Collector::new(policy)));
+        let cancel=Arc::new(AtomicBool::new(false));
+        struct CancelOnDrop(Arc<AtomicBool>);impl Drop for CancelOnDrop{fn drop(&mut self){self.0.store(true,Ordering::Release);}}
+        let _cancel=CancelOnDrop(cancel.clone());
+        let limit=std::time::Duration::from_millis(policy.deadline_ms);
+        let started=std::time::Instant::now();
+        let permit=match tokio::time::timeout(limit,SCANNERS.get_or_init(||Arc::new(tokio::sync::Semaphore::new(2))).clone().acquire_owned()).await{
+            Ok(Ok(p))=>p,_=>{let mut c=shared.lock().map_err(|_|SourceError::Protocol("scan unavailable".into()))?;c.issue("worker_unavailable");return Ok(c.snapshot());}
+        };
+        let source=self.clone();let shared_worker=shared.clone();let cancel_worker=cancel.clone();
+        let job=tokio::task::spawn_blocking(move || {let _permit=permit;source.scan_worker(&shared_worker,&cancel_worker);});
+        match tokio::time::timeout(limit.saturating_sub(started.elapsed()),job).await{
+            Ok(Ok(()))=>{},Ok(Err(_))=>{if let Ok(mut c)=shared.lock(){c.issue("worker_failure");}},
+            Err(_)=>{cancel.store(true,Ordering::Release);if let Ok(mut c)=shared.lock(){c.issue("deadline");}}
         }
-        Ok(items)
+        let c=shared.lock().map_err(|_|SourceError::Protocol("scan unavailable".into()))?;
+        Ok(c.snapshot())
     }
 
     async fn resolve_streams(&self, item: &MediaItem) -> Result<Vec<StreamCandidate>, SourceError> {
+        if item.source_id!=self.source_id{return Err(SourceError::Config("source identity mismatch".into()));}
         let path = Path::new(&item.source_path);
+        let root=std::fs::canonicalize(&self.root_path)?;
+        let meta=std::fs::symlink_metadata(path)?;
+        let resolved=std::fs::canonicalize(path)?;
+        if !meta.is_file()||Self::link_or_reparse(&meta)||!resolved.starts_with(&root){
+            return Err(SourceError::Config("media path outside configured root".into()));
+        }
         let parsed = parse_media_filename(&item.source_path);
         let subtitles = Self::find_sidecar_subtitles(path);
         let label = match (self.kind, &parsed.specs.resolution) {

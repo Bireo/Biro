@@ -1,9 +1,9 @@
 //! Unified CastBackend trait (DLNA / LAN Handoff / iOS AirPlay / future Chromecast module)
 //! plus real LAN multi-device handoff HTTP receiver/sender & UDP discovery beacon.
 
-use crate::CastError;
+use crate::{CastError, local_control_url, local_ip};
 use async_trait::async_trait;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State, DefaultBodyLimit};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::oneshot;
 
@@ -44,6 +44,10 @@ pub struct HandoffPayload {
     pub protocol_version: u8,
     pub sender_device_id: String,
     pub media_id: String,
+    #[serde(default)]
+    pub episode_id: Option<String>,
+    #[serde(default)]
+    pub handoff_id: Option<String>,
     pub title: String,
     pub candidate: StreamCandidate,
     pub position_ms: u64,
@@ -79,16 +83,42 @@ pub struct LanPeerAnnouncement {
     pub supports_full_rtx_rife: bool,
 }
 
+struct QueuedHandoff {
+    payload: HandoffPayload,
+    accepted_at: Instant,
+}
+
+const HANDOFF_TTL: Duration = Duration::from_secs(120);
+
+fn prune_inbox(inbox: &mut VecDeque<QueuedHandoff>) {
+    inbox.retain(|entry| entry.accepted_at.elapsed() < HANDOFF_TTL);
+}
+
+fn valid_handoff(payload: &HandoffPayload) -> bool {
+    let bounded = |value: &str, limit: usize| !value.trim().is_empty() && value.len() <= limit;
+    if payload.protocol_version != 1 || !bounded(&payload.sender_device_id, 128)
+        || !bounded(&payload.media_id, 512) || !bounded(&payload.title, 1024)
+        || payload.position_ms > 7 * 24 * 3600 * 1000
+        || !payload.candidate.headers.is_empty()
+        || payload.episode_id.as_deref().is_some_and(|v| !bounded(v, 512))
+        || payload.handoff_id.as_deref().is_some_and(|v| !bounded(v, 128)) {
+        return false;
+    }
+    url::Url::parse(&payload.candidate.url).is_ok_and(|u|
+        matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
+        && u.username().is_empty() && u.password().is_none())
+}
+
 #[derive(Clone)]
 struct HandoffServerState {
     info: LanPeerAnnouncement,
-    inbox: Arc<Mutex<VecDeque<HandoffPayload>>>,
+    inbox: Arc<Mutex<VecDeque<QueuedHandoff>>>,
 }
 
 /// Running LAN Handoff HTTP receiver accepting incoming handoffs from phone/tablet peers.
 pub struct LanHandoffServer {
     addr: SocketAddr,
-    inbox: Arc<Mutex<VecDeque<HandoffPayload>>>,
+    inbox: Arc<Mutex<VecDeque<QueuedHandoff>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -109,11 +139,12 @@ impl LanHandoffServer {
         let app = Router::new()
             .route("/info", get(handle_info))
             .route("/handoff", post(handle_incoming_handoff))
+            .layer(DefaultBodyLimit::max(64 * 1024))
             .with_state(state);
 
         let (tx, rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(async move {
                     let _ = rx.await;
                 })
@@ -132,7 +163,25 @@ impl LanHandoffServer {
     }
 
     pub fn pop_incoming(&self) -> Option<HandoffPayload> {
-        self.inbox.lock().ok()?.pop_front()
+        let mut inbox = self.inbox.lock().ok()?;
+        prune_inbox(&mut inbox);
+        inbox.pop_front().map(|item| item.payload)
+    }
+
+    /// UI may inspect an incoming request repeatedly without consuming it.
+    pub fn peek_incoming(&self) -> Option<HandoffPayload> {
+        let mut inbox = self.inbox.lock().ok()?;
+        prune_inbox(&mut inbox);
+        inbox.front().map(|item| item.payload.clone())
+    }
+
+    /// Explicit accept/dismiss consumes only the displayed request.
+    pub fn acknowledge_incoming(&self, handoff_id: &str) -> bool {
+        let Ok(mut inbox) = self.inbox.lock() else { return false; };
+        prune_inbox(&mut inbox);
+        let before = inbox.len();
+        inbox.retain(|item| item.payload.handoff_id.as_deref() != Some(handoff_id));
+        before != inbox.len()
     }
 }
 
@@ -150,13 +199,21 @@ async fn handle_info(State(state): State<HandoffServerState>) -> Json<LanPeerAnn
 
 async fn handle_incoming_handoff(
     State(state): State<HandoffServerState>,
-    Json(payload): Json<HandoffPayload>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Json(mut payload): Json<HandoffPayload>,
 ) -> StatusCode {
+    // Restrict incoming requests to local peers. The UI still requires an explicit
+    // accept gesture before opening media (this is not cryptographic pairing).
+    if !local_ip(remote.ip()) { return StatusCode::FORBIDDEN; }
+    if !valid_handoff(&payload) { return StatusCode::BAD_REQUEST; }
+    if payload.handoff_id.is_none() { payload.handoff_id = Some(uuid::Uuid::new_v4().to_string()); }
     if let Ok(mut q) = state.inbox.lock() {
-        if q.len() >= 16 {
-            q.pop_front();
+        prune_inbox(&mut q);
+        if q.iter().any(|entry| entry.payload.handoff_id == payload.handoff_id) {
+            return StatusCode::ACCEPTED;
         }
-        q.push_back(payload);
+        if q.len() >= 16 { return StatusCode::TOO_MANY_REQUESTS; }
+        q.push_back(QueuedHandoff { payload, accepted_at: Instant::now() });
         StatusCode::ACCEPTED
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
@@ -165,7 +222,11 @@ async fn handle_incoming_handoff(
 
 /// Sends a HandoffPayload directly to a discovered LAN Cinema peer (e.g., phone -> Windows RTX host).
 pub async fn send_lan_handoff(endpoint: &str, payload: &HandoffPayload) -> Result<(), CastError> {
-    let client = Client::builder().timeout(Duration::from_secs(6)).build()?;
+    if !local_control_url(endpoint) || !valid_handoff(payload) {
+        return Err(CastError::Protocol("Invalid local handoff endpoint or payload".into()));
+    }
+    let client = Client::builder().timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none()).no_proxy().build()?;
     let url = format!("{}/handoff", endpoint.trim_end_matches('/'));
     client
         .post(&url)

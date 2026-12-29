@@ -47,6 +47,7 @@ struct StreamMeta {
     total_len: u64,
     content_type: String,
     supports_range: bool,
+    strong_etag: Option<String>,
     probed_at: Instant,
 }
 
@@ -210,6 +211,43 @@ impl MediaPrefetchEngine {
         Self::with_loopback_policy(false)
     }
 
+    /// Learn an immutable representation from the already-authorized ordinary
+    /// response. No extra HEAD or Range is needed on the first playback request.
+    pub fn observe_direct_response(&self,token:&str,status:reqwest::StatusCode,headers:&reqwest::header::HeaderMap){
+        if !status.is_success(){return;}
+        let no_store=headers.get_all(header::CACHE_CONTROL).iter().filter_map(|v|v.to_str().ok())
+            .any(|v|v.split(',').any(|part|part.trim().eq_ignore_ascii_case("no-store")));
+        let content_type=header_str(headers,header::CONTENT_TYPE).unwrap_or("application/octet-stream").to_owned();
+        let encoding_ok=header_str(headers,header::CONTENT_ENCODING).is_none_or(|v|v.eq_ignore_ascii_case("identity"));
+        let declared_len=header_str(headers,header::CONTENT_LENGTH).and_then(|v|v.parse::<u64>().ok());
+        let strong=strong_etag(headers);
+        let total=if status==reqwest::StatusCode::PARTIAL_CONTENT{
+            header_str(headers,header::CONTENT_RANGE).and_then(|raw|{
+                let (range,total)=raw.strip_prefix("bytes ")?.split_once('/')?;
+                let (start,end)=range.split_once('-')?;
+                let (start,end,total)=(start.parse::<u64>().ok()?,end.parse::<u64>().ok()?,total.parse::<u64>().ok()?);
+                (start<=end&&end<total&&declared_len==end.checked_sub(start)?.checked_add(1)).then_some(total)
+            })
+        }else if status==reqwest::StatusCode::OK&&header_str(headers,header::ACCEPT_RANGES).is_some_and(|v|v.eq_ignore_ascii_case("bytes")){
+            declared_len
+        }else{None};
+        let supports=!no_store&&encoding_ok&&!is_hls_content_type(&content_type)&&strong.is_some()&&total.is_some_and(|n|n>=MIN_PREFETCH_FILE_BYTES);
+        self.inner.store_meta(token,StreamMeta{total_len:total.unwrap_or(0),content_type,supports_range:supports,
+            strong_etag:if supports{strong}else{None},probed_at:Instant::now()});
+    }
+
+    /// The public media proxy only attempts prefetch after a real direct response
+    /// established validators. A warm miss has a short absolute budget and then
+    /// falls back to the original single-stream request. Unknown is not failure.
+    pub async fn serve_warm_range(&self,token:&str,client:&Client,url:&str,extra_headers:&HashMap<String,String>,
+        req_headers:&HeaderMap,budget:Duration)->Option<Response>{
+        if budget.is_zero(){return None;}
+        let fresh=self.inner.meta_cache.read().ok().and_then(|m|m.get(token).cloned())
+            .is_some_and(|m|m.supports_range&&m.strong_etag.is_some()&&m.probed_at.elapsed()<META_TTL);
+        if !fresh{return None;}
+        tokio::time::timeout(budget,self.serve_range(token,client,url,extra_headers,req_headers)).await.ok().flatten()
+    }
+
     /// Serves a browser HTTP Range (or full-file GET) via aligned 2 MiB parallel chunk prefetch.
     /// Returns `None` if upstream is a loopback/P2P torrent stream, does not support Range, is
     /// `< 16 MiB`, looks like an HLS manifest, or fails initial probing/fetch — letting the
@@ -234,6 +272,19 @@ impl MediaPrefetchEngine {
         if !meta.supports_range || meta.total_len < MIN_PREFETCH_FILE_BYTES {
             return None;
         }
+        // Never stitch independently fetched ranges without a strong validator.
+        // For servers that omit it, keep the original single-response route.
+        let validator = meta.strong_etag.as_deref()?;
+        if req_headers.get(header::IF_RANGE).is_some_and(|v| v.to_str().ok() != Some(validator)) {
+            return None;
+        }
+        let version_key = format!("{token}\n{validator}");
+        let token = version_key.as_str();
+        let mut versioned_headers = extra_headers.clone();
+        versioned_headers.retain(|k, _| !k.eq_ignore_ascii_case("if-range") && !k.eq_ignore_ascii_case("accept-encoding"));
+        versioned_headers.insert("If-Range".into(), validator.to_string());
+        versioned_headers.insert("Accept-Encoding".into(), "identity".into());
+        let extra_headers = &versioned_headers;
 
         let range_header = req_headers
             .get(header::RANGE)
@@ -393,7 +444,10 @@ impl MediaPrefetchEngine {
                 StatusCode::OK
             })
             .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_TYPE, meta.content_type)
+            .header(header::CONTENT_TYPE, crate::media_security::media_content_type(&meta.content_type))
+            .header("X-Content-Type-Options","nosniff")
+            .header("Content-Security-Policy","default-src 'none'; sandbox")
+            .header(header::ETAG, validator)
             .header(header::CONTENT_LENGTH, content_len.to_string())
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_PREFETCH_HEADERS)
@@ -421,24 +475,26 @@ impl MediaPrefetchEngine {
             .read()
             .ok()
             .and_then(|m| m.get(token).cloned());
+        let version_key = meta.as_ref().and_then(|m| m.strong_etag.as_ref()).map(|tag| format!("{token}\n{tag}"));
+        let stats_key = version_key.as_deref().unwrap_or(token);
         let stats = self
             .inner
             .stats
             .lock()
             .ok()
-            .and_then(|s| s.get(token).cloned())
+            .and_then(|s| s.get(stats_key).cloned())
             .unwrap_or_default();
         let cached_chunks = self
             .inner
             .chunk_cache
             .lock()
-            .map(|mut c| c.count_for_token(token))
+            .map(|mut c| c.count_for_token(stats_key))
             .unwrap_or(0);
 
         let (total_len, active) = match meta {
             Some(m) => (
                 m.total_len,
-                m.supports_range && m.total_len >= MIN_PREFETCH_FILE_BYTES,
+                m.supports_range && m.strong_etag.is_some() && m.total_len >= MIN_PREFETCH_FILE_BYTES,
             ),
             None => (0, false),
         };
@@ -561,6 +617,7 @@ impl PrefetchInner {
         // 1. Try lightweight HEAD first, except for signed cloud CDNs that reject HEAD or add RTT.
         if !should_skip_head_probe(url) {
             let head_req = apply_extra_headers(client.head(url), extra_headers)
+                .header(header::ACCEPT_ENCODING, "identity")
                 .timeout(PROBE_TIMEOUT);
             if let Ok(resp) = head_req.send().await {
                 if resp.status().is_success() {
@@ -572,6 +629,7 @@ impl PrefetchInner {
                             total_len: 0,
                             content_type: ct,
                             supports_range: false,
+                            strong_etag: strong_etag(resp.headers()),
                             probed_at: Instant::now(),
                         };
                         self.store_meta(token, meta.clone());
@@ -589,17 +647,19 @@ impl PrefetchInner {
                                 total_len: content_len.unwrap_or(0),
                                 content_type: ct,
                                 supports_range: false,
+                                strong_etag: strong_etag(resp.headers()),
                                 probed_at: Instant::now(),
                             };
                             self.store_meta(token, meta.clone());
                             return Some(meta);
                         }
                         if ar.contains("bytes") {
-                            if let Some(len) = content_len {
+                            if let Some(len) = content_len.filter(|_| strong_etag(resp.headers()).is_some()) {
                                 let meta = StreamMeta {
                                     total_len: len,
                                     content_type: ct,
                                     supports_range: true,
+                                    strong_etag: strong_etag(resp.headers()),
                                     probed_at: Instant::now(),
                                 };
                                 self.store_meta(token, meta.clone());
@@ -614,6 +674,7 @@ impl PrefetchInner {
         // 2. Single `Range: bytes=0-0` probe for signed cloud CDNs or servers rejecting HEAD.
         let probe_req = apply_extra_headers(client.get(url), extra_headers)
             .header(header::RANGE, "bytes=0-0")
+            .header(header::ACCEPT_ENCODING, "identity")
             .timeout(PROBE_TIMEOUT);
         let mut resp = probe_req.send().await.ok()?;
         let status = resp.status();
@@ -626,6 +687,7 @@ impl PrefetchInner {
                 total_len: 0,
                 content_type: ct,
                 supports_range: false,
+                strong_etag: strong_etag(resp.headers()),
                 probed_at: Instant::now(),
             };
             self.store_meta(token, meta.clone());
@@ -634,13 +696,17 @@ impl PrefetchInner {
 
         if status == reqwest::StatusCode::PARTIAL_CONTENT {
             let total_len = header_str(resp.headers(), header::CONTENT_RANGE)
-                .and_then(parse_content_range_total);
+                .and_then(|raw| {
+                    let len = parse_content_range_total(raw)?;
+                    (raw == format!("bytes 0-0/{len}")).then_some(len)
+                });
             if let Ok(Some(first_chunk)) = resp.chunk().await {
                 if looks_like_hls_manifest_prefix(&first_chunk) {
                     let meta = StreamMeta {
                         total_len: total_len.unwrap_or(0),
                         content_type: ct,
                         supports_range: false,
+                        strong_etag: strong_etag(resp.headers()),
                         probed_at: Instant::now(),
                     };
                     self.store_meta(token, meta.clone());
@@ -652,6 +718,7 @@ impl PrefetchInner {
                     total_len: len,
                     content_type: ct,
                     supports_range: true,
+                    strong_etag: strong_etag(resp.headers()),
                     probed_at: Instant::now(),
                 };
                 self.store_meta(token, meta.clone());
@@ -667,6 +734,7 @@ impl PrefetchInner {
                 total_len,
                 content_type: ct,
                 supports_range: false,
+                strong_etag: strong_etag(resp.headers()),
                 probed_at: Instant::now(),
             };
             self.store_meta(token, meta.clone());
@@ -746,10 +814,9 @@ impl PrefetchInner {
             ClaimOutcome::Leader(tx, rx) => {
                 self.record_hit_or_miss(token, false);
                 // Acquire permit for the priority first chunk BEFORE spawning lookahead tasks.
-                let permit = sem
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| "prefetch semaphore closed".to_string())?;
+                // Never await after claiming a unique inflight slot: a dropped
+                // request would orphan the watch receiver and future seeks.
+                let permit=sem.try_acquire_owned().ok();
                 self.spawn_chunk_fetch_task(
                     token.to_string(),
                     client.clone(),
@@ -758,13 +825,16 @@ impl PrefetchInner {
                     total_len,
                     first_chunk_idx,
                     tx,
-                    Some(permit),
+                    permit,
+                    Some(Duration::from_secs(3)),
                 );
                 rx
             }
         };
 
-        // Fire parallel lookahead immediately while awaiting the first chunk.
+        // A slow initial chunk must not fan out speculative background work.
+        // Once it actually arrived, warm the next chunks concurrently.
+        let bytes = wait_inflight(rx).await?;
         self.spawn_lookahead(
             token,
             client,
@@ -775,7 +845,6 @@ impl PrefetchInner {
             max_chunk_idx,
         );
 
-        let bytes = wait_inflight(rx).await?;
         Ok((bytes, false))
     }
 
@@ -828,6 +897,7 @@ impl PrefetchInner {
                     chunk_idx,
                     tx,
                     None,
+                    None,
                 );
                 rx
             }
@@ -879,6 +949,7 @@ impl PrefetchInner {
                     next_idx,
                     tx,
                     None,
+                    None,
                 );
             }
         }
@@ -915,30 +986,21 @@ impl PrefetchInner {
         chunk_idx: u64,
         tx: watch::Sender<InflightState>,
         preacquired_permit: Option<OwnedSemaphorePermit>,
+        initial_budget:Option<Duration>,
     ) {
         let inner = self.clone();
         tokio::spawn(async move {
-            let _permit = match preacquired_permit {
-                Some(p) => p,
-                None => {
-                    let sem = inner.session_semaphore(&token, &url);
-                    match sem.acquire_owned().await {
-                        Ok(p) => p,
-                        Err(_) => {
-                            let _ = tx.send(InflightState::Failed("semaphore closed".into()));
-                            inner
-                                .inflight
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .remove(&(token, chunk_idx));
-                            return;
-                        }
-                    }
-                }
+            let started=Instant::now();
+            let fetch=async{
+                let _permit=match preacquired_permit{
+                    Some(p)=>p,
+                    None=>inner.session_semaphore(&token,&url).acquire_owned().await.map_err(|_|"semaphore closed".to_owned())?,
+                };
+                fetch_upstream_chunk(&client,&url,&extra_headers,total_len,chunk_idx).await
             };
-
-            let started = Instant::now();
-            let res = fetch_upstream_chunk(&client, &url, &extra_headers, total_len, chunk_idx).await;
+            let res=if let Some(budget)=initial_budget{
+                tokio::time::timeout(budget,fetch).await.unwrap_or_else(|_|Err("first prefetch chunk budget elapsed".into()))
+            }else{fetch.await};
             match res {
                 Ok(bytes) => {
                     inner.record_fetch_throughput(&token, bytes.len(), started.elapsed());
@@ -1019,33 +1081,49 @@ async fn fetch_upstream_chunk(
                 if status != reqwest::StatusCode::PARTIAL_CONTENT && !accept_200 {
                     return Err(format!("unexpected upstream status {code} for {range_val}"));
                 }
-                match resp.bytes().await {
-                    Ok(bytes) => {
-                        if bytes.len() < expected_len {
-                            last_err = format!(
-                                "truncated chunk {chunk_idx}: got {} of {} bytes",
-                                bytes.len(),
-                                expected_len
-                            );
-                            if attempt < 2 {
-                                tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt]))
-                                    .await;
-                                continue;
-                            }
-                            return Err(last_err);
-                        }
-                        return Ok(if bytes.len() == expected_len {
-                            bytes
-                        } else {
-                            bytes.slice(0..expected_len)
-                        });
+                let required_etag = extra_headers.iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("if-range")).map(|(_, value)| value.as_str());
+                if let Some(expected) = required_etag {
+                    if status != reqwest::StatusCode::PARTIAL_CONTENT
+                        || strong_etag(resp.headers()).as_deref() != Some(expected) {
+                        return Err("upstream representation changed or validator missing".into());
                     }
+                }
+                if status == reqwest::StatusCode::PARTIAL_CONTENT {
+                    let expected = format!("bytes {chunk_start}-{chunk_end}/{total_len}");
+                    if header_str(resp.headers(), header::CONTENT_RANGE) != Some(expected.as_str()) {
+                        return Err("upstream Content-Range does not match requested bytes".into());
+                    }
+                }
+                if header_str(resp.headers(), header::CONTENT_ENCODING).is_some_and(|v| !v.eq_ignore_ascii_case("identity")) {
+                    return Err("encoded range response is unsafe to join".into());
+                }
+                let mut body = Vec::with_capacity(expected_len);
+                let mut resp = resp;
+                let result = loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if chunk.len() > expected_len.saturating_sub(body.len()) {
+                                break Err("upstream chunk exceeds expected range length".to_string());
+                            }
+                            body.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => {
+                            if body.len() == expected_len { break Ok(Bytes::from(body)); }
+                            break Err(format!("truncated chunk {chunk_idx}: got {} of {} bytes", body.len(), expected_len));
+                        }
+                        Err(e) => break Err(format!("chunk read error: {e}")),
+                    }
+                };
+                match result {
+                    Ok(bytes) => return Ok(bytes),
                     Err(e) => {
-                        last_err = format!("chunk read error: {e}");
+                        last_err = e;
                         if attempt < 2 {
                             tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
                             continue;
                         }
+                        return Err(last_err);
                     }
                 }
             }
@@ -1059,6 +1137,18 @@ async fn fetch_upstream_chunk(
         }
     }
     Err(last_err)
+}
+
+fn strong_etag(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let all=headers.get_all(header::ETAG);
+    let mut values=all.iter();
+    let value=values.next()?;
+    if values.next().is_some(){return None;}
+    let bytes=value.as_bytes();
+    // A single quoted opaque tag with no whitespace, controls or extra quotes.
+    if bytes.len()<2||bytes.first()!=Some(&b'"')||bytes.last()!=Some(&b'"')
+        ||!bytes[1..bytes.len()-1].iter().all(|&c|c==0x21||(0x23..=0x7e).contains(&c)||c>=0x80){return None;}
+    value.to_str().ok().map(ToOwned::to_owned)
 }
 
 fn is_p2p_torrent_url(url: &str) -> bool {
@@ -1190,6 +1280,7 @@ mod tests {
         range_get_count: Arc<AtomicUsize>,
         chunk_hits: Arc<Mutex<HashMap<u64, usize>>>,
         delay_ms: u64,
+        held_chunk1: Arc<Mutex<Option<Arc<Semaphore>>>>,
     }
 
     async fn mock_large_range(
@@ -1201,6 +1292,7 @@ mod tests {
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"")
                 .header(header::CONTENT_LENGTH, MOCK_LARGE_LEN.to_string())
                 .header(header::ACCEPT_RANGES, "bytes")
                 .body(Body::empty())
@@ -1220,10 +1312,19 @@ mod tests {
             let mut map = st.chunk_hits.lock().unwrap();
             *map.entry(s / CHUNK_SIZE).or_insert(0) += 1;
         }
+        // Optional deterministic barrier: the GET is observed before bytes are
+        // released, so tests can distinguish pending lookahead from RAM hits.
+        if s / CHUNK_SIZE == 1 {
+            let gate = st.held_chunk1.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await.unwrap();
+            }
+        }
         let body = deterministic_slice(s, e);
         Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"")
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, body.len().to_string())
             .header(
@@ -1239,6 +1340,7 @@ mod tests {
             return Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"")
                 .header(header::CONTENT_LENGTH, MOCK_SMALL_LEN.to_string())
                 .header(header::ACCEPT_RANGES, "bytes")
                 .body(Body::empty())
@@ -1254,6 +1356,7 @@ mod tests {
         Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"")
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, body.len().to_string())
             .header(
@@ -1268,6 +1371,7 @@ mod tests {
         let mut b = Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"")
             .header(header::CONTENT_LENGTH, MOCK_LARGE_LEN.to_string())
             .header(header::ACCEPT_RANGES, "none");
         if method == Method::HEAD {
@@ -1276,7 +1380,8 @@ mod tests {
             // Return small body on GET so test client doesn't stall if probed
             b = Response::builder()
                 .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "video/mp4");
+                .header(header::CONTENT_TYPE, "video/mp4")
+                .header(header::ETAG, "\"biro-test-v1\"");
             b.body(Body::from(vec![0u8; 64])).unwrap()
         }
     }
@@ -1295,6 +1400,7 @@ mod tests {
         Response::builder()
             .status(StatusCode::PARTIAL_CONTENT)
             .header(header::CONTENT_TYPE, "video/x-matroska")
+            .header(header::ETAG, "\"biro-test-head405-v1\"")
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, body.len().to_string())
             .header(
@@ -1310,6 +1416,7 @@ mod tests {
             range_get_count: Arc::new(AtomicUsize::new(0)),
             chunk_hits: Arc::new(Mutex::new(HashMap::new())),
             delay_ms,
+            held_chunk1: Arc::new(Mutex::new(None)),
         };
         let app = Router::new()
             .route("/large.mp4", get(mock_large_range).head(mock_large_range))
@@ -1335,6 +1442,53 @@ mod tests {
             out.extend_from_slice(&chunk.expect("body chunk"));
         }
         out
+    }
+
+    #[tokio::test]
+    async fn cold_start_skips_probe_and_warm_slow_first_chunk_stays_bounded() {
+        let (base, st)=spawn_mock_server(500).await;
+        let engine=MediaPrefetchEngine::new_allowing_loopback_for_test();
+        let client=Client::builder().no_proxy().build().unwrap();
+        let url=format!("{base}/large.mp4");
+        let mut range=HeaderMap::new();range.insert(header::RANGE,"bytes=0-65535".parse().unwrap());
+        let started=Instant::now();
+        assert!(engine.serve_warm_range("token",&client,&url,&HashMap::new(),&range,Duration::from_millis(100)).await.is_none());
+        assert!(started.elapsed()<Duration::from_millis(200));
+        assert_eq!(st.range_get_count.load(Ordering::SeqCst),0);
+        // Only actual origin metadata can warm this token; preserve exact ETag.
+        let head=client.head(&url).send().await.unwrap();
+        engine.observe_direct_response("token",head.status(),head.headers());
+        let started=Instant::now();
+        assert!(engine.serve_warm_range("token",&client,&url,&HashMap::new(),&range,Duration::from_millis(100)).await.is_none());
+        assert!(started.elapsed()<Duration::from_millis(350));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(st.range_get_count.load(Ordering::SeqCst),1,"slow first chunk must not fan out");
+        // The late completed, strongly validated chunk may be reused, rather than
+        // orphaning an inflight claim or launching duplicate fetches.
+        let response=engine.serve_warm_range("token",&client,&url,&HashMap::new(),&range,Duration::from_millis(300)).await.unwrap();
+        assert_eq!(response.headers().get("X-Biro-Prefetch").unwrap(),"hit");
+        assert_eq!(collect_response_bytes(response).await,deterministic_slice(0,65535));
+    }
+
+    #[test]
+    fn direct_observation_requires_exact_strong_validator_and_real_range() {
+        let engine=MediaPrefetchEngine::new_allowing_loopback_for_test();
+        let mut h=HeaderMap::new();
+        h.insert(header::ETAG,"\"v1\"".parse().unwrap());
+        h.insert(header::CONTENT_TYPE,"video/mp4".parse().unwrap());
+        h.insert(header::CONTENT_RANGE,format!("bytes 0-63/{MOCK_LARGE_LEN}").parse().unwrap());
+        h.insert(header::CONTENT_LENGTH,"64".parse().unwrap());
+        engine.observe_direct_response("good",reqwest::StatusCode::PARTIAL_CONTENT,&h);
+        assert!(engine.inner.meta_cache.read().unwrap()["good"].supports_range);
+        h.append(header::ETAG,"\"v2\"".parse().unwrap());
+        engine.observe_direct_response("good",reqwest::StatusCode::PARTIAL_CONTENT,&h);
+        assert!(!engine.inner.meta_cache.read().unwrap()["good"].supports_range);
+        h.remove(header::ETAG);h.insert(header::ETAG,"\"bad tag\"".parse().unwrap());
+        assert!(strong_etag(&h).is_none());
+        h.remove(header::ETAG);h.insert(header::ETAG,"\"v1\"".parse().unwrap());
+        h.insert(header::CACHE_CONTROL,"no-store".parse().unwrap());
+        engine.observe_direct_response("private",reqwest::StatusCode::PARTIAL_CONTENT,&h);
+        assert!(!engine.inner.meta_cache.read().unwrap()["private"].supports_range);
     }
 
     #[tokio::test]
@@ -1394,6 +1548,8 @@ mod tests {
     #[tokio::test]
     async fn cache_hit_on_repeat_read_and_single_flight_dedup() {
         let (base, st) = spawn_mock_server(40).await;
+        let chunk1_gate = Arc::new(Semaphore::new(0));
+        *st.held_chunk1.lock().unwrap() = Some(chunk1_gate.clone());
         let engine = MediaPrefetchEngine::new_allowing_loopback_for_test();
         let client = Client::builder().no_proxy().build().unwrap();
         let url = format!("{base}/large.mp4");
@@ -1421,11 +1577,20 @@ mod tests {
             "single-flight must deduplicate concurrent chunk 0 fetches"
         );
 
-        // Wait for lookahead chunk 1 to settle in RAM cache.
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        let gets_before = st.range_get_count.load(Ordering::SeqCst);
+        // Wait for the real speculative GET, not an assumed wall-clock time.
+        // Its data is held by the mock barrier and therefore cannot be a hit.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if *st.chunk_hits.lock().unwrap().get(&1).unwrap_or(&0) > 0 { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("lookahead must request chunk 1 without a demand read");
+        assert_eq!(*st.chunk_hits.lock().unwrap().get(&1).unwrap_or(&0), 1);
+        let version_key = "tok-hit\n\"biro-test-v1\"";
+        assert!(!engine.inner.chunk_cache.lock().unwrap().contains_fresh(version_key, 1));
 
-        // Repeat read inside chunk 0 AND read inside lookahead-prefetched chunk 1.
+        // Already completed chunk 0 must be a real hit even while the next
+        // speculative request is held back.
         let mut h_repeat = HeaderMap::new();
         h_repeat.insert(header::RANGE, "bytes=4096-16383".parse().unwrap());
         let resp_repeat = engine
@@ -1445,15 +1610,33 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        let resp_c1 = engine
-            .serve_range("tok-hit", &client, &url, &HashMap::new(), &h_chunk1)
-            .await
-            .unwrap();
-        assert_eq!(resp_c1.headers().get("X-Biro-Prefetch").unwrap(), "hit");
-        assert_eq!(
-            collect_response_bytes(resp_c1).await,
-            deterministic_slice(CHUNK_SIZE, CHUNK_SIZE + 8191)
+        let misses_before = engine.stats_json("tok-hit").await["cache_misses"].as_u64().unwrap();
+        let (joined, ()) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(6), engine.serve_range("tok-hit", &client, &url, &empty_headers, &h_chunk1)),
+            async {
+                // The demand request must first observe the pending flight as
+                // a miss, without starting another upstream GET. After that
+                // observation the fixture releases the speculative bytes.
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if engine.stats_json("tok-hit").await["cache_misses"].as_u64().unwrap() > misses_before { break; }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.expect("pending lookahead read must join as a miss");
+                chunk1_gate.add_permits(1);
+            },
         );
+        let pending = joined.expect("joined flight timed out").expect("joined flight must serve bytes");
+        assert_eq!(pending.headers().get("X-Biro-Prefetch").unwrap(), "miss");
+        assert_eq!(collect_response_bytes(pending).await, deterministic_slice(CHUNK_SIZE, CHUNK_SIZE + 8191));
+        assert!(engine.inner.chunk_cache.lock().unwrap().contains_fresh(version_key, 1), "completed validated flight must be RAM-cached");
+        let gets_before = st.range_get_count.load(Ordering::SeqCst);
+
+        // Now chunk 1 is genuinely cached. The same bytes must use the hit
+        // path and never re-fetch or confuse an in-flight join with a hit.
+        let resp_c1 = engine.serve_range("tok-hit", &client, &url, &empty_headers, &h_chunk1).await.unwrap();
+        assert_eq!(resp_c1.headers().get("X-Biro-Prefetch").unwrap(), "hit");
+        assert_eq!(collect_response_bytes(resp_c1).await, deterministic_slice(CHUNK_SIZE, CHUNK_SIZE + 8191));
 
         // Chunk 0 & chunk 1 should still have only 1 upstream fetch each.
         let map = st.chunk_hits.lock().unwrap();
@@ -1625,4 +1808,45 @@ mod tests {
             .await;
         assert!(hls.is_none(), "HLS #EXTM3U body should bypass prefetch");
     }
+
+    #[tokio::test]
+    async fn strict_range_validation_rejects_wrong_extent_version_and_oversize() {
+        let app = Router::new()
+            .route("/wrong-range", get(|| async {
+                Response::builder().status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::ETAG, "\"v1\"")
+                    .header(header::CONTENT_RANGE, "bytes 1-1024/1024")
+                    .body(Body::from(vec![0; 1024])).unwrap()
+            }))
+            .route("/wrong-version", get(|| async {
+                Response::builder().status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::ETAG, "\"v2\"")
+                    .header(header::CONTENT_RANGE, "bytes 0-1023/1024")
+                    .body(Body::from(vec![0; 1024])).unwrap()
+            }))
+            .route("/oversize", get(|| async {
+                Response::builder().status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::ETAG, "\"v1\"")
+                    .header(header::CONTENT_RANGE, "bytes 0-1023/1024")
+                    .body(Body::from(vec![0; 1025])).unwrap()
+            }))
+            .route("/weak", get(|| async {
+                Response::builder().status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::ETAG, "W/\"v1\"")
+                    .header(header::CONTENT_RANGE, format!("bytes 0-0/{MOCK_LARGE_LEN}"))
+                    .body(Body::from(vec![0])).unwrap()
+            }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let extra = HashMap::from([("If-Range".to_string(), "\"v1\"".to_string())]);
+        for suffix in ["wrong-range", "wrong-version", "oversize"] {
+            let url = format!("http://{addr}/{suffix}");
+            assert!(fetch_upstream_chunk(&client, &url, &extra, 1024, 0).await.is_err(), "{suffix}");
+        }
+        let engine = MediaPrefetchEngine::new_allowing_loopback_for_test();
+        assert!(engine.serve_range("weak", &client, &format!("http://{addr}/weak"), &HashMap::new(), &HeaderMap::new()).await.is_none());
+    }
+
 }

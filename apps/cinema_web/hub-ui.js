@@ -10,6 +10,8 @@ import {
   installDownloadedUpdate,
   openExternalLink,
 } from './updater-ui.js';
+import { sourceHealthPresentation } from './source-evidence-ui.js';
+import { packCollectionPresentation } from './player-runtime-ui.js';
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -210,52 +212,12 @@ async function copyTextToClipboard(text) {
   }
 }
 
-function classifyUrlPlatform(url, hint = '') {
-  const h = String(hint || '').toLowerCase();
-  if (h.includes('win')) return 'windows';
-  if (h.includes('android') || h.includes('apk')) return 'android';
-  if (h.includes('ios') || h.includes('ipad') || h.includes('ipa')) return 'ios';
-  const low = String(url || '').toLowerCase();
-  if (/\.exe(\?|$)|\.msi(\?|$)|win64|x64-setup/.test(low)) return 'windows';
-  if (/\.apk(\?|$)|android/.test(low)) return 'android';
-  if (/\.ipa(\?|$)|ios|ipad/.test(low)) return 'ios';
-  return '';
-}
-
-function resolveUpdaterUrls(u) {
-  const out = { windows: '', android: '', ios: '', primary: '', release: u.release_url || u.web_url || '' };
-  const assign = (url, hint) => {
-    const clean = String(url || '').trim();
-    if (!clean) return;
-    if (!out.primary) out.primary = clean;
-    const plat = classifyUrlPlatform(clean, hint);
-    if (plat && !out[plat]) out[plat] = clean;
-  };
-  const visit = (val, hint = '') => {
-    if (!val) return;
-    if (typeof val === 'string') return assign(val, hint);
-    if (Array.isArray(val)) {
-      val.forEach((item) => visit(item, hint));
-      return;
-    }
-    if (typeof val === 'object') {
-      if (val.url || val.download_url || val.href) {
-        assign(val.url || val.download_url || val.href, val.platform || val.kind || val.filename || val.name || hint);
-      }
-      for (const key of ['windows', 'win', 'android', 'apk', 'ios', 'ipad', 'ipa']) {
-        if (val[key]) visit(val[key], key);
-      }
-    }
-  };
-  visit(u.mirrors_resolved);
-  visit(u.platforms);
-  visit(u.asset, u.platform);
-  visit(u.assets);
-  if (u.download_url) assign(u.download_url, u.platform);
-  if (u.platform === 'windows' && out.windows) out.primary = out.windows;
-  else if (u.platform === 'android' && out.android) out.primary = out.android;
-  else if ((u.platform === 'ios' || u.platform === 'ipad') && out.ios) out.primary = out.ios;
-  return out;
+function resolveUpdaterUrls(u){
+  const page=String(u.release_url||'');
+  const android=u.platform==='android'&&u.android_mobile_channel===true&&u.release_channel==='android-mobile-v2';
+  const valid=android?/^https:\/\/github\.com\/Bireo\/Biro\/releases\/tag\/android-mobile-v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/:/^https:\/\/github\.com\/Bireo\/Biro\/releases\/tag\/v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+  const release=valid.test(page)?page:'https://github.com/Bireo/Biro/releases';
+  return {release,windows:release,android:release,ios:release,primary:release};
 }
 
 function getUpdaterCardSig(u) {
@@ -267,6 +229,9 @@ function getUpdaterCardSig(u) {
     u.error || '',
     (u.notes || []).length,
     u.platform || '',
+    u.android_mobile_channel ? '1' : '0',
+    u.release_channel || '',
+    u.download_allowed ? '1' : '0',
   ].join('|');
 }
 
@@ -296,7 +261,7 @@ function renderUpdaterMirrorLabel(u) {
     downloading: '正在高速下载',
     verifying: '正在校验安装包',
     ready: '安装包已就绪',
-    installing: '正在无感升级并重启',
+    installing: '等待系统确认',
   };
   const base = stageLabels[u.stage] || '国内加速节点';
   return u.active_mirror ? `${base} · ${u.active_mirror}` : base;
@@ -308,12 +273,12 @@ function renderUpdaterCardInnerHtml(u) {
   const checking = stage === 'checking';
   const isDownloading = stage === 'downloading' || stage === 'verifying';
   const showProgress = isDownloading || stage === 'ready' || stage === 'installing';
-  const showDetails = Boolean(u.has_update) || showProgress || Boolean(u.error);
+  const showDetails = Boolean(u.has_update) || showProgress || Boolean(u.error) || u.platform==='android';
   const autoCheck = isAutoCheckUpdateEnabled();
   const urls = resolveUpdaterUrls(u);
   const plat = u.platform || 'web';
 
-  let statusPill = `<span class="meta-pill ok">已是最新</span>`;
+  let statusPill=u.trusted_release?`<span class="meta-pill ok">已核对官方版本</span>`:`<span class="meta-pill">版本未验证</span>`;
   if (checking) {
     statusPill = `<span class="meta-pill">检查中…</span>`;
   } else if (u.has_update && u.latest_version) {
@@ -325,48 +290,31 @@ function renderUpdaterCardInnerHtml(u) {
     if (isDownloading) {
       actionsHtml = `<button class="action-btn outline" id="btnCancelAppUpdate" type="button">取消下载</button>`;
     } else if (stage === 'ready') {
-      actionsHtml = `<button class="action-btn" id="btnInstallAppUpdate" type="button">立即重启完成更新</button>`;
+      actionsHtml = `<button class="action-btn" id="btnInstallAppUpdate" type="button">查看已核验安装包</button>`;
     } else if (stage === 'installing') {
-      actionsHtml = `<button class="action-btn" type="button" disabled>正在无感升级…</button>`;
-    } else if (u.has_update) {
+      actionsHtml = `<button class="action-btn" type="button" disabled>等待确认…</button>`;
+    } else if (u.has_update&&u.download_allowed) {
       actionsHtml = `
-        <button class="action-btn" id="btnStartAppUpdate" type="button">一键无感更新</button>
+        <button class="action-btn" id="btnStartAppUpdate" type="button">下载并校验</button>
         ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">发布说明 ↗</button>` : ''}
       `;
     }
-  } else if (plat === 'android') {
+  } else if (plat === 'android' && u.android_mobile_channel) {
     if (isDownloading) {
       actionsHtml = `<button class="action-btn outline" id="btnCancelAppUpdate" type="button">取消下载</button>`;
     } else if (stage === 'ready') {
       actionsHtml = `<button class="action-btn" id="btnInstallAppUpdate" type="button">安装更新</button>`;
-    } else if (u.has_update) {
+    } else if (u.has_update&&u.download_allowed) {
       actionsHtml = `
-        <button class="action-btn" id="btnStartAppUpdate" type="button">下载并无损升级 APK</button>
+        <button class="action-btn" id="btnStartAppUpdate" type="button">下载并校验 APK</button>
         ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">发布说明 ↗</button>` : ''}
       `;
     }
-  } else if (plat === 'ios' || plat === 'ipad') {
-    const ipaUrl = urls.ios || urls.primary || urls.release;
-    const altUrl = ipaUrl ? `altstore://install?url=${encodeURIComponent(ipaUrl)}` : '';
-    actionsHtml = `
-      <button class="action-btn" data-updater-open="${esc(ipaUrl)}" type="button" ${ipaUrl ? '' : 'disabled'}>高速下载 IPA</button>
-      <button class="action-btn outline" data-updater-open="${esc(altUrl)}" type="button" ${altUrl ? '' : 'disabled'}>AltStore 导入</button>
-      <button class="action-btn outline" data-updater-copy="${esc(ipaUrl)}" type="button" ${ipaUrl ? '' : 'disabled'}>复制国内加速链接</button>
-    `;
   } else {
-    const winUrl = urls.windows || urls.release;
-    const apkUrl = urls.android || urls.release;
-    const ipaUrl = urls.ios || urls.release;
-    actionsHtml = `
-      <div class="update-web-caption">下载桌面 / 移动端客户端</div>
-      <div class="update-actions-row">
-        <button class="action-btn" data-updater-open="${esc(winUrl)}" type="button" ${winUrl ? '' : 'disabled'}>Windows (.exe)</button>
-        <button class="action-btn outline" data-updater-open="${esc(apkUrl)}" type="button" ${apkUrl ? '' : 'disabled'}>Android (.apk)</button>
-        <button class="action-btn outline" data-updater-open="${esc(ipaUrl)}" type="button" ${ipaUrl ? '' : 'disabled'}>iOS / iPadOS (.ipa)</button>
-        ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">GitHub Release ↗</button>` : ''}
-      </div>
-    `;
+    actionsHtml=`<div class="update-web-caption">请从 Biro 官方发布页获取适合平台的安装包</div>
+      <button class="action-btn" data-updater-open="${esc(urls.release)}" type="button">前往官方发布页 ↗</button>`;
   }
+  if(!actionsHtml){actionsHtml=`<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">官方发布页 ↗</button>`;}
 
   const pct = Math.max(0, Math.min(100, Number(u.percent) || 0));
 
@@ -378,10 +326,17 @@ function renderUpdaterCardInnerHtml(u) {
       </div>
       <button class="action-btn outline" id="btnCheckAppUpdate" type="button" ${checking || isDownloading ? 'disabled' : ''}>${checking ? '检查中…' : '检查更新'}</button>
     </div>
+    ${plat==='android'?`<div class="setting-row">
+      <div>
+        <div class="setting-row-label">${u.android_mobile_channel?'新版 Android · 独立更新频道':'旧版 Android · 独立保留'}</div>
+        <div class="setting-row-desc">${u.android_mobile_channel?'新版与旧版并行，只更新 android-mobile-v 独立发布的已核验 Mobile-arm64 安装包。官方页显示 Pre-release 是频道隔离标识；旧版数据需通过备份迁移。':'新版不会覆盖旧版应用；请从官方发布页安装新版，并保留旧版用于导出备份。'}</div>
+      </div>
+      ${u.android_mobile_channel?'<button class="action-btn outline" id="btnOpenAndroidMigration" type="button">迁移旧版数据</button>':''}
+    </div>`:''}
     <div class="setting-row">
       <div>
         <div class="setting-row-label">启动时自动检测更新</div>
-        <div class="setting-row-desc">后台静默检查国内镜像新版本，不打断观影</div>
+        <div class="setting-row-desc">后台静默核对官方发布版本，不会自动安装</div>
       </div>
       <label class="ios-switch sm"><input type="checkbox" id="chkAutoCheckUpdate" ${autoCheck ? 'checked' : ''} /><i></i></label>
     </div>
@@ -509,18 +464,9 @@ export function renderProfilePage(ctx, initialSubpage = null) {
   const embyCount = (hub.emby_servers || []).filter((s) => s.enabled).length;
   const addonCount = (hub.stremio_magnet?.addons || []).filter((a) => a.enabled).length;
   const rqbitOn = Boolean(hub.stremio_magnet?.rqbit_enabled);
-  const aiStatus = state.aiStatus || {};
-  const aiInpaintReady = Boolean(aiStatus.migan_model_ready || aiStatus.lama_model_ready);
-  const installedPacks = (state.packsData?.packs || []).filter((p) => p.installed).length;
-  const packsReady = installedPacks > 0 || aiInpaintReady;
-  const packsRightLabel =
-    installedPacks > 0 && aiInpaintReady
-      ? `已装 ${installedPacks} 项 · AI 消除就绪`
-      : installedPacks > 0
-        ? `已装 ${installedPacks} 项`
-        : aiInpaintReady
-          ? 'AI 消除已就绪'
-          : '按需下载';
+  const packEvidence=packCollectionPresentation(state.packsData?.packs);
+  const packsReady=packEvidence.ready;
+  const packsRightLabel=packEvidence.label;
 
   main.innerHTML = `
     <div class="profile-page-shell view-enter" id="profilePageShell">
@@ -536,6 +482,14 @@ export function renderProfilePage(ctx, initialSubpage = null) {
           </div>
         </div>
         <div class="me-header-actions">
+          <button class="me-pill-btn" id="profOpenGuideBtn" type="button" title="逐步查看 Biro 与添加视频源引导">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <path d="M9.4 9.5a2.7 2.7 0 0 1 5.2.9c0 1.8-2.6 2.2-2.6 3.7"></path>
+              <circle cx="12" cy="17.3" r="0.7" fill="currentColor" stroke="none"></circle>
+            </svg>
+            <span>使用引导</span>
+          </button>
           <button class="me-pill-btn" id="profOpenSettingsBtn" type="button">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="3"></circle>
@@ -669,6 +623,7 @@ export function renderProfilePage(ctx, initialSubpage = null) {
     </div>
   `;
 
+  $('#profOpenGuideBtn', main)?.addEventListener('click', () => ctx.openOnboardingGuide?.({ sourceOnly: false }));
   $('#profOpenSettingsBtn', main)?.addEventListener('click', () => openSettingsPage('appearance'));
   $('#profResetTasteBtn', main)?.addEventListener('click', () => resetTasteProfile());
 
@@ -785,7 +740,10 @@ function renderHubSheetBody(kind, ctx) {
       </div>
 
       <div class="hub-sheet-section">
-        <div class="hub-sheet-caption">导入 JSON 订阅（MoonTV / LibreTV / TVBox）</div>
+        <div class="hub-sheet-caption" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <span>导入 JSON 订阅（MoonTV / LibreTV / TVBox）</span>
+          <button class="hub-chip-btn" id="hubVodGuideBtn" type="button">添加引导</button>
+        </div>
         <div class="form-row">
           <input class="cinema-input" id="hubVodSubUrl" placeholder="粘贴订阅 JSON 链接" />
           <button class="action-btn" id="hubImportVodSubBtn" type="button">导入</button>
@@ -812,16 +770,33 @@ function renderHubSheetBody(kind, ctx) {
           ${vods
             .map(
               (v) => `
-            <div class="hub-mini-item">
-              <div class="hub-mini-item-main">
-                <div class="hub-mini-item-title">
-                  <span>${esc(v.name)}</span>
-                  ${v.last_latency_ms ? `<span class="meta-pill">${v.last_latency_ms}ms</span>` : ''}
-                  ${v.ad_free ? `<span class="meta-pill ok">无广</span>` : ''}
+            <div class="hub-mini-item hub-vod-item">
+              <div class="hub-vod-row-top">
+                <div class="hub-mini-item-main">
+                  <div class="hub-mini-item-title">
+                    <span>${esc(v.name)}</span>
+                    ${v.ai_short?.state==='supported' ? '<span class="meta-pill">AI短剧</span>' : ''}
+                    ${v.ai_short?.official_watch===true ? '<span class="meta-pill">官方入口</span>' : ''}
+                  </div>
+                  <div class="hub-mini-item-sub" data-source-health title="${esc(sourceHealthPresentation(v.runtime_health,v.enabled).detail)}" aria-label="${esc(sourceHealthPresentation(v.runtime_health,v.enabled).detail)}">${esc(sourceHealthPresentation(v.runtime_health,v.enabled).summary)}</div>
                 </div>
-                <div class="hub-mini-item-sub">${esc(v.status || v.api_url)}</div>
+                <div class="hub-mini-actions">
+                  ${v.ai_short ? `<select class="cinema-input hub-mini-select" data-hub-ai-mode="${esc(v.id)}" aria-label="${esc(v.name)} AI短剧收录" ${v.readonly?'disabled':''}>
+                    <option value="auto" ${v.ai_short.mode!=='off'?'selected':''}>短剧自动</option><option value="off" ${v.ai_short.mode==='off'?'selected':''}>短剧关闭</option>
+                  </select>` : ''}
+                  <label class="ios-switch sm"><input type="checkbox" aria-label="${esc(v.name)} 启用片源" data-hub-toggle-vod="${esc(v.id)}" ${v.enabled ? 'checked' : ''} /><i></i></label>
+                </div>
               </div>
-              <label class="ios-switch sm"><input type="checkbox" data-hub-toggle-vod="${esc(v.id)}" ${v.enabled ? 'checked' : ''} /><i></i></label>
+              ${v.ai_short && v.ai_short.provider_kind!=='official_catalog' && !v.readonly ? `
+                <details class="hub-vod-ai-fold">
+                  <summary>短剧分类映射</summary>
+                  <div class="hub-vod-ai-fold-body">
+                    <textarea class="hub-textarea" data-hub-ai-hints aria-label="AI短剧分类ID及名称" placeholder="分类ID=分类名称（留空自动匹配）">${esc((v.ai_short.category_hints||[]).map(h=>h.category_id+'='+h.category_name).join('\n'))}</textarea>
+                    <div class="hub-vod-ai-fold-actions">
+                      <button class="action-btn outline hub-btn-sm" data-hub-ai-save="${esc(v.id)}" type="button">保存映射</button>
+                    </div>
+                  </div>
+                </details>` : ''}
             </div>`
             )
             .join('')}
@@ -829,11 +804,12 @@ function renderHubSheetBody(kind, ctx) {
       </div>
     `;
 
+    $('#hubVodGuideBtn', body)?.addEventListener('click', () => ctx.openOnboardingGuide?.({ sourceOnly: true, startStep: 1 }));
     $('#hubDemoteWatermarkVod', body)?.addEventListener('change', async (e) => {
       const res = await apiPost('/api/hub/vod/demote', { demote_watermarked_vod: e.target.checked });
       if (res.ok) {
         if (res.hub) hubCache = res.hub;
-        if (res.sources) state.vodSources = res.sources;
+        if (res.sources) {state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();}
         showToast(e.target.checked ? '已自动降权水印站点' : '已恢复默认排序');
         refreshAll();
       }
@@ -844,7 +820,7 @@ function renderHubSheetBody(kind, ctx) {
       try {
         const res = await apiPost('/api/vod/sources/sync-ziyuanzhan', {});
         if (res.ok) {
-          if (res.sources) state.vodSources = res.sources;
+          if (res.sources) {state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();}
           showToast(res.added_count > 0 ? `新增 ${res.added_count} 个健康源` : '已是最新健康源列表');
           refreshAll();
         } else showToast(res.error || '同步失败');
@@ -860,7 +836,7 @@ function renderHubSheetBody(kind, ctx) {
       try {
         const res = await apiPost('/api/hub/vod/import-sub', { url });
         if (res.ok) {
-          if (res.sources) state.vodSources = res.sources;
+          if (res.sources) {state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();}
           showToast(`已新增 ${res.added_count} 个片源`);
           refreshAll();
         } else showToast(res.error || '导入失败');
@@ -874,7 +850,7 @@ function renderHubSheetBody(kind, ctx) {
       if (!raw_json) return showToast('请粘贴 JSON 内容');
       const res = await apiPost('/api/hub/vod/import-sub', { raw_json });
       if (res.ok) {
-        if (res.sources) state.vodSources = res.sources;
+        if (res.sources) {state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();}
         showToast(`已解析并新增 ${res.added_count} 个片源`);
         refreshAll();
       } else showToast(res.error || 'JSON 解析失败');
@@ -886,19 +862,52 @@ function renderHubSheetBody(kind, ctx) {
       if (!name || !api_url) return showToast('请填写站点名称和地址');
       const res = await apiPost('/api/vod/sources/add', { name, api_url, ad_free: false });
       if (res.ok) {
-        if (res.sources) state.vodSources = res.sources;
+        if (res.sources) {state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();}
         showToast(`已添加「${name}」`);
         refreshAll();
       } else showToast(res.error || '添加失败');
     });
 
-    $$('[data-hub-toggle-vod]', body).forEach((chk) => {
-      chk.addEventListener('change', async () => {
-        const res = await apiPost('/api/vod/sources/toggle', { id: chk.dataset.hubToggleVod, enabled: chk.checked });
-        if (res.ok && res.sources) {
-          state.vodSources = res.sources;
-          refreshAll();
+    $$('[data-hub-ai-mode]',body).forEach(select=>{
+      select.addEventListener('change',async()=>{
+        const old=(state.vodSources||[]).find(v=>v.id===select.dataset.hubAiMode)?.ai_short?.mode||'auto';
+        select.disabled=true;
+        try{
+          const res=await apiPost('/api/vod/sources',{id:select.dataset.hubAiMode,ai_short_mode:select.value});
+          if(!res?.ok||!Array.isArray(res.sources))throw new Error(res?.error||'保存片源失败');
+          state.vodSources=res.sources;ctx.invalidateCatalogForProviderChange?.();refreshAll();showToast('片源设置已保存');
+        }catch(e){select.value=old;showToast(e?.message||'保存失败');}
+        finally{select.disabled=false;}
+      });
+    });
+    $$('[data-hub-ai-save]',body).forEach(btn=>{
+      btn.addEventListener('click',async()=>{
+        const input=btn.closest('details')?.querySelector('[data-hub-ai-hints]');
+        const lines=(input?.value||'').split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+        const hints=[];
+        for(const row of lines){
+          const at=row.indexOf('='),category_id=row.slice(0,at).trim(),category_name=row.slice(at+1).trim();
+          if(at<1||!/^\d{1,10}$/.test(category_id)||!category_name)return showToast('请输入 分类ID=分类名称，每行一个');
+          hints.push({category_id,category_name});
         }
+        btn.disabled=true;
+        try{
+          const res=await apiPost('/api/vod/sources',{id:btn.dataset.hubAiSave,ai_category_hints:hints});
+          if(!res?.ok||!Array.isArray(res.sources))throw new Error(res?.error||'保存片源失败');
+          state.vodSources=res.sources;ctx.invalidateCatalogForProviderChange?.();refreshAll();showToast('分类映射已保存');
+        }catch(e){showToast(e?.message||'保存失败');}
+        finally{btn.disabled=false;}
+      });
+    });
+    $$('[data-hub-toggle-vod]', body).forEach((chk) => {
+      chk.addEventListener('change',async()=>{
+        const desired=chk.checked,previous=!desired;chk.disabled=true;
+        try{
+          const res=await apiPost('/api/vod/sources/toggle',{id:chk.dataset.hubToggleVod,enabled:desired});
+          if(!res?.ok||!Array.isArray(res.sources))throw Error('片源设置未保存');
+          state.vodSources=res.sources;ctx.invalidateCatalogForProviderChange?.();refreshAll();
+        }catch{chk.checked=previous;showToast('片源设置未保存，请重试');}
+        finally{chk.disabled=false;}
       });
     });
     return;
@@ -1060,6 +1069,78 @@ function renderHubSheetBody(kind, ctx) {
       driveSel.value = lastDriveProvider;
     }
     syncDriveHelpUi();
+
+    // Keep the visible link exactly as before. Some mobile browsers (including
+    // Via) do not open target=_blank reliably. Navigate in the existing tab
+    // within the trusted click instead of awaiting a popup or guessing success
+    // from window.open (noopener may legitimately return null).
+    const handleDriveHelpClick = (event) => {
+      const prov = $('#hubDriveProvider', body)?.value || '';
+      const link = event.currentTarget;
+      const official = Object.prototype.hasOwnProperty.call(DRIVE_HELP, prov) ? DRIVE_HELP[prov].url : '';
+      let url;
+      try {
+        const href = link.getAttribute('href');
+        url = new URL(official);
+        if (!event.isTrusted || href !== official || link.href !== url.href ||
+            url.protocol !== 'https:' || url.username || url.password) throw new Error('invalid_drive_help_link');
+      } catch {
+        event.preventDefault();
+        return;
+      }
+      // Preserve other providers, keyboard modifiers, middle clicks and the
+      // desktop anchor's existing behavior. Only Quark mobile needs this path.
+      if (prov !== 'quark' || event.type !== 'click' || event.button !== 0 ||
+          event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+          window.__CINEMA_DESKTOP__ === true) return;
+      const native = window.__BIRO_NATIVE__;
+      const recognizedNative = (native?.platform === 'android' &&
+        native.updateChannel === 'android-mobile-v2' &&
+        ['io.biro.cinema.mobile','io.biro.cinema'].includes(native.applicationId) &&
+        typeof window.BiroAndroidBridge?.openExternalUrl === 'function') ||
+        (['ios','ipados'].includes(native?.platform) && Number(native?.iosVersion) > 0 &&
+        typeof window.webkit?.messageHandlers?.biroBridge?.postMessage === 'function');
+      const mobile = recognizedNative || navigator.userAgentData?.mobile === true ||
+        /Android|iPhone|iPad|iPod|Mobile|\bVia\b/i.test(navigator.userAgent || '') ||
+        (navigator.maxTouchPoints > 0 && (window.matchMedia?.('(pointer: coarse)').matches || isMobileDevice()));
+      if (!mobile || (recognizedNative && typeof native.openExternalUrl !== 'function')) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const copyOfficial = () => {
+        // The only data copied is this static public portal, never a share,
+        // credential or current source. Report failure rather than guessing.
+        try {
+          if (typeof navigator.clipboard?.writeText !== 'function') throw new Error('clipboard_unavailable');
+          Promise.resolve(navigator.clipboard.writeText(url.href)).then(
+            () => showToast('无法直接打开，已复制夸克网盘官网地址，请粘贴到浏览器'),
+            () => showToast('无法直接打开，请手动访问夸克网盘官网 pan.quark.cn'));
+        } catch { showToast('无法直接打开，请手动访问夸克网盘官网 pan.quark.cn'); }
+      };
+      if (recognizedNative && typeof native.openExternalUrl === 'function') {
+        try {
+          const accepted = native.openExternalUrl(url.href);
+          if (accepted === false) copyOfficial();
+          else if (accepted?.then) Promise.resolve(accepted).then(ok => { if (ok === false) copyOfficial(); }, copyOfficial);
+        } catch { copyOfficial(); }
+        return;
+      }
+      // Use a separate transient anchor so the user's button's href, target,
+      // rel, text, layout and styling never change. Do not send a Referer.
+      const navigation = document.createElement('a');
+      try {
+        navigation.href = url.href;
+        navigation.target = '_self';
+        navigation.rel = 'noopener noreferrer';
+        navigation.referrerPolicy = 'no-referrer';
+        navigation.hidden = true;
+        navigation.addEventListener('click', ev => ev.stopPropagation(), { once: true });
+        document.body.appendChild(navigation);
+        navigation.click();
+      } catch { copyOfficial(); }
+      finally { navigation.remove(); }
+    };
+    $('#hubDriveGetLink', body)?.addEventListener('click', handleDriveHelpClick);
+    $('#hubDriveGetLink', body)?.addEventListener('auxclick', handleDriveHelpClick);
 
     $('#hubDriveCopyCmd', body)?.addEventListener('click', async () => {
       const prov = $('#hubDriveProvider', body)?.value || 'quark';
@@ -1237,6 +1318,17 @@ function renderHubSheetBody(kind, ctx) {
             <input class="cinema-input" id="srcRemotePass" type="password" placeholder="密码 / Token" />
             <button class="action-btn outline" id="hubScanRemoteBtn" type="button">挂载</button>
           </div>
+          <div class="hub-check-row">
+            <label class="hub-check-label"><input type="checkbox" id="srcRemoteRecursive" /><span>WebDAV / AList 同时扫描子目录</span></label>
+            <label class="hub-inline-field"><span>深度</span><input class="cinema-input hub-depth-input" id="srcRemoteScanDepth" type="number" min="1" max="16" value="4" /></label>
+          </div>
+          <p class="hub-muted">默认仅扫描远程当前目录；有界分页，失败时保留已入库记录。</p>
+          <div class="form-row">
+            <select class="cinema-input" id="srcRemoteMountId" aria-label="选择挂载身份"><option value="">检查已有挂载／首次挂载</option><option value="__new">新建独立挂载</option></select>
+            <button class="action-btn outline" id="hubRevokeMountBtn" type="button">撤销所选挂载</button>
+          </div>
+          <label class="hub-check-label"><input id="srcRemoteSameAccount" type="checkbox" /><span>确认重新授权仍属于所选挂载的原账号</span></label>
+          <p class="hub-muted">不同服务器、账号与根目录彼此隔离。已有身份需明确选择；凭据变化请新建。旧版记录保留，重新挂载前不会冒认可播。重启后需确认原账号；无法核验账号的 AList / 匿名来源请新建。</p>
         </div>
       </details>
     `;
@@ -1293,10 +1385,33 @@ function renderHubSheetBody(kind, ctx) {
       const path = ($('#srcLocalPath', body)?.value || '').trim();
       if (!path) return showToast('请输入目录路径');
       const res = await apiPost('/api/sources/scan-local', { path, is_smb: path.startsWith('\\\\') });
-      showToast(res.ok ? `已入库 ${res.count} 部作品` : res.error || '扫描失败');
+      showToast(res.ok ? (res.partial ? `部分扫描，已入库 ${res.count} 部，保留旧记录` : `已入库 ${res.count} 部作品`) : res.error || '扫描失败');
       if (res.ok) await fetchLibraryData();
     });
 
+    const refreshMountChoices = async (prefer = '') => {
+      const select = $('#srcRemoteMountId', body);
+      if (!select) return;
+      const response = await apiGet('/api/sources/mounts');
+      if (!select.isConnected || response?.ok !== true) return;
+      const kind = $('#srcRemoteKind', body)?.value;
+      const current = prefer || select.value;
+      select.replaceChildren();
+      const add = (value,label) => { const opt=document.createElement('option');opt.value=value;opt.textContent=label;select.appendChild(opt); };
+      add('', '检查已有挂载／首次挂载');add('__new','新建独立挂载');
+      (Array.isArray(response.items) ? response.items : []).filter(item=>item?.kind===kind&&typeof item.id==='string').forEach(item=>add(item.id, `${item.label || item.id} · ${item.status || '待验证'}`));
+      if (Array.from(select.options).some(option=>option.value===current)) select.value=current;
+    };
+    $('#srcRemoteKind', body)?.addEventListener('change', ()=>{const s=$('#srcRemoteMountId',body);if(s)s.value='';void refreshMountChoices().catch(()=>{});});
+    void refreshMountChoices().catch(()=>{});
+    $('#hubRevokeMountBtn', body)?.addEventListener('click', async ()=>{
+      const mount_id=$('#srcRemoteMountId',body)?.value || '';
+      if (!mount_id || mount_id==='__new') return showToast('请先选择已有挂载');
+      if (!window.confirm('撤销该挂载的当前访问权限？已入库资料、收藏和续看记录会保留。')) return;
+      const res=await apiPost('/api/sources/mounts/revoke',{mount_id});
+      showToast(res?.ok?'挂载已撤销，保留旧资料':res?.error || '撤销未完成');
+      if(res?.ok){await refreshMountChoices(mount_id);await fetchLibraryData();}
+    });
     $('#hubScanRemoteBtn', body)?.addEventListener('click', async () => {
       const kind = $('#srcRemoteKind', body)?.value;
       const base_url = ($('#srcRemoteUrl', body)?.value || '').trim();
@@ -1309,9 +1424,18 @@ function renderHubSheetBody(kind, ctx) {
           : kind === 'alist'
             ? { kind, base_url, token: pass, root_path: '/' }
             : { kind, base_url, username: user, password: pass };
+      const selectedMount = $('#srcRemoteMountId', body)?.value || '';
+      if (selectedMount === '__new') payload.mount_new = true;
+      else if (selectedMount) { payload.mount_id = selectedMount; payload.confirm_same_account = !!$('#srcRemoteSameAccount', body)?.checked; }
+      if (kind === 'alist' && user) payload.account_profile = user;
+      if (kind === 'webdav' || kind === 'alist') {
+        payload.include_subfolders = !!$('#srcRemoteRecursive', body)?.checked;
+        if (payload.include_subfolders) payload.max_depth = Math.min(16, Math.max(1, Number.parseInt($('#srcRemoteScanDepth', body)?.value || '4', 10) || 4));
+      }
       const res = await apiPost('/api/sources/scan-remote', payload);
-      showToast(res.ok ? `已挂载 ${res.count} 部作品` : res.error || '连接失败');
-      if (res.ok) await fetchLibraryData();
+      showToast(res.ok ? (res.partial ? `部分扫描，已挂载 ${res.count} 部，保留旧记录` : `已挂载 ${res.count} 部作品`) : res.error || '连接失败');
+      if (res.ok) { await refreshMountChoices(res.mount_id || ''); await fetchLibraryData(); }
+      else if (res.code === 'mount_selection_required') await refreshMountChoices();
     });
     return;
   }
@@ -2192,6 +2316,7 @@ export function renderRevampedSettingsPage(ctx) {
             <input type="file" id="inputImportBackup" accept="application/json,.json" style="display:none" />
           </div>
         </div>
+        ${ctx.parallelMigrationMarkup?.() || ''}
         <details class="settings-fold">
           <summary>免费 WebDAV 多端同步与局域网发现</summary>
           <div class="settings-fold-body">
@@ -2237,6 +2362,7 @@ export function renderRevampedSettingsPage(ctx) {
   };
 
   const bindPanelEvents = (root) => {
+    ctx.mountParallelMigration?.(root);
     $$('[data-set-theme]', root).forEach((btn) => {
       btn.addEventListener('click', async () => {
         const row = btn.closest('.seg-row');
@@ -2334,10 +2460,9 @@ export function renderRevampedSettingsPage(ctx) {
         const res = await apiPost('/api/user-state/import', { backup: parsed });
         if (!res?.ok) return showToast(res?.error || '导入恢复失败');
         if (res.state) {
-          state.favorites = res.state.favorites || [];
+          await ctx.refreshFavorites();
           state.continueWatching = res.state.continueWatching || [];
           try {
-            localStorage.setItem('cinema_fav_v2', JSON.stringify(state.favorites));
             localStorage.setItem('cinema_cw_v2', JSON.stringify(state.continueWatching));
           } catch {}
         }
@@ -2525,32 +2650,12 @@ export function renderRevampedSettingsPage(ctx) {
       const auto_sync = Boolean($('#syncAutoChk', root)?.checked);
       state.syncConfig = { webdav_url, username, password, companion_url, auto_sync };
       await apiPost('/api/sync/config', state.syncConfig).catch(() => {});
-      const res = await apiPost('/api/sync/run', {
+      const res = await ctx.syncWebdavLibrary({
         webdav_url,
         username: username || null,
         password: password || null,
         companion_url: companion_url || null,
-      });
-      if (res.ok && res.state) {
-        const favMap = new Map();
-        for (const it of [...(state.favorites || []), ...(res.state.favorites || [])]) {
-          if (it?.id && !favMap.has(it.id)) favMap.set(it.id, it);
-        }
-        const cwMap = new Map();
-        for (const it of [...(res.state.continueWatching || []), ...(state.continueWatching || [])]) {
-          if (!it?.id) continue;
-          const prev = cwMap.get(it.id);
-          if (!prev || (Number(it.updatedAt) || 0) >= (Number(prev.updatedAt) || 0)) cwMap.set(it.id, it);
-        }
-        state.favorites = [...favMap.values()].slice(0, 120);
-        state.continueWatching = [...cwMap.values()]
-          .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
-          .slice(0, 60);
-        try {
-          localStorage.setItem('cinema_fav_v2', JSON.stringify(state.favorites));
-          localStorage.setItem('cinema_cw_v2', JSON.stringify(state.continueWatching));
-        } catch {}
-      }
+      }).catch((e) => ({ ok: false, error: e.message || '同步失败' }));
       state.settingsStatusMsg = res.ok
         ? `同步完成（${(state.continueWatching || []).length} 条历史 · ${(state.favorites || []).length} 部收藏）`
         : res.error || '同步失败';
@@ -2644,6 +2749,10 @@ export function renderRevampedSettingsPage(ctx) {
       $('#btnInstallAppUpdate', cardEl)?.addEventListener('click', () => {
         installDownloadedUpdate();
       });
+      $('#btnOpenAndroidMigration', cardEl)?.addEventListener('click', async () => {
+        await ctx.openSettingsPage?.('system');
+        requestAnimationFrame(()=>document.getElementById('parallelMigrationPanel')?.scrollIntoView({block:'start'}));
+      });
       $$('[data-updater-open]', cardEl).forEach((btn) => {
         btn.addEventListener('click', () => {
           const url = btn.dataset.updaterOpen;
@@ -2717,6 +2826,9 @@ export function renderRevampedSettingsPage(ctx) {
           <span>${esc(settingsBackLbl)}</span>
         </button>
         <h2 class="hub-subpage-title">设置</h2>
+        <button class="settings-guide-icon-btn" data-replay-onboarding-guide type="button" title="再次查看使用引导" aria-label="再次查看使用引导">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M9.4 9.5a2.7 2.7 0 0 1 5.1.9c0 1.8-2.5 2.2-2.5 3.6"></path><circle cx="12" cy="17.2" r=".7" fill="currentColor" stroke="none"></circle></svg>
+        </button>
       </div>
       <div class="settings-workspace">
         <aside class="settings-sidebar">
@@ -2733,6 +2845,9 @@ export function renderRevampedSettingsPage(ctx) {
               <h1 id="settingsHeadTitle">${esc(activeMeta.label)}</h1>
               <p id="settingsHeadDesc">${esc(activeMeta.desc)}</p>
             </div>
+            <button class="settings-guide-icon-btn" id="btnReplayOnboardingGuide" data-replay-onboarding-guide type="button" title="再次查看使用引导" aria-label="再次查看使用引导">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M9.4 9.5a2.7 2.7 0 0 1 5.1.9c0 1.8-2.5 2.2-2.5 3.6"></path><circle cx="12" cy="17.2" r=".7" fill="currentColor" stroke="none"></circle></svg>
+            </button>
           </div>
           <div id="settingsTabPanel">${renderPanelHtml(activeTab)}</div>
         </section>
@@ -2743,6 +2858,11 @@ export function renderRevampedSettingsPage(ctx) {
   $('#settingsBackProfileBtn', main)?.addEventListener('click', () => {
     if (ctx.navigateBack?.()) return;
     openProfilePage();
+  });
+  $$('[data-replay-onboarding-guide]', main).forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ctx.openOnboardingGuide?.({ sourceOnly: false, startStep: 0 });
+    });
   });
   $$('[data-set-tab]', main).forEach((btn) => {
     btn.addEventListener('click', () => {

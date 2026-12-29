@@ -5,6 +5,8 @@ pub mod jellyfin_emby;
 pub mod local_smb;
 pub mod stremio;
 pub mod webdav_alist;
+pub mod scan_policy;
+pub use scan_policy::{ScanPolicy,ScanReport,ScanState};
 
 use async_trait::async_trait;
 use core_domain::{MediaItem, SourceKind, StreamCandidate};
@@ -28,7 +30,11 @@ pub enum SourceError {
 pub trait MediaSource: Send + Sync {
     fn source_id(&self) -> &str;
     fn kind(&self) -> SourceKind;
-    async fn scan_library(&self) -> Result<Vec<MediaItem>, SourceError>;
+    fn default_scan_policy(&self)->ScanPolicy {ScanPolicy::default()}
+    async fn scan_library_report(&self,policy:ScanPolicy)->Result<ScanReport,SourceError>;
+    async fn scan_library(&self) -> Result<Vec<MediaItem>, SourceError> {
+      self.scan_library_report(self.default_scan_policy()).await?.into_legacy()
+    }
     async fn resolve_streams(&self, item: &MediaItem) -> Result<Vec<StreamCandidate>, SourceError>;
 }
 
@@ -153,3 +159,6 @@ mod tests {
         assert_eq!(s2[0].skip_segments[0].kind, SkipKind::Intro);
     }
 }
+
+#[cfg(test)]
+mod scan_policy_tests;

@@ -9,6 +9,10 @@ use std::sync::LazyLock;
 
 static RE_SEASON_EP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:^|[\s._\-\[\(])S(\d{1,2})\s*E(\d{1,4})(?:[\s._\-\]\)]|$)").unwrap());
+static RE_EP_ONLY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:^|[\s._\-\[\(])(?:EP|E)(\d{1,4})(?:[\s._\-\]\)]|$)").unwrap());
+static RE_SEASON_DIR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:Season\s*(\d{1,2})|第\s*(\d{1,2})\s*季)").unwrap());
 static RE_CN_EP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"第\s*(\d{1,4})\s*[集话話期]").unwrap());
 static RE_ANIME_EP: LazyLock<Regex> =
@@ -66,8 +70,19 @@ pub fn parse_media_filename(path_or_name: &str) -> ParsedFilename {
         if stem.contains('期') {
             is_date_variety = true;
         }
+    } else if let Some(caps) = RE_EP_ONLY.captures(stem) {
+        episode = caps.get(1).and_then(|m| m.as_str().parse().ok());
     } else if RE_DATE_EP.is_match(stem) && (stem.contains("综艺") || stem.contains("第") || full_lower.contains("variety")) {
         is_date_variety = true;
+    }
+
+    if season.is_none() {
+        if let Some(caps) = RE_SEASON_DIR.captures(path_or_name) {
+            season = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .and_then(|m| m.as_str().parse().ok());
+        }
     }
 
     // Use the LAST realistic release year so titles containing years (e.g., "Blade Runner 2049 (2017)", "1917 (2019)") stay intact.
@@ -76,6 +91,8 @@ pub fn parse_media_filename(path_or_name: &str) -> ParsedFilename {
     let looks_anime = full_lower.contains("anime")
         || path_or_name.contains("动漫")
         || path_or_name.contains("番剧")
+        || path_or_name.contains("国漫")
+        || path_or_name.contains("日漫")
         || path_or_name.contains("字幕组")
         || path_or_name.contains("字幕社")
         || full_lower.contains("ma10p")
@@ -102,7 +119,12 @@ pub fn parse_media_filename(path_or_name: &str) -> ParsedFilename {
         MediaKind::Variety
     } else if looks_anime {
         MediaKind::Anime
-    } else if season.is_some() || episode.is_some() || path_or_name.contains("剧集") || path_or_name.contains("电视剧") {
+    } else if season.is_some()
+        || episode.is_some()
+        || path_or_name.contains("剧集")
+        || path_or_name.contains("电视剧")
+        || path_or_name.contains("短剧")
+    {
         MediaKind::Series
     } else if path_or_name.contains("纪录片") || full_lower.contains("documentary") {
         MediaKind::Documentary
@@ -245,7 +267,7 @@ fn derive_clean_title(stem: &str) -> String {
 
     // Cut everything starting from SxxExx, Chinese episode marker, tech specs, or the LAST release year.
     let mut cut_at = candidate.len();
-    for re in [&*RE_SEASON_EP, &*RE_CN_EP, &*RE_TECH_CUT] {
+    for re in [&*RE_SEASON_EP, &*RE_EP_ONLY, &*RE_CN_EP, &*RE_TECH_CUT] {
         if let Some(m) = re.find(&candidate) {
             if m.start() > 0 && m.start() < cut_at {
                 cut_at = m.start();

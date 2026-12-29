@@ -2,27 +2,85 @@ import SwiftUI
 import UIKit
 import WebKit
 
+enum BiroPageLoadStatus: Equatable {
+    case loading, ready, recovering, failed
+}
+
+// A single published shell snapshot: one actual route/state change emits one
+// SwiftUI invalidation; identical 60-Hz bridge reports emit none.
+private struct BiroShellViewState: Equatable {
+    var activeTab = "home"
+    var activeView = "home"
+    var isDarkTheme = true
+    var playerOpen = false
+    var searchOpen = false
+    var detailOpen = false
+    var modalOpen = false
+    var pipActive = false
+}
+
 final class BiroWebBridgeState: ObservableObject {
-    @Published var activeTab: String = "home"
-    @Published var activeView: String = "home"
-    @Published var isDarkTheme: Bool = true
-    @Published var playerOpen: Bool = false
-    @Published var searchOpen: Bool = false
-    @Published var detailOpen: Bool = false
-    @Published var modalOpen: Bool = false
+    @Published private var shell = BiroShellViewState()
+    private func update<Value: Equatable>(_ key: WritableKeyPath<BiroShellViewState, Value>, _ value: Value) {
+        guard shell[keyPath: key] != value else { return }
+        var next = shell
+        next[keyPath: key] = value
+        shell = next
+    }
+    var activeTab: String { get { shell.activeTab } set { update(\.activeTab, newValue) } }
+    var activeView: String { get { shell.activeView } set { update(\.activeView, newValue) } }
+    var isDarkTheme: Bool { get { shell.isDarkTheme } set { update(\.isDarkTheme, newValue) } }
+    var playerOpen: Bool { get { shell.playerOpen } set { update(\.playerOpen, newValue) } }
+    var searchOpen: Bool { get { shell.searchOpen } set { update(\.searchOpen, newValue) } }
+    var detailOpen: Bool { get { shell.detailOpen } set { update(\.detailOpen, newValue) } }
+    var modalOpen: Bool { get { shell.modalOpen } set { update(\.modalOpen, newValue) } }
+    var pipActive: Bool { get { shell.pipActive } set { update(\.pipActive, newValue) } }
+
+    func applyWebShellState(_ payload: [String: Any]) {
+        var next = shell
+        if let tab = payload["tab"] as? String { next.activeTab = tab }
+        if let view = payload["view"] as? String { next.activeView = view }
+        if let theme = payload["theme"] as? String { next.isDarkTheme = theme != "light" }
+        if let value = payload["playerOpen"] as? Bool { next.playerOpen = value }
+        if let value = payload["searchOpen"] as? Bool { next.searchOpen = value }
+        if let value = payload["detailOpen"] as? Bool { next.detailOpen = value }
+        if let value = payload["modalOpen"] as? Bool { next.modalOpen = value }
+        if next != shell { shell = next }
+    }
+
+    func resetOverlaysAfterPageLoss() {
+        var next = shell
+        next.playerOpen = false
+        next.searchOpen = false
+        next.detailOpen = false
+        next.modalOpen = false
+        next.pipActive = false
+        if next != shell { shell = next }
+    }
+
     @Published var serverUrl: URL? = nil
     @Published var startupError: String? = nil
+    @Published var pageLoadStatus: BiroPageLoadStatus = .loading
+    @Published var pageLoadMessage: String? = nil
 
     weak var webView: WKWebView?
+    var retryPage: (() -> Void)?
+    var requestNativeBack: (() -> Void)?
+
+    func goBack() { requestNativeBack?() }
 
     func navigateTo(_ tab: String) {
-        activeTab = tab
-        activeView = tab
+        guard pageLoadStatus == .ready else { return }
+        var next = shell
+        next.activeView = tab
+        next.activeTab = ["movie", "series", "anime", "variety"].contains(tab) ? "all" : (tab == "settings" ? "profile" : tab)
+        if next != shell { shell = next }
         let escaped = tab.replacingOccurrences(of: "'", with: "")
         webView?.evaluateJavaScript("window.__biroNavigate && window.__biroNavigate('\(escaped)');", completionHandler: nil)
     }
 
     func openSearch() {
+        guard pageLoadStatus == .ready else { return }
         webView?.evaluateJavaScript("window.__biroOpenSearch && window.__biroOpenSearch();", completionHandler: nil)
     }
 }
@@ -45,12 +103,17 @@ struct BiroWebView: UIViewRepresentable {
         )
     }
 
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: BiroWebCoordinator) {
+        coordinator.detachPlatformSignals()
+    }
+
     func updateUIView(_ uiView: WKWebView, context: Context) {
         let bg = bridgeState.isDarkTheme
             ? UIColor(red: 0.02, green: 0.024, blue: 0.032, alpha: 1.0)
             : UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
-        uiView.backgroundColor = bg
-        uiView.scrollView.backgroundColor = bg
+        if uiView.backgroundColor?.isEqual(bg) != true { uiView.backgroundColor = bg }
+        if uiView.scrollView.backgroundColor?.isEqual(bg) != true { uiView.scrollView.backgroundColor = bg }
+        context.coordinator.refreshPlatformSignals()
     }
 }
 
@@ -68,25 +131,42 @@ enum BiroWebViewFactory {
         config.allowsAirPlayForMediaPlayback = true
 
         let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        let liquidGlass = osMajor >= 26
+        let liquidGlass = BiroLiquidGlassCapabilities.systemGlassAvailable
         let platformName = isIpad ? "ipados" : "ios"
         let nativeTabBar = !isIpad
-        let nativeIpadNav = liquidGlass && isIpad
+        // Both official iOS 26 glass and the older native Material Dock are real native navigation.
+        let nativeIpadNav = isIpad
+        let nativeIpadDockGlass = isIpad && liquidGlass
         let nativeDetailBack = liquidGlass
         let nativeSearchBtn = liquidGlass && !isIpad
         let nativePipSupported = BiroNativePipManager.shared.isSupported
 
         let initScript = """
         (function() {
+          // Document identity, not an authorization credential. Discard late
+          // messages and native OCR responses from a prior WebKit document.
+          const pageToken = Array.from(crypto.getRandomValues(new Uint32Array(4))).map(x=>x.toString(16).padStart(8,'0')).join('');
+          window.__biroNativePageToken = pageToken;
+          const post = message => window.webkit.messageHandlers.biroBridge.postMessage({...message,pageToken});
+          let lastNativeState = null;
+          let lastNativeStateKey = null;
+          window.__biroReplayNativeState = () => {
+            if(lastNativeState) { try { post({type:'state',payload:lastNativeState}); } catch {} }
+          };
           const pendingOcr = new Map();
           let ocrSeq = 1;
-          window.__biroNativeOcrResolve = function(id, lines) {
+          window.__biroNativeOcrResolve = function(token, id, lines) {
+            if (token !== pageToken) return;
             const cb = pendingOcr.get(id);
             if (cb) {
               pendingOcr.delete(id);
-              cb(Array.isArray(lines) ? lines : []);
+              cb(Array.isArray(lines) ? lines : null);
             }
           };
+          window.addEventListener('pagehide', () => {
+            pendingOcr.forEach(cb => cb(null));
+            pendingOcr.clear();
+          });
           window.__BIRO_NATIVE__ = {
             platform: '\(platformName)',
             isIpad: \(isIpad ? "true" : "false"),
@@ -94,38 +174,50 @@ enum BiroWebViewFactory {
             liquidGlass: \(liquidGlass ? "true" : "false"),
             nativeTabBar: \(nativeTabBar ? "true" : "false"),
             nativeIpadNav: \(nativeIpadNav ? "true" : "false"),
+            nativeIpadBottomDock: \(nativeIpadNav ? "true" : "false"),
+            nativeIpadDockLiquidGlass: \(nativeIpadDockGlass ? "true" : "false"),
             nativeDetailBack: \(nativeDetailBack ? "true" : "false"),
             nativeSearchBtn: \(nativeSearchBtn ? "true" : "false"),
             iosNativePip: \(nativePipSupported ? "true" : "false"),
             ocrEngine: 'apple-vision-ane',
             syncState: function(payload) {
+              lastNativeState = payload || {};
+              // The bridge consumes only these seven fields. Ignore redundant
+              // redraw/title changes but retain replay after a new document.
+              const key = JSON.stringify([lastNativeState.tab,lastNativeState.view,lastNativeState.theme,
+                lastNativeState.playerOpen,lastNativeState.searchOpen,lastNativeState.detailOpen,lastNativeState.modalOpen]);
+              if (key === lastNativeStateKey) return;
               try {
-                window.webkit.messageHandlers.biroBridge.postMessage({ type: 'state', payload: payload || {} });
+                post({ type: 'state', payload: lastNativeState });
+                lastNativeStateKey = key;
               } catch (e) {}
             },
             haptic: function(style) {
               try {
-                window.webkit.messageHandlers.biroBridge.postMessage({ type: 'haptic', style: style || 'light' });
+                post({ type: 'haptic', style: style || 'light' });
               } catch (e) {}
             },
-            setOrientation: function(mode) {
-              try {
-                window.webkit.messageHandlers.biroBridge.postMessage({ type: 'orientation', mode: mode || 'auto' });
-              } catch (e) {}
+            setOrientation: function(mode, reason) {
+              const valid = (reason === 'player-enter' && mode === 'auto') ||
+                (reason === 'player-exit' && (mode === 'portrait' || mode === 'auto')) ||
+                (reason === 'user-fullscreen' && (mode === 'landscape' || mode === 'portrait'));
+              if (!valid) return false;
+              try { post({ type: 'orientation', mode: mode, reason: reason }); return true; } catch (e) { return false; }
             },
             openExternalUrl: function(url) {
               try {
-                window.webkit.messageHandlers.biroBridge.postMessage({ type: 'openUrl', url: String(url || '') });
+                post({ type: 'openUrl', url: String(url || '') });
               } catch (e) {}
             },
-            enterIosPip: function(streamUrl, startSec, rate) {
+            enterIosPip: function(streamUrl, startSec, rate, wasPlaying) {
               if (!streamUrl) return false;
               try {
-                window.webkit.messageHandlers.biroBridge.postMessage({
+                post({
                   type: 'enterPip',
                   url: String(streamUrl),
                   startSec: Number(startSec || 0),
-                  rate: Number(rate || 1)
+                  rate: Number(rate || 1),
+                  wasPlaying: wasPlaying === true
                 });
                 return true;
               } catch (e) {
@@ -134,21 +226,22 @@ enum BiroWebViewFactory {
             },
             stopIosPip: function() {
               try {
-                window.webkit.messageHandlers.biroBridge.postMessage({ type: 'stopPip' });
+                post({ type: 'stopPip' });
               } catch (e) {}
             },
             ocrProbe: function(imageB64, crop) {
+              if (pendingOcr.size) return Promise.resolve(null);
               return new Promise(function(resolve) {
                 const id = ocrSeq++;
                 pendingOcr.set(id, resolve);
                 setTimeout(function() {
                   if (pendingOcr.has(id)) {
                     pendingOcr.delete(id);
-                    resolve([]);
+                    resolve(null);
                   }
                 }, 4000);
                 try {
-                  window.webkit.messageHandlers.biroBridge.postMessage({
+                  post({
                     type: 'ocr',
                     id: id,
                     imageB64: imageB64,
@@ -156,7 +249,7 @@ enum BiroWebViewFactory {
                   });
                 } catch (e) {
                   pendingOcr.delete(id);
-                  resolve([]);
+                  resolve(null);
                 }
               });
             }
@@ -188,6 +281,7 @@ enum BiroWebViewFactory {
         webView.addGestureRecognizer(edgeBack)
 
         bridgeState.webView = webView
+        coordinator.attachPlatformSignals(webView: webView, origin: url)
         webView.load(URLRequest(url: url))
         return webView
     }
@@ -200,23 +294,378 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         self.bridgeState = bridgeState
     }
 
+    private var backendOrigin: URL?
+    private weak var attachedWebView: WKWebView?
+    private var pipRequest: UUID?
+    private var platformObservers: [NSObjectProtocol] = []
+    private var lastPayload: Data?
+    private var pendingPlatformRefresh: DispatchWorkItem?
+    private var pageGeneration: UInt64 = 0
+    private var activePageToken: String?
+    private var activeNativeBack: UUID?
+    private var activeNavigation: WKNavigation?
+    private var lastOwnedShellURL: URL?
+    private var recoveryTab: String?
+    private var deferredRecovery = false
+    private var scheduledRecovery = false
+    private var lastAutomaticRecoveryTime: TimeInterval?
+    private let safeFirstLevelTabs: Set<String> = ["home", "all", "ai_short_drama", "movie", "series", "anime", "variety", "calendar", "library", "profile"]
+
+    func attachPlatformSignals(webView: WKWebView, origin: URL) {
+        detachPlatformSignals()
+        attachedWebView = webView
+        backendOrigin = origin
+        lastOwnedShellURL = origin
+        bridgeState.retryPage = { [weak self] in self?.retryOwnedPage() }
+        bridgeState.requestNativeBack = { [weak self] in self?.dispatchOwnedBack() }
+        let events: [Notification.Name] = [
+            UIApplication.didBecomeActiveNotification, UIApplication.willResignActiveNotification,
+            UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification,
+            .NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification,
+            UIScreen.modeDidChangeNotification, UIScreen.didConnectNotification, UIScreen.didDisconnectNotification,
+            UIWindow.didBecomeKeyNotification, UIScene.didActivateNotification, UIScene.willDeactivateNotification
+        ]
+        for name in events {
+            platformObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.publishPlatformSnapshot()
+                    self?.resumeDeferredRecoveryIfVisible()
+                }
+            })
+        }
+    }
+
+    func detachPlatformSignals() {
+        pendingPlatformRefresh?.cancel()
+        pendingPlatformRefresh = nil
+        activeNativeBack = nil
+        pageGeneration &+= 1
+        activePageToken = nil
+        activeNavigation = nil
+        deferredRecovery = false
+        scheduledRecovery = false
+        recoveryTab = nil
+        lastOwnedShellURL = nil
+        cancelPipForPage()
+        if let current = attachedWebView {
+            current.configuration.userContentController.removeScriptMessageHandler(forName: "biroBridge")
+            current.navigationDelegate = nil
+            if bridgeState.webView === current {
+                bridgeState.webView = nil
+                bridgeState.retryPage = nil
+                bridgeState.requestNativeBack = nil
+            }
+        }
+        attachedWebView = nil
+        for observer in platformObservers { NotificationCenter.default.removeObserver(observer) }
+        platformObservers.removeAll()
+        lastPayload = nil
+        backendOrigin = nil
+    }
+
+    private func isBackend(_ url: URL?) -> Bool {
+        guard let base = backendOrigin, let url = url else { return false }
+        return base.scheme == url.scheme && base.host == url.host && base.port == url.port &&
+            url.user == nil && url.password == nil
+    }
+
+    private func isOwnedPlaybackProxy(_ url: URL) -> Bool {
+        guard isBackend(url), url.scheme == "http" else { return false }
+        let parts = url.path.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count == 3 || parts.count == 4,
+              parts[0] == "api", parts[1] == "media",
+              parts[2].count == 64, parts[2].allSatisfy({ $0.isHexDigit }) else { return false }
+        return parts.count == 3 || parts[3] == "remux" || parts[3] == "transcode"
+    }
+
+    private func cancelPipForPage() {
+        bridgeState.pipActive = false
+        if let token = pipRequest {
+            pipRequest = nil
+            BiroNativePipManager.shared.cancel(owner: token)
+        }
+    }
+
+    private func isCurrent(_ webView: WKWebView, generation: UInt64) -> Bool {
+        attachedWebView === webView && bridgeState.webView === webView && generation == pageGeneration
+    }
+
+    // Recovery may keep the app's actual first-level hash route, but must
+    // never reload an API/media endpoint or a different origin.
+    private func ownedShellURL(_ url: URL?) -> URL? {
+        guard let base = backendOrigin, let url = url, isBackend(url) else { return nil }
+        let basePath = base.path.isEmpty ? "/" : base.path
+        let candidatePath = url.path.isEmpty ? "/" : url.path
+        guard basePath == candidatePath, base.query == url.query else { return nil }
+        return url
+    }
+
+    private func matchesNavigation(_ navigation: WKNavigation?) -> Bool {
+        if let current = activeNavigation, let candidate = navigation { return current === candidate }
+        return activeNavigation == nil && navigation == nil
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard attachedWebView === webView else { decisionHandler(.cancel); return }
+        // Keep the privileged native shell on its exact owned loopback.
+        // Explicit external-watch/open URL remains the separate bridge path.
+        if navigationAction.targetFrame?.isMainFrame == true && !isBackend(navigationAction.request.url) {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard attachedWebView === webView, bridgeState.webView === webView else { return }
+        pageGeneration &+= 1
+        activeNativeBack = nil
+        activePageToken = nil
+        activeNavigation = navigation
+        deferredRecovery = false
+        scheduledRecovery = false
+        cancelPipForPage()
+        lastPayload = nil
+        if bridgeState.pageLoadStatus != .recovering { bridgeState.pageLoadStatus = .loading }
+        let navigationGeneration = pageGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self, weak webView] in
+            guard let self = self, let webView = webView,
+                  self.isCurrent(webView, generation: navigationGeneration),
+                  self.bridgeState.pageLoadStatus != .ready else { return }
+            self.handlePageFailure(webView, "页面加载超时，请重试。", automatic: true)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard attachedWebView === webView, bridgeState.webView === webView, matchesNavigation(navigation),
+              let shellURL = ownedShellURL(webView.url) else { return }
+        lastOwnedShellURL = shellURL
+        publishPlatformSnapshot(force: true)
+        verifyVisibleShell(webView, generation: pageGeneration,
+                           deadline: ProcessInfo.processInfo.systemUptime + 12)
+    }
+
+    private func verifyVisibleShell(_ webView: WKWebView, generation: UInt64, deadline: TimeInterval) {
+        guard isCurrent(webView, generation: generation), ownedShellURL(webView.url) != nil else { return }
+        let script = """
+        (function(){
+          const main = document.getElementById('appMain');
+          const ready = Boolean(document.readyState !== 'loading' && main && main.childElementCount > 0 &&
+            typeof window.__biroNavigate === 'function' &&
+            ['ios','ipados'].includes(window.__BIRO_NATIVE__?.platform));
+          return {ready,token:window.__biroNativePageToken||''};
+        })()
+        """
+        webView.evaluateJavaScript(script) { [weak self, weak webView] value, _ in
+            guard let self = self, let webView = webView,
+                  self.isCurrent(webView, generation: generation) else { return }
+            if let reply = value as? [String: Any], (reply["ready"] as? Bool) == true,
+               let token = reply["token"] as? String,
+               token.count == 32, token.allSatisfy({ $0.isHexDigit }) {
+                self.activePageToken = token
+                self.bridgeState.pageLoadStatus = .ready
+                self.bridgeState.pageLoadMessage = nil
+                webView.evaluateJavaScript("window.__biroReplayNativeState && window.__biroReplayNativeState();", completionHandler: nil)
+                // Preserve the last real top-level destination only. Never
+                // reopen old detail/player/PiP or autoplay after a renderer loss.
+                if let tab = self.recoveryTab {
+                    self.recoveryTab = nil
+                    if self.safeFirstLevelTabs.contains(tab) { self.bridgeState.navigateTo(tab) }
+                }
+                self.publishPlatformSnapshot(force: true)
+            } else if ProcessInfo.processInfo.systemUptime < deadline {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak webView] in
+                    guard let self = self, let webView = webView else { return }
+                    self.verifyVisibleShell(webView, generation: generation, deadline: deadline)
+                }
+            } else {
+                self.handlePageFailure(webView, "页面资源没有正常初始化，请重试。", automatic: true)
+            }
+        }
+    }
+
+    private func isCancellation(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard matchesNavigation(navigation), !isCancellation(error) else { return }
+        handlePageFailure(webView, "页面加载失败，请重试。", automatic: true)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard matchesNavigation(navigation), !isCancellation(error) else { return }
+        handlePageFailure(webView, "本地页面暂时无法加载，请重试。", automatic: true)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        handlePageFailure(webView, "页面渲染已停止，请重新打开页面。", automatic: true)
+    }
+
+    private func handlePageFailure(_ webView: WKWebView, _ message: String, automatic: Bool) {
+        guard attachedWebView === webView, bridgeState.webView === webView else { return }
+        // Duplicate error callbacks in a pending recovery cannot schedule
+        // another reload. An unrelated/stale navigation was filtered above.
+        if deferredRecovery || scheduledRecovery { return }
+        if let url = ownedShellURL(webView.url) { lastOwnedShellURL = url }
+        pageGeneration &+= 1
+        activeNativeBack = nil
+        activePageToken = nil
+        activeNavigation = nil
+        cancelPipForPage()
+        lastPayload = nil
+        if recoveryTab == nil {
+            if safeFirstLevelTabs.contains(bridgeState.activeView) { recoveryTab = bridgeState.activeView }
+            else if safeFirstLevelTabs.contains(bridgeState.activeTab) { recoveryTab = bridgeState.activeTab }
+        }
+        if bridgeState.playerOpen {
+            BiroOrientationManager.shared.apply(mode: UIDevice.current.userInterfaceIdiom == .pad ? "auto" : "portrait")
+        }
+        bridgeState.resetOverlaysAfterPageLoss()
+        bridgeState.pageLoadMessage = message
+        let now = ProcessInfo.processInfo.systemUptime
+        if automatic && (lastAutomaticRecoveryTime.map { now - $0 >= 60 } ?? true) && backendOrigin != nil {
+            bridgeState.pageLoadStatus = .recovering
+            deferredRecovery = true
+            resumeDeferredRecoveryIfVisible()
+        } else {
+            bridgeState.pageLoadStatus = .failed
+        }
+    }
+
+    private func resumeDeferredRecoveryIfVisible() {
+        guard deferredRecovery, !scheduledRecovery, let webView = attachedWebView,
+              bridgeState.webView === webView,
+              webView.window?.windowScene?.activationState == .foregroundActive else { return }
+        let generation = pageGeneration
+        deferredRecovery = false
+        scheduledRecovery = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak webView] in
+            guard let self = self, let webView = webView,
+                  self.isCurrent(webView, generation: generation) else { return }
+            self.scheduledRecovery = false
+            guard webView.window?.windowScene?.activationState == .foregroundActive else {
+                self.deferredRecovery = true
+                return
+            }
+            self.lastAutomaticRecoveryTime = ProcessInfo.processInfo.systemUptime
+            self.loadOwnedShell(webView)
+        }
+    }
+
+    private func retryOwnedPage() {
+        guard let webView = attachedWebView, bridgeState.webView === webView,
+              bridgeState.pageLoadStatus == .failed else { return }
+        pageGeneration &+= 1
+        activePageToken = nil
+        activeNavigation = nil
+        deferredRecovery = false
+        scheduledRecovery = false
+        bridgeState.pageLoadStatus = .recovering
+        loadOwnedShell(webView)
+    }
+
+    private func loadOwnedShell(_ webView: WKWebView) {
+        guard let base = backendOrigin, attachedWebView === webView, bridgeState.webView === webView else { return }
+        let target = ownedShellURL(lastOwnedShellURL) ?? base
+        webView.stopLoading()
+        if webView.load(URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData)) == nil {
+            bridgeState.pageLoadStatus = .failed
+        }
+    }
+
+    func refreshPlatformSignals() {
+        // SwiftUI layout changes can call updateUIView many times in one frame.
+        // Coalesce them before serializing the native display/power snapshot.
+        guard pendingPlatformRefresh == nil else { return }
+        let generation = pageGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.pendingPlatformRefresh = nil
+            guard self.pageGeneration == generation else { return }
+            self.publishPlatformSnapshot()
+        }
+        pendingPlatformRefresh = work
+        DispatchQueue.main.async(execute: work)
+    }
+
+    private func publishPlatformSnapshot(force: Bool = false) {
+        guard let w = attachedWebView, bridgeState.webView === w, isBackend(w.url) else { return }
+        let scene = w.window?.windowScene
+        let phase: String
+        switch scene?.activationState {
+        case .foregroundActive: phase = "active"
+        case .background, .unattached: phase = "background"
+        default: phase = "inactive"
+        }
+        let thermal: String
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: thermal = "nominal"
+        case .fair: thermal = "fair"
+        case .serious: thermal = "serious"
+        case .critical: thermal = "critical"
+        @unknown default: thermal = "unknown"
+        }
+        var display: [String: Any] = [:]
+        if let screen = scene?.screen {
+            display["widthPx"] = Int(screen.nativeBounds.width)
+            display["heightPx"] = Int(screen.nativeBounds.height)
+            display["maxRefreshHz"] = screen.maximumFramesPerSecond
+        }
+        let value: [String: Any] = ["platform": UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios",
+            "lifecycle": phase, "lowPower": ProcessInfo.processInfo.isLowPowerModeEnabled,
+            "thermal": thermal, "display": display, "pipSupported": BiroNativePipManager.shared.isSupported,
+            "pipActive": BiroNativePipManager.shared.isActive(owner: pipRequest)]
+        guard let bytes = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+              force || lastPayload != bytes, let json = String(data: bytes, encoding: .utf8) else { return }
+        lastPayload = bytes
+        w.evaluateJavaScript("window.__BIRO_PLATFORM_SNAPSHOT__=\(json);window.dispatchEvent(new CustomEvent('biro-platform-snapshot',{detail:window.__BIRO_PLATFORM_SNAPSHOT__}));", completionHandler: nil)
+    }
+
+    private func sendPipState(_ active: Bool, _ seconds: Double, _ wasPlaying: Bool) {
+        guard let w = attachedWebView, bridgeState.webView === w, isBackend(w.url) else { return }
+        bridgeState.pipActive = active
+        let position = seconds.isFinite ? max(0, seconds) : 0
+        w.evaluateJavaScript("window.__biroNativePipChanged && window.__biroNativePipChanged(\(active),\(position),\(wasPlaying));", completionHandler: nil)
+        publishPlatformSnapshot()
+    }
+
+    private func dispatchOwnedBack() {
+        guard bridgeState.pageLoadStatus == .ready, !bridgeState.playerOpen, !bridgeState.pipActive,
+              let w = attachedWebView, bridgeState.webView === w, ownedShellURL(w.url) != nil,
+              let token = activePageToken, activeNativeBack == nil else { return }
+        let generation = pageGeneration
+        let request = UUID()
+        activeNativeBack = request
+        // Both native detail-back button and edge recognition share this single
+        // exact Web back dispatcher. No goBack() history fallback or second pop.
+        w.evaluateJavaScript("(function(){if(typeof window.__biroHandleBack!=='function')return null;const handled=window.__biroHandleBack();return handled===true?true:handled===false?false:null;})()") { [weak self, weak w] _, _ in
+            guard let self = self, let w = w, self.activeNativeBack == request,
+                  self.isCurrent(w, generation: generation), self.activePageToken == token else { return }
+            self.activeNativeBack = nil
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self = self, self.activeNativeBack == request else { return }
+            self.activeNativeBack = nil
+        }
+    }
+
     @objc func handleLeftEdgeBack(_ recognizer: UIScreenEdgePanGestureRecognizer) {
         guard recognizer.state == .ended else { return }
-        guard !bridgeState.playerOpen else { return }
+        guard bridgeState.pageLoadStatus == .ready, !bridgeState.playerOpen else { return }
         let hostView = recognizer.view
         let translation = recognizer.translation(in: hostView)
         let velocity = recognizer.velocity(in: hostView)
         if (translation.x > 48 || velocity.x > 360) && translation.x > 16 && abs(translation.x) >= abs(translation.y) * 0.5 {
-            bridgeState.webView?.evaluateJavaScript(
-                "window.__biroGoBack && window.__biroGoBack();",
-                completionHandler: nil
-            )
+            dispatchOwnedBack()
         }
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         if gestureRecognizer is UIScreenEdgePanGestureRecognizer {
-            return !bridgeState.playerOpen
+            return bridgeState.pageLoadStatus == .ready && !bridgeState.playerOpen
         }
         return true
     }
@@ -225,117 +674,139 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
+        // The explicit edge route owns its physical gesture. WebKit's
+        // back-forward history gesture is already disabled on the WKWebView.
+        if gestureRecognizer is UIScreenEdgePanGestureRecognizer || otherGestureRecognizer is UIScreenEdgePanGestureRecognizer {
+            return false
+        }
         return true
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "biroBridge",
+        let origin = message.frameInfo.securityOrigin
+        guard message.name == "biroBridge", message.frameInfo.isMainFrame,
+              let attached = attachedWebView, message.webView === attached,
+              bridgeState.webView === attached,
+              let base = backendOrigin, base.scheme == origin.protocol,
+              base.host == origin.host, base.port == origin.port,
               let dict = message.body as? [String: Any],
+              let token = dict["pageToken"] as? String, token == activePageToken,
+              bridgeState.pageLoadStatus == .ready,
               let type = dict["type"] as? String else {
             return
         }
 
+        let messageGeneration = pageGeneration
         switch type {
         case "state":
             if let payload = dict["payload"] as? [String: Any] {
-                DispatchQueue.main.async {
-                    if let tab = payload["tab"] as? String {
-                        self.bridgeState.activeTab = tab
-                    }
-                    if let view = payload["view"] as? String {
-                        self.bridgeState.activeView = view
-                    }
-                    if let theme = payload["theme"] as? String {
-                        self.bridgeState.isDarkTheme = (theme != "light")
-                    }
-                    if let playerOpen = payload["playerOpen"] as? Bool {
-                        self.bridgeState.playerOpen = playerOpen
-                    }
-                    if let searchOpen = payload["searchOpen"] as? Bool {
-                        self.bridgeState.searchOpen = searchOpen
-                    }
-                    if let detailOpen = payload["detailOpen"] as? Bool {
-                        self.bridgeState.detailOpen = detailOpen
-                    }
-                    if let modalOpen = payload["modalOpen"] as? Bool {
-                        self.bridgeState.modalOpen = modalOpen
-                    }
+                DispatchQueue.main.async { [weak self, weak attached] in
+                    guard let self = self, let attached = attached,
+                          self.isCurrent(attached, generation: messageGeneration),
+                          self.activePageToken == token else { return }
+                    self.bridgeState.applyWebShellState(payload)
                 }
             }
         case "haptic":
             let style = (dict["style"] as? String) ?? "light"
             guard style == "speed" || style == "lock" || style == "medium" else { return }
             DispatchQueue.main.async {
+                guard self.isCurrent(attached, generation: messageGeneration), self.activePageToken == token else { return }
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
         case "orientation":
-            let mode = (dict["mode"] as? String) ?? "auto"
+            guard let mode = dict["mode"] as? String, let reason = dict["reason"] as? String else { return }
+            let valid = (reason == "player-enter" && mode == "auto") ||
+                (reason == "player-exit" && (mode == "portrait" || mode == "auto")) ||
+                (reason == "user-fullscreen" && (mode == "landscape" || mode == "portrait"))
+            guard valid else { return }
             DispatchQueue.main.async {
+                guard self.isCurrent(attached, generation: messageGeneration), self.activePageToken == token else { return }
+                if reason == "user-fullscreen" && !self.bridgeState.playerOpen { return }
                 BiroOrientationManager.shared.apply(mode: mode)
             }
         case "openUrl":
             if let urlStr = dict["url"] as? String,
-               let u = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
+               let u = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+               ["http", "https"].contains(u.scheme?.lowercased() ?? ""),
+               u.host != nil, u.user == nil, u.password == nil {
                 DispatchQueue.main.async {
+                    guard self.isCurrent(attached, generation: messageGeneration), self.activePageToken == token else { return }
                     UIApplication.shared.open(u, options: [:], completionHandler: nil)
                 }
             }
         case "enterPip":
+            let startSec = max(0, (dict["startSec"] as? Double) ?? 0)
+            guard pipRequest == nil else { return } // Ignore duplicate taps during an existing handoff.
+            let wasPlaying = (dict["wasPlaying"] as? Bool) ?? false
             guard let urlStr = dict["url"] as? String,
-                  let streamUrl = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                  let streamUrl = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  isOwnedPlaybackProxy(streamUrl) else {
+                sendPipState(false, startSec, wasPlaying)
                 return
             }
-            let startSec = (dict["startSec"] as? Double) ?? 0
             let rate = Float((dict["rate"] as? Double) ?? 1.0)
+            let request = UUID()
+            pipRequest = request
             DispatchQueue.main.async {
-                guard let hostView = self.bridgeState.webView?.window ?? self.bridgeState.webView else {
+                guard self.pipRequest == request, self.isCurrent(attached, generation: messageGeneration),
+                      self.activePageToken == token else { return }
+                guard let hostView = self.attachedWebView?.window else {
+                    self.pipRequest = nil
+                    self.sendPipState(false, startSec, wasPlaying)
                     return
                 }
                 let ok = BiroNativePipManager.shared.start(
+                    owner: request,
                     streamUrl: streamUrl,
                     startSec: startSec,
                     rate: rate,
+                    wasPlaying: wasPlaying,
                     in: hostView
                 ) { [weak self] active, sec, wasPlaying in
                     DispatchQueue.main.async {
-                        let js = String(
-                            format: "window.__biroNativePipChanged && window.__biroNativePipChanged(%@, %.3f, %@);",
-                            active ? "true" : "false",
-                            sec,
-                            wasPlaying ? "true" : "false"
-                        )
-                        self?.bridgeState.webView?.evaluateJavaScript(js, completionHandler: nil)
+                        guard let self = self, self.pipRequest == request else { return }
+                        if !active { self.pipRequest = nil }
+                        self.sendPipState(active, sec, wasPlaying)
                     }
                 }
                 if !ok {
-                    self.bridgeState.webView?.evaluateJavaScript(
-                        "window.__biroNativePipChanged && window.__biroNativePipChanged(false, 0, true);",
-                        completionHandler: nil
-                    )
+                    self.pipRequest = nil
+                    self.sendPipState(false, startSec, wasPlaying)
                 }
             }
         case "stopPip":
-            DispatchQueue.main.async {
-                BiroNativePipManager.shared.stop()
+            if let request = pipRequest {
+                DispatchQueue.main.async {
+                    guard self.pipRequest == request else { return }
+                    BiroNativePipManager.shared.stop(owner: request)
+                }
             }
         case "ocr":
-            guard let reqId = dict["id"] as? Int,
+            guard let reqId = dict["id"] as? Int, reqId > 0,
                   let b64 = dict["imageB64"] as? String else { return }
-            let crop = dict["crop"] as? [Double]
-            BiroVisionOcr.recognize(base64Image: b64, crop: crop) { lines in
-                guard let jsonData = try? JSONSerialization.data(withJSONObject: lines),
-                      let jsonStr = String(data: jsonData, encoding: .utf8) else {
-                    DispatchQueue.main.async {
-                        self.bridgeState.webView?.evaluateJavaScript(
-                            "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve(\(reqId), []);",
-                            completionHandler: nil
-                        )
-                    }
-                    return
-                }
+            let rawCrop = dict["crop"]
+            let crop = rawCrop as? [Double]
+            if rawCrop != nil && !(rawCrop is NSNull) && crop == nil {
+                attached.evaluateJavaScript(
+                    "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve('\(token)', \(reqId), null);",
+                    completionHandler: nil
+                )
+                return
+            }
+            BiroVisionOcr.recognize(base64Image: b64, crop: crop) { [weak self, weak attached] lines in
+                let result: String
+                if let lines = lines,
+                   let json = try? JSONSerialization.data(withJSONObject: lines),
+                   let text = String(data: json, encoding: .utf8) { result = text }
+                else { result = "null" }
                 DispatchQueue.main.async {
-                    self.bridgeState.webView?.evaluateJavaScript(
-                        "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve(\(reqId), \(jsonStr));",
+                    guard let self = self, let attached = attached,
+                          self.isCurrent(attached, generation: messageGeneration),
+                          self.activePageToken == token, self.isBackend(attached.url) else { return }
+                    // Token was validated as fixed 32 hexadecimal document identity.
+                    attached.evaluateJavaScript(
+                        "window.__biroNativeOcrResolve && window.__biroNativeOcrResolve('\(token)', \(reqId), \(result));",
                         completionHandler: nil
                     )
                 }

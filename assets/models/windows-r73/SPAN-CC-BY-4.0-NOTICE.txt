@@ -1,0 +1,8 @@
+2xNomosUni_span_multijpg, original model by Phips. Licensed CC BY 4.0.
+Source: https://huggingface.co/Phips/2xNomosUni_span_multijpg/tree/ed6111c4cabdaf42b75e6535600d5370cce9e4e2
+License: https://creativecommons.org/licenses/by/4.0/
+Biro's deterministic export is a modified representation of the original model weights,
+unfused/rep-parameter Conv3XC architecture checked using spandrel 0.4.2 (MIT).
+No new original training weights or creative work by Phips are claimed.
+No endorsement by original creator. Retain the creator, source, license,
+and modification notice in all redistributed copies.

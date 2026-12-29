@@ -332,12 +332,24 @@ pub struct ResolvedMediaMeta {
     pub spec_badges: Vec<String>,
 }
 
-/// Manages persistence and live queries for Biro's A+B+C 4K Zero-Watermark Hub.
+/// Private proof that a direct URL was actually returned by a currently
+/// configured add-on for the precise requested provider item.
+#[derive(Clone,Debug)]
+pub(crate) struct HubMediaGrant{
+    pub issuer_id:String,
+    pub generation:u64,
+    pub resource_id:String,
+    observed:Instant,
+}
+
+/// Manages persistence and live queries for Biro's configured source Hub.
 pub struct PremiumHubManager {
     config_path: PathBuf,
     torrent_cache_dir: Arc<RwLock<PathBuf>>,
     http: Client,
     config: RwLock<HubConfig>,
+    config_generation:std::sync::atomic::AtomicU64,
+    direct_media_grants:RwLock<HashMap<String,HubMediaGrant>>,
     temp_transfers: RwLock<Vec<TempTransferRecord>>,
     active_torrents: RwLock<Vec<(String, u64)>>, // (rqbit_url, torrent_id)
     pansou_cache: RwLock<HashMap<String, (Instant, PanSouSearchResult)>>,
@@ -368,6 +380,8 @@ impl PremiumHubManager {
             torrent_cache_dir: Arc::new(RwLock::new(data_dir.join("torrents"))),
             http,
             config: RwLock::new(loaded),
+            config_generation:std::sync::atomic::AtomicU64::new(1),
+            direct_media_grants:RwLock::new(HashMap::new()),
             temp_transfers: RwLock::new(Vec::new()),
             active_torrents: RwLock::new(Vec::new()),
             pansou_cache: RwLock::new(HashMap::new()),
@@ -426,10 +440,39 @@ impl PremiumHubManager {
     }
 
     pub fn snapshot(&self) -> HubConfig {
-        self.config
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.snapshot_with_generation().0
+    }
+    fn snapshot_with_generation(&self)->(HubConfig,u64){
+        let generation=||self.config_generation.load(std::sync::atomic::Ordering::Acquire);
+        self.config.read().map(|g|(g.clone(),generation())).unwrap_or((HubConfig::default(),generation()))
+    }
+    pub(crate) fn grant_still_current(&self,grant:&HubMediaGrant)->bool{
+        self.config.read().ok().is_some_and(|cfg|{
+            self.config_generation.load(std::sync::atomic::Ordering::Acquire)==grant.generation
+                &&cfg.stremio_magnet.addons.iter().any(|a|a.enabled&&a.id==grant.issuer_id)
+        })
+    }
+    pub(crate) fn direct_media_grant(&self,raw:&str)->Option<HubMediaGrant>{
+        let grant=self.direct_media_grants.read().ok()?.get(raw)?.clone();
+        (grant.observed.elapsed()<Duration::from_secs(1800)&&self.grant_still_current(&grant)).then_some(grant)
+    }
+    fn admit_stremio_direct_results(&self,generation:u64,resource_id:&str,items:&[PremiumStreamItem]){
+        let Ok(cfg)=self.config.read() else{return;};
+        if self.config_generation.load(std::sync::atomic::Ordering::Acquire)!=generation{return;}
+        let Ok(mut grants)=self.direct_media_grants.write()else{return;};
+        grants.retain(|_,v|v.generation==generation&&v.observed.elapsed()<Duration::from_secs(1800));
+        for item in items{
+            let Some(issuer)=item.provider.as_ref()else{continue;};
+            if item.channel!="stremio"||!item.playable_immediately||item.url.len()>8192
+                ||!crate::media_security::safe_http_url(&item.url,false)
+                ||!cfg.stremio_magnet.addons.iter().any(|a|a.enabled&&a.id==*issuer){continue;}
+            if grants.len()>=2048&&!grants.contains_key(&item.url){
+                if let Some(old)=grants.iter().min_by_key(|(_,v)|v.observed).map(|(k,_)|k.clone()){grants.remove(&old);}
+            }
+            // The exact URL and issuer are the admission; no public host-wide
+            // permission or caller-supplied provider id is inferred.
+            grants.insert(item.url.clone(),HubMediaGrant{issuer_id:issuer.clone(),generation,resource_id:resource_id.to_owned(),observed:Instant::now()});
+        }
     }
 
     /// Returns a UI-safe JSON snapshot with credentials masked (`has_credential` + `credential_masked`).
@@ -508,6 +551,16 @@ impl PremiumHubManager {
     }
 
     fn persist_locked(&self, cfg: &HubConfig) -> Result<(), String> {
+        // All callers hold the config write guard. A changed in-memory config
+        // must revoke its old cache/grants even if saving to disk then fails.
+        self.config_generation.fetch_add(1,std::sync::atomic::Ordering::AcqRel);
+        if let Ok(mut values)=self.direct_media_grants.write(){values.clear();}
+        if let Ok(mut values)=self.detail_premium_cache.write(){values.clear();}
+        if let Ok(mut values)=self.pansou_cache.write(){values.clear();}
+        if let Ok(mut values)=self.share_files_cache.write(){values.clear();}
+        if let Ok(mut values)=self.dead_share_cache.write(){values.clear();}
+        if let Ok(mut cooldown)=self.pansou_cooldown_until.write(){*cooldown=None;}
+        self.pansou_consecutive_fails.store(0,std::sync::atomic::Ordering::Relaxed);
         if let Some(parent) = self.config_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -3076,7 +3129,8 @@ impl PremiumHubManager {
     // ======================== Route B: Stremio Addons & Local rqbit Magnet Streaming ========================
 
     pub async fn query_stremio_streams(&self, media_kind: &str, item_id: &str) -> Vec<PremiumStreamItem> {
-        let stremio_cfg = self.snapshot().stremio_magnet;
+        let (cfg,generation)=self.snapshot_with_generation();
+        let stremio_cfg=cfg.stremio_magnet;
         let addons: Vec<SavedStremioAddon> = stremio_cfg
             .addons
             .into_iter()
@@ -3146,6 +3200,8 @@ impl PremiumHubManager {
         for batch in futures_util::future::join_all(futs).await {
             all.extend(batch);
         }
+        if self.config_generation.load(std::sync::atomic::Ordering::Acquire)!=generation{return Vec::new();}
+        self.admit_stremio_direct_results(generation,item_id,&all);
         all
     }
 
@@ -4621,7 +4677,7 @@ impl PremiumHubManager {
         kind: &str,
         imdb_id: Option<&str>,
     ) -> (Vec<WebPlayableStream>, Vec<PanSouHit>, Vec<PremiumStreamItem>) {
-        let cfg = self.snapshot();
+        let (cfg,generation)=self.snapshot_with_generation();
         let has_emby = cfg.emby_servers.iter().any(|s| s.enabled && !s.base_url.trim().is_empty());
         let has_stremio = cfg.stremio_magnet.addons.iter().any(|a| a.enabled);
         let has_pansou = cfg.pansou.enabled && !cfg.pansou.api_url.trim().is_empty();
@@ -4629,15 +4685,7 @@ impl PremiumHubManager {
             return (Vec::new(), Vec::new(), Vec::new());
         }
 
-        let cache_key = format!(
-            "{}|{}|{}|{}|{}|{}",
-            title.trim().to_ascii_lowercase(),
-            kind,
-            cfg.priority_policy,
-            cfg.pansou.api_url.trim(),
-            cfg.stremio_magnet.addons.iter().filter(|a| a.enabled).count(),
-            cfg.emby_servers.iter().filter(|s| s.enabled).count(),
-        );
+        let cache_key=format!("{}|{}|{}|{}|{}",generation,kind,imdb_id.unwrap_or(""),cfg.priority_policy,title.trim().to_ascii_lowercase());
         if let Ok(cache) = self.detail_premium_cache.read() {
             if let Some((ts, playable, pansou_top, magnets_top)) = cache.get(&cache_key) {
                 if ts.elapsed() < Duration::from_secs(300) {
@@ -4711,6 +4759,7 @@ impl PremiumHubManager {
         };
 
         let (emby_items, stremio_items, pansou_hits) = tokio::join!(emby_fut, stremio_fut, pansou_fut);
+        if self.config_generation.load(std::sync::atomic::Ordering::Acquire)!=generation{return (Vec::new(),Vec::new(),Vec::new());}
 
         let mut combined: Vec<PremiumStreamItem> = Vec::new();
         combined.extend(emby_items);
@@ -4737,7 +4786,7 @@ impl PremiumHubManager {
                     _ => "高画质直连通道 · 零水印".to_string(),
                 };
                 playable.push(WebPlayableStream {
-                    id: format!("hub:{}:{}", source_kind, idx),
+                    id: format!("hub:{}:{}:{}", source_kind,it.provider.as_deref().unwrap_or("unknown"),idx),
                     label: format!("✦ {}", it.label),
                     quality: it.quality.clone(),
                     url: it.url,
@@ -4823,6 +4872,8 @@ impl PremiumHubManager {
             }
         }
 
+        let Ok(_current_config)=self.config.read()else{return (Vec::new(),Vec::new(),Vec::new());};
+        if self.config_generation.load(std::sync::atomic::Ordering::Acquire)!=generation{return (Vec::new(),Vec::new(),Vec::new());}
         if let Ok(mut cache) = self.detail_premium_cache.write() {
             if cache.len() > 160 {
                 cache.clear();

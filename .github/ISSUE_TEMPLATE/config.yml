@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 🌐 Biro 在线体验站 (GitHub Pages)
+    url: https://bireo.github.io/Biro/
+    about: 无需安装，浏览器直接体验 Biro 影院界面
+  - name: 📦 下载最新安装包 (Releases)
+    url: https://github.com/Bireo/Biro/releases/latest
+    about: 获取 Windows / Android / iOS 最新正式版本

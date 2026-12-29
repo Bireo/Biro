@@ -1,0 +1,19 @@
+{
+  "revision": "biro-cas-linear-envelope-20261228-r2",
+  "base_raw_sha256": "2cf3886b980df3d391146e378744d77cbafae0e67e4f9d450027bcdc39fdbadf",
+  "controller_patch_sha256": "ca1f33fc06a92bf8ad5a633c6fe1195ba168e4aa9dd88bba11bf25dd9673ea21",
+  "files": {
+    "cas.glsl": {
+      "sha256": "48dd19b4403b6c3718723e720a0839253b06433856d37519235918e6aa3f6343",
+      "bytes": 3466
+    },
+    "CAS-AMD-MIT-LICENSE.txt": {
+      "sha256": "e008031a95f6f655def9eaf914118531c9e1055b8ea201eb98b9f95f1af9bec4",
+      "bytes": 1094
+    },
+    "PROVENANCE.md": {
+      "sha256": "864ca070f0154bd62903ee40ae6c3132198f3e59a28bbf8a48eaa6b0d723d8c8",
+      "bytes": 1607
+    }
+  }
+}

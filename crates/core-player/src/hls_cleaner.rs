@@ -2,7 +2,7 @@
 //!
 //! Standards basis: RFC 8216 (HLS), ISO/IEC 13818-1 (MPEG-TS / PES PTS), ITU-T H.264 & H.265 (SPS).
 //!
-//! Zero-false-positive safeguards:
+//! Conservative safeguards; heuristics do not establish authorization or guarantee zero false positives:
 //! 1. Majority main-program profiling (>75% total duration establishes host/dir/template/median dur/key/map).
 //! 2. Multi-signal independent evidence voting (need >= 2 signals to delete any block):
 //!    - Signal A: `#EXT-X-DISCONTINUITY` structural isolation (pre-roll or mid-roll, 2.0s..=45s, <=20 segs)
@@ -34,6 +34,112 @@ pub struct HlsCleanStats {
     pub circuit_broken: bool,
     pub probe_triggered: bool,
     pub reasons: Vec<String>,
+    #[serde(default)]
+    pub safety_state: String,
+    #[serde(default)]
+    pub timeline: Option<HlsTimelineMap>,
+}
+
+/// A content-time mapping: no URL, credential or media bytes are exposed.
+/// The caller must associate the map with the exact media session/manifest revision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HlsTimelineMap {
+    pub original_duration_sec: f64,
+    pub playback_duration_sec: f64,
+    pub retained: Vec<RetainedTimeRange>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetainedTimeRange {
+    pub original_start_sec: f64,
+    pub original_end_sec: f64,
+    pub playback_start_sec: f64,
+    pub playback_end_sec: f64,
+}
+impl HlsTimelineMap {
+    pub fn to_original(&self, playback_sec: f64) -> Option<f64> {
+        if !playback_sec.is_finite() || playback_sec < 0.0 || playback_sec > self.playback_duration_sec { return None; }
+        let range = self.retained.iter().find(|r| playback_sec >= r.playback_start_sec && playback_sec < r.playback_end_sec)
+            .or_else(|| self.retained.last().filter(|r| playback_sec == r.playback_end_sec))?;
+        Some(range.original_start_sec + playback_sec - range.playback_start_sec)
+    }
+    pub fn to_playback(&self, original_sec: f64) -> Option<f64> {
+        if !original_sec.is_finite() || original_sec < 0.0 || original_sec > self.original_duration_sec { return None; }
+        let range = self.retained.iter().find(|r| original_sec >= r.original_start_sec && original_sec < r.original_end_sec)
+            .or_else(|| self.retained.last().filter(|r| original_sec == self.original_duration_sec && original_sec == r.original_end_sec))?;
+        Some(range.playback_start_sec + original_sec - range.original_start_sec)
+    }
+}
+
+/// Classify only finite, unencrypted, simple VOD playlists as eligible for
+/// an explicitly authorized caller's editing workflow. Live, encrypted, partial,
+/// byte-range, master and malformed manifests are passed through unchanged.
+fn simple_vod_durations(playlist: &str) -> Option<Vec<f64>> {
+    let mut durations = Vec::new();
+    let mut pending = None;
+    let mut end = false;
+    let mut lines = playlist.trim_start_matches('\u{feff}').lines();
+    if lines.next()?.trim() != "#EXTM3U" { return None; }
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        if end { return None; }
+        if line == "#EXT-X-ENDLIST" { end = true; continue; }
+        if ["#EXT-X-STREAM-INF", "#EXT-X-I-FRAME", "#EXT-X-PART", "#EXT-X-PRELOAD-HINT",
+            "#EXT-X-SERVER-CONTROL", "#EXT-X-SKIP", "#EXT-X-BYTERANGE", "#EXT-X-SESSION-KEY",
+            "#EXT-X-MAP", "#EXT-X-MEDIA:", "#EXT-X-GAP"].iter().any(|t| line.starts_with(t)) {
+            return None;
+        }
+        if line.starts_with("#EXT-X-KEY:") && !line.eq_ignore_ascii_case("#EXT-X-KEY:METHOD=NONE") {
+            return None;
+        }
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            let d = rest.split(',').next()?.trim().parse::<f64>().ok()?;
+            if !d.is_finite() || d <= 0.0 || pending.is_some() { return None; }
+            pending = Some(d);
+        } else if !line.starts_with('#') {
+            durations.push(pending.take()?);
+        }
+    }
+    if !end || pending.is_some() || durations.is_empty() { return None; }
+    let total: f64 = durations.iter().sum();
+    if !total.is_finite() { return None; }
+    Some(durations)
+}
+
+pub fn preserve_hls_manifest(playlist: &str) -> HlsCleanReport {
+    let timeline = simple_vod_durations(playlist).map(|durations| {
+        let total = durations.iter().sum();
+        HlsTimelineMap { original_duration_sec: total, playback_duration_sec: total,
+            retained: vec![RetainedTimeRange { original_start_sec: 0.0, original_end_sec: total,
+                playback_start_sec: 0.0, playback_end_sec: total }] }
+    });
+    HlsCleanReport {
+        cleaned_playlist: playlist.to_string(),
+        stats: HlsCleanStats {
+            safety_state: if timeline.is_some() { "unchanged".into() } else { "protected_passthrough".into() },
+            timeline, ..Default::default()
+        },
+    }
+}
+
+fn timeline_after_selection(blocks: &[SegmentBlock<'_>], drop_flags: &[bool]) -> HlsTimelineMap {
+    let (mut original, mut playback) = (0.0, 0.0);
+    let mut retained: Vec<RetainedTimeRange> = Vec::new();
+    for (block, drop) in blocks.iter().zip(drop_flags) {
+        let length = block.total_dur;
+        if !drop {
+            if let Some(last) = retained.last_mut().filter(|r| r.original_end_sec == original) {
+                last.original_end_sec += length;
+                last.playback_end_sec += length;
+            } else {
+                retained.push(RetainedTimeRange { original_start_sec: original, original_end_sec: original + length,
+                    playback_start_sec: playback, playback_end_sec: playback + length });
+            }
+            playback += length;
+        }
+        original += length;
+    }
+    HlsTimelineMap { original_duration_sec: original, playback_duration_sec: playback, retained }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,26 +217,17 @@ where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Option<Vec<u8>>>,
 {
-    if playlist.contains("#EXT-X-STREAM-INF") || !playlist.contains("#EXTINF:") {
-        return HlsCleanReport {
-            cleaned_playlist: playlist.to_string(),
-            stats: HlsCleanStats::default(),
-        };
+    if simple_vod_durations(playlist).is_none() {
+        return preserve_hls_manifest(playlist);
     }
 
     let parsed = parse_playlist(base_url, playlist);
     let Some(main_fp) = dominant_fingerprint(&parsed.blocks) else {
-        return HlsCleanReport {
-            cleaned_playlist: playlist.to_string(),
-            stats: HlsCleanStats::default(),
-        };
+        return preserve_hls_manifest(playlist);
     };
 
     if parsed.blocks.len() < 2 || main_fp.total_playlist_dur < 60.0 {
-        return HlsCleanReport {
-            cleaned_playlist: playlist.to_string(),
-            stats: HlsCleanStats::default(),
-        };
+        return preserve_hls_manifest(playlist);
     }
 
     // Collect up to 6 suspicious candidate blocks across the entire playlist (pre-roll & mid-roll).
@@ -390,26 +487,17 @@ fn clean_internal(
     probe_verdicts: &HashMap<usize, (bool, String)>,
     probe_triggered: bool,
 ) -> HlsCleanReport {
-    if playlist.contains("#EXT-X-STREAM-INF") || !playlist.contains("#EXTINF:") {
-        return HlsCleanReport {
-            cleaned_playlist: playlist.to_string(),
-            stats: HlsCleanStats::default(),
-        };
+    if simple_vod_durations(playlist).is_none() {
+        return preserve_hls_manifest(playlist);
     }
 
     let parsed = parse_playlist(base_url, playlist);
     let Some(main_fp) = dominant_fingerprint(&parsed.blocks) else {
-        return HlsCleanReport {
-            cleaned_playlist: playlist.to_string(),
-            stats: HlsCleanStats::default(),
-        };
+        return preserve_hls_manifest(playlist);
     };
 
     if parsed.blocks.len() < 2 || main_fp.total_playlist_dur < 60.0 {
-        return HlsCleanReport {
-            cleaned_playlist: playlist.to_string(),
-            stats: HlsCleanStats::default(),
-        };
+        return preserve_hls_manifest(playlist);
     }
 
     let mut drop_flags = vec![false; parsed.blocks.len()];
@@ -448,10 +536,9 @@ fn clean_internal(
     }
 
     if stats.removed_segments == 0 {
-        return HlsCleanReport {
-            cleaned_playlist: playlist.to_string(),
-            stats,
-        };
+        let mut report = preserve_hls_manifest(playlist);
+        report.stats.probe_triggered = stats.probe_triggered;
+        return report;
     }
 
     // Circuit breaker: >12% of total duration or >180s removed -> abort and preserve original 100%!
@@ -464,12 +551,16 @@ fn clean_internal(
         stats
             .reasons
             .push("触发 12% 正片完整性熔断，已自动回退保留原始清单".into());
-        return HlsCleanReport {
-            cleaned_playlist: playlist.to_string(),
-            stats,
-        };
+        let mut report = preserve_hls_manifest(playlist);
+        stats.safety_state = "circuit_broken".into();
+        stats.timeline = report.stats.timeline.take();
+        report.stats = stats;
+        return report;
     }
 
+    // Preserve the canonical/original time even when authorized processing changes playback length.
+    stats.timeline = Some(timeline_after_selection(&parsed.blocks, &drop_flags));
+    stats.safety_state = "edited".into();
     let mut out = String::with_capacity(playlist.len() + 128);
     for h in &parsed.header_lines {
         out.push_str(h);
@@ -1747,6 +1838,36 @@ fn parse_hevc_sps_rbsp(rbsp: &[u8]) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unsafe_manifest_is_never_modified_and_identity_is_exact() {
+        let base = Url::parse("http://127.0.0.1/synthetic/index.m3u8").unwrap();
+        let live = "#EXTM3U\n#EXTINF:4,\na.ts\n";
+        assert_eq!(clean_m3u8_playlist(&base, live).cleaned_playlist, live);
+        let invalid = "#EXTM3U\n#EXTINF:NaN,\na.ts\n#EXT-X-ENDLIST\n";
+        assert_eq!(clean_m3u8_playlist(&base, invalid).cleaned_playlist, invalid);
+        let vod = "#EXTM3U\n#EXTINF:4,\na.ts\n#EXTINF:6,\nb.ts\n#EXT-X-ENDLIST\n";
+        let report = preserve_hls_manifest(vod);
+        assert_eq!(report.cleaned_playlist, vod);
+        let map = report.stats.timeline.unwrap();
+        assert_eq!(map.to_original(6.5), Some(6.5));
+        assert_eq!(map.to_playback(6.5), Some(6.5));
+        assert_eq!(map.to_original(11.0), None);
+    }
+
+    #[test]
+    fn canonical_time_map_is_explicit_at_discontinuity_and_unmapped_sections() {
+        let map = HlsTimelineMap { original_duration_sec: 12.0, playback_duration_sec: 8.0,
+            retained: vec![
+                RetainedTimeRange { original_start_sec: 0.0, original_end_sec: 4.0,
+                    playback_start_sec: 0.0, playback_end_sec: 4.0 },
+                RetainedTimeRange { original_start_sec: 8.0, original_end_sec: 12.0,
+                    playback_start_sec: 4.0, playback_end_sec: 8.0 },
+            ] };
+        assert_eq!(map.to_playback(6.0), None);
+        assert_eq!(map.to_original(4.0), Some(8.0));
+        assert_eq!(map.to_playback(10.0), Some(6.0));
+    }
+
     fn build_mock_playlist(blocks: &[(&str, usize, f64, bool)]) -> String {
         let mut s = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n");
         let mut seq = 1usize;
@@ -2227,23 +2348,10 @@ mod tests {
         m3u8.push_str("#EXT-X-ENDLIST\n");
 
         let rep = clean_m3u8_playlist(&base, &m3u8);
-        assert!(!rep.stats.circuit_broken);
-        assert_eq!(rep.stats.removed_segments, 6);
-        assert!(!rep.cleaned_playlist.contains("METHOD=NONE"));
-        assert!(!rep.cleaned_playlist.contains("pre_01.ts"));
-        assert!(!rep.cleaned_playlist.contains("seg_ad_01.ts"));
-        // Verify main_k1.key is placed before seg_0001.ts and restored after retained DISCONTINUITY before seg_0041.ts
-        let k1 = "#EXT-X-KEY:METHOD=AES-128,URI=\"main_k1.key\",IV=0x0000000000000001";
-        let first_key_pos = rep.cleaned_playlist.find(k1).expect("main key missing");
-        let seg1_pos = rep.cleaned_playlist.find("seg_0001.ts").unwrap();
-        assert!(first_key_pos < seg1_pos);
-        let disc_pos = rep
-            .cleaned_playlist
-            .find("#EXT-X-DISCONTINUITY")
-            .expect("single discontinuity kept in sync mode");
-        let seg41_pos = rep.cleaned_playlist.find("seg_0041.ts").unwrap();
-        let restored_key_after_disc = rep.cleaned_playlist[disc_pos..seg41_pos].contains(k1);
-        assert!(restored_key_after_disc);
+        assert_eq!(rep.cleaned_playlist, m3u8);
+        assert_eq!(rep.stats.removed_segments, 0);
+        assert_eq!(rep.stats.safety_state, "protected_passthrough");
+        assert!(rep.stats.timeline.is_none());
     }
 
     #[test]

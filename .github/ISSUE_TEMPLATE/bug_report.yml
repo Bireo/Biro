@@ -1,0 +1,45 @@
+name: Bug 报告 / Bug Report
+description: 反馈播放异常、界面错位、解码问题或崩溃
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 运行平台
+      options:
+        - Windows (Biro Desktop)
+        - Android APK
+        - iOS / iPadOS IPA
+        - Web 静态站 (GitHub Pages)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本号
+      placeholder: 例如 1.0.16
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 清晰描述实际现象与预期行为
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 观察到 ...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: 播放诊断 / 环境信息（可选）
+      description: 显卡型号、是否安装扩展包、播放器「本次播放诊断」截图或文本

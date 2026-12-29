@@ -120,6 +120,48 @@ impl WebDavSyncBackend {
             )))
         }
     }
+    async fn propfind_children(&self, rel: &str) -> Result<Vec<String>, StorageError> {
+        let rel_clean = rel.trim_matches('/');
+        let url = format!("{}/{rel_clean}/", self.base_url);
+        let propfind = Method::from_bytes(b"PROPFIND").expect("valid WebDAV method");
+        let resp = self
+            .apply_auth(
+                self.client
+                    .request(propfind, &url)
+                    .header("Depth", "1")
+                    .header("Content-Type", "application/xml; charset=utf-8")
+                    .body("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>"),
+            )
+            .send()
+            .await?;
+        if !resp.status().is_success() && resp.status().as_u16() != 207 {
+            return Ok(Vec::new());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Ok(parse_propfind_child_names(&body, rel_clean))
+    }
+}
+
+fn parse_propfind_child_names(xml: &str, parent_rel: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lower = xml.to_ascii_lowercase();
+    let needle = format!("/{}/", parent_rel.trim_matches('/').to_ascii_lowercase());
+    let mut pos = 0;
+    while let Some(rel_start) = lower[pos..].find("href>") {
+        let content_start = pos + rel_start + 5;
+        let Some(rel_end) = lower[content_start..].find("</") else { break; };
+        let href = xml[content_start..content_start + rel_end].trim();
+        let href_lower = href.to_ascii_lowercase();
+        if let Some(idx) = href_lower.find(&needle) {
+            let tail = href[idx + needle.len()..].trim_matches('/');
+            if !tail.is_empty() && !tail.contains('/') && !out.iter().any(|x| x == tail) {
+                out.push(tail.to_string());
+            }
+        }
+        pos = content_start + rel_end + 2;
+    }
+    out.sort();
+    out
 }
 
 #[async_trait]
@@ -164,18 +206,43 @@ impl SyncBackend for WebDavSyncBackend {
     }
 
     async fn pull_remote_oplogs(&self, local_device_id: &str) -> Result<Vec<OplogEntry>, StorageError> {
+        let mut peers = self.known_peer_devices.clone();
+        if let Ok(discovered) = self.propfind_children("devices").await {
+            for d in discovered {
+                if !peers.iter().any(|p| p == &d) {
+                    peers.push(d);
+                }
+            }
+        }
         let mut all = Vec::new();
-        for peer in &self.known_peer_devices {
-            if peer == local_device_id {
+        let mut seen_ops = std::collections::HashSet::new();
+        for peer in &peers {
+            if peer == local_device_id || peer.is_empty() {
                 continue;
             }
-            let url = format!("{}/devices/{peer}/latest.jsonl", self.base_url);
-            let resp = self.apply_auth(self.client.get(&url)).send().await;
-            if let Ok(r) = resp {
-                if r.status().is_success() {
-                    if let Ok(text) = r.text().await {
-                        if let Ok(mut parsed) = decode_oplog_jsonl(&text) {
-                            all.append(&mut parsed);
+            let mut files: Vec<String> = self
+                .propfind_children(&format!("devices/{peer}"))
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| f.ends_with(".jsonl"))
+                .collect();
+            if files.is_empty() {
+                files.push("latest.jsonl".to_string());
+            }
+            for fname in files {
+                let url = format!("{}/devices/{peer}/{fname}", self.base_url);
+                let resp = self.apply_auth(self.client.get(&url)).send().await;
+                if let Ok(r) = resp {
+                    if r.status().is_success() {
+                        if let Ok(text) = r.text().await {
+                            if let Ok(parsed) = decode_oplog_jsonl(&text) {
+                                for entry in parsed {
+                                    if seen_ops.insert(entry.op_id.clone()) {
+                                        all.push(entry);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -317,4 +384,30 @@ pub async fn run_sync_cycle(
         pulled_ops,
         applied_lww_updates,
     })
+}
+
+#[cfg(test)]
+mod webdav_propfind_tests {
+    use super::*;
+
+    #[test]
+    fn parses_propfind_device_and_oplog_children() {
+        let xml = r#"<?xml version="1.0"?>
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/dav/devices/</D:href></D:response>
+          <D:response><D:href>/dav/devices/dev-a/</D:href></D:response>
+          <D:response><D:href>/dav/devices/dev-b/</D:href></D:response>
+        </D:multistatus>"#;
+        assert_eq!(parse_propfind_child_names(xml, "devices"), vec!["dev-a", "dev-b"]);
+
+        let xml_files = r#"<d:multistatus xmlns:d="DAV:">
+          <d:response><d:href>/dav/devices/dev-a/</d:href></d:response>
+          <d:response><d:href>/dav/devices/dev-a/oplog-002.jsonl</d:href></d:response>
+          <d:response><d:href>/dav/devices/dev-a/oplog-001.jsonl</d:href></d:response>
+        </d:multistatus>"#;
+        assert_eq!(
+            parse_propfind_child_names(xml_files, "devices/dev-a"),
+            vec!["oplog-001.jsonl", "oplog-002.jsonl"]
+        );
+    }
 }

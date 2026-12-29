@@ -99,8 +99,11 @@ pub struct AiStatusInputs {
     pub propainter_dir: Option<PathBuf>,
     pub mpv_path: Option<PathBuf>,
     pub rife_script: Option<PathBuf>,
+    // New distinct model; never use as an alias for RIFE4.25 Lite.
+    pub rife_heavy_script: Option<PathBuf>,
     pub rife_pack_installed: bool,
     pub shaders_installed: bool,
+    pub artcnn_deployed:[bool;2],
     pub l4_span_script: Option<PathBuf>,
     pub l4_realesrgan_script: Option<PathBuf>,
     pub l4_animejanai_script: Option<PathBuf>,
@@ -707,7 +710,7 @@ impl AiGpuEngine {
         } else {
             "none"
         };
-        json!({
+        let mut status=json!({
             "directml_dll_ready": inputs.dll_path.is_some(),
             "directml_dll_path": inputs.dll_path.as_ref().map(|p| p.to_string_lossy().to_string()),
             "alpha_deblend_ready": true,
@@ -727,10 +730,15 @@ impl AiGpuEngine {
             "mpv_gpu_ready": mpv_ready,
             "mpv_exe_path": inputs.mpv_path.as_ref().map(|p| p.to_string_lossy().to_string()),
             "shaders_pro_ready": inputs.shaders_installed,
-            "rife_gpu_ready": mpv_ready && inputs.rife_script.is_some(),
+            "rife_gpu_ready": false, // legacy half-flow aliases remain explicitly unavailable
+            "rife_425_lite_ready": mpv_ready && inputs.rife_script.is_some(),
+            "rife_426_heavy_model_ready": inputs.rife_heavy_script.is_some(),
+            "rife_426_heavy_ready": mpv_ready && inputs.rife_heavy_script.is_some(),
+            "r73_live_input_budget": {"long_edge_max":320,"short_edge_max":180,"requires_decoded_source_geometry":true,"deployment_not_active":true},
             "rife_pack_installed": inputs.rife_pack_installed,
             "l4_span_ready": l4_span_ready,
-            "l4_realesrgan_ready": l4_realesrgan_ready,
+            "l4_realesrgan_ready": l4_realesrgan_ready, // legacy compatibility field for APISR only
+            "l4_apisr_ready": l4_realesrgan_ready,
             "l4_animejanai_ready": l4_animejanai_ready,
             "l4_sr_ready": l4_span_ready || l4_realesrgan_ready || l4_animejanai_ready,
             "vapoursynth_ready": inputs.vapoursynth_ready,
@@ -744,7 +752,17 @@ impl AiGpuEngine {
             "l4_rife_concurrent_ok": l4_rife_concurrent_ok,
             "ffmpeg_ready": inputs.ffmpeg_path.is_some(),
             "ffmpeg_hw_encoders": inputs.ffmpeg_hw_encoders,
-        })
+        });
+        status["r73_realtime_policy"]=json!({"rife_live":false,"live_max_long_edge":320,"live_max_short_edge":180,"source_max_fps":24.1,"known_color":"8-bit BT.709 SDR 4:2:0","span_manual_animation_only":true,"apisr_live":false,"span_quality_verified":true,"quality_domain":"manual_clean_2d_animation","generated_cadence_is_not_presentation":true});
+        // Measured current device/domain admission list, not active-effect evidence.
+        let art_verified_modes:Vec<_>=if cfg!(windows)&&mpv_ready&&l4_hw_eligible&&status["gpu_name"].as_str()==Some("NVIDIA GeForce RTX 3060 Laptop GPU"){
+            crate::native_mpv::ARTCNN_LIVE_KEYS.iter().enumerate().filter_map(|(i,key)|inputs.artcnn_deployed[i].then_some(*key)).collect()
+        }else{Vec::new()};
+        status["artcnn_manual_verified_modes"]=json!(art_verified_modes);
+        status["artcnn_manual_verified_scope"]=json!({"manual_only":true,"codec":"h264","source_width":320,"source_height":180,"source_fps":24,"bit_depth":8,"chroma":"4:2:0","matrix":"bt.709","range":"limited","hdr":false,"interpolation":false,"gpu":"NVIDIA GeForce RTX 3060 Laptop GPU","measured_domain":"owned_clean_2d_animation","actual_effect_requires_current_verified_receipt":true,"measured_switch_seconds_approx":{"f16_first_typed_confirm":16.06,"f32_same_session_typed_confirm":5.27},"measurement_not_instant_switch_or_display_fps":true});
+        status["artcnn_dml_f16_deployed"]=Value::Bool(mpv_ready&&inputs.artcnn_deployed[0]);
+        status["artcnn_dml_f32_deployed"]=Value::Bool(mpv_ready&&inputs.artcnn_deployed[1]);
+        status
     }
 
     /// Pre-loads sibling `DirectML.dll` (v1.15.4+) before `onnxruntime.dll` so Windows does not

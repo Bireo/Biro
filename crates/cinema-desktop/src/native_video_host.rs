@@ -246,6 +246,7 @@ mod imp {
                 if !state_ptr.is_null() {
                     let state = &*state_ptr;
                     state.destroyed.store(true, Ordering::Release);
+                    cinema_server::unregister_native_video_host(state.video_hwnd as i64);
                     let vid = HWND(state.video_hwnd as *mut _);
                     if IsWindow(Some(vid)).as_bool() {
                         let _ = DestroyWindow(vid);
@@ -389,11 +390,11 @@ mod imp {
                     .unwrap_or(false);
                 if !dwm_ok || ui_hwnd == 0 {
                     tracing::warn!(
-                        "DWM composition unavailable; falling back to standalone native player mode"
+                        "DWM composition unavailable; using unified built-in player"
                     );
                     return Self {
                         inner: None,
-                        mode: "standalone".to_string(),
+                        mode: "unavailable".to_string(),
                     };
                 }
 
@@ -429,7 +430,7 @@ mod imp {
                         tracing::warn!("Failed to create HWND_VIDEO backdrop: {e}");
                         return Self {
                             inner: None,
-                            mode: "standalone".to_string(),
+                            mode: "unavailable".to_string(),
                         };
                     }
                 };
@@ -466,13 +467,19 @@ mod imp {
                 {
                     let _ = Arc::from_raw(raw_ref as *const HostInner);
                     let _ = DestroyWindow(video_hwnd);
-                    tracing::warn!("SetWindowSubclass on HWND_UI failed; using standalone mode");
+                    tracing::warn!("SetWindowSubclass on HWND_UI failed; using unified built-in player");
                     return Self {
                         inner: None,
-                        mode: "standalone".to_string(),
+                        mode: "unavailable".to_string(),
                     };
                 }
 
+                if !cinema_server::register_native_video_host(inner.video_hwnd as i64) {
+                    let _ = RemoveWindowSubclass(HWND(ui_hwnd as *mut _), Some(ui_subclass_proc), SUBCLASS_ID);
+                    let _ = Arc::from_raw(raw_ref as *const HostInner);
+                    let _ = DestroyWindow(video_hwnd);
+                    return Self { inner: None, mode: "unavailable".to_string() };
+                }
                 inner.set_rounded(true);
                 tracing::info!(
                     "NativeVideoHost initialized: mode={}, wid=0x{:X}",
@@ -498,7 +505,7 @@ mod imp {
                 },
                 _ => NativeHostInfo {
                     supported: false,
-                    mode: "standalone".to_string(),
+                    mode: "unavailable".to_string(),
                     wid: 0,
                     dcomp_active: false,
                     active: false,
@@ -508,7 +515,7 @@ mod imp {
 
         pub fn enter_video(&self) -> NativeHostInfo {
             if let Some(inner) = &self.inner {
-                if !inner.destroyed.load(Ordering::Acquire) {
+                if !inner.destroyed.load(Ordering::Acquire) && cinema_server::activate_native_video_host(inner.video_hwnd as i64) {
                     inner.active.store(true, Ordering::Release);
                     inner.sync_geometry(true);
                 }
@@ -519,6 +526,7 @@ mod imp {
         pub fn exit_video(&self) -> NativeHostInfo {
             if let Some(inner) = &self.inner {
                 inner.active.store(false, Ordering::Release);
+                cinema_server::deactivate_native_video_host(inner.video_hwnd as i64);
                 inner.hide_video();
             }
             self.info()
@@ -565,6 +573,7 @@ mod imp {
             if let Some(inner) = &self.inner {
                 inner.active.store(false, Ordering::Release);
                 if !inner.destroyed.swap(true, Ordering::AcqRel) {
+                    cinema_server::unregister_native_video_host(inner.video_hwnd as i64);
                     unsafe {
                         let ui = HWND(inner.ui_hwnd as *mut _);
                         let vid = HWND(inner.video_hwnd as *mut _);
@@ -618,7 +627,7 @@ mod stub {
         pub fn info(&self) -> NativeHostInfo {
             NativeHostInfo {
                 supported: false,
-                mode: "standalone".to_string(),
+                mode: "unavailable".to_string(),
                 wid: 0,
                 dcomp_active: false,
                 active: false,

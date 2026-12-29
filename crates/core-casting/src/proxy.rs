@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use core_domain::{StreamCandidate, SubtitleTrack};
-use core_player::hls_cleaner::clean_m3u8_playlist;
+use core_player::hls_cleaner::preserve_hls_manifest;
 use futures_util::stream;
 use reqwest::Client;
 use serde::Deserialize;
@@ -246,12 +246,10 @@ async fn handle_hls(
         return StatusCode::BAD_GATEWAY.into_response();
     };
 
-    let (cleaned, stats) = if raw_bypass {
-        (text, core_player::hls_cleaner::HlsCleanStats::default())
-    } else {
-        let rep = clean_m3u8_playlist(&final_url, &text);
-        (rep.cleaned_playlist, rep.stats)
-    };
+    // Remote renderer must use the original content timeline. No independent
+    // filtering or edit authorization is inferred from a cast token.
+    let rep = preserve_hls_manifest(&text);
+    let (cleaned, stats) = (rep.cleaned_playlist, rep.stats);
 
     let rewritten = rewrite_cast_m3u8(&token, &final_url, &cleaned, raw_bypass);
     Response::builder()

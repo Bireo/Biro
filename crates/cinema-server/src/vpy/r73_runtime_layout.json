@@ -1,0 +1,338 @@
+[
+  {
+    "from": "r73-inputs/python/_asyncio.pyd",
+    "to": "vapoursynth/_asyncio.pyd",
+    "sha256": "c77de90cad749087a0c5dc5e19d78d24f6ef44e7e5ac19b8420cfc0cea62395d",
+    "bytes": 74096
+  },
+  {
+    "from": "r73-inputs/python/_bz2.pyd",
+    "to": "vapoursynth/_bz2.pyd",
+    "sha256": "65f610646d10d5babea080e060d244b546ec52c54012e5e937dc72dcc2e2e7bc",
+    "bytes": 86896
+  },
+  {
+    "from": "r73-inputs/python/_ctypes.pyd",
+    "to": "vapoursynth/_ctypes.pyd",
+    "sha256": "0e56107a891100535f2da79d85a5ae65ff1227b4765bd108f8593ac1a1110d81",
+    "bytes": 127480
+  },
+  {
+    "from": "r73-inputs/python/_decimal.pyd",
+    "to": "vapoursynth/_decimal.pyd",
+    "sha256": "aeacfead2befcc0768063a037bb64bd32109ae09cb144e5f571b04dd7965db9d",
+    "bytes": 262000
+  },
+  {
+    "from": "r73-inputs/python/_elementtree.pyd",
+    "to": "vapoursynth/_elementtree.pyd",
+    "sha256": "5009a9a53c03ef8387443b5cf6ce08e5c3a79727466a0b931c5bbca915bf89ca",
+    "bytes": 135160
+  },
+  {
+    "from": "r73-inputs/python/_hashlib.pyd",
+    "to": "vapoursynth/_hashlib.pyd",
+    "sha256": "03d233dbace599168eaffec823de6ed7beec8c2a4ebfe9b8a3d8e042a59af3ba",
+    "bytes": 68976
+  },
+  {
+    "from": "r73-inputs/python/_lzma.pyd",
+    "to": "vapoursynth/_lzma.pyd",
+    "sha256": "e3deecc1f59a3b811c608861decd84de1e8df8bafd5e2b39188861318c5a38cf",
+    "bytes": 161136
+  },
+  {
+    "from": "r73-inputs/python/_msi.pyd",
+    "to": "vapoursynth/_msi.pyd",
+    "sha256": "b49332bae154ebdd8c3d5e7ddfdde336d9c47f91ba028dc67bafb2420b3dbb5c",
+    "bytes": 46584
+  },
+  {
+    "from": "r73-inputs/python/_multiprocessing.pyd",
+    "to": "vapoursynth/_multiprocessing.pyd",
+    "sha256": "2c636df7059cb0dd7e978dd735c7c5c8ddb09cf94754cf9e232296b96c5c545a",
+    "bytes": 37368
+  },
+  {
+    "from": "r73-inputs/python/_overlapped.pyd",
+    "to": "vapoursynth/_overlapped.pyd",
+    "sha256": "662126ff80c3a1b4cedf74074029c12ae4743e6d3b37376e39ac70aacb7d4d3c",
+    "bytes": 57336
+  },
+  {
+    "from": "r73-inputs/python/_queue.pyd",
+    "to": "vapoursynth/_queue.pyd",
+    "sha256": "48e76e0ad63f6932b4a77b5819f41c1e7595636ca8d9e824f0943a14b8bb5035",
+    "bytes": 33784
+  },
+  {
+    "from": "r73-inputs/python/_socket.pyd",
+    "to": "vapoursynth/_socket.pyd",
+    "sha256": "3efa4636cf9e350856f6927d67a4c2564bf9bd2758a00bbf17d3aece5b60016d",
+    "bytes": 85496
+  },
+  {
+    "from": "r73-inputs/python/_sqlite3.pyd",
+    "to": "vapoursynth/_sqlite3.pyd",
+    "sha256": "64b51df2805c58b023a875e8ae3be7ac7f61ef664f32ca6c90f6315da47ef0bc",
+    "bytes": 126184
+  },
+  {
+    "from": "r73-inputs/python/_ssl.pyd",
+    "to": "vapoursynth/_ssl.pyd",
+    "sha256": "0bc527d2dbc50009f43b2ed5d5982c4f63f4b647647ffa9eda612dcda80f6040",
+    "bytes": 179432
+  },
+  {
+    "from": "r73-inputs/python/_uuid.pyd",
+    "to": "vapoursynth/_uuid.pyd",
+    "sha256": "acce4f281d7ffb2dec0997527faf25b1df62ad7bd3032c568ddcf65c90edc867",
+    "bytes": 27128
+  },
+  {
+    "from": "r73-inputs/python/_wmi.pyd",
+    "to": "vapoursynth/_wmi.pyd",
+    "sha256": "a980f1e7a29842bd946863fc2693fbeb555a9dc0f9e1630dfed9a2fcdef3ece2",
+    "bytes": 40304
+  },
+  {
+    "from": "r73-inputs/python/_zoneinfo.pyd",
+    "to": "vapoursynth/_zoneinfo.pyd",
+    "sha256": "76f1439cda82ab6976df6ba505c4079444703f6d44d8b0259ce59c0ff4279fb4",
+    "bytes": 49656
+  },
+  {
+    "from": "r73-inputs/python/libcrypto-3.dll",
+    "to": "vapoursynth/libcrypto-3.dll",
+    "sha256": "ccfffddcd3defb8d899026298af9af43bc186130f8483d77e97c93233d5f27d7",
+    "bytes": 5231472
+  },
+  {
+    "from": "r73-inputs/python/libffi-8.dll",
+    "to": "vapoursynth/libffi-8.dll",
+    "sha256": "eff52743773eb550fcc6ce3efc37c85724502233b6b002a35496d828bd7b280a",
+    "bytes": 39696
+  },
+  {
+    "from": "r73-inputs/python/libssl-3.dll",
+    "to": "vapoursynth/libssl-3.dll",
+    "sha256": "007142039f04d04e0ed607bda53de095e5bc6a8a10d26ecedde94ea7d2d7eefe",
+    "bytes": 794992
+  },
+  {
+    "from": "r73-inputs/python/LICENSE.txt",
+    "to": "vapoursynth/LICENSE.txt",
+    "sha256": "e502c6b880ff58d614901495a9009c136539cd0b1e2a2abb8fc00b934c203419",
+    "bytes": 36874
+  },
+  {
+    "from": "r73-inputs/python/pyexpat.pyd",
+    "to": "vapoursynth/pyexpat.pyd",
+    "sha256": "d615e193d1affcdbfe504e90d3621cbdcff94bf72b79d899126534507fd6d27a",
+    "bytes": 205304
+  },
+  {
+    "from": "r73-inputs/python/python.cat",
+    "to": "vapoursynth/python.cat",
+    "sha256": "5d85439736ae088d9680b391e2bca55ca7e9cc5b41a12ebe8e2f554506c7e72e",
+    "bytes": 574231
+  },
+  {
+    "from": "r73-inputs/python/python.exe",
+    "to": "vapoursynth/python.exe",
+    "sha256": "4d6f5f81a4bca11191c4c7c6b43632694d0a4ce74e068619d8fdc161d469859a",
+    "bytes": 104952
+  },
+  {
+    "from": "r73-inputs/python/python3.dll",
+    "to": "vapoursynth/python3.dll",
+    "sha256": "fb975a606e7fbf74f64260e3f60c3490b4f74a183c0926fd6ed1ac4c52ac7b1c",
+    "bytes": 70376
+  },
+  {
+    "from": "r73-inputs/python/python312.dll",
+    "to": "vapoursynth/python312.dll",
+    "sha256": "9a0e3435aaa680d868150f87ab3e388ad2eebc22f87e036155c7b4eda8cd2120",
+    "bytes": 6945272
+  },
+  {
+    "from": "r73-inputs/python/python312.zip",
+    "to": "vapoursynth/python312.zip",
+    "sha256": "fb131c0ef7e35cc5250a74c8cd18744bf4115fb8163710711f3758d7df3d1f88",
+    "bytes": 3835482
+  },
+  {
+    "from": "r73-inputs/python/pythonw.exe",
+    "to": "vapoursynth/pythonw.exe",
+    "sha256": "d72294fb338bc2fc8896d25a7395a4db466425427e1559e77185d5135a830681",
+    "bytes": 104304
+  },
+  {
+    "from": "r73-inputs/python/select.pyd",
+    "to": "vapoursynth/select.pyd",
+    "sha256": "d4d7181b11db0bd22a6cd5cda6f8583d1f5c77615fd0a6ca33350619d6e0438a",
+    "bytes": 33136
+  },
+  {
+    "from": "r73-inputs/python/sqlite3.dll",
+    "to": "vapoursynth/sqlite3.dll",
+    "sha256": "8daa45684bf6688fca28d956b2e8942f2fa98f656675ce68e6d61dd869848a7a",
+    "bytes": 1583608
+  },
+  {
+    "from": "r73-inputs/python/unicodedata.pyd",
+    "to": "vapoursynth/unicodedata.pyd",
+    "sha256": "208ee1cd3cbad0828433ca7246b05be2b1ff5569983d27d296c0b38888585488",
+    "bytes": 1140592
+  },
+  {
+    "from": "r73-inputs/python/vcruntime140.dll",
+    "to": "vapoursynth/vcruntime140.dll",
+    "sha256": "052ad6a20d375957e82aa6a3c441ea548d89be0981516ca7eb306e063d5027f4",
+    "bytes": 120400
+  },
+  {
+    "from": "r73-inputs/python/vcruntime140_1.dll",
+    "to": "vapoursynth/vcruntime140_1.dll",
+    "sha256": "6a99bc0128e0c7d6cbbf615fcc26909565e17d4ca3451b97f8987f9c6acbc6c8",
+    "bytes": 49776
+  },
+  {
+    "from": "r73-inputs/python/winsound.pyd",
+    "to": "vapoursynth/winsound.pyd",
+    "sha256": "100e8d676777603c7258daf9b2f23ef001f09f1596d8708de359326fff72bddd",
+    "bytes": 31736
+  },
+  {
+    "from": "r73-inputs/r73/VSScript.dll",
+    "to": "vapoursynth/VSScript.dll",
+    "sha256": "8722117f6cfc9bfafab445da4a10d70f9b7bc227b9312a0edc4df15128c9a6ad",
+    "bytes": 45056
+  },
+  {
+    "from": "r73-inputs/r73/VSPipe.exe",
+    "to": "vapoursynth/VSPipe.exe",
+    "sha256": "67c612e7805066a1ed1e97bf151a22c5d3642b940c9d62fabb4707cbc2a7281e",
+    "bytes": 239616
+  },
+  {
+    "from": "r73-inputs/r73/portable.vs",
+    "to": "vapoursynth/portable.vs",
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "bytes": 0
+  },
+  {
+    "from": "r73-inputs/r73/concrt140.dll",
+    "to": "vapoursynth/concrt140.dll",
+    "sha256": "b2faf3b85b23c840b654e57d5497a0ad31acd02fb01856cad4725a1715d5f78e",
+    "bytes": 321696
+  },
+  {
+    "from": "r73-inputs/r73/msvcp140.dll",
+    "to": "vapoursynth/msvcp140.dll",
+    "sha256": "def46aa6a8f72f27bafac0c43334419486a4d1dcdb6c479a8ef7034b3e1fa4cb",
+    "bytes": 553552
+  },
+  {
+    "from": "r73-inputs/r73/msvcp140_1.dll",
+    "to": "vapoursynth/msvcp140_1.dll",
+    "sha256": "2dd670f874562fbdca5b022df1943d70a57ba91fde559280e3a1daebe4db2380",
+    "bytes": 35488
+  },
+  {
+    "from": "r73-inputs/r73/msvcp140_2.dll",
+    "to": "vapoursynth/msvcp140_2.dll",
+    "sha256": "1d60da3ac2b06482912ca852fa7047436e6e474b4cfffa3bf77f4598cfbf454c",
+    "bytes": 278608
+  },
+  {
+    "from": "r73-inputs/r73/msvcp140_atomic_wait.dll",
+    "to": "vapoursynth/msvcp140_atomic_wait.dll",
+    "sha256": "e7963645e0d1db08e300614d4c5fa7194bd8173e9ab7a5558859e6b232ed3241",
+    "bytes": 48800
+  },
+  {
+    "from": "r73-inputs/r73/msvcp140_codecvt_ids.dll",
+    "to": "vapoursynth/msvcp140_codecvt_ids.dll",
+    "sha256": "ae8d922b00cdd93e3ebecc37beb46c800f383ebdeb9f9e5b84e04a72428b6fb3",
+    "bytes": 31392
+  },
+  {
+    "from": "r73-inputs/r73/vccorlib140.dll",
+    "to": "vapoursynth/vccorlib140.dll",
+    "sha256": "6b8d8a76c3e6664293407553650e60b94df9aaafc7c92057ea83032bd228e44f",
+    "bytes": 350880
+  },
+  {
+    "from": "r73-inputs/r73/vcruntime140_threads.dll",
+    "to": "vapoursynth/vcruntime140_threads.dll",
+    "sha256": "a6222020b500a9a86b36e040c2dbd0e459716db1bf2810a11cd7512ea9b8d89b",
+    "bytes": 37456
+  },
+  {
+    "from": "r73-inputs/wheel/vapoursynth.pyd",
+    "to": "vapoursynth/vapoursynth.pyd",
+    "sha256": "73fc94542c5e0b2128b60b74cefe404910cdfaf709282b2cc50d4fa7d67ecd45",
+    "bytes": 649728
+  },
+  {
+    "from": "r73-inputs/wheel/vapoursynth-73.data/data/Lib/site-packages/vapoursynth.dll",
+    "to": "vapoursynth/vapoursynth.dll",
+    "sha256": "24ee8126a7d95e88530504cf80d0254d84ad199d187f0c60ff1537e7e3baa87f",
+    "bytes": 2085888
+  },
+  {
+    "from": "r73-inputs/wheel/vapoursynth-73.dist-info/licenses/COPYING.LESSER",
+    "to": "vapoursynth/licenses/VapourSynth-COPYING.LESSER",
+    "sha256": "92a759ec0febde4750821736bbde642a3b835c0604fc81bee62f9e428f86981f",
+    "bytes": 27028
+  },
+  {
+    "from": "r73-inputs/wheel/vapoursynth-73.dist-info/METADATA",
+    "to": "vapoursynth/licenses/VapourSynth-wheel-METADATA.txt",
+    "sha256": "dddd61440c57de607f821b8345e7038b6e4886fbfc5f56ddda9fc145a7405173",
+    "bytes": 2048
+  },
+  {
+    "from": "r73-inputs/vsort/vsort.dll",
+    "to": "vapoursynth/vs-plugins/vsort.dll",
+    "sha256": "0e5ef1f12b61c0fedeb376c44e6d05a9b401974c6d1d86bd14349869983f4377",
+    "bytes": 3451904
+  },
+  {
+    "from": "r73-inputs/vsort/vsort/DirectML.dll",
+    "to": "vapoursynth/vs-plugins/vsort/DirectML.dll",
+    "sha256": "9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1",
+    "bytes": 18527776
+  },
+  {
+    "from": "r73-inputs/vsort/vsort/onnxruntime.dll",
+    "to": "vapoursynth/vs-plugins/vsort/onnxruntime.dll",
+    "sha256": "0b7b1c005268bb6c8c3b7a2248faa4cc993decda5e61385e2dc1b95cd61954d1",
+    "bytes": 22042624
+  },
+  {
+    "from": "r73-inputs/vsort/vsort/onnxruntime_providers_shared.dll",
+    "to": "vapoursynth/vs-plugins/vsort/onnxruntime_providers_shared.dll",
+    "sha256": "4506a35c9084293c3258415867b14af53ea7e04e081f8fbda3d70d815e8471ea",
+    "bytes": 104960
+  },
+  {
+    "from": "scripts/vsmlrt.py",
+    "to": "vapoursynth/vsmlrt.py",
+    "sha256": "a9bff9b859e5813dca5e2d466e6c13050cca4383d2a2623d53916bc34045058b",
+    "bytes": 116325
+  },
+  {
+    "from": "r73-inputs/rife/rife/rife_v4.26_heavy.onnx",
+    "to": "vapoursynth/vs-plugins/models/rife/rife_v4.26_heavy.onnx",
+    "sha256": "bb49a35d0536c850fa37dfcb2e46baa145d90d54ce84586b8525acfd8e338295",
+    "bytes": 22953323
+  },
+  {
+    "from": "r73-inputs/rife/rife_v2/rife_v4.26_heavy.onnx",
+    "to": "vapoursynth/vs-plugins/models/rife_v2/rife_v4.26_heavy.onnx",
+    "sha256": "990ceae958e3da49a112125fa2ba3d1bcc361e97012e609492e37f33527d7955",
+    "bytes": 22981573
+  }
+]

@@ -65,7 +65,7 @@ pub fn build_mpv_plan(
         if cfg.super_res == SuperResMode::RtxVsr {
             warnings.push("Stage 1 基础内核暂未启用 D3D11VPP，已自动切换为 ArtCNN 神经网络着色器超分".into());
             cfg.super_res = SuperResMode::ArtCnnC4F16;
-        } else if cfg.super_res == SuperResMode::SpanOnnx {
+        } else if matches!(cfg.super_res, SuperResMode::SpanOnnx | SuperResMode::RealEsrganOnnx) {
             warnings.push("Stage 1 基础内核暂未启用 L4 ONNX 超分，已平滑回退至 L3 ArtCNN C4F32 着色器超分".into());
             cfg.super_res = SuperResMode::ArtCnnC4F32;
         } else if cfg.super_res == SuperResMode::AnimeJanaiOnnx {
@@ -124,6 +124,12 @@ pub fn build_mpv_plan(
     }
     if cfg.purify.watermark_mode == WatermarkPurifyMode::AutoTemporal {
         push_shader(&mut glsl_shaders, &assets.shaders_dir, "marquee_temporal_purify.glsl");
+    } else if cfg.purify.watermark_mode == WatermarkPurifyMode::AlphaDeblend {
+        // This plan lacks a verified/authorized explicit matte payload; selecting the mode
+        // is not permission to run a transformation. The native execution adapter handles
+        // the actual opt-in parameters and reports their status.
+        warnings.push("物理逆混合等待已授权的显式遮罩参数；未自动启用旧时域滤镜".into());
+        cfg.purify.watermark_mode = WatermarkPurifyMode::Off;
     }
 
     // 2. Super-Resolution & RTX VSR (strictly mutually exclusive with GLSL upscalers)
@@ -134,6 +140,9 @@ pub fn build_mpv_plan(
             SuperResMode::Off => {}
             SuperResMode::CasLight => {
                 push_shader(&mut glsl_shaders, &assets.shaders_dir, "cas.glsl");
+            }
+            SuperResMode::FsrEasu => {
+                push_shader(&mut glsl_shaders, &assets.shaders_dir, "FSR.glsl");
             }
             SuperResMode::Anime4kSmall => {
                 push_shader(&mut glsl_shaders, &assets.shaders_dir, "Anime4K_Clamp_Highlights.glsl");
@@ -157,9 +166,10 @@ pub fn build_mpv_plan(
                 push_shader(&mut glsl_shaders, &assets.shaders_dir, "ArtCNN_C4F32.glsl");
             }
             SuperResMode::RtxVsr => {}
-            SuperResMode::SpanOnnx => {
+            SuperResMode::SpanOnnx | SuperResMode::RealEsrganOnnx => {
                 if let Some(pack_dir) = &assets.windows_enhancer_pack_dir {
-                    let script_path = pack_dir.join("scripts").join("sr_l4_span.vpy");
+                    let script_file = if cfg.super_res == SuperResMode::RealEsrganOnnx { "sr_l4_realesrgan.vpy" } else { "sr_l4_span.vpy" };
+                    let script_path = pack_dir.join("scripts").join(script_file);
                     video_filters.push(format!(
                         "vapoursynth=file={}:buffered-frames=4:concurrent-frames=2",
                         escape_lavfi_path(&script_path)
@@ -401,6 +411,8 @@ mod tests {
     #[test]
     fn l4_onnx_modes_serde_and_mpv_plan_work_with_fallback() {
         assert_eq!(serde_json::to_string(&SuperResMode::SpanOnnx).unwrap(), "\"span_onnx\"");
+        assert_eq!(serde_json::to_string(&SuperResMode::RealEsrganOnnx).unwrap(), "\"real_esrgan_onnx\"");
+        assert_eq!(serde_json::from_str::<SuperResMode>("\"apisr_onnx\"").unwrap(), SuperResMode::RealEsrganOnnx);
         assert_eq!(
             serde_json::from_str::<SuperResMode>("\"span_onnx\"").unwrap(),
             SuperResMode::SpanOnnx

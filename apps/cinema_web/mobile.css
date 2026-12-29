@@ -318,12 +318,12 @@ body.biro-mobile .search-trigger svg {
 /* ---------- 2. Authentic Apple iOS 26 Liquid Glass Floating Dock (Rock-Steady Shell + Unified Optical Coupling) ---------- */
 body.biro-mobile .mobile-tab-bar {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   align-items: center;
   position: fixed;
   left: 50%;
-  width: min(calc(100vw - 44px), 332px);
-  max-width: 332px;
+  width: min(calc(100vw - 32px), 368px);
+  max-width: 368px;
   transform: translate3d(-50%, 0, 0);
   bottom: calc(10px + var(--m-safe-bot));
   height: 54px;
@@ -1294,7 +1294,8 @@ body.biro-mobile .search-bar-icon {
   opacity: 0.65;
 }
 body.biro-mobile .island-bar input {
-  font-size: 13.5px !important;
+  /* Prevent iOS focus-zoom from displacing the compact search card. */
+  font-size: 16px !important;
   height: 30px;
 }
 body.biro-mobile .island-submit-btn {
@@ -1346,6 +1347,7 @@ body.biro-mobile .search-hist-pill {
 body.biro-ipad .island-bar {
   padding: 12px 16px;
 }
+body.biro-ipad .island-bar input { font-size: 16px; }
 body.biro-ipad .search-island.is-expanded .island-bar {
   padding: 14px 20px;
 }
@@ -2477,6 +2479,14 @@ body.theme-light .m-chip.active {
   color: #ffffff;
   font-size: 12.5px;
 }
+.m-more-quick-strip[hidden], .m-purify-dot[hidden] { display: none !important; }
+.m-more-brightness-group { padding: 9px 10px 10px; min-width: 0; }
+.m-brightness-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: #fff; font-size: 12.5px; font-weight: 600; }
+body.theme-light .m-brightness-top { color: #111318; }
+.m-brightness-top [data-m-brightness-val] { flex: none; font-variant-numeric: tabular-nums; opacity: .85; }
+.m-brightness-range { display: block; width: 100%; min-width: 0; height: 34px; margin: 0; accent-color: var(--accent, #20b9a0); cursor: pointer; touch-action: none; }
+.m-brightness-range:disabled { opacity: .45; cursor: not-allowed; }
+.m-brightness-range:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; border-radius: 6px; }
 .m-settings-group .m-pop-row:first-child {
   border-top: none;
 }
@@ -2779,4 +2789,297 @@ body.biro-mobile.is-landscape .modal-card {
 body.biro-mobile .hub-modal-backdrop,
 body.biro-ipad .hub-modal-backdrop {
   padding: calc(16px + var(--m-safe-top)) max(12px, var(--m-safe-right)) calc(16px + var(--m-safe-bot)) max(12px, var(--m-safe-left)) !important;
+}
+
+/* Runtime disclosure scoped to the existing mobile quality popover. */
+.m-runtime-evidence{margin-top:8px;border-top:.5px solid var(--hairline);padding-top:6px;}
+.m-runtime-evidence summary{cursor:pointer;font-size:12px;font-weight:550;color:var(--text-secondary);}
+.m-runtime-evidence dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:5px 8px;font-size:12px;line-height:1.45;margin:8px 0 0;}
+.m-runtime-evidence dd{margin:0;overflow-wrap:anywhere;}
+.m-runtime-evidence dt{color:var(--text-secondary);}
+/* Advanced engine options keep the existing player chip/fold appearance. */
+#mobileAdvancedEngine .m-pop-label { margin-top:10px; }
+#mobileAdvancedEngine .m-chip[aria-disabled="true"] { opacity:.62; }
+#mobileAdvancedEngine .m-chip[aria-disabled="true"]::after { content:' 🔒'; font-size:9px; }
+#mobileAdvancedEngine [data-mobile-advanced-status] { margin-top:8px; overflow-wrap:anywhere; }
+#mobileAdvancedEngine [data-mobile-advanced-retry-row] { margin-top:8px; }
+
+
+/* Loading placeholders follow actual mobile/iPad poster, hero and search layout.
+   Scope only to skeleton DOM; hydrated screens keep existing design. */
+body.biro-mobile .poster-grid > .skel-poster-card,
+body.biro-ipad .poster-grid > .skel-poster-card { flex: unset; width: 100%; max-width: 100%; min-width: 0; }
+body.biro-mobile .poster-grid > .skel-poster-card { gap: 6px; }
+body.biro-mobile .poster-grid > .skel-poster-card > .skel-poster-box { width: 100%; height: auto; aspect-ratio: 2 / 3; border-radius: 9px; }
+body.biro-mobile .skel-home-hero {
+  height: 53dvh; min-height: 364px; max-height: 452px; margin-bottom: 4px;
+  padding: 0 max(14px,var(--m-safe-right,0px)) max(32px,var(--m-safe-bot,0px)) max(14px,var(--m-safe-left,0px));
+  gap: 9px;
+}
+body.biro-mobile .skel-home-hero > .skel:first-child { height: 32px !important; }
+body.biro-mobile .skel-home-hero > div:not(.skel) { width: 100%; gap: 7px !important; flex-wrap: nowrap; }
+body.biro-mobile .skel-home-hero > div:not(.skel) > .skel { flex: 1 1 auto; min-width: 0; height: 36px !important; }
+body.biro-mobile .skel-home-hero ~ div:not(.skel-rail) { padding-left: max(14px,var(--m-safe-left,0px)) !important; padding-right: max(14px,var(--m-safe-right,0px)) !important; }
+body.biro-mobile .skel-rail { padding: 2px max(14px,var(--m-safe-right,0px)) 8px max(14px,var(--m-safe-left,0px)); gap: 8px; }
+body.biro-mobile .skel-rail > .skel-poster-card,
+body.biro-mobile .rail-track > .skel-poster-card { flex: 0 0 98px; width: 98px; min-width: 0; max-width: 98px; gap: 6px; }
+body.biro-mobile .skel-rail .skel-poster-box,
+body.biro-mobile .rail-track .skel-poster-box { width: 100%; height: auto; aspect-ratio: 2 / 3; border-radius: 9px; }
+body.biro-mobile .skel-search-grid { grid-template-columns: minmax(0,1fr); }
+body.biro-mobile .skel-search-card { height: 110px; padding: 9px 10px; gap: 11px; border-radius: 13px; }
+body.biro-mobile .skel-thumb { flex-basis: 60px; width: 60px; height: 90px; border-radius: 8px; }
+body.biro-mobile .skel-lines { gap: 8px; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:not(.skel) { gap: 7px !important; min-width: 0; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:not(.skel) > .skel { min-width: 0; max-width: 100%; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:nth-last-child(2) {
+  width: 100%; flex-wrap: nowrap; align-items: center; gap: 6px !important; margin-bottom: 8px !important;
+}
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:nth-last-child(2) > .skel {
+  flex: 1 1 0; width: auto !important; height: 18px !important;
+}
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:last-child { flex-wrap: wrap; margin-bottom: 0 !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:last-child > .skel { flex: 0 1 auto; height: 36px !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:last-child > .skel:nth-child(1) { width: 108px !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:last-child > .skel:nth-child(2) { width: 64px !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-hero-main > div:last-child > .skel:nth-child(3) { width: 48px !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-full-body > .skel + div {
+  display: grid !important; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px !important;
+}
+body.biro-mobile .detail-page:not(#detailPageShell) .detail-full-body > .skel + div > .skel { width: 100% !important; height: 34px !important; }
+body.biro-mobile .detail-page:not(#detailPageShell) .ep-tile-grid > .skel { height: 34px !important; border-radius: 8px !important; }
+body.biro-ipad .skel-home-hero {
+  height: 64dvh; min-height: 460px; max-height: 680px;
+  padding: 0 max(26px,var(--m-safe-right,0px)) max(84px,var(--m-safe-bot,0px)) max(26px,var(--m-safe-left,0px)); gap: 12px;
+}
+body.biro-ipad .skel-home-hero ~ div:not(.skel-rail) { padding-left: max(26px,var(--m-safe-left,0px)) !important; padding-right: max(26px,var(--m-safe-right,0px)) !important; }
+body.biro-ipad .skel-rail { padding: 6px max(26px,var(--m-safe-right,0px)) 16px max(26px,var(--m-safe-left,0px)); }
+body.biro-ipad .skel-rail > .skel-poster-card,
+body.biro-ipad .rail-track > .skel-poster-card { flex: 0 0 122px; width: 122px; min-width: 0; max-width: 122px; }
+body.biro-ipad .skel-rail .skel-poster-box,
+body.biro-ipad .rail-track .skel-poster-box { width: 100%; height: auto; aspect-ratio: 2 / 3; }
+
+
+/* Actual player loading/recovery overlays only; original HUD and sheets unchanged. */
+body.biro-mobile .player-loader-cancel-btn, body.biro-ipad .player-loader-cancel-btn { min-height: 44px; }
+body.biro-mobile .player-empty-overlay {
+  padding: max(14px,var(--m-safe-top,0px)) max(14px,var(--m-safe-right,0px)) max(14px,var(--m-safe-bot,0px)) max(14px,var(--m-safe-left,0px));
+}
+body.biro-mobile .player-empty-card { padding: 18px 16px; }
+body.biro-mobile .player-empty-actions button, body.biro-ipad .player-empty-actions button { min-height: 40px; }
+body.biro-mobile.is-landscape .player-empty-card { padding: 14px 16px; }
+
+/* Compact mobile episode range grouping; same 16-item semantic pages as desktop. */
+.m-ep-header-actions { display:inline-flex;align-items:center;gap:8px;flex:0 0 auto; }
+.m-ep-ranges { display:flex;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:none;max-width:100%;min-width:0;padding:3px 0 8px; }
+.m-ep-ranges::-webkit-scrollbar { display:none; }
+.m-ep-ranges .m-chip { flex:0 0 auto;white-space:nowrap;min-width:48px; }
+#mobileEpisodeGrid { min-width:0; }
+#mobileEpisodeGrid .m-chip { min-width:0;max-width:100%;text-align:center;padding:7px 2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+#mobileEpisodeGrid .m-chip:focus-visible,.m-ep-ranges .m-chip:focus-visible { outline:2px solid var(--text-primary);outline-offset:2px; }
+
+/* iPad navigation: one existing nine-item lens, at the bottom in Web fallback;
+   actual native iPad bridge supplies its own Dock, so the Web one is removed.
+   The header keeps exactly two clear global actions, independent of navigation. */
+body.biro-ipad .top-nav {grid-template-columns:minmax(0,1fr) auto;padding:calc(8px + var(--m-safe-top)) max(16px,var(--m-safe-right)) 8px max(16px,var(--m-safe-left));gap:8px;}
+body.biro-ipad .top-nav.scrolled{padding:calc(8px + var(--m-safe-top)) max(16px,var(--m-safe-right)) 8px max(16px,var(--m-safe-left));}
+body.biro-ipad .top-nav .nav-right{grid-column:2;gap:8px;min-width:0;}
+body.biro-ipad #openProfileBtn,body.biro-ipad #openSearchBtn{
+  height:44px;min-height:44px;flex:0 0 auto;box-sizing:border-box;color:var(--text-primary);
+}
+body.biro-ipad #openProfileBtn{display:inline-flex;width:44px;min-width:44px;justify-content:center;}
+body.biro-ipad #openSearchBtn{min-width:96px;justify-content:center;padding:0 12px;}
+body.biro-ipad #openProfileBtn svg,body.biro-ipad #openSearchBtn svg{display:block;width:22px;height:22px;min-width:22px;min-height:22px;flex:none;stroke:currentColor;stroke-width:2.2;opacity:1;}
+body.biro-mobile #openSearchBtn{min-height:44px;color:var(--text-primary);}
+body.biro-mobile #openSearchBtn svg{width:19px;height:19px;min-width:19px;flex:none;stroke:currentColor;opacity:1;}
+body.biro-ipad:not(.has-native-ipad-nav):not(.has-native-ipad-bottom-dock) #navPill{
+  position:fixed;z-index:42;top:auto;left:50%;bottom:calc(10px + var(--m-safe-bot));transform:translateX(-50%);
+  display:flex;width:max-content;max-width:calc(100vw - 24px - var(--m-safe-left) - var(--m-safe-right));min-height:54px;
+  gap:3px;padding:4px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;overscroll-behavior-inline:contain;
+  touch-action:pan-x;-webkit-overflow-scrolling:touch;isolation:isolate;box-shadow:0 10px 28px rgba(0,0,0,.24);
+}
+body.biro-ipad #navPill::-webkit-scrollbar{display:none;}
+body.biro-ipad:not(.has-native-ipad-nav):not(.has-native-ipad-bottom-dock) #navPill .nav-item{
+  flex:0 0 auto;min-width:48px;min-height:44px;padding:7px 13px;font-size:13px;
+}
+body.biro-ipad #navPill .nav-item.active{touch-action:none;}
+body.biro-ipad #navPill.is-ipad-scrubbing #navPillGlider{transition:transform 50ms linear,width 80ms linear;}
+body.biro-ipad.has-native-ipad-bottom-dock #navPill,body.biro-ipad.has-native-ipad-bottom-dock #mobileTabBar{display:none!important;visibility:hidden!important;pointer-events:none!important;}
+body.biro-ipad.view-detail #navPill,body.biro-ipad.player-open #navPill,body.biro-ipad.modal-open #navPill,body.biro-ipad.search-island-open #navPill{visibility:hidden!important;pointer-events:none!important;}
+body.biro-ipad:not(.view-detail):not(.player-open) #appMain{padding-bottom:calc(76px + var(--m-safe-bot));}
+@media(max-width:600px){
+  body.biro-ipad #openSearchBtn{min-width:44px;width:44px;padding:0;}
+  body.biro-ipad #openSearchBtn span{display:none;}
+  body.biro-ipad:not(.has-native-ipad-nav):not(.has-native-ipad-bottom-dock) #navPill .nav-item{padding:7px 10px;}
+}
+@media(prefers-reduced-motion:reduce){body.biro-ipad #navPillGlider{transition:none!important;}}
+body.reduced-motion.biro-ipad #navPillGlider{transition:none!important;}
+
+/* Fixed hit targets and readable glyphs on iPad video, including long titles
+   and narrow multitasking widths. No tool can flex into a dot. */
+body.biro-ipad .player-hud-top{gap:10px;box-sizing:border-box;}
+body.biro-ipad .player-hud-top .hud-left{flex:1 1 auto;min-width:0;max-width:58%;gap:8px;padding:4px 12px 4px 4px;}
+body.biro-ipad .player-hud-top .hud-title-block{flex:1 1 auto;min-width:0;}
+body.biro-ipad .player-hud-top .hud-title,body.biro-ipad .player-hud-top .hud-sub{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+body.biro-ipad .player-hud-top .hud-right{flex:0 0 auto;min-width:0;max-width:100%;}
+body.biro-ipad .player-hud-top .m-player-top-actions{flex:0 0 auto;gap:3px;box-sizing:border-box;}
+body.biro-ipad .player-hud-top #closePlayerBtn,body.biro-ipad .m-player-top-actions .m-icon-circle{
+  width:44px;height:44px;min-width:44px;min-height:44px;flex:0 0 44px;box-sizing:border-box;color:#fff;opacity:1;
+}
+body.biro-ipad .player-hud-top #closePlayerBtn svg,body.biro-ipad .m-player-top-actions .m-icon-circle svg{
+  display:block;width:21px;height:21px;min-width:21px;min-height:21px;flex:none;stroke:currentColor;opacity:1;
+}
+@media(max-width:590px){
+  body.biro-ipad .player-hud-top{flex-wrap:wrap;align-content:flex-start;gap:6px;padding-left:max(12px,var(--m-safe-left));padding-right:max(12px,var(--m-safe-right));}
+  body.biro-ipad .player-hud-top .hud-left{flex:1 1 100%;max-width:100%;}
+  body.biro-ipad .player-hud-top .hud-right{margin-left:auto;}
+  /* Only when split-screen safe content is too narrow for one row, keep
+     every enabled action full size and wrap rather than overflowing the inset. */
+  body.biro-ipad .player-hud-top .m-player-top-actions{max-width:100%;flex-wrap:wrap;justify-content:flex-end;}
+}
+/* Compact unlock circle, visually comparable to the other controls; hit area 44,
+   not the oversized glowing text pill. Accessible name remains in the button. */
+body:is(.biro-mobile,.biro-ipad) #mUnlockBtn,
+body:is(.biro-mobile,.biro-ipad) #mSideLockBtn{
+  width:44px;height:44px;min-width:44px;min-height:44px;padding:0;justify-content:center;gap:0;
+  box-sizing:border-box;position:relative;border:0;background:transparent;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;
+}
+body:is(.biro-mobile,.biro-ipad) #mUnlockBtn::before,body:is(.biro-mobile,.biro-ipad) #mSideLockBtn::before{
+  content:"";position:absolute;inset:4px;border-radius:50%;border:1px solid rgba(255,255,255,.38);background:rgba(22,28,40,.75);box-shadow:0 3px 10px rgba(0,0,0,.26);pointer-events:none;
+}
+body:is(.biro-mobile,.biro-ipad) #mUnlockBtn svg,body:is(.biro-mobile,.biro-ipad) #mSideLockBtn svg{
+  position:relative;width:19px;height:19px;flex:none;stroke:currentColor;pointer-events:none;
+}
+body:is(.biro-mobile,.biro-ipad) #mUnlockBtn span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;}
+
+/* Phone landscape controls retain their exact actions with real hit areas. */
+body.biro-mobile .player-hud-top .hud-left{min-width:0;flex:1 1 auto;}
+body.biro-mobile .player-hud-top .hud-title-block{min-width:0;flex:1 1 auto;}
+body.biro-mobile .player-hud-top .hud-title{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+body.biro-mobile .player-hud-top .hud-right{flex:0 0 auto;min-width:0;}
+body.biro-mobile .player-hud-top #closePlayerBtn,body.biro-mobile .m-player-top-actions .m-icon-circle{width:44px;height:44px;min-width:44px;min-height:44px;flex:0 0 44px;box-sizing:border-box;}
+body.biro-mobile .player-hud-top #closePlayerBtn svg,body.biro-mobile .m-player-top-actions .m-icon-circle svg{width:20px;height:20px;min-width:20px;min-height:20px;flex:none;opacity:1;}
+
+/* Touch scroll transitions remain visible, but do not permanently promote every
+   long-page section or transform the entire route into a composited layer. */
+body:is(.biro-mobile,.biro-ipad) .scroll-fade{will-change:auto;}
+
+/* Biro web/legacy iPad imitation glass: a single inner jelly lens, never a
+   second Dock. Translation remains the exact outer linear selected-item path. */
+body.biro-ipad:not(.has-native-ipad-nav):not(.has-native-ipad-bottom-dock) #navPillGlider{
+  background:transparent;box-shadow:none;overflow:visible;will-change:auto;
+  transition:transform .38s cubic-bezier(.22,1.12,.36,1),opacity .18s ease;
+}
+body.biro-ipad:not(.has-native-ipad-nav):not(.has-native-ipad-bottom-dock) #navPillGlider::before{
+  content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;transform-origin:center;
+  background:linear-gradient(180deg,rgba(255,255,255,.24),rgba(255,255,255,.13));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.4),0 3px 12px rgba(0,0,0,.20);
+  transform:scale(var(--ipad-lens-x,1),var(--ipad-lens-y,1));transition:transform .24s cubic-bezier(.22,1.18,.36,1);
+}
+body.theme-light.biro-ipad:not(.has-native-ipad-nav):not(.has-native-ipad-bottom-dock) #navPillGlider::before{
+  background:linear-gradient(180deg,rgba(17,19,24,.11),rgba(17,19,24,.08));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.85),0 3px 10px rgba(17,19,24,.08);
+}
+body.biro-ipad #navPill.is-ipad-pressing #navPillGlider::before{transform:scale(.97,1.06);}
+body.biro-ipad #navPill.is-ipad-scrubbing #navPillGlider{transition:transform 42ms linear;}
+body.biro-ipad #navPill.is-ipad-scrubbing #navPillGlider::before{transition:transform 60ms linear;will-change:transform;}
+body.biro-ipad #navPill.is-ipad-releasing #navPillGlider::before{
+  animation:ipadDockJellyRelease .32s cubic-bezier(.22,.8,.32,1) both;
+}
+@keyframes ipadDockJellyRelease{
+  0%{transform:scale(1.10,.94);}
+  48%{transform:scale(.96,1.045);}
+  76%{transform:scale(1.025,.985);}
+  100%{transform:scale(1);}
+}
+@media(prefers-reduced-motion:reduce){
+  body.biro-ipad #navPillGlider,body.biro-ipad #navPillGlider::before{transition:none!important;animation:none!important;}
+  body.biro-ipad #navPillGlider::before{transform:none!important;}
+}
+body.reduced-motion.biro-ipad #navPillGlider,body.reduced-motion.biro-ipad #navPillGlider::before{transition:none!important;animation:none!important;}
+body.reduced-motion.biro-ipad #navPillGlider::before{transform:none!important;}
+
+/* Same original visible skeleton sweep, paused only outside the actual
+   viewport or while the app document is hidden. Offscreen work is never
+   represented to the user as a different animation. */
+body:is(.biro-mobile,.biro-ipad) .skel.biro-skel-offscreen::after,
+body.biro-skel-page-hidden:is(.biro-mobile,.biro-ipad) .skel::after{animation-play-state:paused!important;}
+
+
+/* Touch option surface: retain current portrait/side-sheet/iPad safe-area
+   positioning, actual feature dispatch and existing transform/opacity slide. */
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover {
+  border-radius:24px;
+  border:1px solid rgba(255,255,255,.17);
+  box-shadow:0 16px 42px rgba(8,11,20,.26),inset 0 1px 0 rgba(255,255,255,.17);
+  visibility:hidden;
+  transition:transform .28s var(--m-spring-jelly),opacity .18s ease,visibility 0s linear .28s;
+}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover.is-open {
+  visibility:visible;
+  transition:transform .28s var(--m-spring-jelly),opacity .18s ease,visibility 0s;
+}
+body.biro-mobile.player-open.is-landscape .m-popover.is-side-sheet {
+  transition:transform .30s var(--m-spring-sheet),opacity .18s ease,visibility 0s linear .30s;
+}
+body.biro-mobile.player-open.is-landscape .m-popover.is-side-sheet.is-open {
+  visibility:visible;
+  transition:transform .30s var(--m-spring-sheet),opacity .18s ease,visibility 0s;
+}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) #mobileEpisodeGrid {
+  grid-template-columns:repeat(auto-fit,minmax(44px,1fr));
+}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-pop-scroll {
+  padding:12px 14px;
+  min-height:0;overscroll-behavior:contain;
+}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-pop-row > *,
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-nav-row > * {min-width:0;}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-pop-title {
+  font-size:16px;line-height:1.25;font-weight:700;min-width:0;
+}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-pop-top-bar {gap:8px;min-height:44px;align-items:center;}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-pop-label {
+  font-size:12.5px;line-height:1.35;gap:6px;font-weight:650;align-items:center;
+}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-pop-chips {gap:7px;align-items:stretch;}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover :is(.m-chip,.m-quick-action-tile,.m-menu-item,.m-nav-row,.m-pop-back-btn,.m-pop-link) {
+  min-height:44px;min-width:44px;line-height:1.25;white-space:normal;overflow-wrap:anywhere;
+}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-chip {
+  padding:8px 11px;border-radius:13px;transition:background-color .15s,color .15s,transform .16s;
+}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-settings-group {border-radius:16px;padding-inline:11px;}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-pop-row {min-height:44px;gap:9px;line-height:1.35;}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-nav-row-val {max-width:59%;white-space:normal;text-align:right;overflow-wrap:anywhere;line-height:1.25;}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover .m-pop-hint {line-height:1.38;font-size:12px;overflow-wrap:anywhere;}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover svg {
+  stroke-linecap:round;stroke-linejoin:round;
+}
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover :is(button, summary):focus-visible {
+  outline:2px solid #63b9ff;outline-offset:2px;
+}
+@media(prefers-reduced-motion:reduce) {
+ :is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover,body.biro-mobile.player-open.is-landscape .m-popover.is-side-sheet {
+    transition-duration:.01ms!important;transition-delay:0s!important;
+ }
+}
+
+
+/* Screen-only playback glass, never depend on whether boot installed the theme class. */
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open) #mobilePopover.lg-surface {
+  background:linear-gradient(150deg,rgba(32,40,54,.92),rgba(14,19,29,.94));
+  border:1px solid rgba(255,255,255,.26);
+  backdrop-filter:blur(20px) saturate(150%);
+  -webkit-backdrop-filter:blur(20px) saturate(150%);
+  box-shadow:0 18px 40px rgba(5,10,19,.42),inset 0 1px 0 rgba(255,255,255,.25);
+}
+:is(body.biro-mobile.player-open.theme-light,body.biro-ipad.player-open.theme-light) #mobilePopover.lg-surface {
+  background:linear-gradient(150deg,rgba(251,252,255,.95),rgba(234,240,249,.94));
+  border-color:rgba(255,255,255,.88);
+  box-shadow:0 18px 40px rgba(5,10,19,.20),inset 0 1px 0 rgba(255,255,255,.82);
+}
+/* Keep bottom transport available; remove overlapping center only while options open. */
+:is(body.biro-mobile.player-open,body.biro-ipad.player-open):has(#mobilePopover.is-open) #mobilePlayerCenter {
+  opacity:0;pointer-events:none;visibility:hidden;
+  transition:opacity .18s ease,visibility 0s linear .18s;
 }

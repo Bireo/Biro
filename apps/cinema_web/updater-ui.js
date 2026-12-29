@@ -1,11 +1,18 @@
 // Biro Cross-Platform Auto-Updater UI Controller (PC / Android / iPad / iOS / Web)
-// Handles background update checks, China-mirror download polling, silent/native install,
+// Handles official release checks, digest-verified downloads and separate manual confirmation,
 // and the subtle non-intrusive floating update pill.
 
 const DISMISSED_KEY = 'biro_dismissed_update_ver';
 const AUTO_CHECK_KEY = 'biro_auto_check_update';
 const POLL_INTERVAL_MS = 450;
 const STARTUP_DELAY_MS = 3500;
+const OFFICIAL_RELEASES='https://github.com/Bireo/Biro/releases';
+function officialUpdaterPage(value,platform=detectUpdaterPlatform()){
+  const raw=String(value||'');if(raw===OFFICIAL_RELEASES)return raw;
+  const android=platform==='android'&&isAndroidMobileUpdateChannel();
+  const valid=android?/^https:\/\/github\.com\/Bireo\/Biro\/releases\/tag\/android-mobile-v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/:/^https:\/\/github\.com\/Bireo\/Biro\/releases\/tag\/v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+  return valid.test(raw)?raw:OFFICIAL_RELEASES;
+}
 
 function esc(s) {
   return String(s ?? '')
@@ -26,6 +33,18 @@ export function detectUpdaterPlatform() {
   }
   if (window.__CINEMA_DESKTOP__) return 'windows';
   return 'web';
+}
+
+export function isAndroidMobileUpdateChannel(){
+  const native=window.__BIRO_NATIVE__;
+  return native?.applicationId==='io.biro.cinema.mobile'&&native?.updateChannel==='android-mobile-v2';
+}
+function androidMobileAssetMatches(data){
+  const version=String(data.latest_version||'');
+  const name=`Biro-Android-Mobile-${version}-arm64.apk`;
+  const tag=`android-mobile-v${version}`;
+  return isAndroidMobileUpdateChannel()&&data.release_channel==='android-mobile-v2'&&/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(version)&&
+    data.release_url===`${OFFICIAL_RELEASES}/tag/${tag}`&&data.asset?.filename===name&&data.asset?.url===`${OFFICIAL_RELEASES}/download/${tag}/${name}`;
 }
 
 function normalizeNotes(raw) {
@@ -56,9 +75,12 @@ function writeStorage(key, val) {
 }
 
 let state = {
-  current_version: '1.0.15',
+  current_version: '1.0.16',
   latest_version: '',
-  has_update: false,
+  has_update:false,
+  trusted_release:false,
+  release_channel:null,
+  download_allowed:false,
   stage: 'idle', // 'idle' | 'checking' | 'downloading' | 'verifying' | 'ready' | 'installing' | 'error'
   percent: 0,
   speed_bps: 0,
@@ -87,7 +109,6 @@ let helpers = {
 const listeners = new Set();
 let pollTimer = null;
 let pollInFlight = false;
-let autoInstallPending = false;
 let startupTimer = null;
 let bannerEl = null;
 let initialized = false;
@@ -125,6 +146,7 @@ function toast(msg, ms) {
 export function getUpdaterState() {
   return {
     ...state,
+    android_mobile_channel: isAndroidMobileUpdateChannel(),
     notes: Array.isArray(state.notes) ? state.notes.slice() : [],
   };
 }
@@ -169,14 +191,15 @@ function mergePayload(rawData, { preserveActiveDownload = false } = {}) {
   if (!data || typeof data !== 'object') return;
   const next = { ...state };
   if (data.current_version) next.current_version = String(data.current_version);
-  if (data.latest_version !== undefined && data.latest_version !== null) {
-    next.latest_version = String(data.latest_version);
-  }
-  if (typeof data.has_update === 'boolean') next.has_update = data.has_update;
+  if(data.latest_version!==undefined)next.latest_version=String(data.latest_version||'');
+  if(typeof data.has_update==='boolean')next.has_update=data.has_update;
+  if(typeof data.trusted_release==='boolean')next.trusted_release=data.trusted_release;
+  if(data.release_channel!==undefined)next.release_channel=data.release_channel;
+  if(typeof data.download_allowed==='boolean')next.download_allowed=data.download_allowed;
   if (data.platform) next.platform = String(data.platform);
   if (data.notes !== undefined) next.notes = normalizeNotes(data.notes);
-  if (data.release_url !== undefined) next.release_url = String(data.release_url || '');
-  if (data.web_url !== undefined) next.web_url = String(data.web_url || '');
+  if(data.release_url!==undefined)next.release_url=officialUpdaterPage(data.release_url,next.platform);
+  if(data.web_url!==undefined)next.web_url=OFFICIAL_RELEASES;
   if (data.asset !== undefined) next.asset = data.asset;
   if (data.platforms !== undefined) next.platforms = data.platforms;
   if (data.mirrors_resolved !== undefined) next.mirrors_resolved = data.mirrors_resolved;
@@ -192,6 +215,10 @@ function mergePayload(rawData, { preserveActiveDownload = false } = {}) {
     if (Number.isFinite(Number(data.downloaded_bytes))) next.downloaded_bytes = Math.max(0, Number(data.downloaded_bytes));
     if (Number.isFinite(Number(data.total_bytes))) next.total_bytes = Math.max(0, Number(data.total_bytes));
     if (data.error !== undefined) next.error = String(data.error || '');
+  }
+  if(next.platform==='android'&&!androidMobileAssetMatches(next)){
+    next.download_allowed=false;next.has_update=false;next.asset=null;next.local_path='';
+    if(['ready','downloading','verifying'].includes(next.stage))next.stage='idle';
   }
   state = next;
 }
@@ -244,10 +271,10 @@ function ensureBannerMounted() {
         installDownloadedUpdate();
       } else if (typeof helpers.openUpdateSettings === 'function') {
         helpers.openUpdateSettings();
-      } else if (state.platform === 'windows' || state.platform === 'android') {
+      } else if ((state.platform==='windows'||state.platform==='android')&&state.download_allowed) {
         startAppUpdateDownload('auto');
-      } else if (state.release_url || state.web_url) {
-        openExternalLink(state.release_url || state.web_url);
+      } else {
+        openExternalLink(officialUpdaterPage(state.release_url));
       }
       return;
     }
@@ -286,8 +313,8 @@ function renderFloatingBanner() {
     btnText = '查看';
   } else if (state.stage === 'ready') {
     label = `v${esc(state.latest_version)} 已就绪`;
-    btnText = '安装';
-    btnAction = 'install';
+    btnText=state.platform==='windows'?'查看文件':'确认安装';
+    btnAction='install';
   }
 
   el.innerHTML = `
@@ -313,6 +340,12 @@ export function openExternalLink(url) {
 
 export async function checkForUpdates({ force = false, silent = true } = {}) {
   const platform = detectUpdaterPlatform();
+  if(platform==='android'&&!isAndroidMobileUpdateChannel()){
+    stopPolling();state={...state,platform,stage:'idle',has_update:false,trusted_release:false,release_channel:null,download_allowed:false,asset:null,
+      local_path:'',latest_version:'',release_url:OFFICIAL_RELEASES,error:''};notify();
+    if(!silent)toast('旧版 Android 与新版分开安装，不通过原应用覆盖升级。请查看官方发布页及备份迁移说明。');
+    return getUpdaterState();
+  }
   const wasBusy = state.stage === 'downloading' || state.stage === 'verifying';
   state = {
     ...state,
@@ -329,12 +362,12 @@ export async function checkForUpdates({ force = false, silent = true } = {}) {
     });
     const res = await doGet(`/api/updater/check?${qs.toString()}`, { timeoutMs: 14000, retries: 1 });
     if (res && res.ok === false) {
-      const errMsg = res.error || res.state?.error || '服务端返回异常';
-      state = {
-        ...state,
-        checked_at: Date.now(),
-        ...(wasBusy ? {} : { stage: silent ? 'idle' : 'error', error: silent ? '' : errMsg }),
-      };
+      const errMsg=res.error||res.state?.error||'无法确认官方发布';
+      if(!wasBusy){
+        mergePayload(res);
+        state={...state,has_update:false,trusted_release:false,release_channel:null,download_allowed:false,latest_version:'',asset:null,local_path:'',
+          mirrors_resolved:[],release_url:OFFICIAL_RELEASES,checked_at:Date.now(),stage:'error',error:errMsg};
+      }
       notify();
       if (!silent) toast(`检查更新失败：${errMsg}`);
       return getUpdaterState();
@@ -351,20 +384,20 @@ export async function checkForUpdates({ force = false, silent = true } = {}) {
 
     if (!silent) {
       if (state.has_update && state.latest_version) {
-        toast(`发现新版本 v${state.latest_version}，可一键无感升级`);
+        toast(`发现官方版本 v${state.latest_version}，请查看发布页或下载校验`);
       } else if (state.error) {
         toast(`检查更新失败：${state.error}`);
+      } else if(platform==='android'&&state.trusted_release&&!state.asset){
+        toast('官方当前未提供可核验的新版 Android 频道安装包');
       } else {
-        toast(`当前 v${state.current_version} 已是最新版本`);
+        toast(state.trusted_release?`当前 v${state.current_version} 已是最新版本`:'当前无法确认官方版本');
       }
     }
     return getUpdaterState();
   } catch (err) {
     const msg = err?.message || '网络异常，请稍后重试';
-    state = {
-      ...state,
-      ...(wasBusy ? {} : { stage: silent ? 'idle' : 'error', error: silent ? '' : msg }),
-    };
+    if(!wasBusy)state={...state,has_update:false,trusted_release:false,release_channel:null,download_allowed:false,latest_version:'',asset:null,local_path:'',
+      mirrors_resolved:[],release_url:OFFICIAL_RELEASES,stage:'error',error:msg};
     notify();
     if (!silent) toast(`检查更新失败：${msg}`);
     return getUpdaterState();
@@ -383,20 +416,8 @@ async function pollDownloadStatus() {
       const st = state.stage;
       if (st === 'ready' || st === 'error' || st === 'idle') {
         stopPolling();
-        if (st === 'ready') {
-          const shouldAuto = autoInstallPending;
-          autoInstallPending = false;
-          if (shouldAuto && (state.platform === 'windows' || state.platform === 'android')) {
-            await installDownloadedUpdate();
-          } else {
-            toast(`Biro v${state.latest_version || ''} 下载完成，可立即安装`);
-          }
-        } else if (st === 'error') {
-          autoInstallPending = false;
-          toast(state.error || '更新下载失败，请稍后重试');
-        } else {
-          autoInstallPending = false;
-        }
+        if(st==='ready')toast(`Biro v${state.latest_version||''} 下载完成并核验摘要，请单独确认后继续`);
+        else if(st==='error')toast(state.error||'更新下载失败，请稍后重试');
       }
     }
   } catch {
@@ -408,8 +429,11 @@ async function pollDownloadStatus() {
 
 export async function startAppUpdateDownload(mirror = 'auto') {
   const platform = state.platform || detectUpdaterPlatform();
+  if(!['windows','android'].includes(platform)||!state.trusted_release||!state.download_allowed||
+      (platform==='android'&&!androidMobileAssetMatches(state))||!(/^[a-f0-9]{64}$/i.test(state.asset?.sha256||''))){
+    toast('未有可验证的官方安装包，请查看官方发布页');return getUpdaterState();
+  }
   stopPolling();
-  autoInstallPending = platform === 'windows' || platform === 'android';
   state = {
     ...state,
     platform,
@@ -424,8 +448,7 @@ export async function startAppUpdateDownload(mirror = 'auto') {
   try {
     const res = await doPost('/api/updater/download', { mirror, platform });
     if (res && res.ok === false) {
-      autoInstallPending = false;
-      state = {
+        state = {
         ...state,
         stage: 'error',
         error: res.error || '启动更新下载失败',
@@ -440,23 +463,18 @@ export async function startAppUpdateDownload(mirror = 'auto') {
       notify();
     }
 
-    if (state.stage === 'ready') {
-      const shouldAuto = autoInstallPending;
-      autoInstallPending = false;
-      if (shouldAuto) await installDownloadedUpdate();
-      return getUpdaterState();
+    if(state.stage==='ready'){
+      toast('官方安装包摘要已核验，请单独确认后继续');return getUpdaterState();
     }
 
     if (state.stage === 'error' || state.stage === 'idle') {
-      autoInstallPending = false;
-      return getUpdaterState();
+        return getUpdaterState();
     }
 
     pollTimer = setInterval(pollDownloadStatus, POLL_INTERVAL_MS);
     pollDownloadStatus();
     return getUpdaterState();
   } catch (err) {
-    autoInstallPending = false;
     state = {
       ...state,
       stage: 'error',
@@ -470,7 +488,6 @@ export async function startAppUpdateDownload(mirror = 'auto') {
 
 export async function cancelAppUpdateDownload() {
   stopPolling();
-  autoInstallPending = false;
   try {
     await doPost('/api/updater/cancel', {});
   } catch {}
@@ -487,53 +504,51 @@ export async function cancelAppUpdateDownload() {
   return getUpdaterState();
 }
 
-export async function installDownloadedUpdate() {
-  const platform = state.platform || detectUpdaterPlatform();
-  try {
-    const res = await doPost('/api/updater/install', {
-      platform,
-      local_path: state.local_path || undefined,
-    });
-    if (res && res.ok === false) {
-      const errMsg = res.error || '安装更新失败';
-      state = { ...state, error: errMsg };
-      notify();
-      toast(errMsg);
-      return res;
+export async function installDownloadedUpdate(){
+  const platform=state.platform||detectUpdaterPlatform();
+  if(!['windows','android'].includes(platform)){
+    openExternalLink(officialUpdaterPage(state.release_url));
+    return {ok:true,action:'official_release_page'};
+  }
+  const version=state.latest_version,sha=state.asset?.sha256;
+  if(platform==='android'&&!androidMobileAssetMatches(state)){toast('安装包不属于当前新版 Android 并行频道');return {ok:false,error:'android_channel_mismatch'};}
+  if(state.stage!=='ready'||!state.trusted_release||!version||!(/^[a-f0-9]{64}$/i.test(sha||''))){
+    toast('安装包尚未通过官方摘要验证');return {ok:false,error:'not_verified'};
+  }
+  const message=platform==='windows'
+    ? `Biro v${version} 官方 SHA-256 将再次核验。Biro 不会自动运行安装程序；请核对 Windows 发布者及签名后自行决定。`
+    : `Biro v${version} 将重新核验官方摘要，并交由 Android 检查包名和签名。需要你确认系统安装界面。`;
+  let confirmed=false;
+  try{confirmed=typeof window.confirm==='function'&&window.confirm(message);}catch{}
+  if(!confirmed)return {ok:false,cancelled:true};
+  if(platform==='android'){
+    const bridge=window.__BIRO_NATIVE__?.installApk;
+    if(typeof bridge!=='function'||!state.local_path){toast('当前 Android 安装桥不可用，请查看官方发布页');return {ok:false,error:'native_bridge_unavailable'};}
+    try{
+      const accepted=bridge(state.local_path,sha,version);
+      toast(accepted?'请确认 Android 系统安装界面':'安装前官方摘要或 APK 签名校验未通过');
+      return {ok:Boolean(accepted),action:'android_apk_intent'};
+    }catch{return {ok:false,error:'native_bridge_failed'};}
+  }
+  try{
+    const res=await doPost('/api/updater/install',{confirmed:true,version,sha256:sha});
+    if(!res?.ok){const error=res?.error||'安装前校验失败';state={...state,error};notify();toast(error);return res||{ok:false,error};}
+    if(res.version!==version||String(res.sha256||'').toLowerCase()!==String(sha).toLowerCase()){
+      toast('校验响应不匹配');return {ok:false,error:'authority_mismatch'};
     }
-
-    const action = res?.action || '';
-    if (action === 'windows_silent_installer') {
-      state = { ...state, stage: 'installing', error: '' };
-      notify();
-      toast('正在无感升级并自动重启 Biro，请稍候…', 5000);
-      setTimeout(() => {
-        try {
-          window.ipc?.postMessage(JSON.stringify({ cmd: 'close' }));
-        } catch {}
-      }, 350);
-    } else if (action === 'android_apk_intent') {
-      const apkPath = res?.local_path || state.local_path;
-      if (typeof window.__BIRO_NATIVE__?.installApk === 'function' && apkPath) {
-        window.__BIRO_NATIVE__.installApk(apkPath);
-        toast('正在唤起系统安装器…');
-      } else if (res?.download_url) {
-        openExternalLink(res.download_url);
+    if(res.action==='windows_verified_file'){
+      const path=String(res.local_path||'');
+      // Never pass this path to ShellExecute or executable launch. The user
+      // explicitly decides outside Biro after checking the publisher.
+      if(path){try{await navigator.clipboard?.writeText(path);}catch{}
+        toast('已核验官方摘要，文件路径已提供。请核对发布者后手动安装。',5000);
+        try{window.prompt?.('已核验官方摘要；Biro 未确认 Authenticode。请核对发布者后手动决定。',path);}catch{}
       }
-    } else if (action === 'ios_external_url' || platform === 'web' || res?.download_url) {
-      const targetUrl = res?.download_url || state.release_url || state.web_url;
-      if (targetUrl) openExternalLink(targetUrl);
-    } else if (res?.message) {
-      toast(res.message);
+    }else{
+      toast('请通过官方发布页获取安装包');
     }
     return res;
-  } catch (err) {
-    const msg = err?.message || '安装更新失败';
-    state = { ...state, error: msg };
-    notify();
-    toast(msg);
-    return { ok: false, error: msg };
-  }
+  }catch(err){const msg=err?.message||'安装前确认失败';state={...state,error:msg};notify();toast(msg);return {ok:false,error:msg};}
 }
 
 export function initAutoUpdater({ apiGet, apiPost, showToast, openUpdateSettings } = {}) {

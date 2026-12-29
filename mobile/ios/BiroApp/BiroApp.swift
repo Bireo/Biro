@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import UIKit
 import AVFoundation
 import BiroMobileFFI
@@ -8,47 +9,42 @@ final class BiroOrientationManager {
     var orientationMask: UIInterfaceOrientationMask = UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait
 
     func apply(mode: String) {
+        // Only explicit presentation intents (or the trusted recovery path)
+        // affect app orientation. Input/HUD locking never changes system policy.
+        guard ["landscape", "portrait", "auto"].contains(mode) else { return }
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
-        let activeScene = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }
-            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-
-        if mode == "lock" {
-            let current = activeScene?.interfaceOrientation ?? .portrait
-            switch current {
-            case .portrait:
-                orientationMask = .portrait
-            case .portraitUpsideDown:
-                orientationMask = .portraitUpsideDown
-            case .landscapeLeft:
-                orientationMask = .landscapeLeft
-            case .landscapeRight:
-                orientationMask = .landscapeRight
-            default:
-                orientationMask = isPad ? .all : .allButUpsideDown
-            }
-        } else if isPad {
-            orientationMask = .all
+        let next: UIInterfaceOrientationMask
+        if isPad {
+            // iPad multitasking and physical rotation retain normal all-orientation policy.
+            next = .all
         } else {
             switch mode {
-            case "landscape":
-                orientationMask = .landscape
-            case "portrait":
-                orientationMask = .portrait
-            case "auto":
-                orientationMask = .allButUpsideDown
-            default:
-                orientationMask = .allButUpsideDown
+            case "landscape": next = .landscape
+            case "portrait": next = .portrait
+            default: next = .allButUpsideDown
             }
         }
-
-        if let scene = activeScene {
-            let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: orientationMask)
-            scene.requestGeometryUpdate(prefs) { _ in }
-            for window in scene.windows {
-                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-            }
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        let previous = orientationMask
+        orientationMask = next
+        guard let scene = scene else { return }
+        let current: UIInterfaceOrientationMask
+        switch scene.interfaceOrientation {
+        case .portrait: current = .portrait
+        case .portraitUpsideDown: current = .portraitUpsideDown
+        case .landscapeLeft: current = .landscapeLeft
+        case .landscapeRight: current = .landscapeRight
+        default: current = []
+        }
+        // Repeating the current already-compatible mask must not trigger
+        // another geometry/layout animation. A real mismatched explicit tap may retry.
+        guard next != previous || !next.contains(current) || current.isEmpty else { return }
+        let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: next)
+        scene.requestGeometryUpdate(prefs) { _ in }
+        for window in scene.windows {
+            window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
         }
     }
 }
@@ -93,25 +89,27 @@ struct BiroApp: App {
 struct BiroRootView: View {
     @ObservedObject var bridgeState: BiroWebBridgeState
     private let isIpad = UIDevice.current.userInterfaceIdiom == .pad
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var keyboardVisible = false
 
     private var isLiquidGlassOS: Bool {
-        ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26
+        BiroLiquidGlassCapabilities.systemGlassAvailable
     }
 
     private var showNativeTabBar: Bool {
-        !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+        bridgeState.pageLoadStatus == .ready && !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
     }
 
     private var showNativeSearchBtn: Bool {
-        isLiquidGlassOS && !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+        bridgeState.pageLoadStatus == .ready && isLiquidGlassOS && !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
     }
 
     private var showNativeIpadNav: Bool {
-        isLiquidGlassOS && isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+        bridgeState.pageLoadStatus == .ready && isIpad && !keyboardVisible && !bridgeState.playerOpen && !bridgeState.pipActive && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
     }
 
     private var showNativeDetailBack: Bool {
-        isLiquidGlassOS && bridgeState.detailOpen && !bridgeState.playerOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+        bridgeState.pageLoadStatus == .ready && isLiquidGlassOS && bridgeState.detailOpen && !bridgeState.playerOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
     }
 
     var body: some View {
@@ -122,18 +120,35 @@ struct BiroRootView: View {
                 .ignoresSafeArea()
 
             if let url = bridgeState.serverUrl {
-                if isLiquidGlassOS && !isIpad {
-                    // Authentic Apple iOS 26+ UITabBarController Liquid Glass floating capsule
-                    BiroNativeLiquidTabShell(
-                        url: url,
-                        isIpad: false,
-                        bridgeState: bridgeState,
-                        showTabBar: showNativeTabBar
-                    )
+                // Keep one persistent web view on all iPhone generations. UITabBarController
+                // moves a sixth top-level destination into More; the existing SwiftUI glass
+                // capsule exposes all six directly (using the system glassEffect on iOS 26+).
+                BiroWebView(url: url, isIpad: isIpad, bridgeState: bridgeState)
                     .ignoresSafeArea()
-                } else {
-                    BiroWebView(url: url, isIpad: isIpad, bridgeState: bridgeState)
-                        .ignoresSafeArea()
+                // This blocking native overlay exists only before a usable DOM or after renderer loss.
+                // Catalog, navigation and playback loading never rebuild WKWebView or add another spinner.
+                if bridgeState.pageLoadStatus != .ready {
+                    VStack(spacing: 14) {
+                        if bridgeState.pageLoadStatus == .failed {
+                            Image(systemName: "exclamationmark.circle")
+                                .font(.system(size: 32, weight: .medium))
+                            Text(bridgeState.pageLoadMessage ?? "页面暂时不可用。")
+                                .multilineTextAlignment(.center)
+                            Button("重新打开页面") { bridgeState.retryPage?() }
+                                .buttonStyle(.borderedProminent)
+                                .accessibilityIdentifier("biro.web.recovery.retry")
+                        } else {
+                            ProgressView()
+                            Text(bridgeState.pageLoadStatus == .recovering ? "正在恢复 Biro 页面…" : "正在加载 Biro 页面…")
+                                .font(.system(size: 14, weight: .medium))
+                        }
+                    }
+                    .foregroundStyle(bridgeState.isDarkTheme ? Color.white : Color.black)
+                    .padding(28)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(bridgeState.isDarkTheme ? Color(red: 0.02, green: 0.024, blue: 0.032) : Color(red: 0.96, green: 0.96, blue: 0.97))
+                    .ignoresSafeArea()
+                    .accessibilityIdentifier("biro.web.recovery.overlay")
                 }
             } else if let err = bridgeState.startupError {
                 VStack(spacing: 14) {
@@ -163,23 +178,39 @@ struct BiroRootView: View {
                 }
             }
 
-            // iOS 16–18 continuous linear-drag fallback tab bar (iOS 26+ uses native UITabBarController above)
-            if bridgeState.serverUrl != nil && !isLiquidGlassOS && showNativeTabBar {
-                BiroLiquidGlassTabBar(
-                    activeTab: bridgeState.activeTab,
-                    isDark: bridgeState.isDarkTheme
-                ) { targetTab in
-                    bridgeState.navigateTo(targetTab)
+            ZStack(alignment: .bottom) {
+                // Six first-level destinations remain visible; never hide AI shorts in More.
+                if bridgeState.serverUrl != nil && showNativeTabBar {
+                    BiroLiquidGlassTabBar(
+                        activeTab: bridgeState.activeTab,
+                        isDark: bridgeState.isDarkTheme
+                    ) { targetTab in
+                        bridgeState.navigateTo(targetTab)
+                    }
+                    .padding(.bottom, 6)
+                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
                 }
-                .padding(.bottom, 6)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                if bridgeState.serverUrl != nil && showNativeIpadNav {
+                    BiroIpadBottomGlassDock(
+                        activeView: bridgeState.activeView,
+                        isDark: bridgeState.isDarkTheme
+                    ) { targetView in
+                        bridgeState.navigateTo(targetView)
+                    }
+                    // This child respects the SwiftUI bottom safe area (Home
+                    // indicator); only the persistent web content ignores it.
+                    .padding(.bottom, 6)
+                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+                }
             }
+            .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: showNativeTabBar)
+            .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: showNativeIpadNav)
         }
         // Tight safe-area overlays for native iOS / iPadOS 26+ floating glass controls (never block touches elsewhere)
         .overlay(alignment: .topLeading) {
             if bridgeState.serverUrl != nil && showNativeDetailBack {
                 BiroGlassBackCircleButton(isDark: bridgeState.isDarkTheme) {
-                    bridgeState.webView?.evaluateJavaScript("window.__biroGoBack && window.__biroGoBack();", completionHandler: nil)
+                    bridgeState.goBack()
                 }
                 .padding(.leading, isIpad ? 22 : 14)
                 .padding(.top, isIpad ? 12 : 8)
@@ -196,24 +227,17 @@ struct BiroRootView: View {
                 .transition(.scale(scale: 0.85).combined(with: .opacity))
             }
         }
-        .overlay(alignment: .top) {
-            if bridgeState.serverUrl != nil && showNativeIpadNav {
-                BiroIpadLiquidGlassNavPill(
-                    activeView: bridgeState.activeView,
-                    isDark: bridgeState.isDarkTheme
-                ) { targetView in
-                    bridgeState.navigateTo(targetView)
-                }
-                .padding(.top, 8)
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
         .statusBarHidden(bridgeState.playerOpen)
         .biroPersistentSystemOverlaysHidden(bridgeState.playerOpen)
-        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: showNativeTabBar)
-        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: showNativeSearchBtn)
-        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: showNativeIpadNav)
-        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: showNativeDetailBack)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            if !keyboardVisible { keyboardVisible = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            if keyboardVisible { keyboardVisible = false }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            keyboardVisible = false
+        }
         .onAppear {
             if bridgeState.serverUrl == nil {
                 bootEmbeddedServer()

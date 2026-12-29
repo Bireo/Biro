@@ -8,11 +8,11 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "io.biro.cinema"
+        applicationId = "io.biro.cinema.mobile"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11500
-        versionName = "1.0.15"
+        versionCode = 11600
+        versionName = "1.0.16"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -22,7 +22,8 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            // Production release signing is applied by the separately approved protected CI.
+            // Never use an ephemeral runner debug key for the new migration channel.
         }
     }
 

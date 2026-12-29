@@ -2,6 +2,18 @@ import SwiftUI
 import UIKit
 import WebKit
 
+/// A single source of truth for a build that can actually call the public
+/// iOS 26 system Liquid Glass API. OS version alone is not enough when an app
+/// was built by an older compiler/SDK.
+enum BiroLiquidGlassCapabilities {
+    static var systemGlassAvailable: Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) { return true }
+        #endif
+        return false
+    }
+}
+
 /// Authentic iOS 26+ Liquid Glass modifier using Apple's official `.glassEffect` API
 /// on Xcode 26 / iOS 26+ with optical Q-bounce specular `.ultraThinMaterial` fallback on iOS 16–18.
 struct BiroLiquidGlassModifier<S: InsettableShape>: ViewModifier {
@@ -177,6 +189,10 @@ struct BiroNativeLiquidTabShell: UIViewControllerRepresentable {
         return tabController
     }
 
+    static func dismantleUIViewController(_ uiViewController: UITabBarController, coordinator: Coordinator) {
+        coordinator.webCoordinator.detachPlatformSignals()
+    }
+
     func updateUIViewController(_ uiViewController: UITabBarController, context: Context) {
         guard let host = uiViewController as? BiroPersistentWebTabController else { return }
         host.applyTheme(isDark: bridgeState.isDarkTheme)
@@ -189,6 +205,7 @@ struct BiroNativeLiquidTabShell: UIViewControllerRepresentable {
             context.coordinator.suppressNextDelegate = false
         }
         host.reparentWebView(to: host.selectedViewController)
+        context.coordinator.webCoordinator.refreshPlatformSignals()
     }
 
     final class Coordinator: NSObject, UITabBarControllerDelegate {
@@ -332,6 +349,8 @@ struct BiroGlassBackCircleButton: View {
                 .biroLiquidGlass(in: Circle(), isDark: isDark, interactive: true)
         }
         .biroGlassCircleButtonStyle()
+        .accessibilityLabel(Text("返回"))
+        .accessibilityIdentifier("biro.native.detail.back")
     }
 }
 
@@ -352,6 +371,8 @@ struct BiroGlassSearchCircleButton: View {
                 .biroLiquidGlass(in: Circle(), isDark: isDark, interactive: true)
         }
         .biroGlassCircleButtonStyle()
+        .accessibilityLabel(Text("搜索"))
+        .accessibilityIdentifier("biro.native.search")
     }
 }
 
@@ -370,62 +391,259 @@ private extension View {
     }
 }
 
-/// Native iPadOS 26 / 27+ Top Floating Liquid Glass Navigation Pill (PC-parity navigation with Apple Liquid Glass).
-struct BiroIpadLiquidGlassNavPill: View {
+/// Native iPad bottom Dock: nine original first-level destinations, with
+/// separate global search/profile actions remaining in the web header.
+/// iOS 26+ uses one stable Apple glass plane; earlier OSes use native material.
+struct BiroIpadBottomGlassDock: View {
     let activeView: String
     let isDark: Bool
     let onSelect: (String) -> Void
 
-    @Namespace private var ipadGlassNS
-
-    private let items: [(key: String, title: String)] = [
-        ("home", "发现"),
-        ("all", "全部"),
-        ("movie", "电影"),
-        ("series", "剧集"),
-        ("anime", "动漫"),
-        ("variety", "综艺"),
-        ("calendar", "新番"),
-        ("library", "片库")
+    @Namespace private var dockGlassNS
+    private struct PhysicalTouch {
+        let x: CGFloat
+        let stretch: CGFloat
+    }
+    @GestureState private var physicalTouch: PhysicalTouch? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @ScaledMetric(relativeTo: .caption2) private var minimumItemWidth: CGFloat = 54
+    private let coordinateName = "biro-ipad-bottom-dock"
+    private let inset: CGFloat = 4
+    private let dockHeight: CGFloat = 58
+    private let items: [(key: String, title: String, icon: String, selectedIcon: String)] = [
+        ("home", "首页", "sparkles", "sparkles"),
+        ("all", "全部", "square.grid.2x2", "square.grid.2x2.fill"),
+        ("ai_short_drama", "AI短剧", "film", "film.fill"),
+        ("movie", "电影", "popcorn", "popcorn.fill"),
+        ("series", "剧集", "tv", "tv.fill"),
+        ("anime", "动漫", "paintbrush.pointed", "paintbrush.pointed.fill"),
+        ("variety", "综艺", "mic", "mic.fill"),
+        ("calendar", "日历", "calendar", "calendar"),
+        ("library", "片库", "film.stack", "film.stack.fill")
     ]
 
-    private var activeKey: String {
-        items.contains(where: { $0.key == activeView }) ? activeView : "home"
+    private var activeKey: String? {
+        items.contains(where: { $0.key == activeView }) ? activeView : nil
+    }
+    private var restingIndex: Int? {
+        items.firstIndex(where: { $0.key == activeView })
+    }
+
+    private func select(_ key: String) {
+        // A selected tab already owns the page. Do not restart its feed or
+        // send a duplicate bridge navigation just because the lens was tapped.
+        if key != activeView { onSelect(key) }
     }
 
     var body: some View {
-        BiroGlassContainer(spacing: 6) {
-            HStack(spacing: 2) {
-                ForEach(items, id: \.key) { item in
-                    let selected = activeKey == item.key
-                    Button {
-                        onSelect(item.key)
-                    } label: {
-                        Text(item.title)
-                            .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                            .foregroundStyle(
-                                selected
-                                    ? (isDark ? Color.white : Color(red: 0.06, green: 0.07, blue: 0.10))
-                                    : (isDark ? Color.white.opacity(0.68) : Color(red: 0.07, green: 0.08, blue: 0.10).opacity(0.60))
-                            )
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background {
-                                if selected {
-                                    Capsule()
-                                        .fill(isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.08))
-                                        .matchedGeometryEffect(id: "ipadNavLens", in: ipadGlassNS)
+        GeometryReader { geometry in
+            let available = max(1, geometry.size.width)
+            let viewportWidth = min(740, available)
+            let minItem = max(44, min(88, minimumItemWidth))
+            let contentWidth = max(viewportWidth, CGFloat(items.count) * minItem + 2 * inset)
+            let narrow = contentWidth > viewportWidth + 0.5
+            HStack(spacing: 0) {
+                Spacer(minLength: 0)
+                if narrow {
+                    ScrollViewReader { reader in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            materialSurface(width: contentWidth, narrow: true)
+                        }
+                        .frame(width: viewportWidth, height: dockHeight)
+                        .clipShape(Capsule())
+                        // The selected button scrubs the lens; other buttons
+                        // remain normal native taps and permit horizontal scrolling.
+                        // Programmatic scroll only follows an actual destination change.
+                        .onAppear {
+                            if let key = activeKey { reader.scrollTo(key, anchor: .center) }
+                        }
+                        .onChange(of: activeKey) { key in
+                            guard let key = key else { return }
+                            if reduceMotion {
+                                reader.scrollTo(key, anchor: .center)
+                            } else {
+                                withAnimation(.easeOut(duration: 0.22)) {
+                                    reader.scrollTo(key, anchor: .center)
                                 }
                             }
-                            .contentShape(Capsule())
+                        }
                     }
-                    .buttonStyle(BiroJellyButtonStyle())
+                } else {
+                    materialSurface(width: contentWidth, narrow: false)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(height: dockHeight)
+        .padding(.horizontal, 14)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("底部导航")
+        .accessibilityIdentifier("biro.native.ipad.dock")
+    }
+
+    @ViewBuilder
+    private func materialSurface(width: CGFloat, narrow: Bool) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 0) {
+                surface(width: width, narrow: narrow)
+            }
+        } else {
+            surface(width: width, narrow: narrow)
+        }
+        #else
+        surface(width: width, narrow: narrow)
+        #endif
+    }
+
+    private func selectionGeometry(width: CGFloat, touch: CGFloat?) -> (x: CGFloat, index: Int) {
+        let itemW = max(1, (width - inset * 2) / CGFloat(items.count))
+        let maxX = max(0, width - inset * 2 - itemW)
+        let rest = CGFloat(restingIndex ?? 0) * itemW
+        let raw = touch.map { $0 - inset - itemW * 0.5 } ?? rest
+        let x = max(0, min(maxX, raw))
+        return (x, max(0, min(items.count - 1, Int(round(x / itemW)))))
+    }
+
+    private func scrub(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named(coordinateName))
+            .updating($physicalTouch) { value, state, transaction in
+                // One short lift spring on actual touch-down, then direct
+                // geometry on every physical finger update. No per-frame
+                // animation, async route work, or velocity-driven Web bridge.
+                let lifting = state == nil
+                let predictedTravel = abs(value.predictedEndTranslation.width - value.translation.width)
+                let elasticity: CGFloat = reduceMotion ? 0 : min(0.12, predictedTravel * 0.0016)
+                state = PhysicalTouch(x: value.location.x, stretch: 1 + elasticity)
+                transaction.animation = lifting && !reduceMotion
+                    ? .spring(response: 0.18, dampingFraction: 0.78)
+                    : nil
+            }
+            .onEnded { value in
+                let target = selectionGeometry(width: width, touch: value.location.x).index
+                select(items[target].key)
+            }
+    }
+
+    private func surface(width: CGFloat, narrow: Bool) -> some View {
+        let itemW = max(1, (width - inset * 2) / CGFloat(items.count))
+        let lensH = dockHeight - inset * 2
+        let touching = physicalTouch != nil
+        let position = selectionGeometry(width: width, touch: physicalTouch?.x)
+        let selectedIndex: Int? = touching ? position.index : restingIndex
+        let stretch = reduceMotion ? 1 : (physicalTouch?.stretch ?? 1)
+        let elasticWidth = min(width - 2 * inset, itemW * stretch)
+        let elasticHeight = lensH * (1 - (stretch - 1) * 0.20)
+        // Keep the lens center aligned with its linear selection geometry,
+        // except at the safe physical edges where the shape must be contained.
+        let elasticX = max(inset, min(width - inset - elasticWidth,
+            inset + position.x + (itemW - elasticWidth) * 0.5))
+        return ZStack(alignment: .leading) {
+            materialPlane(width: width, lensWidth: elasticWidth, lensHeight: elasticHeight,
+                          touching: touching, x: elasticX)
+                .accessibilityHidden(true)
+            // Real buttons stay above the material in hit-test order. The
+            // official interactive glass itself is not replaced by a CSS layer.
+
+            // A single true glass element at rest; selected tint is a plain
+            // capsule, not a second competing glass layer. Legacy material
+            // keeps the same touch geometry and plain tint.
+            if selectedIndex != nil && (!touching || !BiroLiquidGlassCapabilities.systemGlassAvailable) {
+                Capsule()
+                    .fill(isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.08))
+                    .frame(width: elasticWidth, height: elasticHeight)
+                    .offset(x: elasticX)
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+            }
+
+            HStack(spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                    let selected = selectedIndex == index
+                    Button {
+                        select(item.key)
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: selected ? item.selectedIcon : item.icon)
+                                .font(.system(size: 17, weight: selected ? .semibold : .medium))
+                            Text(item.title)
+                                .font(.caption2.weight(selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.76)
+                        }
+                        .foregroundStyle(selected
+                            ? (isDark ? Color(red: 0.25, green: 0.65, blue: 1.0) : Color(red: 0.0, green: 0.48, blue: 1.0))
+                            : (isDark ? Color.white.opacity(0.74) : Color(red: 0.06, green: 0.07, blue: 0.10)))
+                        .frame(width: itemW, height: lensH)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(BiroIpadDockFallbackPressStyle(enabled: !BiroLiquidGlassCapabilities.systemGlassAvailable && !reduceMotion))
+                    .id(item.key)
+                    .accessibilityLabel(item.title)
+                    .accessibilityIdentifier("biro.native.ipad.tab.\(item.key)")
+                    .accessibilityAddTraits(restingIndex == index ? .isSelected : [])
+                    .highPriorityGesture(scrub(width: width), including: narrow && restingIndex == index ? .all : .none)
                 }
             }
-            .padding(4)
-            .biroLiquidGlass(in: Capsule(), isDark: isDark, interactive: true)
-            .animation(.spring(response: 0.34, dampingFraction: 0.72), value: activeKey)
+            .padding(.horizontal, inset)
         }
+        .frame(width: width, height: dockHeight, alignment: .leading)
+        .contentShape(Capsule())
+        .coordinateSpace(name: coordinateName)
+        .highPriorityGesture(scrub(width: width), including: narrow ? .none : .all)
+        .animation(reduceMotion ? nil : .spring(response: 0.29, dampingFraction: 0.75), value: touching)
+        .animation(reduceMotion || touching ? nil : .spring(response: 0.31, dampingFraction: 0.80), value: restingIndex)
+    }
+
+    @ViewBuilder
+    private func materialPlane(width: CGFloat, lensWidth: CGFloat, lensHeight: CGFloat, touching: Bool, x: CGFloat) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            ZStack(alignment: .leading) {
+                if touching {
+                    Capsule()
+                        .fill(isDark ? Color(red: 0.08, green: 0.10, blue: 0.14).opacity(reduceTransparency ? 1 : 0.74)
+                              : Color.white.opacity(reduceTransparency ? 1 : 0.78))
+                        .frame(width: width, height: dockHeight)
+                }
+                Color.clear
+                    .frame(width: touching ? lensWidth : width, height: touching ? lensHeight : dockHeight)
+                    .contentShape(Capsule())
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .glassEffectID("biro-ipad-bottom-dock-plane", in: dockGlassNS)
+                    .offset(x: touching ? x : 0)
+            }
+            .frame(width: width, height: dockHeight, alignment: .leading)
+        } else {
+            fallbackPlane(width: width)
+        }
+        #else
+        fallbackPlane(width: width)
+        #endif
+    }
+
+    private func fallbackPlane(width: CGFloat) -> some View {
+        ZStack {
+            Capsule().fill(.regularMaterial)
+            Capsule().fill(isDark
+                ? Color.black.opacity(reduceTransparency ? 1 : 0.30)
+                : Color.white.opacity(reduceTransparency ? 1 : 0.25))
+        }
+        .frame(width: width, height: dockHeight)
+    }
+}
+
+// Older iPadOS native Material only: a lightweight press approximation for
+// ordinary taps (including non-selected narrow scroll items). System Liquid
+// Glass uses its own genuine interactive effect, no extra spring button scale.
+private struct BiroIpadDockFallbackPressStyle: ButtonStyle {
+    let enabled: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(enabled && configuration.isPressed ? 0.94 : 1)
+            .animation(enabled ? .spring(response: 0.22, dampingFraction: 0.76) : nil,
+                       value: configuration.isPressed)
     }
 }
 
@@ -441,8 +659,8 @@ struct BiroJellyButtonStyle: ButtonStyle {
     }
 }
 
-/// Smooth Linear-Scrubbing Floating Glass Tab Bar Fallback for iOS 16–18
-/// (On iOS 26+, `BiroNativeLiquidTabShell` mounts Apple's genuine system `UITabBarController` Liquid Glass!).
+/// Six-destination linear-scrubbing glass tab bar. The existing material uses
+/// Apple's system glassEffect on iOS 26+ and the established material fallback on older iOS.
 struct BiroLiquidGlassTabBar: View {
     let activeTab: String
     let isDark: Bool
@@ -452,10 +670,15 @@ struct BiroLiquidGlassTabBar: View {
     @State private var dragHoverIndex: Int? = nil
     @State private var dragStretch: CGFloat = 1.0
     @State private var lastDragX: CGFloat? = nil
+    @Namespace private var nativeGlassNS
+    @GestureState private var nativeTouchX: CGFloat? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private let items: [(key: String, title: String, icon: String, iconFill: String)] = [
         ("home", "发现", "sparkles", "sparkles"),
         ("all", "分类", "square.grid.2x2", "square.grid.2x2.fill"),
+        ("ai_short_drama", "AI短剧", "film", "film.fill"),
         ("calendar", "新番", "calendar", "calendar"),
         ("library", "片库", "film.stack", "film.stack.fill"),
         ("profile", "我的", "person", "person.fill")
@@ -467,7 +690,132 @@ struct BiroLiquidGlassTabBar: View {
         return items.firstIndex(where: { $0.key == normalized }) ?? 0
     }
 
-    var body: some View {
+    // iOS 26+ uses one official, interactive glass plane. In steady state the
+    // whole bar retains the system material; a touch lifts that same plane
+    // into a moving selection lens. A thin ordinary fill keeps the base
+    // readable while the lens is active. No glass-on-glass or CSS lens.
+    // Legacy body below remains unchanged.
+    @ViewBuilder var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            nativeGlassBody
+        } else {
+            legacyBody
+        }
+        #else
+        legacyBody
+        #endif
+    }
+
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    private var nativeGlassBody: some View {
+        GlassEffectContainer(spacing: 0) {
+            GeometryReader { geo in
+                let inset: CGFloat = 4
+                let innerW = max(1, geo.size.width - inset * 2)
+                let itemW = innerW / CGFloat(items.count)
+                let thumbH = max(1, geo.size.height - inset * 2)
+                let maxThumbX = max(0, innerW - itemW)
+                let restingIndex = activeIndex
+                let touching = nativeTouchX != nil
+                let rawX = nativeTouchX.map { $0 - inset - itemW * 0.5 }
+                    ?? CGFloat(restingIndex) * itemW
+                let currentX = max(0, min(maxThumbX, rawX))
+                let selectedIndex = touching
+                    ? max(0, min(items.count - 1, Int(round(currentX / max(1, itemW)))))
+                    : restingIndex
+
+                ZStack(alignment: .leading) {
+                    if touching {
+                        Capsule()
+                            .fill(isDark
+                                ? Color(red: 0.08, green: 0.10, blue: 0.14).opacity(reduceTransparency ? 1 : 0.70)
+                                : Color.white.opacity(reduceTransparency ? 1 : 0.76))
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .accessibilityHidden(true)
+                            .allowsHitTesting(false)
+                    }
+
+                    // Exactly one Apple glass effect: same stable identity and
+                    // real geometry at rest/while tracking the finger.
+                    Color.clear
+                        .frame(width: touching ? itemW : geo.size.width,
+                               height: touching ? thumbH : geo.size.height)
+                        .contentShape(Capsule())
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .glassEffectID("biro-bottom-navigation-plane", in: nativeGlassNS)
+                        .offset(x: touching ? inset + currentX : 0)
+                        .accessibilityHidden(true)
+
+                    if !touching {
+                        // Apple recommends a thin fill rather than stacking
+                        // another Liquid Glass element upon an existing one.
+                        Capsule()
+                            .fill(isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.08))
+                            .frame(width: itemW, height: thumbH)
+                            .offset(x: inset + currentX)
+                            .accessibilityHidden(true)
+                            .allowsHitTesting(false)
+                    }
+
+                    HStack(spacing: 0) {
+                        ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                            let selected = selectedIndex == idx
+                            Button {
+                                onSelect(item.key)
+                            } label: {
+                                VStack(spacing: 2.5) {
+                                    Image(systemName: selected ? item.iconFill : item.icon)
+                                        .font(.system(size: 18, weight: selected ? .semibold : .medium))
+                                    Text(item.title)
+                                        .font(.system(size: 10, weight: selected ? .semibold : .medium))
+                                }
+                                .foregroundStyle(
+                                    selected
+                                        ? (isDark ? Color(red: 0.25, green: 0.65, blue: 1.0) : Color(red: 0.0, green: 0.48, blue: 1.0))
+                                        : (isDark ? Color.white.opacity(0.74) : Color(red: 0.06, green: 0.07, blue: 0.10))
+                                )
+                                .frame(width: itemW, height: thumbH)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(item.title)
+                            .accessibilityIdentifier("biro.native.tab.\(item.key)")
+                            .accessibilityAddTraits(restingIndex == idx ? .isSelected : [])
+                        }
+                    }
+                    .padding(.horizontal, inset)
+                }
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+                .contentShape(Capsule())
+                // A single native gesture owns physical touch from down to up:
+                // tap and drag share one exact index calculation. GestureState
+                // resets on cancellation; VoiceOver/keyboard retain Buttons.
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 0)
+                        .updating($nativeTouchX) { value, state, transaction in
+                            state = value.location.x
+                            // No synthetic spring lag while moving the native lens.
+                            transaction.animation = nil
+                        }
+                        .onEnded { value in
+                            let x = max(0, min(maxThumbX, value.location.x - inset - itemW * 0.5))
+                            let idx = max(0, min(items.count - 1, Int(round(x / max(1, itemW)))))
+                            onSelect(items[idx].key)
+                        }
+                )
+                .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84), value: touching)
+                .animation(reduceMotion || touching ? nil : .spring(response: 0.34, dampingFraction: 0.76), value: restingIndex)
+            }
+            .frame(maxWidth: 378, maxHeight: 58)
+            .frame(height: 58)
+        }
+        .padding(.horizontal, 18)
+    }
+    #endif
+
+    private var legacyBody: some View {
         GeometryReader { geo in
             let inset: CGFloat = 4
             let innerW = max(1, geo.size.width - inset * 2)
@@ -514,6 +862,8 @@ struct BiroLiquidGlassTabBar: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(item.title)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
                 }
             }
@@ -546,7 +896,7 @@ struct BiroLiquidGlassTabBar: View {
                     }
             )
         }
-        .frame(maxWidth: 344, maxHeight: 58)
+        .frame(maxWidth: 378, maxHeight: 58)
         .frame(height: 58)
         .biroLiquidGlass(in: Capsule(), isDark: isDark, interactive: true)
         .padding(.horizontal, 18)

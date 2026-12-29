@@ -253,6 +253,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
       - name: Verify source and lock version
         run: python3 scripts/verify-build-version.py "$BIRO_VERSION"
       - name: Verify Xcode 26+ and Apple SDK
@@ -262,7 +263,14 @@ jobs:
           XCODE_MAJOR="$(xcodebuild -version | awk '/^Xcode /{split($2,a,"."); print a[1]}')"
           test "$XCODE_MAJOR" -ge 26
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip" -o "$RUNNER_TEMP/xcodegen.zip"
+            unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-pkg"
+            chmod +x "$RUNNER_TEMP/xcodegen-pkg/xcodegen/bin/xcodegen"
+            echo "$RUNNER_TEMP/xcodegen-pkg/xcodegen/bin" >> "$GITHUB_PATH"
+            "$RUNNER_TEMP/xcodegen-pkg/xcodegen/bin/xcodegen" --version
+          fi
       - name: Compile Rust core for physical iPhone/iPad ARM64
         run: |
           cargo build --locked --release --target aarch64-apple-ios -p biro-mobile-ffi

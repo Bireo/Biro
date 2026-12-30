@@ -803,6 +803,7 @@ class MainActivity : AppCompatActivity() {
         if (rendererTerminated || !::webView.isInitialized || isFinishing || isDestroyed) return
         val insets = insetsOpt ?: ViewCompat.getRootWindowInsets(rootContainer) ?: return
         val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+        val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val topDp = (bars.top / density).toInt()
         val botDp = (bars.bottom / density).toInt()
@@ -813,6 +814,7 @@ class MainActivity : AppCompatActivity() {
             if (document.documentElement) document.documentElement.style.setProperty('--safe-bottom','${botDp}px');
             if (document.documentElement) document.documentElement.style.setProperty('--safe-left','${leftDp}px');
             if (document.documentElement) document.documentElement.style.setProperty('--safe-right','${rightDp}px');
+            if (document.body) document.body.classList.toggle('ime-open', $imeVisible);
         """.trimIndent()
         webView.evaluateJavascript(js, null)
     }
@@ -844,7 +846,7 @@ class MainActivity : AppCompatActivity() {
                         isDarkTheme = nextDark
                         isPlayerOpen = playerOpen
                         if (!isPlayerOpen) playbackRunning = false
-                        val bgColor = if (isDarkTheme) Color.parseColor("#050608") else Color.parseColor("#F5F5F7")
+                        val bgColor = if (isDarkTheme) Color.parseColor("#000000") else Color.parseColor("#F2F2F7")
                         rootContainer.setBackgroundColor(bgColor)
                         webView.setBackgroundColor(bgColor)
                         applySystemBars(dark = isDarkTheme || isPlayerOpen, immersive = isPlayerOpen)

@@ -1,35 +1,68 @@
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-const swift=await readFile(new URL('../mobile/ios/BiroApp/LiquidGlass.swift',import.meta.url),'utf8');
-const root=await readFile(new URL('../mobile/ios/BiroApp/BiroApp.swift',import.meta.url),'utf8');
-const bridge=await readFile(new URL('../mobile/ios/BiroApp/BiroWebView.swift',import.meta.url),'utf8');
-const phone=swift.split('struct BiroLiquidGlassTabBar')[1];
-const ipad=swift.split('struct BiroIpadBottomGlassDock: View')[1]?.split('struct BiroJellyButtonStyle')[0];
-assert.ok(ipad, 'native iPad bottom dock implementation is required');
-test('iPhone six first-level destinations preserve the previous five order and route',()=>{
- const items=phone.match(/private let items[^=]+=\s*\[([\s\S]*?)\n    \]/)?.[1];assert.ok(items);
- assert.deepEqual([...items.matchAll(/\("([^"]+)",/g)].map(m=>m[1]),['home','all','ai_short_drama','calendar','library','profile']);
- assert.match(root,/BiroWebView\(url: url, isIpad: isIpad, bridgeState: bridgeState\)/);
- assert.doesNotMatch(root,/BiroNativeLiquidTabShell\(/);
- assert.match(root,/if bridgeState.serverUrl != nil && showNativeTabBar/);
- assert.match(bridge,/let nativeTabBar = !isIpad/);
- assert.match(phone,/onSelect\(items\[idx\]\.key\)/);
- assert.match(phone,/accessibilityAddTraits\(selected \? \.isSelected : \[\]\)/);
+
+const swift = await readFile(new URL('../mobile/ios/BiroApp/LiquidGlass.swift', import.meta.url), 'utf8');
+const root = await readFile(new URL('../mobile/ios/BiroApp/BiroApp.swift', import.meta.url), 'utf8');
+const bridge = await readFile(new URL('../mobile/ios/BiroApp/BiroWebView.swift', import.meta.url), 'utf8');
+const css = await readFile(new URL('../apps/cinema_web/mobile.css', import.meta.url), 'utf8');
+const mobileUi = await readFile(new URL('../apps/cinema_web/mobile-ui.js', import.meta.url), 'utf8');
+const html = await readFile(new URL('../apps/cinema_web/index.html', import.meta.url), 'utf8');
+
+const shell = swift.split('struct BiroNativeLiquidTabShell')[1]?.split('struct BiroIpadBottomGlassDock')[0];
+const ipad = swift.split('struct BiroIpadBottomGlassDock: View')[1];
+assert.ok(shell, 'native UITabBarController shell implementation is required');
+assert.ok(ipad, 'native iPadOS < 26 bottom dock implementation is required');
+
+test('iPhone uses genuine 5-tab native UITabBarController (Plan B) with zero More overflow and keyboard safety', () => {
+  const phoneItems = shell.match(/static let phoneTabs[^=]+=\s*\[([\s\S]*?)\n    \]/)?.[1];
+  assert.ok(phoneItems);
+  assert.deepEqual(
+    [...phoneItems.matchAll(/\("([^"]+)",/g)].map((m) => m[1]),
+    ['home', 'all', 'ai_short_drama', 'library', 'profile'],
+  );
+  assert.match(root, /BiroNativeLiquidTabShell\(/);
+  assert.match(root, /!keyboardVisible/);
+  assert.match(root, /!bridgeState\.pipActive/);
+  assert.match(root, /\.ignoresSafeArea\(\.keyboard,\s*edges:\s*\.bottom\)/);
+  assert.match(bridge, /let nativeTabBar = !isIpad/);
+  assert.match(bridge, /final class BiroOptimizedWebView: WKWebView/);
+  assert.match(bridge, /override var inputAccessoryView: UIView\?/);
+  assert.doesNotMatch(swift, /Color\.clear[\s\S]{0,160}\.glassEffect\(/);
 });
-test('six-button capsule remains at least 44pt per tap target on a 320pt phone',()=>{
- const max=Number(phone.match(/\.frame\(maxWidth: ([0-9]+), maxHeight: 58\)/)[1]);
- const outer=Number(phone.match(/\.padding\(\.horizontal, ([0-9]+)\)\s*\n\s*\}/)[1]);
- const inset=Number(phone.match(/let inset: CGFloat = ([0-9]+)/)[1]);
- assert.ok((Math.min(max,320-2*outer)-2*inset)/6>=44);
+
+test('iPadOS 26+ uses native Liquid Glass UITabBarController while iPadOS < 26 retains fixed bottom Dock', () => {
+  const ipadShellItems = shell.match(/static let ipadTabs[^=]+=\s*\[([\s\S]*?)\n    \]/)?.[1];
+  assert.ok(ipadShellItems);
+  assert.deepEqual(
+    [...ipadShellItems.matchAll(/\("([^"]+)",/g)].map((m) => m[1]),
+    ['home', 'all', 'ai_short_drama', 'movie', 'series', 'anime', 'variety', 'calendar', 'library'],
+  );
+  const ipadDockItems = ipad.match(/private let items[^=]+=\s*\[([\s\S]*?)\n    \]/)?.[1];
+  assert.ok(ipadDockItems);
+  assert.deepEqual(
+    [...ipadDockItems.matchAll(/\("([^"]+)",/g)].map((m) => m[1]),
+    ['home', 'all', 'ai_short_drama', 'movie', 'series', 'anime', 'variety', 'calendar', 'library'],
+  );
+  assert.match(root, /private var useNativeTabShell: Bool \{\s*!isIpad \|\| isLiquidGlassOS\s*\}/);
+  assert.match(root, /if bridgeState\.serverUrl != nil && showNativeIpadBottomDock \{\s*BiroIpadBottomGlassDock\(/);
+  assert.match(ipad, /let minItem = max\(44, min\(88, minimumItemWidth\)\)/);
+  assert.match(ipad, /if narrow \{\s*ScrollViewReader[\s\S]+?ScrollView\(\.horizontal, showsIndicators: false\)/);
+  assert.match(ipad, /accessibilityLabel\(item\.title\)/);
+  assert.match(ipad, /accessibilityAddTraits\(restingIndex == index \? \.isSelected : \[\]\)/);
+  assert.match(ipad, /if key != activeView \{ onSelect\(key\) \}/);
 });
-test('native iPad bottom dock preserves all routes, compact scroll and accessible selection',()=>{
- const items=ipad.match(/private let items[^=]+=\s*\[([\s\S]*?)\n    \]/)?.[1];assert.ok(items);
- assert.deepEqual([...items.matchAll(/\("([^"]+)",/g)].map(m=>m[1]),['home','all','ai_short_drama','movie','series','anime','variety','calendar','library']);
- assert.match(root,/if bridgeState\.serverUrl != nil && showNativeIpadNav\s*\{\s*BiroIpadBottomGlassDock\(/);
- assert.match(ipad,/let minItem = max\(44, min\(88, minimumItemWidth\)\)/);
- assert.match(ipad,/if narrow \{\s*ScrollViewReader[\s\S]+?ScrollView\(\.horizontal, showsIndicators: false\)/);
- assert.match(ipad,/accessibilityLabel\(item\.title\)/);
- assert.match(ipad,/accessibilityAddTraits\(restingIndex == index \? \.isSelected : \[\]\)/);
- assert.match(ipad,/if key != activeView \{ onSelect\(key\) \}/);
+
+test('mobile Web UI eliminates CSS backdrop-filter blur and keeps 5-tab fallback aligned with Plan B', () => {
+  assert.doesNotMatch(css, /backdrop-filter:\s*blur\(/);
+  const tabMatch = mobileUi.match(/const TAB_ORDER = \[([^\]]+)\]/);
+  assert.ok(tabMatch);
+  assert.deepEqual(
+    [...tabMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]),
+    ['home', 'all', 'ai_short_drama', 'library', 'profile'],
+  );
+  const htmlTabs = [...html.matchAll(/data-mtab="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(htmlTabs, ['home', 'all', 'ai_short_drama', 'library', 'profile']);
+  assert.doesNotMatch(mobileUi, /mobileAdvancedModeHtml\(\)/);
+  assert.doesNotMatch(mobileUi, /data-m-open-purify="1"/);
 });

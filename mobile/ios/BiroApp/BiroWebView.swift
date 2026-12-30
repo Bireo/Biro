@@ -73,7 +73,7 @@ final class BiroWebBridgeState: ObservableObject {
         guard pageLoadStatus == .ready else { return }
         var next = shell
         next.activeView = tab
-        next.activeTab = ["movie", "series", "anime", "variety"].contains(tab) ? "all" : (tab == "settings" ? "profile" : tab)
+        next.activeTab = ["movie", "series", "anime", "variety", "calendar"].contains(tab) ? "all" : (tab == "settings" ? "profile" : tab)
         if next != shell { shell = next }
         let escaped = tab.replacingOccurrences(of: "'", with: "")
         webView?.evaluateJavaScript("window.__biroNavigate && window.__biroNavigate('\(escaped)');", completionHandler: nil)
@@ -109,11 +109,24 @@ struct BiroWebView: UIViewRepresentable {
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
         let bg = bridgeState.isDarkTheme
-            ? UIColor(red: 0.02, green: 0.024, blue: 0.032, alpha: 1.0)
-            : UIColor(red: 0.96, green: 0.96, blue: 0.97, alpha: 1.0)
+            ? UIColor.black
+            : UIColor(red: 0.949, green: 0.949, blue: 0.969, alpha: 1.0)
         if uiView.backgroundColor?.isEqual(bg) != true { uiView.backgroundColor = bg }
         if uiView.scrollView.backgroundColor?.isEqual(bg) != true { uiView.scrollView.backgroundColor = bg }
         context.coordinator.refreshPlatformSignals()
+    }
+}
+
+/// WKWebView subclass that removes the 44pt default WebKit form accessory bar (`^ v ✓`)
+/// above the iOS keyboard, eliminating offscreen render overhead and reclaiming vertical space.
+final class BiroOptimizedWebView: WKWebView {
+    private final class EmptyAccessoryView: UIView {
+        override var intrinsicContentSize: CGSize { .zero }
+    }
+    private let emptyAccessory = EmptyAccessoryView(frame: .zero)
+
+    override var inputAccessoryView: UIView? {
+        emptyAccessory
     }
 }
 
@@ -134,11 +147,12 @@ enum BiroWebViewFactory {
         let liquidGlass = BiroLiquidGlassCapabilities.systemGlassAvailable
         let platformName = isIpad ? "ipados" : "ios"
         let nativeTabBar = !isIpad
-        // Both official iOS 26 glass and the older native Material Dock are real native navigation.
         let nativeIpadNav = isIpad
+        let nativeIpadBottomDock = isIpad && !liquidGlass
         let nativeIpadDockGlass = isIpad && liquidGlass
-        let nativeDetailBack = liquidGlass
-        let nativeSearchBtn = liquidGlass && !isIpad
+        // Content chrome uses clean iOS minimalist UI (no floating glass circles over WebView).
+        let nativeDetailBack = false
+        let nativeSearchBtn = false
         let nativePipSupported = BiroNativePipManager.shared.isSupported
 
         let initScript = """
@@ -174,7 +188,7 @@ enum BiroWebViewFactory {
             liquidGlass: \(liquidGlass ? "true" : "false"),
             nativeTabBar: \(nativeTabBar ? "true" : "false"),
             nativeIpadNav: \(nativeIpadNav ? "true" : "false"),
-            nativeIpadBottomDock: \(nativeIpadNav ? "true" : "false"),
+            nativeIpadBottomDock: \(nativeIpadBottomDock ? "true" : "false"),
             nativeIpadDockLiquidGlass: \(nativeIpadDockGlass ? "true" : "false"),
             nativeDetailBack: \(nativeDetailBack ? "true" : "false"),
             nativeSearchBtn: \(nativeSearchBtn ? "true" : "false"),
@@ -261,10 +275,10 @@ enum BiroWebViewFactory {
         config.userContentController.addUserScript(userScript)
         config.userContentController.add(coordinator, name: "biroBridge")
 
-        let webView = WKWebView(frame: .zero, configuration: config)
-        webView.isOpaque = false
-        webView.backgroundColor = UIColor(red: 0.02, green: 0.024, blue: 0.032, alpha: 1.0)
-        webView.scrollView.backgroundColor = webView.backgroundColor
+        let webView = BiroOptimizedWebView(frame: .zero, configuration: config)
+        webView.isOpaque = true
+        webView.backgroundColor = UIColor.black
+        webView.scrollView.backgroundColor = UIColor.black
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.bounces = true
         webView.scrollView.showsVerticalScrollIndicator = false

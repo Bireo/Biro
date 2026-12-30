@@ -864,14 +864,17 @@ async function apiPost(path, body, { timeoutMs = 25000, retries = 1, signal = nu
 
 function syncBodyModalLock() {
   const searchExpanded = state.searchPhase === 'expanded';
+  const onboardingOpen = isOnboardingGuideOpen();
   const anyOpen =
     searchExpanded ||
+    onboardingOpen ||
     ['#playerOverlay', '#castOverlay', '#sourcesModal', '#aiPacksModal'].some((id) => {
       const el = $(id);
       return el && !el.classList.contains('hidden');
     });
   document.documentElement.classList.toggle('modal-open', anyOpen);
   document.body.classList.toggle('modal-open', anyOpen);
+  document.body.classList.toggle('onboarding-open', onboardingOpen);
   document.body.classList.toggle('search-island-open',state.searchPhase!=='closed'&&state.searchPhase!=='closing');
   syncNativeShellState();
 }
@@ -2400,7 +2403,9 @@ function initSearchSuggestions() {
   const input = $('#searchInput'), container = $('#searchSuggest');
   if (!input || !container) return;
   searchSuggestContainer=container;
-  const searchBody=$('#searchBody');searchBody?.addEventListener('scroll',measureSearchPredictionSlot,{passive:true});
+  const searchBody=$('#searchBody');
+  searchBody?.addEventListener('scroll',measureSearchPredictionSlot,{passive:true});
+  searchBody?.addEventListener('touchstart',()=>{if(document.body.classList.contains('biro-mobile'))$('#searchInput')?.blur();},{passive:true});
   if(typeof ResizeObserver==='function'&&searchBody){
     const predictorResize=new ResizeObserver(()=>measureSearchPredictionSlot());predictorResize.observe(searchBody);
   }
@@ -4313,6 +4318,8 @@ function computeExpandedIslandRect() {
 let searchViewportFrame = 0;
 let searchViewportReleaseFrame = 0;
 function scheduleSearchViewportSync() {
+  // Phone uses full-screen CSS flex layout; zero visualViewport JS thrashing during IME animation.
+  if (document.body.classList.contains('biro-mobile')) return;
   if (searchViewportFrame || !['compact','expanded'].includes(state.searchPhase)) return;
   searchViewportFrame = requestAnimationFrame(() => {
     searchViewportFrame = 0;
@@ -4365,29 +4372,39 @@ function openSearchIsland(prefill = null) {
     state.searchLoading = false;
   }
 
+  const isPhoneSearch = document.body.classList.contains('biro-mobile');
   const alreadyOpen = state.searchPhase === 'compact' || state.searchPhase === 'expanded';
   if (!alreadyOpen) {
-    const origin = getSearchOriginRect();
-    const originRight = Math.max(12, window.innerWidth - origin.right);
-
     island.classList.remove('hidden', 'is-closing', 'is-expanded');
-    island.classList.add('is-morphing-origin');
     backdrop.classList.remove('hidden', 'is-closing', 'is-expanded');
-    // Pill hands off to the island: fades out in sync while the island morphs out of its exact bounds
-    trigger?.classList.add('island-origin-hidden');
+    if (isPhoneSearch) {
+      // Zero-reflow fullscreen slide/fade on phones: never force offsetWidth or animate layout rects.
+      island.style.top = '';
+      island.style.right = '';
+      island.style.width = '';
+      island.style.height = '';
+      island.style.borderRadius = '';
+      island.style.opacity = '';
+      island.classList.add('is-morphing-origin');
+      requestAnimationFrame(() => island.classList.remove('is-morphing-origin'));
+    } else {
+      const origin = getSearchOriginRect();
+      const originRight = Math.max(12, window.innerWidth - origin.right);
+      island.classList.add('is-morphing-origin');
+      trigger?.classList.add('island-origin-hidden');
 
-    applyIslandRect(island, {
-      top: origin.top,
-      right: originRight,
-      width: origin.width,
-      height: origin.height,
-      borderRadius: 999,
-      opacity: 0.92,
-    });
+      applyIslandRect(island, {
+        top: origin.top,
+        right: originRight,
+        width: origin.width,
+        height: origin.height,
+        borderRadius: 999,
+        opacity: 0.92,
+      });
 
-    // Force style flush so spring morph animates cleanly from exact Search pill bounds!
-    void island.offsetWidth;
-    island.classList.remove('is-morphing-origin');
+      void island.offsetWidth;
+      island.classList.remove('is-morphing-origin');
+    }
   }
 
   if (typeof prefill === 'string' && prefill.trim()) {
@@ -4403,7 +4420,9 @@ function openSearchIsland(prefill = null) {
   $('#searchTabsBar')?.classList.add('hidden');
   $('#clearSearchInputBtn')?.classList.toggle('hidden', !input.value.trim());
 
-  applyIslandRect(island, computeCompactIslandRect());
+  if (!isPhoneSearch) {
+    applyIslandRect(island, computeCompactIslandRect());
+  }
   syncBodyModalLock();
   renderSearchBody();
 
@@ -4503,31 +4522,32 @@ function closeSearchIsland() {
   searchViewportFrame = searchViewportReleaseFrame = 0;
   island.classList.remove('is-viewport-adjusting');
 
-  const origin = getSearchOriginRect();
-  const originRight = Math.max(12, window.innerWidth - origin.right);
-
+  const isPhoneSearch = document.body.classList.contains('biro-mobile');
   island.classList.add('is-closing');
   island.classList.remove('is-expanded');
   backdrop.classList.add('is-closing');
   backdrop.classList.remove('is-expanded');
 
-  // Exact reverse Dynamic Island morph smoothly back into the top-right Search button on PC, iPad & Phone!
-  applyIslandRect(island, {
-    top: origin.top,
-    right: originRight,
-    width: origin.width,
-    height: origin.height,
-    borderRadius: 999,
-    opacity: 0.55,
-  });
+  if (!isPhoneSearch) {
+    const origin = getSearchOriginRect();
+    const originRight = Math.max(12, window.innerWidth - origin.right);
+    applyIslandRect(island, {
+      top: origin.top,
+      right: originRight,
+      width: origin.width,
+      height: origin.height,
+      borderRadius: 999,
+      opacity: 0.55,
+    });
+  }
 
   syncBodyModalLock();
   const reducedMotion = searchIslandReducedMotion();
-  const exitDelay = reducedMotion ? 0 : 360;
+  const exitDelay = reducedMotion ? 0 : isPhoneSearch ? 180 : 360;
   // Pill fades back in while the island is still shrinking into it => seamless crossfade, no empty gap
   setTimeout(() => {
     if (state.searchPhase === 'closing') trigger?.classList.remove('island-origin-hidden');
-  }, reducedMotion ? 0 : 160);
+  }, reducedMotion ? 0 : isPhoneSearch ? 60 : 160);
   state.searchCloseTimer = setTimeout(() => {
     island.classList.add('hidden');
     island.classList.remove('is-closing', 'is-expanded', 'is-morphing-origin');
@@ -4904,7 +4924,7 @@ function renderSearchBody() {
       <section id="searchRecommendationRegion" class="island-rec-region" data-prediction-active="false">
         <div class="search-section-head" style="margin-bottom:8px">
           <span class="search-section-title" id="searchRecommendationTitle">热榜与个性随机精选</span>
-          <span id="searchRecommendationHint" style="font-size:11px;color:var(--text-tertiary)">Enter 展开全屏</span>
+          <span id="searchRecommendationHint" style="font-size:11px;color:var(--text-tertiary)">${isTouchMobileOrTablet() ? '' : 'Enter 展开全屏'}</span>
         </div>
         <div id="searchRecommendationSlot" class="island-rec-slot">
           <div id="searchIdlePicks" class="island-mini-list">
@@ -6693,6 +6713,8 @@ function mobileScrollChoreoTargets(){
 }
 function runScrollChoreography() {
   scrollChoreoRaf = 0;
+  // Skip per-frame JS scroll parallax on phones to keep WebView scrolling locked at 60-120fps.
+  if (document.body.classList.contains('biro-mobile')) return;
   const reduced = Boolean(state.settings.reducedMotion||window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
   const vh = window.innerHeight || 900;
   const sy = window.scrollY || 0;
@@ -12853,23 +12875,31 @@ function applyEnhancementPipeline() {
     return;
   }
 
-  pushConfigToWebgl(enh);
+  const touchCssColorOnly = isTouchPlayerShell() && (enh.super_res || 'off') === 'off' && (enh.interp || 'off') === 'off' && enh.split_compare_ratio == null;
+  pushConfigToWebgl(touchCssColorOnly ? { ...enh, lut: 'none' } : enh);
+  applyPlayerBrightness(state.player.brightnessPct ?? 100);
   const useGl = webgl.active && webgl.needsWebGL();
   // Renderer owns reveal after a fresh successful final draw; the app may only hide.
   if (!useGl) webglCanvas.style.opacity = '0';
   // Keep lightweight RAF/detector alive whenever letterbox/OCR/manual purification is enabled (canvas stays opacity:0 when idle!)
   const pur = enh.purify || {};
   const hasPurifyWatch =
-    pur.clean_letterbox_ads !== false ||
-    (pur.watermark_mode && pur.watermark_mode !== 'off') ||
-    (pur.fallback_rois?.length || 0) > 0;
+    !isTouchPlayerShell() &&
+    (pur.clean_letterbox_ads !== false ||
+      (pur.watermark_mode && pur.watermark_mode !== 'off') ||
+      (pur.fallback_rois?.length || 0) > 0);
   const needLoop = useGl || (webgl.active && hasPurifyWatch);
   if (needLoop && state.player.open) webgl.start();
 
-  syncPurifyLookaheadLifecycle();
-  syncPurifyOcrAtCurrentTime(videoEl.currentTime || 0, { allowLiveProbe: false });
+  if (!isTouchPlayerShell()) {
+    syncPurifyLookaheadLifecycle();
+    syncPurifyOcrAtCurrentTime(videoEl.currentTime || 0, { allowLiveProbe: false });
+  }
 
-  audioDsp.setProfile(enh.audio_dsp || 'native');
+  // Avoid WebKit Bug #180696 (createMediaElementSource bypasses/silences iOS native HLS audio).
+  if (!state.platform?.isIos) {
+    audioDsp.setProfile(enh.audio_dsp || 'native');
+  }
 
   const splitActive = enh.split_compare_ratio != null;
   $('#splitCompareLayer')?.classList.toggle('hidden', !splitActive);
@@ -15742,7 +15772,33 @@ async function toggleCinemaPip() {
     if (ok) return;
   }
   try {
-    // 2A. Native iOS / iPadOS AVKit.AVPictureInPictureController bridge (works reliably for HLS/MP4 & local proxy streams!)
+    // 2A. Prefer WebKit inline PiP first when video is already buffered inline without WebGL:
+    //     shares the active AVPlayer buffer for 0ms startup (no 3s cold re-buffer / seek stall).
+    const canInlineWebkitPip = Boolean(
+      videoEl &&
+      !webgl?.active &&
+      videoEl.readyState >= 2 &&
+      typeof videoEl.webkitSetPresentationMode === 'function' &&
+      (!videoEl.webkitSupportsPresentationMode || videoEl.webkitSupportsPresentationMode('picture-in-picture'))
+    );
+    if (canInlineWebkitPip) {
+      closeMobileSheet();
+      const curMode = videoEl.webkitPresentationMode;
+      if (curMode === 'picture-in-picture') {
+        videoEl.webkitSetPresentationMode('inline');
+        return;
+      }
+      videoEl.disablePictureInPicture = false;
+      videoEl.setAttribute('playsinline', '');
+      videoEl.setAttribute('webkit-playsinline', '');
+      if (videoEl.paused) {
+        await videoEl.play().catch(() => {});
+      }
+      videoEl.webkitSetPresentationMode('picture-in-picture');
+      return;
+    }
+
+    // 2B. Native iOS / iPadOS AVKit.AVPictureInPictureController fallback (when WebGL is active or inline PiP unavailable)
     if (typeof window.__BIRO_NATIVE__?.enterIosPip === 'function' && window.__BIRO_NATIVE__?.iosNativePip) {
       const rawSrc = playbackSession.adTimeline ? currentActiveSource()?.stream?._resolvedRawProxyUrl : (state.player.activeStreamUrl || videoEl?.currentSrc || videoEl?.src || '');
       if (rawSrc) {
@@ -16756,14 +16812,25 @@ function showNativeBrightnessOsd(offset) {
   brightnessOsdTimer=setTimeout(()=>osd?.classList.remove('is-visible'),900);
 }
 
+function getMobileCssColorFilter() {
+  if (!isTouchPlayerShell()) return '';
+  if (webgl.active && webgl.needsWebGL()) return '';
+  const lut = state.player.enhancement?.lut || 'none';
+  if (lut === 'cinema_vivid') return 'contrast(1.10) saturate(1.28)';
+  if (lut === 'anime_clear') return 'contrast(1.06) saturate(1.36) brightness(1.03)';
+  if (lut === 'night_warm') return 'sepia(0.28) saturate(0.95) brightness(0.96)';
+  return '';
+}
+
 function applyPlayerBrightness(pct) {
   const clamped=clampPlayerBrightness(pct);
   state.player.brightnessPct=clamped;
-  const f=clamped===100?'':`brightness(${(clamped/100).toFixed(2)})`;
-  // One state for native HTML video, WebGL and WebCodecs software surfaces.
-  // Apply even to hidden software layers so an engine switch preserves it.
-  for(const el of [videoEl,webglCanvas,webcodecsCanvas]){
-    if(el&&el.style.filter!==f)el.style.filter=f;
+  const brightPart=clamped===100?'':`brightness(${(clamped/100).toFixed(2)})`;
+  const colorPart=getMobileCssColorFilter();
+  const videoFilter=[brightPart,colorPart].filter(Boolean).join(' ');
+  if(videoEl&&videoEl.style.filter!==videoFilter)videoEl.style.filter=videoFilter;
+  for(const el of [webglCanvas,webcodecsCanvas]){
+    if(el&&el.style.filter!==brightPart)el.style.filter=brightPart;
   }
   syncPlayerBrightnessUi();
   return clamped;
@@ -19680,7 +19747,7 @@ async function refreshDiscoverCatalog(force = false) {
 
 // ==================== Cross-Platform Mobile / iPad / iOS 26 Liquid Glass Bridge ====================
 
-const MOBILE_TAB_ORDER = ['home', 'all', AI_SHORT_VIEW, 'calendar', 'library', 'profile'];
+const MOBILE_TAB_ORDER = ['home', 'all', AI_SHORT_VIEW, 'library', 'profile'];
 
 function isTouchMobileOrTablet() {
   return (
@@ -19851,7 +19918,7 @@ function applyPlatformClasses() {
 }
 
 function mapViewToMobileTab(view) {
-  if (view === 'movie' || view === 'series' || view === 'anime' || view === 'variety' || view === 'all') {
+  if (view === 'movie' || view === 'series' || view === 'anime' || view === 'variety' || view === 'calendar' || view === 'all') {
     return 'all';
   }
   if (view === 'settings') return 'profile';
@@ -19871,6 +19938,7 @@ function syncNativeShellState() {
   _nativeSyncRaf = requestAnimationFrame(() => {
     _nativeSyncRaf = 0;
     const modalOpen =
+      isOnboardingGuideOpen() ||
       document.body.classList.contains('modal-open') ||
       Boolean(document.querySelector('.hub-modal-backdrop.open, .modal-backdrop:not(.hidden)'));
     const payload = {
@@ -20045,7 +20113,7 @@ function initPlatformBridge() {
           subDelay: Number(sub.delaySec || 0),
           audioTracks: aud.audioTracks || [],
           activeAudio: aud.activeAudioId != null ? String(aud.activeAudioId) : '0',
-          audioHint: ['verifying','probing','busy'].includes(aud.probeState)?'安全核验轨道中…':aud.probeState==='unavailable'?'可信扩展尚未就绪':aud.probeState==='failed'?'轨道检测未确认':aud.audioTracks?.length?aud.audioTracks.length+' 条实际音轨':'实际默认轨',
+          audioHint: ['verifying','probing','busy'].includes(aud.probeState)?'核验音轨中…':aud.probeState==='unavailable'?(isTouchMobileOrTablet()?'默认原声':'可信扩展尚未就绪'):aud.probeState==='failed'?'默认原声':aud.audioTracks?.length?aud.audioTracks.length+' 条音轨':'默认原声',
         };
       },
       selectSubtitle: async (id) => { const target=id==='-1'?'off':String(id);const manual=noteManualTrackSelection('subtitle',target);clearTrackSubtitleRestore();const result=await subtitleCtrl.selectTrack(target,activeStreamProxyTokenPrefix);acknowledgeManualTrackPreference(manual,subtitleCtrl.getState()?.activeTrackId);return result; },
@@ -20246,6 +20314,7 @@ async function init() {
   initOnboardingGuide({
     getView: () => state.view,
     isPlayerOpen: () => Boolean(state.player.open),
+    onToggle: () => syncBodyModalLock(),
     goHome: () => setView('home'),
     openProfile: (subpage) => openProfilePage(subpage || null, { pushNav: false, fast: true }),
     closeSubpage: () => closeHubSheet({ rerender: true }),

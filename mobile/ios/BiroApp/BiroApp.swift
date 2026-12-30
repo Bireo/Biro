@@ -96,35 +96,57 @@ struct BiroRootView: View {
         BiroLiquidGlassCapabilities.systemGlassAvailable
     }
 
+    private var useNativeTabShell: Bool {
+        !isIpad || isLiquidGlassOS
+    }
+
     private var showNativeTabBar: Bool {
-        bridgeState.pageLoadStatus == .ready && !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+        bridgeState.pageLoadStatus == .ready
+            && !keyboardVisible
+            && !bridgeState.playerOpen
+            && !bridgeState.pipActive
+            && !bridgeState.detailOpen
+            && !bridgeState.searchOpen
+            && !bridgeState.modalOpen
     }
 
-    private var showNativeSearchBtn: Bool {
-        bridgeState.pageLoadStatus == .ready && isLiquidGlassOS && !isIpad && !bridgeState.playerOpen && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
-    }
-
-    private var showNativeIpadNav: Bool {
-        bridgeState.pageLoadStatus == .ready && isIpad && !keyboardVisible && !bridgeState.playerOpen && !bridgeState.pipActive && !bridgeState.detailOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
-    }
-
-    private var showNativeDetailBack: Bool {
-        bridgeState.pageLoadStatus == .ready && isLiquidGlassOS && bridgeState.detailOpen && !bridgeState.playerOpen && !bridgeState.searchOpen && !bridgeState.modalOpen
+    private var showNativeIpadBottomDock: Bool {
+        bridgeState.pageLoadStatus == .ready
+            && isIpad
+            && !isLiquidGlassOS
+            && !keyboardVisible
+            && !bridgeState.playerOpen
+            && !bridgeState.pipActive
+            && !bridgeState.detailOpen
+            && !bridgeState.searchOpen
+            && !bridgeState.modalOpen
     }
 
     var body: some View {
         ZStack(alignment: .bottom) {
             (bridgeState.isDarkTheme
-                ? Color(red: 0.02, green: 0.024, blue: 0.032)
-                : Color(red: 0.96, green: 0.96, blue: 0.97))
+                ? Color.black
+                : Color(red: 0.949, green: 0.949, blue: 0.969))
                 .ignoresSafeArea()
 
             if let url = bridgeState.serverUrl {
-                // Keep one persistent web view on all iPhone generations. UITabBarController
-                // moves a sixth top-level destination into More; the existing SwiftUI glass
-                // capsule exposes all six directly (using the system glassEffect on iOS 26+).
-                BiroWebView(url: url, isIpad: isIpad, bridgeState: bridgeState)
+                if useNativeTabShell {
+                    // Authentic Apple UITabBarController hosting ONE persistent WKWebView:
+                    // - iOS 26+ iPhone: genuine 5-tab system Liquid Glass floating capsule (no More overflow)
+                    // - iPadOS 26+ iPad: genuine system Liquid Glass floating top TabBar
+                    // - iOS 16–18 iPhone: clean native Apple minimalist UITabBar
+                    BiroNativeLiquidTabShell(
+                        url: url,
+                        isIpad: isIpad,
+                        bridgeState: bridgeState,
+                        showTabBar: showNativeTabBar
+                    )
                     .ignoresSafeArea()
+                } else {
+                    // iPadOS < 26 retains the clean native bottom Dock over one persistent WKWebView.
+                    BiroWebView(url: url, isIpad: isIpad, bridgeState: bridgeState)
+                        .ignoresSafeArea()
+                }
                 // This blocking native overlay exists only before a usable DOM or after renderer loss.
                 // Catalog, navigation and playback loading never rebuild WKWebView or add another spinner.
                 if bridgeState.pageLoadStatus != .ready {
@@ -178,55 +200,19 @@ struct BiroRootView: View {
                 }
             }
 
-            ZStack(alignment: .bottom) {
-                // Six first-level destinations remain visible; never hide AI shorts in More.
-                if bridgeState.serverUrl != nil && showNativeTabBar {
-                    BiroLiquidGlassTabBar(
-                        activeTab: bridgeState.activeTab,
-                        isDark: bridgeState.isDarkTheme
-                    ) { targetTab in
-                        bridgeState.navigateTo(targetTab)
-                    }
-                    .padding(.bottom, 6)
-                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+            if bridgeState.serverUrl != nil && showNativeIpadBottomDock {
+                BiroIpadBottomGlassDock(
+                    activeView: bridgeState.activeView,
+                    isDark: bridgeState.isDarkTheme
+                ) { targetView in
+                    bridgeState.navigateTo(targetView)
                 }
-                if bridgeState.serverUrl != nil && showNativeIpadNav {
-                    BiroIpadBottomGlassDock(
-                        activeView: bridgeState.activeView,
-                        isDark: bridgeState.isDarkTheme
-                    ) { targetView in
-                        bridgeState.navigateTo(targetView)
-                    }
-                    // This child respects the SwiftUI bottom safe area (Home
-                    // indicator); only the persistent web content ignores it.
-                    .padding(.bottom, 6)
-                    .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: showNativeTabBar)
-            .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.88), value: showNativeIpadNav)
-        }
-        // Tight safe-area overlays for native iOS / iPadOS 26+ floating glass controls (never block touches elsewhere)
-        .overlay(alignment: .topLeading) {
-            if bridgeState.serverUrl != nil && showNativeDetailBack {
-                BiroGlassBackCircleButton(isDark: bridgeState.isDarkTheme) {
-                    bridgeState.goBack()
-                }
-                .padding(.leading, isIpad ? 22 : 14)
-                .padding(.top, isIpad ? 12 : 8)
-                .transition(.scale(scale: 0.85).combined(with: .opacity))
+                .padding(.bottom, 6)
+                .transition(reduceMotion ? .identity : .move(edge: .bottom).combined(with: .opacity))
+                .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.88), value: showNativeIpadBottomDock)
             }
         }
-        .overlay(alignment: .topTrailing) {
-            if bridgeState.serverUrl != nil && showNativeSearchBtn {
-                BiroGlassSearchCircleButton(isDark: bridgeState.isDarkTheme) {
-                    bridgeState.openSearch()
-                }
-                .padding(.trailing, 14)
-                .padding(.top, 8)
-                .transition(.scale(scale: 0.85).combined(with: .opacity))
-            }
-        }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .statusBarHidden(bridgeState.playerOpen)
         .biroPersistentSystemOverlaysHidden(bridgeState.playerOpen)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in

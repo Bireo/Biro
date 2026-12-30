@@ -34,7 +34,66 @@ function getVisibleTarget(selectors) {
   return null;
 }
 
+function isTouchMobileGuide() {
+  return (
+    document.body.classList.contains('biro-mobile') ||
+    document.body.classList.contains('biro-ipad') ||
+    Boolean(window.__BIRO_NATIVE__?.platform)
+  );
+}
+
 function buildSteps({ sourceOnly = false } = {}) {
+  if (isTouchMobileGuide()) {
+    const mobileSteps = [
+      {
+        id: 'welcome',
+        badge: '快速上手',
+        title: '欢迎来到 Biro 影院',
+        desc: '底部导航可快速切换发现、分类、AI 短剧、片库与我的，点击右上角放大镜随时全局搜片。',
+        tips: [
+          '支持深色 / 浅色外观自适应，专注清爽流畅观影',
+          '随时可点「跳过」，之后可在「我的」顶部再次打开本引导',
+        ],
+        selectors: ['#openSearchBtn', '.top-nav'],
+        prepare: async (ctx) => {
+          if (ctx.getView?.() !== 'home') ctx.goHome?.();
+        },
+      },
+      {
+        id: 'source-overview',
+        badge: '片源配置',
+        title: '自由接入你的影视来源',
+        desc: '在「我的」页面中可按需组合多种移动端可用片源：',
+        tips: [
+          '在线影视源：一键同步健康站，或导入 JSON / MacCMS 订阅',
+          '网盘 4K 直链：接入 PanSou 与夸克 / 阿里等网盘',
+          '媒体服务器：连接 Emby / Jellyfin、WebDAV / AList 私人片库',
+          '扩展源：安装 Stremio 插件拓展 4K 片源',
+        ],
+        selectors: ['#profilePageShell .biro-list-group', '#profilePageShell'],
+        prepare: async (ctx) => {
+          await ctx.openProfile?.(null);
+        },
+      },
+      {
+        id: 'ready-to-watch',
+        badge: '准备就绪',
+        title: '一切就绪，开始观影',
+        desc: '进入任意影片即可播放，横竖屏均支持手势拖动进度、调节色彩与倍速。',
+        tips: [
+          '横屏播放时点击右下角菜单可切换选集、线路、色彩与画面比例',
+          '如需再次查看指南，随时在「我的」页面点击「使用引导」',
+        ],
+        selectors: ['#openSearchBtn', '.top-nav'],
+        prepare: async (ctx) => {
+          ctx.closeSubpage?.();
+          if (!sourceOnly) ctx.goHome?.();
+        },
+      },
+    ];
+    return sourceOnly ? mobileSteps.slice(1) : mobileSteps;
+  }
+
   const fullSteps = [
     {
       id: 'welcome',
@@ -336,6 +395,9 @@ export async function openOnboardingGuide({ sourceOnly = false, startStep = 0 } 
   if (!guideCtx) return false;
   activeSteps = buildSteps({ sourceOnly });
   ensureDom();
+  guideOpen = true;
+  document.body.classList.add('onboarding-open');
+  guideCtx?.onToggle?.(true);
   await goToStep(startStep);
   return true;
 }
@@ -357,10 +419,12 @@ export function closeOnboardingGuide({ markDone = true } = {}) {
   stepSeq++;
   guideOpen = false;
   clearTimeout(repositionTimer);
+  document.body.classList.remove('onboarding-open');
   if (rootEl) {
     rootEl.classList.add('hidden');
     rootEl.classList.remove('has-target');
   }
+  guideCtx?.onToggle?.(false);
   if (markDone) {
     persistOnboardingSeen();
   }

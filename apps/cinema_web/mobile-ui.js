@@ -13,7 +13,7 @@ import { playbackEvidence } from './player-runtime-ui.js';
 import { formatSourceQuality } from './source-evidence-ui.js';
 import { selectMobileEpisodeGroup,episodeIdentity,resolveEpisodeIndex,episodeDisplayLabel } from './player-episode-groups.js';
 
-const TAB_ORDER = ['home', 'all', 'ai_short_drama', 'calendar', 'library', 'profile'];
+const TAB_ORDER = ['home', 'all', 'ai_short_drama', 'library', 'profile'];
 
 let ctx = null;
 let activePopoverKind = null; // 'hero' | 'speed' | 'lines' | 'episodes' | 'quality' | 'more' | 'decode' | 'tracks'
@@ -63,24 +63,8 @@ function isPhonePortrait() {
   );
 }
 
-/* ==================== Dynamic Touch Specular Highlight (Imitation Liquid Glass) ==================== */
-function bindLiquidSpecularTracking() {
-  document.addEventListener(
-    'pointermove',
-    (e) => {
-      if (!document.body.classList.contains('imitation-glass')) return;
-      const target = e.target?.closest?.('.mobile-tab-bar, .m-popover, .lg-surface');
-      if (!target) return;
-      const rect = target.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      const px = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
-      const py = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
-      target.style.setProperty('--lg-x', `${px.toFixed(1)}%`);
-      target.style.setProperty('--lg-y', `${py.toFixed(1)}%`);
-    },
-    { passive: true }
-  );
-}
+/* Specular pointermove tracking removed on mobile/iPad (eliminated forced reflow per move) */
+function bindLiquidSpecularTracking() {}
 
 let lastRenderedTabIdx = 0;
 
@@ -401,6 +385,7 @@ export function closeMobileSheet() {
     pop.setAttribute('aria-hidden','true');
     pop.classList.remove('is-open');
   }
+  document.body.classList.remove('m-popover-open');
   $('#mobilePopoverLayer')?.classList.remove('is-open');
   if (ctx?.state?.player?.open) ctx.bumpHud?.();
 }
@@ -417,6 +402,7 @@ function openFloatingPopover(kind, anchorEl, html, { width = 248, prefer = 'abov
   activePopoverLayout = { width, prefer, kind };
   pop.innerHTML = html;
   positionPopover(pop, anchorEl, activePopoverLayout);
+  document.body.classList.add('m-popover-open');
   $('#mobilePopoverLayer')?.classList.add('is-open');
   const layout = activePopoverLayout;
   requestAnimationFrame(() => {
@@ -763,59 +749,10 @@ function getMobileAdvancedMode(field,key) {
   }catch{}
   return {enabled:false,selected:false,pending:false,retryable:false,reason:'等待能力检测'};
 }
-function mobileAdvancedSummary() {
-  const parts=[];
-  for(const [field,options] of Object.entries(MOBILE_ADVANCED_MODES)){
-    for(const [key,label] of options){
-      const s=getMobileAdvancedMode(field,key);
-      if(s.pending)parts.push(label+' · 切换中');
-      else if(s.selected)parts.push(label+(s.enabled?' · 已请求':' · 不可用'));
-    }
-  }
-  return parts.join(' / ')||'等待能力检测';
-}
-function mobileAdvancedRow(field,id,label,attribute) {
-  return `<div class="m-pop-label"><span>${label}</span></div>
-    <div class="m-pop-chips" id="${id}" role="group" aria-label="${label}">${MOBILE_ADVANCED_MODES[field].map(([key,name])=>{
-      const s=getMobileAdvancedMode(field,key);
-      const hint=s.pending?'切换中':s.enabled?'请求 '+name:s.reason;
-      return `<button class="m-chip ${s.selected?'active':''}" type="button" data-${attribute}="${key}" aria-pressed="${s.selected}" aria-disabled="${!s.enabled||s.pending}" ${!s.enabled||s.pending?'disabled':''} aria-label="${esc(name+'：'+hint)}" title="${esc(hint)}">${name}</button>`;
-    }).join('')}</div>`;
-}
 function canRetryMobileAdvancedModes() {
-  return typeof ctx?.retryAdvancedModes==='function'&&Object.entries(MOBILE_ADVANCED_MODES)
-    .some(([field,opts])=>opts.some(([key])=>getMobileAdvancedMode(field,key).retryable));
+  return false;
 }
-function mobileAdvancedModeHtml() {
-  return `<details class="m-runtime-evidence" id="mobileAdvancedEngine">
-    <summary>引擎微调</summary>
-    ${mobileAdvancedRow('super_res','mobileAdvancedSrModeRow','超分算法','m-sr-mode')}
-    ${mobileAdvancedRow('interp','mobileAdvancedInterpModeRow','插帧算法','m-interp-mode')}
-    <div class="m-pop-hint" data-mobile-advanced-status role="status">${esc(mobileAdvancedSummary())}</div>
-    <div data-mobile-advanced-retry-row ${canRetryMobileAdvancedModes()?'':'hidden'}><button class="m-chip" type="button" data-m-advanced-retry>重新检测</button></div>
-  </details>`;
-}
-function updateMobileAdvancedModes(pop) {
-  for(const [field,attr] of [['super_res','data-m-sr-mode'],['interp','data-m-interp-mode']]){
-    for(const b of pop.querySelectorAll('['+attr+']')){
-      const key=b.getAttribute(attr);
-      const label=MOBILE_ADVANCED_MODES[field].find(([id])=>id===key)?.[1];
-      if(!label)continue;
-      const s=getMobileAdvancedMode(field,key);
-      const hint=s.pending?'切换中':s.enabled?'请求 '+label:s.reason;
-      b.classList.toggle('active',s.selected);
-      const disabled=!s.enabled||s.pending;if(b.disabled!==disabled)b.disabled=disabled;
-      for(const [name,value] of [['aria-pressed',String(s.selected)],['aria-disabled',String(!s.enabled||s.pending)],['aria-label',label+'：'+hint],['title',hint]]) {
-        if(b.getAttribute(name)!==value)b.setAttribute(name,value);
-      }
-    }
-  }
-  const retryRow=pop.querySelector('[data-mobile-advanced-retry-row]');
-  if(retryRow)retryRow.hidden=!canRetryMobileAdvancedModes();
-  const status=pop.querySelector('[data-mobile-advanced-status]');
-  const value=mobileAdvancedSummary();
-  if(status&&status.textContent!==value)status.textContent=value;
-}
+function updateMobileAdvancedModes() {}
 
 function getMobileQualityRequestHint(srKey) {
   const key=ctx?.state?.player?.enhancement?.super_res||srKey;
@@ -830,33 +767,28 @@ function mobileTouchSrButton(val,label,selectedKey) {
   return `<button class="m-chip ${selectedKey===val?'active':''}" type="button" data-m-sr="${val}" aria-pressed="${selectedKey===val}" aria-disabled="${disabled}" ${disabled?'disabled':''} aria-label="${esc(label+'：'+hint)}" title="${esc(hint)}">${esc(label)}</button>`;
 }
 
+function isIosTouchShell() {
+  return document.body.classList.contains('platform-ios') || window.__BIRO_NATIVE__?.platform === 'ios' || window.__BIRO_NATIVE__?.platform === 'ipados';
+}
+
 function buildQualityPopoverHtml() {
   if (!ctx) return '';
   const enh = ctx.state.player.enhancement || {};
   const isIpad = isIpadShell();
+  const isIos = isIosTouchShell();
   const srKey = getTouchSrKey(enh.super_res);
   const audioKey = enh.audio_dsp || 'native';
   const splitOn = enh.split_compare_ratio != null;
-
-  const srOpts = isIpad
-    ? [
-        ['off', '关闭'],
-        ['fsr_easu', 'FSR'],
-        ['anime4k_medium', '影院超分'],
-      ]
-    : [
-        ['off', '关闭'],
-        ['fsr_easu', 'FSR'],
-      ];
-
-  const srHint=getMobileQualityRequestHint(srKey);
+  const fsrState = getMobileAdvancedMode('super_res', 'fsr_easu');
+  const showFsrRow = fsrState.enabled || srKey === 'fsr_easu';
+  const srHint = showFsrRow ? getMobileQualityRequestHint(srKey) : (fsrState.reason || '原画直出');
 
   return `
     <div class="m-pop-scroll">
       <div class="m-pop-top-bar">
-        <span class="m-pop-title">画质与音效</span>
+        <span class="m-pop-title">${isIos ? '画质与画面' : '画质与音效'}</span>
         ${
-          isIpad
+          isIpad && showFsrRow
             ? `<label class="m-pop-inline-switch">
                 <span>原画对比</span>
                 <span class="ios-switch sm"><input type="checkbox" data-m-toggle="split_compare" ${splitOn ? 'checked' : ''} /><i></i></span>
@@ -865,15 +797,15 @@ function buildQualityPopoverHtml() {
         }
       </div>
 
-      <div class="m-pop-label"><span>${isIpad ? '画质增强' : '清晰度'}</span>${isIpad ? `<span class="m-pop-hint" data-m-quality-request>${esc(srHint)}</span>` : ''}</div>
-      <div class="m-pop-chips">
-        ${srOpts
-          .map(
-            ([val, lbl]) =>
-              mobileTouchSrButton(val,lbl,srKey)
-          )
-          .join('')}
-      </div>
+      ${
+        showFsrRow
+          ? `<div class="m-pop-label"><span>清晰度</span></div>
+             <div class="m-pop-chips">
+               ${mobileTouchSrButton('off', '原画', srKey)}
+               ${mobileTouchSrButton('fsr_easu', 'FSR', srKey)}
+             </div>`
+          : ''
+      }
 
       <div class="m-pop-label"><span>画面色彩</span></div>
       <div class="m-pop-chips">
@@ -885,30 +817,33 @@ function buildQualityPopoverHtml() {
         ]
           .map(
             ([val, lbl]) =>
-              `<button class="m-chip ${enh.lut === val ? 'active' : ''}" type="button" data-m-lut="${val}" aria-pressed="${enh.lut===val}">${lbl}</button>`
+              `<button class="m-chip ${(enh.lut || 'none') === val ? 'active' : ''}" type="button" data-m-lut="${val}" aria-pressed="${(enh.lut || 'none')===val}">${lbl}</button>`
           )
           .join('')}
       </div>
 
-      <div class="m-pop-label"><span>影院音效</span></div>
-      <div class="m-pop-chips">
-        ${[
-          ['native', '原声'],
-          ['spatial_hrtf', '环绕'],
-          ['night_dialogue_boost', '人声'],
-        ]
-          .map(
-            ([val, lbl]) =>
-              `<button class="m-chip ${audioKey === val ? 'active' : ''}" type="button" data-m-audio-dsp="${val}" aria-pressed="${audioKey===val}">${lbl}</button>`
-          )
-          .join('')}
-      </div>
+      ${
+        isIos
+          ? ''
+          : `<div class="m-pop-label"><span>影院音效</span></div>
+             <div class="m-pop-chips">
+               ${[
+                 ['native', '原声'],
+                 ['spatial_hrtf', '环绕'],
+                 ['night_dialogue_boost', '人声'],
+               ]
+                 .map(
+                   ([val, lbl]) =>
+                     `<button class="m-chip ${audioKey === val ? 'active' : ''}" type="button" data-m-audio-dsp="${val}" aria-pressed="${audioKey===val}">${lbl}</button>`
+                 )
+                 .join('')}
+             </div>`
+      }
 
       <div class="m-pop-label"><span>画面比例</span></div>
       <div class="m-pop-chips">
         ${[['contain','适应','等比完整'],['cover','填充','等比裁切'],['fill','铺满','拉伸画面']].map(([mode,label,hint])=>`<button class="m-chip ${getMobileVideoFitMode()===mode?'active':''}" type="button" data-m-fit="${mode}" aria-pressed="${getMobileVideoFitMode()===mode}" aria-label="${label}：${hint}">${label}</button>`).join('')}
       </div>
-      ${mobileAdvancedModeHtml()}
       ${mobileEvidenceHtml()}
     </div>
   `;
@@ -1014,10 +949,6 @@ function buildMorePopoverHtml() {
       </div>
 
       <div class="m-settings-group">
-        <button class="m-nav-row" type="button" data-m-open-purify="1">
-          <span class="m-nav-row-title">画面净化<span class="m-purify-dot" data-m-more-purify-dot${wmActive || roiCnt > 0 ? '' : ' hidden'}></span></span>
-          <span class="m-nav-row-val" data-m-more-summary="purify">${esc(purifySummary)} ›</span>
-        </button>
         <button class="m-nav-row" type="button" data-m-open-decode="1">
           <span class="m-nav-row-title">解码与引擎</span>
           <span class="m-nav-row-val" data-m-more-summary="decode">${esc(decodeSummary)} ›</span>
@@ -1049,13 +980,17 @@ function buildMorePopoverHtml() {
       </div>
 
       <div class="m-settings-group" style="margin-top:10px">
-        <div class="m-pop-row">
-          <div>
-            <div>音量增强 150%</div>
-            <div class="m-pop-hint">人声与响度动态防破音</div>
-          </div>
-          <label class="ios-switch sm"><input type="checkbox" data-m-toggle="vol_boost" ${s.player.volumeBoostOn ? 'checked' : ''} /><i></i></label>
-        </div>
+        ${
+          isIosTouchShell()
+            ? ''
+            : `<div class="m-pop-row">
+                 <div>
+                   <div>音量增强 150%</div>
+                   <div class="m-pop-hint">人声与响度动态防破音</div>
+                 </div>
+                 <label class="ios-switch sm"><input type="checkbox" data-m-toggle="vol_boost" ${s.player.volumeBoostOn ? 'checked' : ''} /><i></i></label>
+               </div>`
+        }
 
         <div class="m-pop-row">
           <div>
@@ -1449,23 +1384,24 @@ function buildDecodePopoverHtml() {
   const badge = (label, c) => {
     const exactEstimate=c?.evidence==='media-capabilities-estimate'&&c.width===3840&&c.height===2160&&c.bitrate===25000000&&c.framerate===60;
     const predictedEfficient=exactEstimate&&c.configurationSupported===true&&c.supported===true&&c.smooth===true&&c.powerEfficient===true;
-    const mark=!c?'未探测':exactEstimate&&c.configurationSupported===false?'该配置不支持':c.supported!==true?'未确认':predictedEfficient?'支持·预测高效':c.evidence==='mime-only'?'格式支持':exactEstimate&&c.configurationSupported===true&&c.smooth===false?'支持·预测不顺':'支持·待实测';
-    const cls=predictedEfficient?'active':'';
+    const mark=!c?'未探测':exactEstimate&&c.configurationSupported===false?'不支持':c.supported!==true?'未确认':predictedEfficient?'高效支持':c.evidence==='mime-only'?'支持':exactEstimate&&c.configurationSupported===true&&c.smooth===false?'可能掉帧':'支持';
+    const cls=predictedEfficient?'is-good':'';
     const detail=exactEstimate?'4K60 / 25 Mb/s 指定配置预测，非当前实际解码':c?.evidence==='mime-only'?'仅格式声明，当前解码器和码率未验证':'当前解码能力未验证';
-    return `<span class="m-chip ${cls}" style="pointer-events:none;font-size:10px;padding:3px 6px" title="${esc(detail)}" aria-label="${esc(label+' '+mark+' '+detail)}">${esc(label)} ${esc(mark)}</span>`;
+    return `<span class="m-probe-pill ${cls}" title="${esc(detail)}" aria-label="${esc(label+' '+mark)}">${esc(label)} · ${esc(mark)}</span>`;
   };
-  const webcodecsAvail = typeof VideoDecoder === 'function' && info.webcodecsSupported !== false;
+  const isIos = isIosTouchShell();
+  const mseAvail = !isIos && Boolean(window.Hls && window.Hls.isSupported?.());
+  const webcodecsAvail = !isIos && typeof VideoDecoder === 'function' && info.webcodecsSupported !== false;
   const opts = [
-    { key: 'auto', label: '智能最优', hint: '能力探测与异常回退' },
-    { key: 'browser_native', label: '原生直解', hint: '系统播放能力' },
-    { key: 'hls_mse', label: 'Hls.js MSE', hint: 'HLS/MSE 播放' },
-    {
-      key: 'webcodecs_hw',
-      label: webcodecsAvail ? 'WebCodecs' : 'WebCodecs (不可用)',
-      hint: '解码设备以实测为准',
-      disabled: !webcodecsAvail,
-    },
+    { key: 'auto', label: '智能最优', hint: '自动匹配最佳播放路线' },
+    { key: 'browser_native', label: '原生直解', hint: '系统原生硬件解码' },
   ];
+  if (mseAvail) {
+    opts.push({ key: 'hls_mse', label: 'Hls.js MSE', hint: 'MSE 软容器播放' });
+  }
+  if (webcodecsAvail) {
+    opts.push({ key: 'webcodecs_hw', label: 'WebCodecs', hint: 'WebCodecs 解码' });
+  }
   if (info.hasHlsCompat) {
     opts.push({ key: 'hls_compat', label: 'AAC HLS', hint: '有声兼容流畅流' });
   }
@@ -1474,12 +1410,12 @@ function buildDecodePopoverHtml() {
     opts.push({ key: 'ffmpeg_transcode', label: '兼容转码', hint: '请求 H.264 / AAC 兼容输出' });
   }
   const activeMap = {
-    browser_native: '系统播放',
+    browser_native: '系统原生',
     hls_mse: 'Hls.js MSE',
     webcodecs_hw: 'WebCodecs',
     hls_compat: 'AAC HLS',
     remux_aac: 'Remux',
-    ffmpeg_transcode: '软解转码',
+    ffmpeg_transcode: '兼容转码',
   };
   const extraBits = [];
   if (typeof info.prefetch === 'string' && info.prefetch) {
@@ -1505,15 +1441,15 @@ function buildDecodePopoverHtml() {
         <span class="m-pop-title">解码与引擎</span>
       </div>
 
-      <div class="m-pop-label"><span>4K60 / 25 Mb/s 能力探测</span><span class="m-pop-hint">非实际解码</span></div>
-      <div class="m-pop-chips" style="margin-bottom:8px">
+      <div class="m-pop-label"><span>设备解码能力参考</span></div>
+      <div class="m-pop-chips" style="margin-bottom:10px">
         ${badge('H.264', caps?.h264_4k)}
         ${badge('HEVC', caps?.hevc_4k)}
         ${badge('AV1', caps?.av1_4k)}
         ${badge('VP9', caps?.vp9_4k)}
       </div>
 
-      <div class="m-pop-label"><span>解码路线</span><span class="m-pop-hint">${esc(activeMap[info.active] || '智能最优')}</span></div>
+      <div class="m-pop-label"><span>解码路线</span><span class="m-pop-hint" data-m-decode-active>${esc(activeMap[info.active] || '系统原生')}</span></div>
       <div class="m-pop-chips">
         ${opts
           .map(
@@ -1522,8 +1458,8 @@ function buildDecodePopoverHtml() {
           )
           .join('')}
       </div>
-      <div class="m-pop-hint" style="margin-top:8px">${esc(info.reason)}</div>
-      ${telemetryLine ? `<div class="m-pop-hint" style="margin-top:4px;opacity:0.78;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(telemetryLine)}</div>` : ''}
+      <div class="m-pop-hint" data-m-decode-reason style="margin-top:8px">${esc(info.reason)}</div>
+      <div class="m-telemetry-line" data-m-decode-telemetry${telemetryLine ? '' : ' hidden'}>${esc(telemetryLine)}</div>
     </div>
   `;
 }
@@ -1627,9 +1563,33 @@ function refreshActivePopover() {
   } else if (activePopoverKind === 'purify') {
     refreshMobilePurifyPopover(pop);
   } else if (activePopoverKind === 'decode') {
-    pop.innerHTML = buildDecodePopoverHtml();
+    // In-place update only (never rebuild innerHTML every 500ms and kill taps/scroll!)
+    const info = ctx?.getDecodeRouteInfo?.();
+    if (info) {
+      const activeMap = { browser_native: '系统原生', hls_mse: 'Hls.js MSE', webcodecs_hw: 'WebCodecs', hls_compat: 'AAC HLS', remux_aac: 'Remux', ffmpeg_transcode: '兼容转码' };
+      const actEl = pop.querySelector('[data-m-decode-active]');
+      if (actEl) actEl.textContent = activeMap[info.active] || '系统原生';
+      const reasonEl = pop.querySelector('[data-m-decode-reason]');
+      if (reasonEl && reasonEl.textContent !== String(info.reason || '')) reasonEl.textContent = String(info.reason || '');
+      const telEl = pop.querySelector('[data-m-decode-telemetry]');
+      if (telEl) {
+        const extra = typeof info.prefetch === 'string' && info.prefetch ? info.prefetch : '';
+        const telText = [info.telemetry, extra].filter(Boolean).join(' · ');
+        telEl.hidden = !telText;
+        if (telEl.textContent !== telText) telEl.textContent = telText;
+      }
+      for (const b of pop.querySelectorAll('[data-m-decode-route]')) {
+        b.classList.toggle('active', b.dataset.mDecodeRoute === info.route);
+      }
+    }
   } else if (activePopoverKind === 'tracks') {
-    pop.innerHTML = buildTracksPopoverHtml();
+    // Only re-render tracks when track count or selection actually changed (never destroy DOM on 500ms telemetry tick)
+    const tState = ctx?.tracksApi?.getState?.() || ctx?.tracksApi || {};
+    const sig = JSON.stringify([tState.activeSub, tState.subSize, tState.subDelay, tState.activeAudio, tState.audioHint, (tState.subTracks || []).length, (tState.audioTracks || []).length]);
+    if (pop._tracksSig !== sig) {
+      pop._tracksSig = sig;
+      pop.innerHTML = buildTracksPopoverHtml();
+    }
   } else if (activePopoverKind === 'episodes' && !mobileEpCloudMode) {
     const eps=ctx?.state.player.detail?.episodes||[];
     const id=String(ctx?.state.player.detail?.item?.id||'');

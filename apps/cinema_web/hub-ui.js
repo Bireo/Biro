@@ -542,8 +542,8 @@ export function renderProfilePage(ctx, initialSubpage = null) {
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"></rect><path d="m10 9 5 3-5 3V9Z"></path></svg>
             </span>
             <div>
-              <div class="biro-row-title">媒体服务器与本地库</div>
-              <div class="biro-row-sub">Emby、Jellyfin、WebDAV、AList 与 NAS 文件夹</div>
+              <div class="biro-row-title">${isTouchUi ? '媒体服务器' : '媒体服务器与本地库'}</div>
+              <div class="biro-row-sub">${isTouchUi ? 'Emby、Jellyfin、WebDAV 与 AList' : 'Emby、Jellyfin、WebDAV、AList 与 NAS 文件夹'}</div>
             </div>
           </div>
           <div class="biro-row-right">
@@ -559,7 +559,7 @@ export function renderProfilePage(ctx, initialSubpage = null) {
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L3 7l9 5 9-5-9-5Z"></path><path d="M3 17l9 5 9-5"></path><path d="M3 12l9 5 9-5"></path></svg>
             </span>
             <div>
-              <div class="biro-row-title">扩展源与磁力</div>
+              <div class="biro-row-title">${isTouchUi ? '扩展源' : '扩展源与磁力'}</div>
               <div class="biro-row-sub">Stremio 4K 插件${isTouchUi ? '' : '与 PC 本地磁力流式播放'}</div>
             </div>
           </div>
@@ -1245,7 +1245,8 @@ function renderHubSheetBody(kind, ctx) {
 
   if (kind === 'servers') {
     const servers = hub.emby_servers || [];
-    titleEl.textContent = '媒体服务器与本地库';
+    const touchUi = document.body.classList.contains('biro-mobile') || document.body.classList.contains('biro-ipad') || isMobileDevice();
+    titleEl.textContent = touchUi ? '媒体服务器' : '媒体服务器与本地库';
     body.innerHTML = `
       ${
         servers.length
@@ -1297,13 +1298,17 @@ function renderHubSheetBody(kind, ctx) {
       </div>
 
       <details class="hub-card-fold">
-        <summary>本地文件夹 / NAS SMB / WebDAV / AList</summary>
+        <summary>${touchUi ? 'WebDAV / AList / 远程媒体库' : '本地文件夹 / NAS SMB / WebDAV / AList'}</summary>
         <div class="hub-card-fold-body">
-          <div class="form-row">
-            <input class="cinema-input" id="srcLocalPath" placeholder="D:\\Movies 或 \\\\NAS\\Video" />
-            ${isWindowsDesktop() ? '<button class="action-btn outline" id="btnPickLocalFolder" type="button">浏览</button>' : ''}
-            <button class="action-btn" id="hubScanLocalBtn" type="button">扫描</button>
-          </div>
+          ${
+            touchUi
+              ? ''
+              : `<div class="form-row">
+                   <input class="cinema-input" id="srcLocalPath" placeholder="D:\\Movies 或 \\\\NAS\\Video" />
+                   ${isWindowsDesktop() ? '<button class="action-btn outline" id="btnPickLocalFolder" type="button">浏览</button>' : ''}
+                   <button class="action-btn" id="hubScanLocalBtn" type="button">扫描</button>
+                 </div>`
+          }
           <div class="form-row">
             <select class="cinema-input" id="srcRemoteKind" style="flex:0 0 104px;min-width:96px">
               <option value="webdav">WebDAV</option>
@@ -1462,7 +1467,8 @@ function renderHubSheetBody(kind, ctx) {
     const installedUrls = new Set(addons.map((a) => normUrl(a.manifest_url)));
     const mfUrl = hub.stremio_magnet?.mediaflow_proxy_url || '';
     const mfPass = hub.stremio_magnet?.mediaflow_api_password || '';
-    titleEl.textContent = '扩展源与磁力';
+    const touchUi = document.body.classList.contains('biro-mobile') || document.body.classList.contains('biro-ipad') || mobile;
+    titleEl.textContent = touchUi ? '扩展源' : '扩展源与磁力';
     body.innerHTML = `
       <div class="hub-sheet-section">
         <div class="hub-sheet-caption">安装 Stremio 插件（支持 Torrentio / Comet / MediaFusion）</div>
@@ -1517,13 +1523,16 @@ function renderHubSheetBody(kind, ctx) {
         </details>
       </div>
 
-      <div class="hub-sheet-section">
+      ${
+        touchUi
+          ? ''
+          : `<div class="hub-sheet-section">
         <div class="hub-sheet-caption">PC 本地磁力边下边播（rqbit）</div>
         <div class="biro-list-group">
           <div class="biro-list-row">
             <div>
               <div class="biro-row-title">启用本地 rqbit 桥接</div>
-              <div class="biro-row-sub">${mobile ? '移动端默认关闭 P2P' : '需本机运行 rqbit HTTP 服务'}</div>
+              <div class="biro-row-sub">需本机运行 rqbit HTTP 服务</div>
             </div>
             <label class="ios-switch sm"><input type="checkbox" id="hubRqbitEnabled" ${hub.stremio_magnet?.rqbit_enabled ? 'checked' : ''} /><i></i></label>
           </div>
@@ -1543,7 +1552,8 @@ function renderHubSheetBody(kind, ctx) {
           <button class="action-btn outline" id="hubProbeRqbitBtn" type="button">探测</button>
           <button class="action-btn" id="hubSaveRqbitBtn" type="button">保存</button>
         </div>
-      </div>
+      </div>`
+      }
     `;
 
     const installStremioManifest = async (manifest_url, fallbackName = '插件') => {

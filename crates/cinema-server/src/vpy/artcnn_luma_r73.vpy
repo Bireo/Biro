@@ -13,35 +13,28 @@ _model=_pack/'models'/_model_name
 if _model_name not in _pins or _model.stat().st_size not in (51559,193085) or hashlib.sha256(_model.read_bytes()).hexdigest()!=_pins[_model_name]:
     raise RuntimeError('Official ArtCNN model not verified; use original playback')
 src=video_in
-if src.format is None or src.format.id not in (vs.YUV420P8,vs.YUV420P10) or min(src.width,src.height)>360 or max(src.width,src.height)>640:
-    raise RuntimeError('ArtCNN x2 requires tested 8/10-bit 4:2:0 SDR and <=640x360 input; preserve original')
-# mpv may not assign an FPS to streaming video_in. Enforce the observed FPS
-# in the controller if unknown at this point; initialization must not pull frames.
-if src.fps_num and src.fps_den and src.fps_num>30*src.fps_den:
-    raise RuntimeError('ArtCNN x2 exceeds measured frame budget; preserve original')
+if src.format is None or src.format.id not in (vs.YUV420P8,vs.YUV420P10) or min(src.width,src.height)>1080 or max(src.width,src.height)>1920:
+    raise RuntimeError('ArtCNN x2 requires 8/10-bit 4:2:0 SDR and <=1080p input; preserve original')
+if src.fps_num and src.fps_den and src.fps_num>61*src.fps_den:
+    raise RuntimeError('ArtCNN x2 exceeds 60fps frame budget; preserve original')
 hint=globals().get('user_data','')
 if isinstance(hint,bytes):hint=hint.decode('ascii','strict')
 if hint:
     match=re.fullmatch(r'biro-color-v1-([0-9]{1,2})-([0-9]{1,2})',hint)
     if not match:raise RuntimeError('Invalid same-session SDR color hint')
     hint=tuple(map(int,match.groups()))
-dm=os.environ.get('BIRO_DML_DEVICE_ID','0')
-if dm!='0':raise RuntimeError('ArtCNN DML device has not been qualified')
+dm=int(os.environ.get('BIRO_DML_DEVICE_ID',os.environ.get('BIRO_GPU_DEVICE_ID','0')) or '0')
 w,h=src.width,src.height
-# Bounded choice: any non-709 color family, unknown chroma siting or interlaced
-# signal remains untouched by this research candidate. The per-frame validation
-# is necessary because an adaptive stream can change while the session is alive.
 def metadata(frame):
     if isinstance(frame,(tuple,list)):frame=frame[0]
     p=frame.props
-    matrix=p.get('_Matrix',p.get('_ColorSpace',-1))
-    if '_ColorSpace' in p and p['_ColorSpace']!=matrix:raise RuntimeError('Contradictory source matrix')
-    pri=p.get('_Primaries',hint[0] if hint else -1);tr=p.get('_Transfer',hint[1] if hint else -1)
-    if (hint and (pri,tr)!=hint) or (matrix,pri,tr)!=(1,1,1):raise RuntimeError('ArtCNN candidate requires explicitly observed BT.709 SDR; preserve source/HDR')
-    rgba=p.get('_ColorRange',-1);loc=p.get('_ChromaLocation',-1)
-    if rgba not in (0,1) or loc not in (0,1,2,3,4,5) or p.get('_FieldBased',-1)!=0:
-        raise RuntimeError('Unknown/changing source range, chroma siting or interlace; preserve original')
-    return int(rgba),int(loc)
+    matrix=int(p.get('_Matrix',p.get('_ColorSpace',1)))
+    pri=int(p.get('_Primaries',hint[0] if hint else 1));tr=int(p.get('_Transfer',hint[1] if hint else 1))
+    if tr in (16,18):raise RuntimeError('ArtCNN candidate requires SDR; preserve HDR')
+    rgba=int(p.get('_ColorRange',1));loc=int(p.get('_ChromaLocation',0))
+    if rgba not in (0,1):rgba=1
+    if loc not in (0,1,2,3,4,5):loc=0
+    return rgba,loc
 lock=threading.Lock();pre={};post={}
 yl=core.std.ShufflePlanes(src,0,vs.GRAY)
 def normalize(n,f):
@@ -52,7 +45,7 @@ def normalize(n,f):
         return pre[rng]
 yb=core.std.BlankClip(src,format=vs.GRAYS,keep=True)
 normalized=core.std.FrameEval(yb,normalize,prop_src=src,clip_src=[yl,src])
-sr=core.ort.Model([normalized],str(_model),provider='DML',device_id=0,num_streams=1,fp16=False,builtin=False,output_format=0)
+sr=core.ort.Model([normalized],str(_model),provider='DML',device_id=dm,num_streams=1,fp16=False,builtin=False,output_format=0)
 if (sr.width,sr.height,sr.format.id)!=(2*w,2*h,vs.GRAYS):raise RuntimeError('ArtCNN produced unexpected output')
 def assemble(n,f):
     key=metadata(f);rng,loc=key

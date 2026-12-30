@@ -141,6 +141,7 @@ pub(crate) struct CatalogImageDns{
     locks:Arc<Mutex<HashMap<String,Weak<tokio::sync::Mutex<()>>>>>,
     slots:Arc<tokio::sync::Semaphore>,
     doh:Option<reqwest::Client>,
+    doh_fallback:Option<reqwest::Client>,
 }
 fn catalog_image_host(raw:&str)->Option<String>{
     let url=Url::parse(raw).ok()?;
@@ -198,13 +199,18 @@ impl CatalogImageDns{
         INSTANCE.get_or_init(Self::new).clone()
     }
     pub(crate) fn new()->Self{
-        // Fixed public bootstrap, original resolver hostname/SNI, normal TLS
-        // verification, no HTTP proxy or redirects. Only public poster domains
+        // Fixed public bootstraps, original resolver hostname/SNI, normal TLS
+        // verification, no HTTP proxy or redirects. Only public domains
         // admitted by catalog/verified HTTPS redirect are ever sent here.
         let bootstrap=SocketAddr::from(([223,5,5,5],443));
         let doh=reqwest::Client::builder().no_proxy().resolve("dns.alidns.com",bootstrap)
-            .redirect(Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).build().ok();
-        Self{admitted:Arc::default(),cache:Arc::default(),locks:Arc::default(),slots:Arc::new(tokio::sync::Semaphore::new(6)),doh}
+            .redirect(Policy::none()).connect_timeout(Duration::from_millis(1800)).timeout(Duration::from_millis(2800))
+            .tcp_nodelay(true).pool_max_idle_per_host(16).build().ok();
+        let fallback_bootstrap=SocketAddr::from(([223,6,6,6],443));
+        let doh_fallback=reqwest::Client::builder().no_proxy().resolve("dns.alidns.com",fallback_bootstrap)
+            .redirect(Policy::none()).connect_timeout(Duration::from_millis(1800)).timeout(Duration::from_millis(2800))
+            .tcp_nodelay(true).pool_max_idle_per_host(16).build().ok();
+        Self{admitted:Arc::default(),cache:Arc::default(),locks:Arc::default(),slots:Arc::new(tokio::sync::Semaphore::new(24)),doh,doh_fallback}
     }
     pub(crate) fn admit_catalog_url(&self,raw:&str){
         let Some(host)=catalog_image_host(raw) else{return;};
@@ -237,14 +243,22 @@ impl CatalogImageDns{
     fn cached(&self,host:&str)->Option<Vec<SocketAddr>>{
         self.cache.lock().ok().and_then(|cache|cache.get(host).filter(|(until,_)|*until>Instant::now()).map(|(_,v)|v.clone()))
     }
-    async fn query(&self,host:&str,kind:u16)->Option<(Vec<SocketAddr>,Duration)>{
-        let client=self.doh.as_ref()?;
+    async fn query_with(client:&reqwest::Client,host:&str,kind:u16)->Option<(Vec<SocketAddr>,Duration)>{
         let qtype=if kind==1{"A"}else{"AAAA"};
         let response=client.get("https://dns.alidns.com/resolve").query(&[("name",host),("type",qtype)])
             .header(reqwest::header::ACCEPT,"application/dns-json, application/json").send().await.ok()?.error_for_status().ok()?;
         let bytes=bounded_bytes(response,64*1024).await?;
         let value:serde_json::Value=serde_json::from_slice(&bytes).ok()?;
         parse_public_doh_answer(&value,host,kind)
+    }
+    async fn query(&self,host:&str,kind:u16)->Option<(Vec<SocketAddr>,Duration)>{
+        if let Some(client)=self.doh.as_ref(){
+            if let Some(res)=Self::query_with(client,host,kind).await{return Some(res);}
+        }
+        if let Some(client)=self.doh_fallback.as_ref(){
+            if let Some(res)=Self::query_with(client,host,kind).await{return Some(res);}
+        }
+        None
     }
     async fn resolve_verified(&self,host:&str)->Option<Vec<SocketAddr>>{
         if !self.contains_host(host){return None;}
@@ -261,15 +275,22 @@ impl CatalogImageDns{
         if !self.contains_host(host){return None;}
         let _slot=self.slots.acquire().await.ok()?;
         let (a,aaaa)=tokio::join!(self.query(host,1),self.query(host,28));
+        // Never discard verified public IPv4 answers just because an AAAA lookup
+        // timed out or returned an error, and prefer IPv4 first to avoid broken IPv6 stalls.
         let resolved=match(a,aaaa){
             (Some((mut v4,t4)),Some((v6,t6)))=>{
                 let ttl=if v4.is_empty(){t6}else if v6.is_empty(){t4}else{t4.min(t6)};
                 v4.extend(v6);
                 Some((v4,ttl))
             }
+            (Some((v4,t4)),None) if !v4.is_empty()=>Some((v4,t4)),
+            (None,Some((v6,t6))) if !v6.is_empty()=>Some((v6,t6)),
             _=>None,
         };
-        let (values,ttl)=resolved.unwrap_or((Vec::new(),Duration::from_secs(12)));
+        let (values,ttl)=match resolved{
+            Some((v,t)) if !v.is_empty()=>(v,t.clamp(Duration::from_secs(60),Duration::from_secs(600))),
+            _=> (Vec::new(),Duration::from_secs(8)),
+        };
         // Host-only diagnostic, emitted once per uncached host resolution.
         tracing::info!(host=%host,verified_addresses=values.len(),ttl_seconds=ttl.as_secs(),"catalog image TLS DoH verification");
         if let Ok(mut cache)=self.cache.lock(){
@@ -304,7 +325,7 @@ pub(crate) struct RegisteredMediaHttp{
 }
 impl RegisteredMediaHttp{
     pub(crate) fn new(shared:&CatalogImageDns,root:&str)->Option<Self>{
-        let policy=CatalogImageDns{admitted:Arc::default(),cache:shared.cache.clone(),locks:shared.locks.clone(),slots:shared.slots.clone(),doh:shared.doh.clone()};
+        let policy=CatalogImageDns{admitted:Arc::default(),cache:shared.cache.clone(),locks:shared.locks.clone(),slots:shared.slots.clone(),doh:shared.doh.clone(),doh_fallback:shared.doh_fallback.clone()};
         policy.admit_catalog_url(root);
         // Cross-origin redirects are handled by the media route, which
         // strips all source credentials before admitting the actual Location.
@@ -316,7 +337,7 @@ impl RegisteredMediaHttp{
                 }else{attempt.follow()}
             }))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
-            .connect_timeout(Duration::from_secs(12)).read_timeout(Duration::from_secs(25)).tcp_nodelay(true).pool_max_idle_per_host(8)
+            .connect_timeout(Duration::from_secs(5)).read_timeout(Duration::from_secs(20)).tcp_nodelay(true).tcp_keepalive(Some(Duration::from_secs(30))).pool_max_idle_per_host(16)
             .build().ok()?;
         Some(Self{policy,client})
     }

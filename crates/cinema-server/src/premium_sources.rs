@@ -14,6 +14,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -362,13 +363,63 @@ pub struct PremiumHubManager {
     dead_share_cache: RwLock<HashMap<String, Instant>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShareProbeStatus {
+    Alive,
+    ConfirmedDead,
+    Unknown,
+}
+
+fn try_recover_hub_config_from_bak(config_path: &Path) -> Option<HubConfig> {
+    let bak_path = config_path.with_extension("json.bak");
+    let bak_raw = std::fs::read_to_string(&bak_path).ok()?;
+    let cfg = serde_json::from_str::<HubConfig>(&bak_raw).ok()?;
+    let restored = std::fs::copy(&bak_path, config_path).is_ok()
+        || std::fs::write(config_path, &bak_raw).is_ok();
+    if restored {
+        let _ = std::fs::remove_file(&bak_path);
+    }
+    tracing::warn!(
+        path = %config_path.display(),
+        backup = %bak_path.display(),
+        restored,
+        "recovered biro hub config from .bak backup"
+    );
+    Some(cfg)
+}
+
+fn load_hub_config_safely(config_path: &Path) -> HubConfig {
+    let raw = match std::fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(_) => {
+            return try_recover_hub_config_from_bak(config_path).unwrap_or_default();
+        }
+    };
+    match serde_json::from_str::<HubConfig>(&raw) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let corrupt_path = PathBuf::from(format!("{}.corrupt", config_path.display()));
+            if std::fs::copy(config_path, &corrupt_path).is_err() {
+                let _ = std::fs::write(&corrupt_path, &raw);
+            }
+            if let Some(recovered) = try_recover_hub_config_from_bak(config_path) {
+                return recovered;
+            }
+            tracing::warn!(
+                path = %config_path.display(),
+                backup = %corrupt_path.display(),
+                error = %err,
+                "failed to parse biro hub config; backed up corrupt file and loaded defaults"
+            );
+            HubConfig::default()
+        }
+    }
+}
+
 impl PremiumHubManager {
     pub fn new(data_dir: &Path) -> Arc<Self> {
         let config_path = data_dir.join("biro_hub_config.json");
-        let loaded = std::fs::read_to_string(&config_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<HubConfig>(&raw).ok())
-            .unwrap_or_default();
+        let loaded = load_hub_config_safely(&config_path);
         let http = Client::builder()
             .timeout(Duration::from_secs(28))
             .pool_idle_timeout(Duration::from_secs(15))
@@ -566,8 +617,41 @@ impl PremiumHubManager {
         }
         let body = serde_json::to_string_pretty(cfg)
             .map_err(|e| format!("serialize hub config failed: {e}"))?;
-        std::fs::write(&self.config_path, body)
-            .map_err(|e| format!("write hub config failed: {e}"))
+        let tmp_path = self.config_path.with_extension("json.tmp");
+        {
+            let mut file = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("create temp hub config failed: {e}"))?;
+            if let Err(e) = file
+                .write_all(body.as_bytes())
+                .and_then(|_| file.flush())
+                .and_then(|_| file.sync_all())
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("write temp hub config failed: {e}"));
+            }
+        }
+        if let Err(first_err) = std::fs::rename(&tmp_path, &self.config_path) {
+            if self.config_path.exists() {
+                let bak_path = self.config_path.with_extension("json.bak");
+                let _ = std::fs::remove_file(&bak_path);
+                if std::fs::rename(&self.config_path, &bak_path).is_ok() {
+                    match std::fs::rename(&tmp_path, &self.config_path) {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&bak_path);
+                            return Ok(());
+                        }
+                        Err(second_err) => {
+                            let _ = std::fs::rename(&bak_path, &self.config_path);
+                            let _ = std::fs::remove_file(&tmp_path);
+                            return Err(format!("atomic replace hub config failed: {second_err}"));
+                        }
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("write hub config failed: {first_err}"));
+        }
+        Ok(())
     }
 
     pub fn update_policy(&self, policy: &str) -> Result<HubConfig, String> {
@@ -647,14 +731,23 @@ impl PremiumHubManager {
             };
         }
         let mut guard = self.config.write().map_err(|_| "hub lock poisoned".to_string())?;
-        if let Some(existing) = guard.pansou.drives.iter_mut().find(|d| d.id == drive.id) {
+        let drive_is_active = if let Some(existing) = guard.pansou.drives.iter_mut().find(|d| d.id == drive.id) {
             // Preserve existing credential if user left credential blank while editing label/toggle
             if drive.credential.trim().is_empty() {
                 drive.credential = existing.credential.clone();
             }
+            let active = drive.enabled
+                && (!drive.credential.trim().is_empty() || drive.provider == "openlist");
             *existing = drive;
+            active
         } else {
+            let active = drive.enabled
+                && (!drive.credential.trim().is_empty() || drive.provider == "openlist");
             guard.pansou.drives.push(drive);
+            active
+        };
+        if drive_is_active && !guard.pansou.api_url.trim().is_empty() {
+            guard.pansou.enabled = true;
         }
         self.persist_locked(&guard)?;
         Ok(guard.clone())
@@ -973,16 +1066,23 @@ impl PremiumHubManager {
         Ok(self.search_pansou_with_stats(keyword, true).await?.hits)
     }
 
-    /// Deep liveness probe for Quark / UC public share links:
-    /// 1) Verifies `/share/sharepage/token` returns valid `stoken`, AND
-    /// 2) Verifies `/share/sharepage/detail` actually contains playable video files (or non-empty subfolder),
-    /// eliminating copyright-deleted empty shares & empty decoy folders BEFORE they reach Search/Player!
-    async fn probe_quark_uc_share_alive(&self, provider: &str, share_url: &str, passcode: &str) -> bool {
+    /// Deep 3-state liveness probe for Quark / UC public share links:
+    /// - `Alive`: valid `stoken` AND root/subfolders contain playable video content.
+    /// - `ConfirmedDead`: explicit dead/expired/deleted API code, missing `stoken` on valid HTTP 200
+    ///   error payload, or confirmed empty HTTP 200 share directory.
+    /// - `Unknown`: network errors, timeouts, HTTP 429/5xx, JSON parse errors, or rate-limit/auth
+    ///   responses — never treated as dead so transient failures cannot wipe search results.
+    async fn probe_quark_uc_share_status(
+        &self,
+        provider: &str,
+        share_url: &str,
+        passcode: &str,
+    ) -> ShareProbeStatus {
         if self.is_share_dead(share_url) {
-            return false;
+            return ShareProbeStatus::ConfirmedDead;
         }
         let Some(pwd_id) = extract_quark_uc_pwd_id(share_url) else {
-            return false;
+            return ShareProbeStatus::ConfirmedDead;
         };
         let is_uc = provider == "uc";
         let api_base = if is_uc {
@@ -992,30 +1092,43 @@ impl PremiumHubManager {
         };
         let origin = if is_uc { "https://drive.uc.cn" } else { "https://pan.quark.cn" };
         let referer = format!("{origin}/");
-        let resp = self
+        let user_cookie: Option<String> = self
+            .snapshot()
+            .pansou
+            .drives
+            .into_iter()
+            .find(|d| d.enabled && d.provider == provider && !d.credential.trim().is_empty())
+            .map(|d| d.credential.trim().to_string());
+
+        let mut token_req = self
             .http
             .post(format!("{api_base}/share/sharepage/token?pr=ucpro&fr=pc"))
             .header("Origin", origin)
             .header("Referer", &referer)
             .timeout(Duration::from_millis(2400))
-            .json(&json!({ "pwd_id": pwd_id, "passcode": passcode.trim() }))
-            .send()
-            .await;
-        let Ok(r) = resp else {
-            return false;
-        };
-        let Ok(v) = r.json::<Value>().await else {
-            return false;
-        };
-        if v.get("code").and_then(|c| c.as_i64()) != Some(0) {
-            return false;
+            .json(&json!({ "pwd_id": pwd_id, "passcode": passcode.trim() }));
+        if let Some(ref cookie) = user_cookie {
+            token_req = token_req.header("Cookie", cookie.as_str());
         }
-        let Some(stoken) = v
-            .pointer("/data/stoken")
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.is_empty())
-        else {
-            return false;
+        let resp = token_req.send().await;
+        let Ok(r) = resp else {
+            return ShareProbeStatus::Unknown;
+        };
+        let http_status = r.status().as_u16();
+        if http_status == 429 || http_status >= 500 {
+            return ShareProbeStatus::Unknown;
+        }
+        let Ok(v) = r.json::<Value>().await else {
+            return ShareProbeStatus::Unknown;
+        };
+        let stoken = match classify_quark_uc_token_response(http_status, &v) {
+            Ok(s) => s,
+            Err(status) => {
+                if status == ShareProbeStatus::ConfirmedDead {
+                    self.mark_share_dead(share_url);
+                }
+                return status;
+            }
         };
 
         // Step 2: Check root directory actually has playable videos or non-empty video subfolders!
@@ -1024,36 +1137,62 @@ impl PremiumHubManager {
             let url = format!(
                 "{api_base}/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id={}&stoken={}&pdir_fid={}&force=0&_page=1&_size=30",
                 urlencoding_simple(&pwd_id),
-                urlencoding_simple(stoken),
+                urlencoding_simple(&stoken),
                 urlencoding_simple(&pdir_fid),
             );
             let orig = origin.to_string();
             let rf = referer.clone();
+            let cookie_opt = user_cookie.clone();
             async move {
-                let r = http
+                let mut req = http
                     .get(&url)
                     .header("Origin", orig)
                     .header("Referer", rf)
-                    .timeout(Duration::from_millis(2400))
-                    .send()
-                    .await
-                    .ok()?;
-                let v: Value = r.json().await.ok()?;
-                if v.get("code").and_then(|c| c.as_i64()) != Some(0) {
-                    return None;
+                    .timeout(Duration::from_millis(2400));
+                if let Some(ref cookie) = cookie_opt {
+                    req = req.header("Cookie", cookie.as_str());
                 }
-                v.pointer("/data/list").and_then(|x| x.as_array()).cloned()
+                let r = req.send().await.map_err(|_| ShareProbeStatus::Unknown)?;
+                let status_u16 = r.status().as_u16();
+                if status_u16 == 429 || status_u16 >= 500 {
+                    return Err(ShareProbeStatus::Unknown);
+                }
+                let v: Value = r.json().await.map_err(|_| ShareProbeStatus::Unknown)?;
+                let msg = v
+                    .get("message")
+                    .or_else(|| v.get("msg"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                match v.get("code").and_then(|c| c.as_i64()) {
+                    Some(0) => v
+                        .pointer("/data/list")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .ok_or(ShareProbeStatus::Unknown),
+                    Some(c) if is_quark_uc_transient_or_auth(c, msg) => {
+                        Err(ShareProbeStatus::Unknown)
+                    }
+                    Some(c) if is_quark_uc_dead_code(c) => Err(ShareProbeStatus::ConfirmedDead),
+                    _ => Err(ShareProbeStatus::Unknown),
+                }
             }
         };
 
-        let Some(root_list) = check_dir("0".to_string()).await else {
-            return false;
+        let root_list = match check_dir("0".to_string()).await {
+            Ok(list) => list,
+            Err(status) => {
+                if status == ShareProbeStatus::ConfirmedDead {
+                    self.mark_share_dead(share_url);
+                }
+                return status;
+            }
         };
         if root_list.is_empty() {
-            return false;
+            self.mark_share_dead(share_url);
+            return ShareProbeStatus::ConfirmedDead;
         }
         if root_list.iter().any(is_playable_video_item) {
-            return true;
+            return ShareProbeStatus::Alive;
         }
         // Only folders at root: inspect up to 2 subfolders to confirm they are NOT empty copyright-wiped folders
         let sub_fids: Vec<String> = root_list
@@ -1062,27 +1201,44 @@ impl PremiumHubManager {
             .filter_map(|f| f.get("fid").and_then(|v| v.as_str()).map(ToString::to_string))
             .take(2)
             .collect();
+        let mut saw_unknown = false;
         for sfid in sub_fids {
-            if let Some(sub_list) = check_dir(sfid).await {
-                if sub_list.iter().any(is_playable_video_item) {
-                    return true;
-                }
-                // One more hop for 2-level season folders (e.g. Root -> Show -> Season 1 -> E01.mkv)
-                if let Some(deep_fid) = sub_list
-                    .iter()
-                    .filter(|f| is_dir_item(f))
-                    .filter_map(|f| f.get("fid").and_then(|v| v.as_str()))
-                    .next()
-                {
-                    if let Some(deep_list) = check_dir(deep_fid.to_string()).await {
-                        if deep_list.iter().any(|f| is_playable_video_item(f) || is_dir_item(f)) {
-                            return true;
+            match check_dir(sfid).await {
+                Ok(sub_list) => {
+                    if sub_list.iter().any(is_playable_video_item) {
+                        return ShareProbeStatus::Alive;
+                    }
+                    // One more hop for 2-level season folders (e.g. Root -> Show -> Season 1 -> E01.mkv)
+                    if let Some(deep_fid) = sub_list
+                        .iter()
+                        .filter(|f| is_dir_item(f))
+                        .filter_map(|f| f.get("fid").and_then(|v| v.as_str()))
+                        .next()
+                    {
+                        match check_dir(deep_fid.to_string()).await {
+                            Ok(deep_list) => {
+                                if deep_list
+                                    .iter()
+                                    .any(|f| is_playable_video_item(f) || is_dir_item(f))
+                                {
+                                    return ShareProbeStatus::Alive;
+                                }
+                            }
+                            Err(ShareProbeStatus::Unknown) => saw_unknown = true,
+                            Err(_) => {}
                         }
                     }
                 }
+                Err(ShareProbeStatus::Unknown) => saw_unknown = true,
+                Err(_) => {}
             }
         }
-        false
+        if saw_unknown {
+            ShareProbeStatus::Unknown
+        } else {
+            self.mark_share_dead(share_url);
+            ShareProbeStatus::ConfirmedDead
+        }
     }
 
     pub async fn search_pansou_with_stats(
@@ -1091,6 +1247,9 @@ impl PremiumHubManager {
         auto_filter_dead: bool,
     ) -> Result<PanSouSearchResult, String> {
         let cfg = self.snapshot().pansou;
+        if !cfg.enabled {
+            return Err("PanSou 盘搜开关未开启，请在个人中心开启后再试".to_string());
+        }
         if cfg.api_url.trim().is_empty() {
             return Err("请先在个人中心填写 PanSou 盘搜服务地址".to_string());
         }
@@ -1181,43 +1340,40 @@ impl PremiumHubManager {
                     others.push(h);
                 }
             }
-            let sem = Arc::new(tokio::sync::Semaphore::new(10));
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
             let probe_slice: Vec<PanSouHit> = verifiable.into_iter().take(16).collect();
+            let mut statuses = vec![ShareProbeStatus::Unknown; probe_slice.len()];
             let mut futs = futures_util::stream::FuturesUnordered::new();
-            for mut h in probe_slice {
+            for (idx, h) in probe_slice.iter().enumerate() {
                 let sem_c = sem.clone();
+                let provider = h.provider.clone();
+                let share_url = h.share_url.clone();
+                let passcode = h.passcode.clone();
                 futs.push(async move {
                     let _permit = sem_c.acquire().await.ok();
-                    let alive = tokio::time::timeout(
+                    let status = tokio::time::timeout(
                         Duration::from_millis(2800),
-                        self.probe_quark_uc_share_alive(&h.provider, &h.share_url, &h.passcode),
+                        self.probe_quark_uc_share_status(&provider, &share_url, &passcode),
                     )
                     .await
-                    .unwrap_or(false);
-                    h.verified_alive = alive;
-                    (alive, h)
+                    .unwrap_or(ShareProbeStatus::Unknown);
+                    (idx, status)
                 });
             }
-            let mut alive_hits = Vec::new();
             let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(4500);
             use futures_util::StreamExt;
-            while let Ok(Some((alive, h))) =
+            while let Ok(Some((idx, status))) =
                 tokio::time::timeout_at(probe_deadline, futs.next()).await
             {
-                if alive {
-                    alive_hits.push(h);
-                } else {
-                    filtered_dead_count += 1;
-                }
+                statuses[idx] = status;
             }
-            alive_hits.extend(others.into_iter().take(12));
-            alive_hits.sort_by(|a, b| {
-                b.verified_alive
-                    .cmp(&a.verified_alive)
-                    .then_with(|| b.can_direct_play.cmp(&a.can_direct_play))
-                    .then_with(|| b.quality_score.cmp(&a.quality_score))
-            });
-            hits = alive_hits;
+            // Any items whose probe did not finish before `probe_deadline` remain `Unknown`
+            // and are retained (ranked after `Alive`) rather than silently dropped.
+            let probed: Vec<(PanSouHit, ShareProbeStatus)> =
+                probe_slice.into_iter().zip(statuses).collect();
+            let (kept_hits, dead_cnt) = apply_probe_outcomes(probed, others);
+            filtered_dead_count = dead_cnt;
+            hits = kept_hits;
         }
 
         let result = PanSouSearchResult {
@@ -4593,19 +4749,33 @@ impl PremiumHubManager {
     /// Concurrently searches ALL configured 4K Hub channels (PanSou + Emby/Jellyfin + Stremio/rqbit)
     /// for Global Search so zero resources are ever missed — even channels configured later auto-activate!
     pub async fn search_all_channels(&self, query: &str) -> Value {
+        let cfg = self.snapshot();
+        let pansou_configured = !cfg.pansou.api_url.trim().is_empty();
+        let pansou_enabled = cfg.pansou.enabled;
+        let bound_drives_count = cfg
+            .pansou
+            .drives
+            .iter()
+            .filter(|d| d.enabled && (!d.credential.trim().is_empty() || d.provider == "openlist"))
+            .count();
+        let has_bound_drives = bound_drives_count > 0;
         let kw = query.trim();
         if kw.is_empty() {
             return json!({
                 "pansou_hits": [],
                 "emby_items": [],
                 "magnet_hits": [],
-                "channels_active": []
+                "channels_active": [],
+                "pansou_status": if pansou_enabled && pansou_configured { "empty" } else { "disabled" },
+                "pansou_error": Value::Null,
+                "pansou_configured": pansou_configured,
+                "pansou_enabled": pansou_enabled,
+                "bound_drives_count": bound_drives_count,
             });
         }
-        let cfg = self.snapshot();
         let mut active_channels: Vec<&'static str> = Vec::new();
         let has_emby = cfg.emby_servers.iter().any(|s| s.enabled && !s.base_url.trim().is_empty());
-        let has_pansou = cfg.pansou.enabled && !cfg.pansou.api_url.trim().is_empty();
+        let has_pansou = pansou_enabled && pansou_configured;
         let has_stremio = cfg.stremio_magnet.addons.iter().any(|a| a.enabled);
         if has_emby {
             active_channels.push("emby");
@@ -4627,14 +4797,27 @@ impl PremiumHubManager {
             }
         };
         let pansou_fut = async {
-            if has_pansou {
-                tokio::time::timeout(Duration::from_millis(5500), self.search_pansou(kw))
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
+            if !has_pansou {
+                let err = if has_bound_drives && !pansou_configured {
+                    Some("已绑定网盘，但尚未配置 PanSou 盘搜服务地址".to_string())
+                } else if has_bound_drives && !pansou_enabled {
+                    Some("已绑定网盘，但 PanSou 盘搜开关未开启".to_string())
+                } else {
+                    None
+                };
+                return (Vec::new(), "disabled", err);
+            }
+            match tokio::time::timeout(Duration::from_millis(8500), self.search_pansou(kw)).await {
+                Ok(Ok(hits)) => {
+                    let status = if hits.is_empty() { "empty" } else { "ok" };
+                    (hits, status, None)
+                }
+                Ok(Err(e)) => (Vec::new(), "error", Some(e)),
+                Err(_) => (
+                    Vec::new(),
+                    "timeout",
+                    Some("PanSou 盘搜响应超时（>8.5s）".to_string()),
+                ),
             }
         };
         let stremio_fut = async {
@@ -4659,12 +4842,18 @@ impl PremiumHubManager {
             }
         };
 
-        let (emby_items, pansou_hits, stremio_items) = tokio::join!(emby_fut, pansou_fut, stremio_fut);
+        let (emby_items, (pansou_hits, pansou_status, pansou_error), stremio_items) =
+            tokio::join!(emby_fut, pansou_fut, stremio_fut);
         json!({
             "pansou_hits": pansou_hits.into_iter().take(12).collect::<Vec<_>>(),
             "emby_items": emby_items.into_iter().take(8).collect::<Vec<_>>(),
             "magnet_hits": stremio_items.into_iter().take(8).collect::<Vec<_>>(),
             "channels_active": active_channels,
+            "pansou_status": pansou_status,
+            "pansou_error": pansou_error,
+            "pansou_configured": pansou_configured,
+            "pansou_enabled": pansou_enabled,
+            "bound_drives_count": bound_drives_count,
         })
     }
 
@@ -4698,7 +4887,7 @@ impl PremiumHubManager {
             if !has_emby {
                 return Vec::new();
             }
-            tokio::time::timeout(Duration::from_millis(2400), self.search_emby_streams(title))
+            tokio::time::timeout(Duration::from_millis(1600), self.search_emby_streams(title))
                 .await
                 .unwrap_or_default()
         };
@@ -4706,7 +4895,7 @@ impl PremiumHubManager {
             if !has_stremio {
                 return Vec::new();
             }
-            tokio::time::timeout(Duration::from_millis(2800), async {
+            tokio::time::timeout(Duration::from_millis(1800), async {
                 let resolved_imdb = match imdb_id.filter(|s| s.starts_with("tt")) {
                     Some(id) => Some(id.to_string()),
                     None => self.resolve_imdb_id_for_title(title, kind).await,
@@ -4734,7 +4923,7 @@ impl PremiumHubManager {
             if !has_pansou || pansou_in_cooldown {
                 return Vec::new();
             }
-            match tokio::time::timeout(Duration::from_millis(2400), self.search_pansou(title)).await {
+            match tokio::time::timeout(Duration::from_millis(2200), self.search_pansou(title)).await {
                 Ok(Ok(hits)) => {
                     self.pansou_consecutive_fails
                         .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -4750,7 +4939,7 @@ impl PremiumHubManager {
                         + 1;
                     if fails >= 2 {
                         if let Ok(mut cd) = self.pansou_cooldown_until.write() {
-                            *cd = Some(Instant::now() + Duration::from_secs(90));
+                            *cd = Some(Instant::now() + Duration::from_secs(120));
                         }
                     }
                     Vec::new()
@@ -5913,6 +6102,99 @@ pub fn wrap_mediaflow_stream_url(raw_url: &str, proxy_base: &str, api_password: 
     out
 }
 
+fn is_quark_uc_dead_code(code: i64) -> bool {
+    matches!(code, 41004 | 41006 | 41008 | 41010 | 41011)
+}
+
+fn is_quark_uc_transient_or_auth(code: i64, msg: &str) -> bool {
+    let msg_lower = msg.to_ascii_lowercase();
+    matches!(code, 401 | 403 | 429 | 31001)
+        || msg.contains("登录")
+        || msg.contains("频繁")
+        || msg.contains("限流")
+        || msg.contains("验证")
+        || msg.contains("繁忙")
+        || msg.contains("超时")
+        || msg_lower.contains("login")
+        || msg_lower.contains("rate")
+        || msg_lower.contains("busy")
+}
+
+fn classify_quark_uc_token_response(http_status: u16, body: &Value) -> Result<String, ShareProbeStatus> {
+    if http_status == 429 || http_status >= 500 {
+        return Err(ShareProbeStatus::Unknown);
+    }
+    let code = body.get("code").and_then(|c| c.as_i64());
+    let msg = body
+        .get("message")
+        .or_else(|| body.get("msg"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    let stoken = body
+        .pointer("/data/stoken")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty());
+
+    match code {
+        Some(0) => match stoken {
+            Some(tok) => Ok(tok.to_string()),
+            None if http_status == 200 => Err(ShareProbeStatus::ConfirmedDead),
+            None => Err(ShareProbeStatus::Unknown),
+        },
+        Some(c) => {
+            if is_quark_uc_transient_or_auth(c, msg) {
+                return Err(ShareProbeStatus::Unknown);
+            }
+            if is_quark_uc_dead_code(c)
+                || msg.contains("失效")
+                || msg.contains("不存在")
+                || msg.contains("已删除")
+                || msg.contains("已取消")
+                || msg.contains("违规")
+            {
+                return Err(ShareProbeStatus::ConfirmedDead);
+            }
+            if http_status == 200 && stoken.is_none() {
+                Err(ShareProbeStatus::ConfirmedDead)
+            } else {
+                Err(ShareProbeStatus::Unknown)
+            }
+        }
+        None => Err(ShareProbeStatus::Unknown),
+    }
+}
+
+fn apply_probe_outcomes(
+    probed: Vec<(PanSouHit, ShareProbeStatus)>,
+    others: Vec<PanSouHit>,
+) -> (Vec<PanSouHit>, usize) {
+    let mut kept = Vec::new();
+    let mut filtered_dead_count = 0usize;
+    for (mut hit, status) in probed {
+        match status {
+            ShareProbeStatus::Alive => {
+                hit.verified_alive = true;
+                kept.push(hit);
+            }
+            ShareProbeStatus::Unknown => {
+                hit.verified_alive = false;
+                kept.push(hit);
+            }
+            ShareProbeStatus::ConfirmedDead => {
+                filtered_dead_count += 1;
+            }
+        }
+    }
+    kept.extend(others.into_iter().take(12));
+    kept.sort_by(|a, b| {
+        b.verified_alive
+            .cmp(&a.verified_alive)
+            .then_with(|| b.can_direct_play.cmp(&a.can_direct_play))
+            .then_with(|| b.quality_score.cmp(&a.quality_score))
+    });
+    (kept, filtered_dead_count)
+}
+
 fn urlencoding_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {
@@ -6241,5 +6523,144 @@ mod tests {
         assert_eq!(parse_stremio_seeders("Torrentio 4k DV | 👤 142 💾 18.4 GB"), Some(142));
         assert_eq!(parse_stremio_seeders("MediaFusion 👤0 💾 12 GB"), Some(0));
         assert_eq!(parse_stremio_seeders("Direct HTTPS Stream"), None);
+    }
+
+    #[test]
+    fn share_probe_3state_retains_unknown_and_only_drops_confirmed_dead() {
+        assert_eq!(
+            classify_quark_uc_token_response(200, &json!({"code": 0, "data": {"stoken": "ok_tok"}})),
+            Ok("ok_tok".to_string())
+        );
+        assert_eq!(
+            classify_quark_uc_token_response(200, &json!({"code": 41004, "message": "分享链接已失效"})),
+            Err(ShareProbeStatus::ConfirmedDead)
+        );
+        assert_eq!(
+            classify_quark_uc_token_response(429, &json!({"code": 429, "message": "请求过于频繁"})),
+            Err(ShareProbeStatus::Unknown)
+        );
+        assert_eq!(
+            classify_quark_uc_token_response(503, &json!({"code": 503})),
+            Err(ShareProbeStatus::Unknown)
+        );
+        assert_eq!(
+            classify_quark_uc_token_response(200, &json!({"code": 41028, "message": "操作频繁，请稍后重试"})),
+            Err(ShareProbeStatus::Unknown)
+        );
+        // Login-gated (31001 or login/rate/busy message) must classify as Unknown, never ConfirmedDead.
+        assert_eq!(
+            classify_quark_uc_token_response(200, &json!({"code": 31001, "message": "require login"})),
+            Err(ShareProbeStatus::Unknown)
+        );
+        assert_eq!(
+            classify_quark_uc_token_response(200, &json!({"code": 41004, "message": "请先登录后查看"})),
+            Err(ShareProbeStatus::Unknown)
+        );
+        assert_eq!(
+            classify_quark_uc_token_response(200, &json!({"code": 41008, "message": "rate limit busy"})),
+            Err(ShareProbeStatus::Unknown)
+        );
+
+        let mk_hit = |id: &str, score: i32| PanSouHit {
+            provider: "quark".into(),
+            title: format!("Title {id}"),
+            share_url: format!("https://pan.quark.cn/s/{id}"),
+            passcode: String::new(),
+            quality_tag: "4K".into(),
+            quality_score: score,
+            source_note: "tg".into(),
+            can_direct_play: true,
+            verified_alive: false,
+        };
+        let (kept, dead_count) = apply_probe_outcomes(
+            vec![
+                (mk_hit("unk_high", 100), ShareProbeStatus::Unknown),
+                (mk_hit("dead_one", 95), ShareProbeStatus::ConfirmedDead),
+                (mk_hit("alive_mid", 80), ShareProbeStatus::Alive),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(dead_count, 1);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].share_url, "https://pan.quark.cn/s/alive_mid");
+        assert!(kept[0].verified_alive);
+        assert_eq!(kept[1].share_url, "https://pan.quark.cn/s/unk_high");
+        assert!(!kept[1].verified_alive);
+    }
+
+    #[test]
+    fn upsert_cloud_drive_auto_enables_pansou_and_atomic_persist_recovers_corrupt() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("biro_hub_atomic_{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        // Save PanSou with api_url set but enabled = false, then bind a drive -> auto-enables.
+        let mgr = PremiumHubManager::new(&tmp_dir);
+        mgr.save_pansou_settings(false, "https://so.example.test/".into(), true, None)
+            .unwrap();
+        assert!(!mgr.snapshot().pansou.enabled);
+        let updated = mgr
+            .upsert_cloud_drive(CloudDriveAccount {
+                id: "drive:quark:auto".into(),
+                provider: "quark".into(),
+                label: "我的夸克".into(),
+                enabled: true,
+                credential: "cookie_abc_123456".into(),
+                endpoint_url: String::new(),
+                status: "已授权".into(),
+                last_checked_ms: None,
+            })
+            .unwrap();
+        assert!(updated.pansou.enabled);
+
+        // Verify atomic temp file was cleaned up and a fresh manager reloads cleanly.
+        let cfg_path = tmp_dir.join("biro_hub_config.json");
+        assert!(cfg_path.exists());
+        assert!(!cfg_path.with_extension("json.tmp").exists());
+        let reloaded = PremiumHubManager::new(&tmp_dir);
+        assert!(reloaded.snapshot().pansou.enabled);
+        assert_eq!(reloaded.snapshot().pansou.drives.len(), 1);
+        assert_eq!(reloaded.snapshot().pansou.drives[0].id, "drive:quark:auto");
+
+        // Corrupt file should be backed up to `.corrupt` rather than silently discarded.
+        let valid_json = std::fs::read_to_string(&cfg_path).unwrap();
+        std::fs::write(&cfg_path, "{broken json").unwrap();
+        let after_corrupt = PremiumHubManager::new(&tmp_dir);
+        assert!(after_corrupt.snapshot().pansou.drives.is_empty());
+        let corrupt_backup = tmp_dir.join("biro_hub_config.json.corrupt");
+        assert!(corrupt_backup.exists());
+        assert_eq!(std::fs::read_to_string(&corrupt_backup).unwrap(), "{broken json");
+
+        // Recovery from `.bak` when main config is missing.
+        let _ = std::fs::remove_file(&cfg_path);
+        let bak_path = cfg_path.with_extension("json.bak");
+        std::fs::write(&bak_path, &valid_json).unwrap();
+        let recovered_missing = PremiumHubManager::new(&tmp_dir);
+        assert!(recovered_missing.snapshot().pansou.enabled);
+        assert_eq!(recovered_missing.snapshot().pansou.drives.len(), 1);
+        assert!(cfg_path.exists());
+
+        // Recovery from `.bak` when main config is corrupt (still backs up `.corrupt` AND restores).
+        std::fs::write(&cfg_path, "{corrupt again").unwrap();
+        std::fs::write(&bak_path, &valid_json).unwrap();
+        let recovered_corrupt = PremiumHubManager::new(&tmp_dir);
+        assert!(recovered_corrupt.snapshot().pansou.enabled);
+        assert_eq!(recovered_corrupt.snapshot().pansou.drives[0].id, "drive:quark:auto");
+        assert_eq!(std::fs::read_to_string(&corrupt_backup).unwrap(), "{corrupt again");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn search_pansou_with_stats_respects_enabled_false_toggle() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("biro_hub_disabled_{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mgr = PremiumHubManager::new(&tmp_dir);
+        mgr.save_pansou_settings(false, "https://so.example.test".into(), true, None)
+            .unwrap();
+        let err = mgr.search_pansou_with_stats("沙丘", true).await.unwrap_err();
+        assert!(err.contains("开关未开启"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -30,6 +30,125 @@ function selectTargetCodecKey(streamProfile) {
   return 'h264_4k';
 }
 
+const HW_TIER_RANK = { SW: 0, '1080P': 1, '2K': 2, '4K': 3, '8K': 4 };
+
+function normalizeTierKey(raw) {
+  const s = String(raw || '').trim().toUpperCase();
+  if (s === '8K' || s === 'P8K' || s === '4320P' || s === 'P4320' || s === 'P4320P' || s === 'UHD8K') return '8K';
+  if (s === '4K' || s === 'P4K' || s === '2160P' || s === 'P2160' || s === 'P2160P' || s === 'UHD4K' || s === 'UHD') return '4K';
+  if (s === '2K' || s === 'P2K' || s === '1440P' || s === 'P1440' || s === 'P1440P' || s === 'QHD2K' || s === 'QHD') return '2K';
+  if (s === '1080P' || s === 'P1080' || s === 'P1080P' || s === 'FHD1080' || s === 'FHD') return '1080P';
+  if (s === 'SW') return 'SW';
+  return '';
+}
+
+function readCodecTierFlag(cObj, needTier) {
+  if (!cObj || typeof cObj !== 'object') return null;
+  const flag = needTier === '8K'
+    ? (cObj.p8k ?? cObj['8K'] ?? cObj['8k'] ?? cObj.p4320 ?? cObj.p4320p ?? cObj.uhd8k)
+    : needTier === '4K'
+      ? (cObj.p4k ?? cObj['4K'] ?? cObj['4k'] ?? cObj.p2160 ?? cObj.p2160p ?? cObj.uhd4k)
+      : needTier === '2K'
+        ? (cObj.p2k ?? cObj['2K'] ?? cObj['2k'] ?? cObj.p1440 ?? cObj.p1440p ?? cObj.qhd2k)
+        : (cObj.p1080 ?? cObj.p1080p ?? cObj['1080P'] ?? cObj['1080p'] ?? cObj.fhd1080);
+  if (typeof flag === 'boolean') return flag;
+  const cMax = normalizeTierKey(cObj.max_tier || cObj.maxTier);
+  if (cMax) return HW_TIER_RANK[cMax] >= HW_TIER_RANK[needTier];
+  return null;
+}
+
+export function isHwMatrixTierSupported(hwDecodeMatrix, streamProfile = {}) {
+  if (!hwDecodeMatrix || !hwDecodeMatrix.probed) return false;
+  const needTier = streamProfile?.is8k ? '8K' : streamProfile?.is4k ? '4K' : streamProfile?.is2k ? '2K' : '1080P';
+  const needCodec = streamProfile?.isAv1
+    ? 'av1'
+    : streamProfile?.isHevc && streamProfile?.is10bit
+      ? 'hevc10'
+      : streamProfile?.isHevc
+        ? 'hevc'
+        : streamProfile?.isVp9
+          ? 'vp9'
+          : 'h264';
+
+  const lookupCodecObj = (bag) => {
+    if (!bag || typeof bag !== 'object') return null;
+    if (Array.isArray(bag)) {
+      return bag.find((c) => {
+        const k = String(c?.codec || c?.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (needCodec === 'hevc10') return k === 'hevc10' || k === 'hevc10bit' || k === 'hevcmain10' || k === 'h26510';
+        if (needCodec === 'hevc') return k === 'hevc8bit' || k === 'hevc8' || k === 'hevc' || k === 'hevcmain' || k === 'h265';
+        if (needCodec === 'h264') return k === 'h264' || k === 'avc';
+        return k === needCodec;
+      }) || null;
+    }
+    if (needCodec === 'hevc10') return bag.hevc_10bit ?? bag.hevc10 ?? bag.hevc_main10 ?? null;
+    if (needCodec === 'hevc') return bag.hevc_8bit ?? bag.hevc ?? bag.hevc_main ?? bag.h265 ?? bag.hevc_10bit ?? null;
+    if (needCodec === 'h264') return bag.h264 ?? bag.avc ?? null;
+    return bag[needCodec] ?? null;
+  };
+
+  // 1. Authoritative per-codec resolution objects: Rust top-level fields OR normalized .codecs map
+  const topHasCodecs = Boolean(
+    hwDecodeMatrix.h264 || hwDecodeMatrix.hevc_8bit || hwDecodeMatrix.hevc_10bit || hwDecodeMatrix.vp9 || hwDecodeMatrix.av1
+  );
+  const rawHasCodecs = Boolean(
+    hwDecodeMatrix.raw && (hwDecodeMatrix.raw.h264 || hwDecodeMatrix.raw.hevc_8bit || hwDecodeMatrix.raw.hevc_10bit || hwDecodeMatrix.raw.vp9 || hwDecodeMatrix.raw.av1)
+  );
+  const codecsBag = hwDecodeMatrix.codecs && typeof hwDecodeMatrix.codecs === 'object' ? hwDecodeMatrix.codecs : null;
+  if (topHasCodecs || codecsBag || rawHasCodecs) {
+    const cObj = lookupCodecObj(hwDecodeMatrix) || lookupCodecObj(codecsBag) || lookupCodecObj(hwDecodeMatrix.raw);
+    const flag = readCodecTierFlag(cObj, needTier);
+    if (flag !== null) return flag;
+    // Per-codec matrix is present, do NOT falsely fall back to max_hw_tier.
+    return false;
+  }
+
+  // 2. Per-tier map/array (e.g. synthetic or normalized tier list)
+  const checkCodecList = (list) => {
+    const lowered = list.map((x) => String(x || '').toLowerCase().replace(/[^a-z0-9]/g, ''));
+    if (needCodec === 'hevc10') return lowered.some((x) => x === 'hevc10' || x === 'hevc10bit' || x === 'hevcmain10' || x === 'h26510');
+    if (needCodec === 'hevc') return lowered.some((x) => x === 'hevc' || x === 'hevc8' || x === 'hevc8bit' || x === 'hevc10' || x === 'hevc10bit' || x === 'h265');
+    if (needCodec === 'h264') return lowered.some((x) => x === 'h264' || x === 'avc');
+    return lowered.includes(needCodec);
+  };
+
+  const checkTierEntry = (entry) => {
+    if (entry == null) return null;
+    if (typeof entry === 'boolean') return entry;
+    if (Array.isArray(entry)) return entry.length > 0 ? checkCodecList(entry) : null;
+    if (typeof entry === 'object') {
+      const direct = entry[needCodec]
+        ?? (needCodec === 'hevc10' ? (entry.hevc_10bit ?? entry.hevc_main10) : undefined)
+        ?? (needCodec === 'hevc' ? (entry.hevc_8bit ?? entry.hevc_main ?? entry.h265) : undefined)
+        ?? (needCodec === 'h264' ? entry.avc : undefined);
+      if (typeof direct === 'boolean') return direct;
+      if (Array.isArray(entry.codecs) && entry.codecs.length > 0) {
+        return checkCodecList(entry.codecs);
+      }
+      if (entry.codecs && !Array.isArray(entry.codecs) && typeof entry.codecs === 'object' && Object.keys(entry.codecs).length > 0) {
+        const sub = checkTierEntry(entry.codecs);
+        if (sub !== null) return sub;
+      }
+      if (typeof entry.supported === 'boolean') return entry.supported;
+    }
+    return null;
+  };
+
+  const tiers = hwDecodeMatrix.tiers;
+  if (tiers && typeof tiers === 'object') {
+    const tierEntry = Array.isArray(tiers)
+      ? tiers.find((t) => normalizeTierKey(t?.tier || t?.name || t?.label) === needTier)
+      : (tiers[needTier] ?? tiers[needTier.toLowerCase()] ?? Object.entries(tiers).find(([k]) => normalizeTierKey(k) === needTier)?.[1]);
+    const res = checkTierEntry(tierEntry);
+    if (res !== null) return res;
+  }
+
+  // 3. Fallback only when no per-codec or per-tier breakdown exists
+  const maxTier = normalizeTierKey(hwDecodeMatrix.max_hw_tier || hwDecodeMatrix.maxHwTier);
+  if (maxTier) return HW_TIER_RANK[maxTier] >= HW_TIER_RANK[needTier];
+  return false;
+}
+
 function readPrefetchSpeed(stats) {
   if (!stats || typeof stats !== 'object') return null;
   if (Number.isFinite(stats.prefetchMbps)) return stats.prefetchMbps;
@@ -50,12 +169,15 @@ export function buildOptimalDecodeLadder({
   streamProfile = {},
   availableEngines = {},
   penalties = null,
+  hwDecodeMatrix = null,
 } = {}) {
   const isPcDesktop = deviceClass === 'pc_desktop';
   const isAppleMobile = deviceClass === 'ios' || deviceClass === 'ipad';
   const isMobile = isAppleMobile || deviceClass === 'android';
 
-  const is4k = Boolean(streamProfile?.is4k);
+  const is8k = Boolean(streamProfile?.is8k);
+  const is4k = is8k || Boolean(streamProfile?.is4k);
+  const is2k = is4k || Boolean(streamProfile?.is2k);
   const isHevc = Boolean(streamProfile?.isHevc);
   const isAv1 = Boolean(streamProfile?.isAv1);
   const is10bit = Boolean(streamProfile?.is10bit);
@@ -83,7 +205,8 @@ export function buildOptimalDecodeLadder({
   const wcAvailable = Boolean(webCodecsReady && webCodecsCaps?.available && wcCap?.supported);
   // isConfigSupported('prefer-hardware') can echo a preference even when the implementation is unknown.
 
-  const needsHeavyNative = is4k || isMkvOrRemux || isHevc || is10bit || hasAudioRisk;
+  const hwTierConfirmed = Boolean(isPcDesktop && hwDecodeMatrix?.probed && isHwMatrixTierSupported(hwDecodeMatrix, { ...streamProfile, is8k, is4k, is2k }));
+  const needsHeavyNative = is4k || is2k || isMkvOrRemux || isHevc || is10bit || hasAudioRisk;
   const browserIncompatible = isMkvOrRemux || !browserSupported || hasAudioRisk;
 
   const candidates = [];
@@ -101,7 +224,9 @@ export function buildOptimalDecodeLadder({
   if (mobileNativeReady) {
     let score = 92;
     if (isMobile) score += 16;
-    if (is4k) score += 16;
+    if (is8k) score += 22;
+    else if (is4k) score += 16;
+    else if (is2k) score += 8;
     if (isMkvOrRemux) score += 14;
     if (isHevc || is10bit || isAv1) score += 10;
     if (hasAudioRisk) score += 12;
@@ -116,20 +241,27 @@ export function buildOptimalDecodeLadder({
   if (mpvReady) {
     let nativeScore = 78;
     if (isPcDesktop) nativeScore += 16;
-    if (is4k) nativeScore += 18;
+    if (is8k) nativeScore += 30;
+    else if (is4k) nativeScore += 18;
+    else if (is2k) nativeScore += 10;
     if (isMkvOrRemux) nativeScore += 14;
     if (isHevc || is10bit || isAv1) nativeScore += 10;
     if (hasAudioRisk) nativeScore += 12;
     if (isHls && !needsHeavyNative) nativeScore -= 10;
-    // On our Windows embedded host, the D3D11 plan may keep decoder surfaces
-    // on GPU; the Vulkan plan explicitly requests d3d11va-copy. Prefer D3D11
-    // for equivalent native candidates; actual fallback/interop is read back.
-    add('mpv_d3d11',nativeScore+2,'mpv D3D11 解码候选（实际待读回）');
-    add('mpv_vulkan',nativeScore-2,'mpv Vulkan 渲染 / D3D11VA-copy 候选');
+    // On our Windows embedded host, the D3D11 plan keeps decoder surfaces
+    // zero-copy on GPU; boost further when Win32 ID3D11VideoDevice confirmed ASIC support.
+    const d3d11HwBoost = hwTierConfirmed ? 12 : 0;
+    add(
+      'mpv_d3d11',
+      nativeScore + 2 + d3d11HwBoost,
+      hwTierConfirmed ? 'mpv D3D11VA GPU 硬件解码（已探测支持）' : 'mpv D3D11 解码候选（实际待读回）',
+    );
+    add('mpv_vulkan', nativeScore - 2, 'mpv Vulkan 渲染 / D3D11VA-copy 候选');
     let swScore = 44;
     if (isMkvOrRemux) swScore += 8;
     if (hasAudioRisk) swScore += 8;
-    if (is4k) swScore -= 12;
+    if (is8k) swScore -= 24;
+    else if (is4k) swScore -= 12;
     add('mpv_sw', swScore, 'mpv CPU 软解兜底');
   }
 

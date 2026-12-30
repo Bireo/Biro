@@ -93,38 +93,19 @@ pub fn poster_cdn_score(url: &str) -> i32 {
 }
 
 /// Built-in curated mainstream MacCMS VOD sources (empirically live-verified API + M3U8 + TS segments).
-/// Strictly clean mainstream cinema/anime/variety stations — zero adult sites and zero dead/403 CDNs.
+/// Strictly clean mainstream cinema/anime/variety stations — verified fast live CDNs hold priorities 1-8,
+/// while stations currently returning upstream 403/404/reset default to disabled (users can re-enable anytime).
 pub fn default_vod_sources() -> Vec<VodSourceConfig> {
     vec![
         VodSourceConfig {
-            id: "vod:hongniu".into(),
-            name: "红牛影源".into(),
-            api_url: "https://www.hongniuzy2.com/api.php/provide/vod/".into(),
+            id: "vod:ikun".into(),
+            name: "爱坤高清".into(),
+            api_url: "https://ikunzyapi.com/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: true,
             priority: 1,
-            last_latency_ms: Some(290),
-            status: "在线 · 无广秒播".into(),
-        },
-        VodSourceConfig {
-            id: "vod:jinying".into(),
-            name: "金鹰高清".into(),
-            api_url: "https://jyzyapi.com/provide/vod/".into(),
-            enabled: true,
-            ad_free: true,
-            priority: 2,
-            last_latency_ms: Some(450),
-            status: "在线 · 无广秒播".into(),
-        },
-        VodSourceConfig {
-            id: "vod:huya".into(),
-            name: "虎牙高清".into(),
-            api_url: "https://huyazy.net/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: true,
-            priority: 3,
-            last_latency_ms: Some(540),
-            status: "在线 · 无广稳定".into(),
+            last_latency_ms: Some(420),
+            status: "在线 · 极速秒播".into(),
         },
         VodSourceConfig {
             id: "vod:iqiyi".into(),
@@ -132,19 +113,9 @@ pub fn default_vod_sources() -> Vec<VodSourceConfig> {
             api_url: "https://iqiyizyapi.com/api.php/provide/vod".into(),
             enabled: true,
             ad_free: false,
-            priority: 4,
+            priority: 2,
             last_latency_ms: Some(440),
             status: "在线 · 极速切片".into(),
-        },
-        VodSourceConfig {
-            id: "vod:ikun".into(),
-            name: "爱坤高清".into(),
-            api_url: "https://ikunzyapi.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 5,
-            last_latency_ms: Some(580),
-            status: "在线 · 快速检索".into(),
         },
         VodSourceConfig {
             id: "vod:maotai".into(),
@@ -152,99 +123,39 @@ pub fn default_vod_sources() -> Vec<VodSourceConfig> {
             api_url: "https://caiji.maotaizy.cc/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: true,
-            priority: 6,
-            last_latency_ms: Some(720),
-            status: "在线 · 热门高清".into(),
-        },
-        VodSourceConfig {
-            id: "vod:niuniu".into(),
-            name: "牛牛高清".into(),
-            api_url: "https://api.niuniuzy.me/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 7,
-            last_latency_ms: Some(710),
-            status: "在线 · 全库高速".into(),
-        },
-        VodSourceConfig {
-            id: "vod:yaya".into(),
-            name: "鸭鸭高清".into(),
-            api_url: "https://cj.yayazy.net/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 8,
-            last_latency_ms: Some(860),
-            status: "在线 · 全库稳定".into(),
-        },
-        VodSourceConfig {
-            id: "vod:shandian".into(),
-            name: "闪电高清".into(),
-            api_url: "https://sdzyapi.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 9,
-            last_latency_ms: Some(760),
-            status: "在线 · 全库极速".into(),
-        },
-        VodSourceConfig {
-            id: "vod:suoni".into(),
-            name: "索尼高清".into(),
-            api_url: "https://suonizy.net/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 10,
-            last_latency_ms: Some(840),
-            status: "在线 · 15万+片库".into(),
-        },
-        VodSourceConfig {
-            id: "vod:wujin".into(),
-            name: "无尽高清".into(),
-            api_url: "https://api.wujinapi.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 11,
-            last_latency_ms: Some(910),
-            status: "在线 · 12万+片库".into(),
-        },
-        VodSourceConfig {
-            id: "vod:kuaiche".into(),
-            name: "快车高清".into(),
-            api_url: "https://caiji.kuaichezy.org/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 12,
-            last_latency_ms: Some(910),
-            status: "在线 · 高速多线".into(),
+            priority: 3,
+            last_latency_ms: Some(480),
+            status: "在线 · 15万+高清".into(),
         },
         VodSourceConfig {
             id: "vod:modu".into(),
             name: "魔都 1080P".into(),
             api_url: "https://www.mdzyapi.com/api.php/provide/vod/".into(),
             enabled: true,
-            ad_free: false,
-            priority: 13,
-            last_latency_ms: Some(725),
+            ad_free: true,
+            priority: 4,
+            last_latency_ms: Some(520),
             status: "在线 · 1080P 番剧".into(),
         },
         VodSourceConfig {
-            id: "vod:yinghua".into(),
-            name: "樱花动漫".into(),
-            api_url: "https://m3u8.apiyhzy.com/api.php/provide/vod/".into(),
-            enabled: true,
-            ad_free: false,
-            priority: 14,
-            last_latency_ms: Some(525),
-            status: "在线 · 动漫专精".into(),
-        },
-        VodSourceConfig {
-            id: "vod:ruyi".into(),
-            name: "如意高清".into(),
-            api_url: "https://cj.rycjapi.com/api.php/provide/vod/".into(),
+            id: "vod:jinying".into(),
+            name: "金鹰高清".into(),
+            api_url: "https://jyzyapi.com/provide/vod/".into(),
             enabled: true,
             ad_free: true,
-            priority: 15,
-            last_latency_ms: Some(780),
-            status: "在线 · 稳定流畅".into(),
+            priority: 5,
+            last_latency_ms: Some(620),
+            status: "在线 · 无广秒播".into(),
+        },
+        VodSourceConfig {
+            id: "vod:hongniu".into(),
+            name: "红牛影源".into(),
+            api_url: "https://www.hongniuzy2.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: true,
+            priority: 6,
+            last_latency_ms: Some(680),
+            status: "在线 · 无广稳定".into(),
         },
         VodSourceConfig {
             id: "vod:360zy".into(),
@@ -252,29 +163,121 @@ pub fn default_vod_sources() -> Vec<VodSourceConfig> {
             api_url: "https://360zy.com/api.php/provide/vod/".into(),
             enabled: true,
             ad_free: false,
-            priority: 16,
-            last_latency_ms: Some(690),
+            priority: 7,
+            last_latency_ms: Some(740),
             status: "在线 · 热门同步".into(),
+        },
+        VodSourceConfig {
+            id: "vod:yinghua".into(),
+            name: "樱花动漫".into(),
+            api_url: "https://m3u8.apiyhzy.com/api.php/provide/vod/".into(),
+            enabled: true,
+            ad_free: false,
+            priority: 8,
+            last_latency_ms: Some(780),
+            status: "在线 · 动漫专精".into(),
+        },
+        // Currently degraded/403/404/reset upstream CDNs: disabled by default so they never slow
+        // down catalog loading or stall multi-line racing; users can manually re-enable if recovered.
+        VodSourceConfig {
+            id: "vod:huya".into(),
+            name: "虎牙高清".into(),
+            api_url: "https://huyazy.net/api.php/provide/vod/".into(),
+            enabled: false,
+            ad_free: true,
+            priority: 81,
+            last_latency_ms: None,
+            status: "暂不可用 · 连接重置（可手动启用）".into(),
+        },
+        VodSourceConfig {
+            id: "vod:niuniu".into(),
+            name: "牛牛高清".into(),
+            api_url: "https://api.niuniuzy.me/api.php/provide/vod/".into(),
+            enabled: false,
+            ad_free: false,
+            priority: 82,
+            last_latency_ms: None,
+            status: "暂不可用 · 403 限流（可手动启用）".into(),
+        },
+        VodSourceConfig {
+            id: "vod:yaya".into(),
+            name: "鸭鸭高清".into(),
+            api_url: "https://cj.yayazy.net/api.php/provide/vod/".into(),
+            enabled: false,
+            ad_free: false,
+            priority: 83,
+            last_latency_ms: None,
+            status: "暂不可用 · 403 限流（可手动启用）".into(),
+        },
+        VodSourceConfig {
+            id: "vod:shandian".into(),
+            name: "闪电高清".into(),
+            api_url: "https://sdzyapi.com/api.php/provide/vod/".into(),
+            enabled: false,
+            ad_free: false,
+            priority: 84,
+            last_latency_ms: None,
+            status: "暂不可用 · 403 限流（可手动启用）".into(),
+        },
+        VodSourceConfig {
+            id: "vod:suoni".into(),
+            name: "索尼高清".into(),
+            api_url: "https://suonizy.net/api.php/provide/vod/".into(),
+            enabled: false,
+            ad_free: false,
+            priority: 85,
+            last_latency_ms: None,
+            status: "暂不可用 · 403 限流（可手动启用）".into(),
+        },
+        VodSourceConfig {
+            id: "vod:wujin".into(),
+            name: "无尽高清".into(),
+            api_url: "https://api.wujinapi.com/api.php/provide/vod/".into(),
+            enabled: false,
+            ad_free: false,
+            priority: 86,
+            last_latency_ms: None,
+            status: "暂不可用 · 403 限流（可手动启用）".into(),
+        },
+        VodSourceConfig {
+            id: "vod:kuaiche".into(),
+            name: "快车高清".into(),
+            api_url: "https://caiji.kuaichezy.org/api.php/provide/vod/".into(),
+            enabled: false,
+            ad_free: false,
+            priority: 87,
+            last_latency_ms: None,
+            status: "暂不可用 · 403 限流（可手动启用）".into(),
+        },
+        VodSourceConfig {
+            id: "vod:ruyi".into(),
+            name: "如意高清".into(),
+            api_url: "https://cj.rycjapi.com/api.php/provide/vod/".into(),
+            enabled: false,
+            ad_free: true,
+            priority: 88,
+            last_latency_ms: None,
+            status: "暂不可用 · 404 离线（可手动启用）".into(),
         },
         VodSourceConfig {
             id: "vod:liangzi".into(),
             name: "量子高清".into(),
             api_url: "https://cj.lziapi.com/api.php/provide/vod/".into(),
-            enabled: true,
+            enabled: false,
             ad_free: false,
-            priority: 17,
-            last_latency_ms: Some(1180),
-            status: "在线 · 17万+全库".into(),
+            priority: 89,
+            last_latency_ms: None,
+            status: "暂不可用 · 404 离线（可手动启用）".into(),
         },
         VodSourceConfig {
             id: "vod:zuida".into(),
             name: "最大高清".into(),
             api_url: "https://api.zuidapi.com/api.php/provide/vod/".into(),
-            enabled: true,
+            enabled: false,
             ad_free: false,
-            priority: 18,
-            last_latency_ms: Some(1250),
-            status: "在线 · 12万+片库".into(),
+            priority: 90,
+            last_latency_ms: None,
+            status: "暂不可用 · 403 限流（可手动启用）".into(),
         },
         // Official read-only creator catalog. It uses a dedicated metadata adapter and external
         // watch links only, never the MacCMS aggregating/stream adapter.
@@ -282,7 +285,7 @@ pub fn default_vod_sources() -> Vec<VodSourceConfig> {
             id: "official_catalog:hollywood_ai".into(),
             name: "Hollywood.AI 官方国际AI剧集".into(),
             api_url: "https://hollywood.ai/api/agent/search".into(),
-            enabled: false,
+            enabled: true,
             ad_free: false,
             priority: 180,
             last_latency_ms: None,
@@ -323,9 +326,11 @@ pub fn is_deprecated_dead_vod_source(id: &str, api_url: &str) -> bool {
         || low.contains("ffzy5.tv")
         || low.contains("dyttzyapi.com")
         || low.contains("hhzyapi.com")
+        || low.contains("haohuazy.com")
         || low.contains("bfzyapi.com")
         || low.contains("tyyszy.com")
         || low.contains("subocaiji.com")
+        || low.contains("subocj.com")
 }
 
 // Strict NSFW / blocked category terms
@@ -599,6 +604,138 @@ pub fn infer_kind_rich(
     Some("movie")
 }
 
+/// Refines an initial `"anime"` classification using rich metadata (`cls_raw`, `overview`, `cast`,
+/// `title`, `episode_count`) so dirty VOD sources that dump live-action dramas or variety shows
+/// into anime categories are corrected without hurting genuine donghua/anime.
+pub fn refine_kind_with_metadata(
+    kind: &'static str,
+    type_name: &str,
+    title: &str,
+    cls_raw: &str,
+    overview: &str,
+    cast: &[String],
+    episode_count: usize,
+) -> &'static str {
+    if kind != "anime" {
+        return kind;
+    }
+
+    let title_lower = title.to_ascii_lowercase();
+    let cls_lower = cls_raw.to_ascii_lowercase();
+    let overview_lower = overview.to_ascii_lowercase();
+
+    let has_cv_token = |s: &str| -> bool {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "cv")
+    };
+
+    const ANIM_CUES: &[&str] = &[
+        "动画", "动漫", "番剧", "国漫", "日漫", "美漫", "配音", "声优", "绘梦", "玄机",
+        "若森", "原力", "铸梦", "福煦", "追光", "彩条屋", "漫改动画", "3d动画", "2d动画",
+        "三维动画", "二维动画", "剧场版动画", "ova", "anime", "animation",
+    ];
+    const VARIETY_CUES: &[&str] = &[
+        "真人秀", "脱口秀", "晚会", "综艺节目", "选秀", "访谈节目",
+    ];
+    const STRONG_DRAMA_TAGS: &[&str] = &[
+        "国产剧", "大陆剧", "内地剧", "古装剧", "现代剧", "都市剧", "言情剧", "偶像剧",
+        "甜宠剧", "悬疑剧", "谍战剧", "年代剧", "刑侦剧", "军旅剧", "医疗剧", "职场剧",
+        "家庭剧", "乡村剧", "历史剧", "宫廷剧", "武侠剧", "仙侠剧", "真人剧", "电视剧",
+        "网剧", "韩剧", "日剧", "美剧", "泰剧", "港剧", "台剧", "真人版", "连续剧",
+    ];
+    const LIVE_OVERVIEW_CUES: &[&str] = &[
+        "领衔主演", "特别出演", "友情出演", "联合主演", "电视剧", "网剧", "真人剧",
+        "该剧由", "本剧由", "该剧讲述", "本剧讲述", "古装剧", "都市剧", "悬疑剧",
+        "谍战剧", "年代剧", "刑侦剧", "偶像剧", "甜宠剧", "卫视播出", "开机拍摄", "杀青",
+    ];
+    const LIVE_GENRE_TAGS: &[&str] = &[
+        "都市", "言情", "家庭", "谍战", "刑侦", "年代", "职场", "甜宠", "军旅", "乡村",
+        "医疗", "罪案", "商战", "宫廷", "古装爱情", "现代",
+    ];
+    const MOVIE_CUES: &[&str] = &[
+        "电影", "影片", "院线", "大电影", "喜剧片", "动作片", "剧情片", "爱情片", "科幻片",
+        "悬疑片", "恐怖片", "战争片", "纪录片", "真人电影", "上映", "票房",
+    ];
+
+    let anim_overview_hits = ANIM_CUES
+        .iter()
+        .filter(|&&c| overview_lower.contains(c))
+        .count()
+        + usize::from(has_cv_token(&overview_lower));
+    let anim_title_hits = ANIM_CUES
+        .iter()
+        .filter(|&&c| title_lower.contains(c))
+        .count();
+    let anim_cls_hits = ANIM_CUES
+        .iter()
+        .filter(|&&c| cls_lower.contains(c))
+        .count()
+        + usize::from(has_cv_token(&cls_lower));
+
+    let has_anim_overview = anim_overview_hits > 0;
+
+    // Catch variety shows leaked into anime categories when overview lacks animation cues.
+    let variety_hay = format!("{title} {cls_raw} {overview}");
+    if !has_anim_overview
+        && (VARIETY_CUES.iter().any(|&c| variety_hay.contains(c)) || cls_raw.contains("综艺"))
+    {
+        return "variety";
+    }
+
+    let mut anim_score: i32 = 0;
+    if anim_overview_hits > 0 {
+        anim_score += 5 + ((anim_overview_hits - 1).min(2) as i32) * 2;
+    }
+    if anim_title_hits > 0 {
+        anim_score += 4;
+    }
+    if anim_cls_hits > 0 {
+        anim_score += 5 + ((anim_cls_hits - 1).min(2) as i32) * 2;
+    }
+
+    let mut live_score: i32 = 0;
+    let strong_drama_hits = STRONG_DRAMA_TAGS
+        .iter()
+        .filter(|&&tag| cls_raw.contains(tag) || title.contains(tag))
+        .count();
+    if strong_drama_hits > 0 {
+        live_score += 4 + ((strong_drama_hits - 1).min(2) as i32) * 2;
+    }
+
+    // Generic overview phrasing ("该剧讲述"/"本剧讲述") must never override explicit anime tags
+    // in `vod_class` unless strong live-action-only drama tags are also present.
+    if anim_cls_hits == 0 || strong_drama_hits > 0 {
+        let live_overview_hits = LIVE_OVERVIEW_CUES
+            .iter()
+            .filter(|&&cue| overview.contains(cue))
+            .count();
+        if live_overview_hits > 0 {
+            live_score += 4 + ((live_overview_hits - 1).min(2) as i32) * 2;
+        }
+    }
+
+    // Only apply the large-cast + live-action genre heuristic when neither `vod_class` nor
+    // `overview` carries animation cues, and match genres strictly against `cls_raw` (never
+    // free-text synopsis).
+    if !has_anim_overview && anim_cls_hits == 0 && cast.len() >= 4 {
+        if LIVE_GENRE_TAGS.iter().any(|&tag| cls_raw.contains(tag)) {
+            live_score += 4;
+        }
+    }
+
+    if live_score >= 4 && live_score > anim_score {
+        if episode_count <= 1 {
+            let movie_hay = format!("{type_name} {title} {cls_raw} {overview}");
+            if MOVIE_CUES.iter().any(|&c| movie_hay.contains(c)) {
+                return "movie";
+            }
+        }
+        return "series";
+    }
+
+    kind
+}
+
 
 /// Remove only explicit terminal quality/language edition annotations. Preserve
 /// ordinary words, meaningful punctuation-separated numbers and release years.
@@ -736,6 +873,8 @@ fn parsed_vod_http_url(raw:&str)->Option<reqwest::Url>{
 pub(crate) fn maccms_playback_candidate_format(group:&str,raw:&str)->Option<&'static str>{
     let url=parsed_vod_http_url(raw)?;
     if let Some(format)=direct_url_path_format(&url){return Some(format);}
+    let path_lower=url.path().to_ascii_lowercase();
+    if ["/share/","/play/","/player/","/embed/","/vodplay/","/jx/","/jiexi/"].iter().any(|p|path_lower.contains(p)){return None;}
     let leaf=url.path().rsplit('/').next().unwrap_or("");
     if leaf.is_empty()||leaf.contains('.') {return None;}
     let marker=group.trim().to_ascii_lowercase();
@@ -1108,8 +1247,19 @@ fn parse_vod_entry(v: &Value, src: &VodSourceConfig, filter_low_quality: bool) -
         .and_then(|x| x.as_str())
         .map(str::trim)
         .unwrap_or("");
-    let area = Some(normalize_region(area_raw, type_name));
-    let sub_category = normalize_sub_category(type_name, area_raw, kind);
+    let refined_kind = refine_kind_with_metadata(
+        kind,
+        type_name,
+        title,
+        cls_raw,
+        &overview,
+        &cast,
+        episodes.len(),
+    );
+    let effective_type_name = if refined_kind != kind { "" } else { type_name };
+    let kind = refined_kind;
+    let area = Some(normalize_region(area_raw, effective_type_name));
+    let sub_category = normalize_sub_category(effective_type_name, area_raw, kind);
     let year = parse_year(v);
     let has_douban_id = v
         .get("vod_douban_id")
@@ -1218,7 +1368,7 @@ pub async fn fetch_vod_query_page(
     let resp = match http
         .get(&url)
         .header(reqwest::header::USER_AGENT, UA)
-        .timeout(Duration::from_millis(6200))
+        .timeout(Duration::from_millis(4500))
         .send()
         .await
     {
@@ -1378,7 +1528,75 @@ pub fn merge_lines_into_agg(
 }
 
 /// Cross-source deduplication & multi-line quality fusion.
-pub fn dedup_and_merge(raw_items: Vec<ParsedVodRaw>) -> Vec<AggregatedVodItem> {
+pub fn dedup_and_merge(mut raw_items: Vec<ParsedVodRaw>) -> Vec<AggregatedVodItem> {
+    // Phase 1: Deterministic cross-kind consensus voting across episodic items sharing
+    // (normalize_dedup_title, identity_year) so minority dirty-source misclassifications
+    // converge onto the consensus kind before grouping by `vod_work_id`.
+    // Deduplicate votes per (cluster_key, base_source_id, kind) taking max weight so a
+    // single dirty multi-line source cannot outvote multiple clean sources.
+    const EPISODIC_KINDS: [&str; 3] = ["series", "anime", "variety"];
+    let mut per_source_votes: HashMap<((String, Option<String>), String, usize), u32> =
+        HashMap::new();
+    for raw in &raw_items {
+        let slot = match raw.kind {
+            "series" => 0,
+            "anime" => 1,
+            "variety" => 2,
+            _ => continue,
+        };
+        let norm = normalize_dedup_title(&raw.title);
+        if norm.is_empty() {
+            continue;
+        }
+        let year_key = identity_year(raw.year.as_deref()).map(ToString::to_string);
+        let base_source_id = vod_line_base_id(&raw.line.source_id).to_string();
+        let weight = 10u32
+            + if raw.line.ad_free { 4 } else { 0 }
+            + if raw.line.priority <= 10 { 3 } else { 0 }
+            + if !raw.cast.is_empty() { 2 } else { 0 }
+            + if !raw.overview.is_empty() { 1 } else { 0 };
+        let entry = per_source_votes
+            .entry(((norm, year_key), base_source_id, slot))
+            .or_insert(0);
+        if weight > *entry {
+            *entry = weight;
+        }
+    }
+    let mut kind_votes: HashMap<(String, Option<String>), [u32; 3]> = HashMap::new();
+    for ((cluster_key, _base_source_id, slot), max_weight) in per_source_votes {
+        kind_votes.entry(cluster_key).or_insert([0; 3])[slot] += max_weight;
+    }
+    let mut consensus_winners: HashMap<(String, Option<String>), &'static str> = HashMap::new();
+    for (k, counts) in kind_votes {
+        if counts.iter().filter(|&&c| c > 0).count() < 2 {
+            continue;
+        }
+        let mut ranked = [(counts[0], 0usize), (counts[1], 1usize), (counts[2], 2usize)];
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        if ranked[0].0 > ranked[1].0 {
+            consensus_winners.insert(k, EPISODIC_KINDS[ranked[0].1]);
+        }
+    }
+    if !consensus_winners.is_empty() {
+        for raw in &mut raw_items {
+            if !matches!(raw.kind, "series" | "anime" | "variety") {
+                continue;
+            }
+            let norm = normalize_dedup_title(&raw.title);
+            if norm.is_empty() {
+                continue;
+            }
+            let year_key = identity_year(raw.year.as_deref()).map(ToString::to_string);
+            if let Some(&winner) = consensus_winners.get(&(norm, year_key)) {
+                if raw.kind != winner {
+                    raw.kind = winner;
+                    raw.sub_category =
+                        normalize_sub_category("", raw.area.as_deref().unwrap_or(""), winner);
+                }
+            }
+        }
+    }
+
     let mut grouped: HashMap<String, AggregatedVodItem> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
 
@@ -1816,6 +2034,210 @@ mod tests {
         assert!(is_deprecated_dead_vod_source("vod:feifan", "https://ffzy5.tv/api.php/provide/vod/"));
         assert!(is_deprecated_dead_vod_source("vod:baofeng", "https://bfzyapi.com/api.php/provide/vod/"));
         assert!(!is_deprecated_dead_vod_source("vod:custom:abc", "https://ffzy5.tv/api.php/provide/vod/"));
+    }
+
+    #[test]
+    fn live_action_mislabeled_as_anime_is_corrected_and_consensus_wins() {
+        let drama_cast: Vec<String> = ["张若昀", "李沁", "陈道明", "吴刚"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            refine_kind_with_metadata(
+                "anime",
+                "国产动漫",
+                "庆余年",
+                "国产剧,古装,剧情",
+                "该剧讲述了身世神秘的少年范闲历练成长的故事，由张若昀、李沁领衔主演。",
+                &drama_cast,
+                46,
+            ),
+            "series"
+        );
+        // Real donghua must stay anime.
+        let va_cast: Vec<String> = ["徐翔", "赵乾景", "吴磊", "张琦"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            refine_kind_with_metadata(
+                "anime",
+                "国产动漫",
+                "遮天",
+                "东方玄幻,中国动漫",
+                "冰冷与黑暗并存的宇宙深处，九龙拉棺启程。本动画改编自辰东同名小说，原力动画制作。",
+                &va_cast,
+                150,
+            ),
+            "anime"
+        );
+        // Variety show leaked into anime must become variety.
+        assert_eq!(
+            refine_kind_with_metadata(
+                "anime",
+                "国产动漫",
+                "奔跑吧",
+                "真人秀",
+                "大型户外竞技真人秀节目",
+                &drama_cast,
+                12,
+            ),
+            "variety"
+        );
+
+        // Phase 1 consensus voting: 2 国产剧 + 1 dirty 国产动漫 -> 1 merged series card with 3 lines.
+        let mk_src = |id: &str, name: &str, ad_free: bool, priority: u8| VodSourceConfig {
+            id: id.into(),
+            name: name.into(),
+            api_url: "https://example.invalid/vod".into(),
+            enabled: true,
+            ad_free,
+            priority,
+            last_latency_ms: Some(120),
+            status: "在线".into(),
+        };
+        let s1 = mk_src("vod:clean1", "源1", true, 5);
+        let s2 = mk_src("vod:clean2", "源2", true, 8);
+        let s3 = mk_src("vod:dirty3", "脏源3", false, 20);
+        let item1 = serde_json::json!({
+            "vod_id": "101",
+            "vod_name": "庆余年",
+            "vod_year": "2019",
+            "vod_area": "中国大陆",
+            "type_name": "国产剧",
+            "vod_class": "古装,剧情",
+            "vod_actor": "张若昀,李沁",
+            "vod_content": "少年范闲成长记",
+            "vod_remarks": "全46集",
+            "vod_play_from": "m3u8",
+            "vod_play_url": "第01集$https://example.invalid/s1/1.m3u8#第02集$https://example.invalid/s1/2.m3u8"
+        });
+        let item2 = serde_json::json!({
+            "vod_id": "202",
+            "vod_name": "庆余年",
+            "vod_year": "2019",
+            "vod_area": "中国大陆",
+            "type_name": "国产剧",
+            "vod_class": "古装",
+            "vod_actor": "张若昀,陈道明",
+            "vod_content": "权谋古装传奇",
+            "vod_remarks": "全46集",
+            "vod_play_from": "m3u8",
+            "vod_play_url": "第01集$https://example.invalid/s2/1.m3u8#第02集$https://example.invalid/s2/2.m3u8"
+        });
+        // Dirty item without strong drama metadata so it still parses as anime initially,
+        // exercising Phase 1 consensus voting in dedup_and_merge.
+        let item3 = serde_json::json!({
+            "vod_id": "303",
+            "vod_name": "庆余年",
+            "vod_year": "2019",
+            "vod_area": "中国大陆",
+            "type_name": "国产动漫",
+            "vod_class": "古装",
+            "vod_actor": "",
+            "vod_content": "少年成长故事",
+            "vod_remarks": "全46集",
+            "vod_play_from": "m3u8",
+            "vod_play_url": "第01集$https://example.invalid/s3/1.m3u8#第02集$https://example.invalid/s3/2.m3u8"
+        });
+        let mut raws = Vec::new();
+        raws.extend(parse_vod_entry_multi(&item1, &s1, false, Some(100)).unwrap());
+        raws.extend(parse_vod_entry_multi(&item2, &s2, false, Some(110)).unwrap());
+        raws.extend(parse_vod_entry_multi(&item3, &s3, false, Some(120)).unwrap());
+        assert_eq!(raws[2].kind, "anime");
+
+        let merged = dedup_and_merge(raws);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].card.kind, "series");
+        assert_eq!(merged[0].card.sub_category.as_deref(), Some("国产剧"));
+        assert_eq!(merged[0].lines.len(), 3);
+
+        // Regression: genuine anime with >=4 voice actors + "家庭"/"都市"/"该剧讲述" in synopsis
+        // + "动漫,动画" in vod_class must remain "anime".
+        let spy_va: Vec<String> = ["江口拓也", "种崎敦美", "早见沙织", "松田健一郎", "吉野裕行"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            refine_kind_with_metadata(
+                "anime",
+                "日本动漫",
+                "间谍过家家",
+                "动漫,动画,喜剧",
+                "为了执行秘密任务，代号黄昏的顶尖间谍组建了一个临时家庭，开启鸡飞狗跳的家庭日常。",
+                &spy_va,
+                25,
+            ),
+            "anime"
+        );
+        assert_eq!(
+            refine_kind_with_metadata(
+                "anime",
+                "国产动漫",
+                "时光代理人",
+                "中国动漫,动画,悬疑",
+                "该剧讲述了在繁华都市角落的照相馆里，程小时与陆光联手进入照片委托的奇幻故事。",
+                &spy_va,
+                12,
+            ),
+            "anime"
+        );
+        // Mislabeled live-action drama with strong drama tag + 领衔主演 still becomes series.
+        assert_eq!(
+            refine_kind_with_metadata(
+                "anime",
+                "国产动漫",
+                "庆余年",
+                "古装剧,权谋",
+                "由张若昀、李沁领衔主演的权谋传奇。",
+                &drama_cast,
+                46,
+            ),
+            "series"
+        );
+
+        // Consensus per-source dedup: 1 dirty multi-line source (4 lines across play groups &
+        // duplicate provider records, which without dedup would score 4*11=44 > 2*20=40) vs 2
+        // clean single-line sources must still resolve to "series".
+        let dirty_multi = serde_json::json!({
+            "vod_id": "404",
+            "vod_name": "庆余年",
+            "vod_year": "2019",
+            "vod_area": "中国大陆",
+            "type_name": "国产动漫",
+            "vod_class": "古装",
+            "vod_actor": "",
+            "vod_content": "少年成长故事",
+            "vod_remarks": "全46集",
+            "vod_play_from": "line1$$$line2$$$line3",
+            "vod_play_url": "第01集$https://example.invalid/d1/1.m3u8$$$第01集$https://example.invalid/d2/1.m3u8$$$第01集$https://example.invalid/d3/1.m3u8"
+        });
+        let dirty_dup = serde_json::json!({
+            "vod_id": "405",
+            "vod_name": "庆余年",
+            "vod_year": "2019",
+            "vod_area": "中国大陆",
+            "type_name": "国产动漫",
+            "vod_class": "古装",
+            "vod_actor": "",
+            "vod_content": "少年成长故事",
+            "vod_remarks": "全46集",
+            "vod_play_from": "line4",
+            "vod_play_url": "第01集$https://example.invalid/d4/1.m3u8"
+        });
+        let mut raws_multi = Vec::new();
+        raws_multi.extend(parse_vod_entry_multi(&item1, &s1, false, Some(100)).unwrap());
+        raws_multi.extend(parse_vod_entry_multi(&item2, &s2, false, Some(110)).unwrap());
+        let mut dirty_rows = parse_vod_entry_multi(&dirty_multi, &s3, false, Some(120)).unwrap();
+        dirty_rows.extend(parse_vod_entry_multi(&dirty_dup, &s3, false, Some(125)).unwrap());
+        assert_eq!(dirty_rows.len(), 4);
+        assert!(dirty_rows.iter().all(|r| r.kind == "anime"));
+        raws_multi.extend(dirty_rows);
+
+        let merged_multi = dedup_and_merge(raws_multi);
+        assert_eq!(merged_multi.len(), 1);
+        assert_eq!(merged_multi[0].card.kind, "series");
+        assert_eq!(merged_multi[0].lines.len(), 6);
     }
 }
 

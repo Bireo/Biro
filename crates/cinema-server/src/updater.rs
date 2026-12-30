@@ -22,6 +22,7 @@ pub const GITHUB_REPO: &str = "Bireo/Biro";
 
 pub const OFFICIAL_RELEASES_PAGE:&str="https://github.com/Bireo/Biro/releases";
 const GITHUB_RELEASES_LATEST_API:&str="https://api.github.com/repos/Bireo/Biro/releases/latest";
+const GITHUB_PAGES_UPDATE_JSON:&str="https://bireo.github.io/Biro/update.json";
 const GITHUB_RELEASES_LIST_API:&str="https://api.github.com/repos/Bireo/Biro/releases";
 const ANDROID_CHANNEL_TAG_PREFIX:&str="android-mobile-v";
 const ANDROID_LIST_PAGE_SIZE:usize=20;
@@ -272,6 +273,39 @@ fn allowed_transport_url(raw:&str)->bool{
     matches!(u.host_str(),Some("github.com"|"api.github.com"|"release-assets.githubusercontent.com"|"objects.githubusercontent.com"|
         "gh-proxy.com"|"gh-proxy.org"|"hk.gh-proxy.org"|"github.moeyy.xyz"))
 }
+fn parse_official_pages_manifest(body:&Value)->Result<UpdateManifest,String>{
+    let rejected=||"官方镜像更新数据无法验证".to_string();
+    let version=body.get("version").and_then(Value::as_str).and_then(stable_version).ok_or_else(rejected)?;
+    let tag=body.get("tag").and_then(Value::as_str).filter(|t|*t==format!("v{version}")).ok_or_else(rejected)?;
+    let release_url=format!("{OFFICIAL_RELEASES_PAGE}/tag/{tag}");
+    if body.get("release_url").and_then(Value::as_str)!=Some(release_url.as_str()){return Err(rejected());}
+    let released_at=body.get("released_at").and_then(Value::as_str).filter(|v|!v.is_empty()).ok_or_else(rejected)?.to_owned();
+    let notes=body.get("notes").and_then(Value::as_array).map(|arr|{
+        arr.iter().filter_map(Value::as_str).map(|l|l.trim().trim_start_matches(['-','*','•']).trim())
+            .filter(|l|!l.is_empty()).take(20).map(|l|l.chars().take(512).collect()).collect()
+    }).unwrap_or_default();
+    let mut parts=version.split('.').filter_map(|p|p.parse::<u64>().ok());
+    let release_id=1_000_000u64 + parts.next().unwrap_or(0)*10_000 + parts.next().unwrap_or(0)*100 + parts.next().unwrap_or(0);
+    let mut platforms=HashMap::new();
+    if let Some(map)=body.get("platforms").and_then(Value::as_object){
+        for (idx,platform) in ReleaseChannel::Main.platforms().iter().copied().enumerate(){
+            let Some(p)=map.get(platform)else{continue;};
+            let filename=platform_filename(platform,version).ok_or_else(rejected)?;
+            let url=official_asset_url(tag,&filename);
+            if p.get("filename").and_then(Value::as_str)!=Some(filename.as_str())
+                ||p.get("url").and_then(Value::as_str)!=Some(url.as_str()){continue;}
+            let Some(size)=p.get("size").and_then(Value::as_u64).filter(|n|*n>0&&*n<=MAX_INSTALLER_BYTES)else{continue;};
+            let Some(sha)=p.get("sha256").and_then(Value::as_str).filter(|d|valid_sha256(d))else{continue;};
+            platforms.insert(platform.to_owned(),UpdatePlatformAsset{
+                filename,url,asset_id:release_id*10+(idx as u64)+1,size,sha256:sha.to_ascii_lowercase(),
+            });
+        }
+    }
+    if platforms.is_empty(){return Err(rejected());}
+    Ok(UpdateManifest{version:version.to_owned(),release_id,tag:tag.to_owned(),released_at,repo:GITHUB_REPO.to_owned(),
+        release_url,web_url:"https://bireo.github.io/Biro/".to_owned(),notes,mirrors:default_mirrors(),platforms})
+}
+
 fn parse_official_release(body:&Value)->Result<UpdateManifest,String>{parse_channel_release(body,ReleaseChannel::Main)}
 fn parse_channel_release(body:&Value,channel:ReleaseChannel)->Result<UpdateManifest,String>{
     let rejected=||"官方发布数据无法验证".to_string();
@@ -483,6 +517,7 @@ impl Drop for DownloadActiveGuard {
 pub struct UpdateManager {
     updates_dir: PathBuf,
     metadata_scope:Option<crate::media_security::RegisteredMediaHttp>,
+    pages_scope:Option<crate::media_security::RegisteredMediaHttp>,
     operation:Arc<tokio::sync::Mutex<()>>,
     state:Arc<RwLock<UpdateState>>,
     manifest: Arc<RwLock<Option<UpdateManifest>>>,
@@ -499,9 +534,11 @@ impl UpdateManager {
         // fixed endpoint; it is not a generic media proxy.
         let authority_root=if detect_platform()=="android"{GITHUB_RELEASES_LIST_API}else{GITHUB_RELEASES_LATEST_API};
         let metadata_scope=crate::media_security::RegisteredMediaHttp::new(&crate::media_security::CatalogImageDns::shared(),authority_root);
+        let pages_scope=crate::media_security::RegisteredMediaHttp::new(&crate::media_security::CatalogImageDns::shared(),GITHUB_PAGES_UPDATE_JSON);
         Self {
             updates_dir,
             metadata_scope,
+            pages_scope,
             operation:Arc::new(tokio::sync::Mutex::new(())),
             state: Arc::new(RwLock::new(UpdateState::new_initial(detect_platform()))),
             manifest: Arc::new(RwLock::new(None)),
@@ -681,16 +718,37 @@ impl UpdateManager {
             .header("Accept","application/vnd.github+json")
             .header("X-GitHub-Api-Version","2022-11-28")
             .header("Cache-Control","no-cache, no-store").send().await.map_err(|_|"无法连接 GitHub 官方更新")?;
-        if response.url().as_str()!=url||!response.status().is_success(){return Err("GitHub 官方更新响应无法验证".into());}
+        if response.url().as_str()!=url{return Err("GitHub 官方更新响应无法验证".into());}
+        let status=response.status();
+        if status.as_u16()==403||status.as_u16()==429{return Err("GitHub 接口限流，已尝试官方镜像回退".into());}
+        if !status.is_success(){return Err(format!("GitHub 官方更新响应异常 (HTTP {})",status.as_u16()));}
         let next=if url.starts_with(GITHUB_RELEASES_LIST_API)&&url!=GITHUB_RELEASES_LATEST_API{official_list_has_next(response.headers())?}else{false};
         let bytes=crate::media_security::bounded_bytes(response,MAX_RELEASE_JSON).await.ok_or("官方发布数据不完整")?;
         let body:Value=serde_json::from_slice(&bytes).map_err(|_|"官方发布数据格式异常")?;
         Ok((body,next))
     }
+    async fn fetch_manifest_from_pages_fallback(&self)->Result<UpdateManifest,String>{
+        let scope=self.pages_scope.as_ref().ok_or("官方镜像更新源不可用")?;
+        if !scope.admit(GITHUB_PAGES_UPDATE_JSON){return Err("官方镜像更新地址验证失败".into());}
+        let response=scope.client.get(GITHUB_PAGES_UPDATE_JSON).timeout(MANIFEST_TIMEOUT)
+            .header("Accept","application/json")
+            .header("Cache-Control","no-cache, no-store").send().await.map_err(|_|"无法连接官方镜像更新源")?;
+        if response.url().as_str()!=GITHUB_PAGES_UPDATE_JSON||!response.status().is_success(){return Err("官方镜像更新响应异常".into());}
+        let bytes=crate::media_security::bounded_bytes(response,MAX_RELEASE_JSON).await.ok_or("官方镜像更新数据不完整")?;
+        let body:Value=serde_json::from_slice(&bytes).map_err(|_|"官方镜像更新数据格式异常")?;
+        parse_official_pages_manifest(&body)
+    }
     async fn fetch_manifest_from_github_api(&self,channel:ReleaseChannel)->Result<UpdateManifest,String>{
         if channel==ReleaseChannel::Main{
-            let (body,_)=self.fetch_official_release_json(GITHUB_RELEASES_LATEST_API).await?;
-            return parse_official_release(&body);
+            match self.fetch_official_release_json(GITHUB_RELEASES_LATEST_API).await.and_then(|(body,_)|parse_official_release(&body)) {
+                Ok(manifest)=>return Ok(manifest),
+                Err(api_err)=>{
+                    if let Ok(fallback)=self.fetch_manifest_from_pages_fallback().await {
+                        return Ok(fallback);
+                    }
+                    return Err(api_err);
+                }
+            }
         }
         // GitHub /latest excludes prereleases. Android's independent, regular
         // app semver lives solely in the deliberate prerelease release class.
@@ -1402,6 +1460,28 @@ mod tests {
         let mut old=m.clone();old.release_id=999;
         assert!(!handoff_authority_matches(&m,asset,&snap,Some(&old),Some("1.2.3"),Some(&asset.sha256),"1.0.0"));
     }
+    #[test]
+    fn official_pages_manifest_fallback_enforces_exact_urls_and_sha256(){
+        let sha=hex::encode(Sha256::digest(b"test"));
+        let body=json!({
+            "version":"1.0.16","tag":"v1.0.16","released_at":"2026-12-29T00:00:00.000Z",
+            "release_url":"https://github.com/Bireo/Biro/releases/tag/v1.0.16",
+            "notes":["修复若干问题"],
+            "platforms":{
+                "windows":{"filename":"Biro_1.0.16_x64-setup.exe","url":"https://github.com/Bireo/Biro/releases/download/v1.0.16/Biro_1.0.16_x64-setup.exe","size":1024,"sha256":sha},
+                "ios":{"filename":"Biro-iOS-1.0.16.ipa","url":"https://github.com/Bireo/Biro/releases/download/v1.0.16/Biro-iOS-1.0.16.ipa","size":2048,"sha256":sha}
+            }
+        });
+        let m=parse_official_pages_manifest(&body).unwrap();
+        assert_eq!(m.version,"1.0.16");
+        assert!(trusted_asset(&m,"windows",&m.platforms["windows"]));
+        assert!(trusted_asset(&m,"ios",&m.platforms["ios"]));
+        let mut bad=body.clone();
+        bad["platforms"]["windows"]["sha256"]=json!("");
+        bad["platforms"]["ios"]["sha256"]=json!("");
+        assert!(parse_official_pages_manifest(&bad).is_err());
+    }
+
     #[tokio::test]
     async fn stream_wait_is_timeout_and_cancel_bounded_without_network(){
         let cancel=AtomicBool::new(false);

@@ -1,10 +1,12 @@
 //! Pure-Rust DLNA / UPnP SSDP discovery and AVTransport SOAP controller.
 
-use crate::{CastError, local_control_url};
+use crate::{local_control_url, CastError};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -12,6 +14,8 @@ use tokio::net::UdpSocket;
 const SSDP_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const SSDP_PORT: u16 = 1900;
 const AV_TRANSPORT_URN: &str = "urn:schemas-upnp-org:service:AVTransport:1";
+const MEDIA_RENDERER_URN: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
+const SSDP_SEARCH_TARGETS: [&str; 3] = [AV_TRANSPORT_URN, MEDIA_RENDERER_URN, "ssdp:all"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DlnaDevice {
@@ -27,18 +31,24 @@ pub struct DlnaPositionInfo {
     pub track_duration_sec: u64,
 }
 
-/// Builds a standard SSDP M-SEARCH packet targeting UPnP AVTransport MediaRenderers.
-pub fn build_ssdp_msearch_packet() -> String {
+/// Builds a standard SSDP M-SEARCH packet for the given Search Target (`ST`).
+pub fn build_ssdp_msearch_packet_for(st: &str) -> String {
     format!(
         "M-SEARCH * HTTP/1.1\r\n\
          HOST: 239.255.255.250:1900\r\n\
          MAN: \"ssdp:discover\"\r\n\
          MX: 2\r\n\
-         ST: {AV_TRANSPORT_URN}\r\n\r\n"
+         ST: {st}\r\n\r\n"
     )
 }
 
+/// Builds a standard SSDP M-SEARCH packet targeting UPnP AVTransport MediaRenderers.
+pub fn build_ssdp_msearch_packet() -> String {
+    build_ssdp_msearch_packet_for(AV_TRANSPORT_URN)
+}
+
 /// Parses an SSDP HTTP-over-UDP discovery response, extracting `(USN, LOCATION)`.
+/// Filters out non-HTTP and non-local locations for SSRF safety.
 pub fn parse_ssdp_response(raw: &str) -> Option<(String, String)> {
     let mut usn = None;
     let mut location = None;
@@ -46,36 +56,253 @@ pub fn parse_ssdp_response(raw: &str) -> Option<(String, String)> {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
-            if key == "usn" {
+            if key == "usn" && !val.is_empty() {
                 usn = Some(val);
-            } else if key == "location" {
+            } else if key == "location" && !val.is_empty() {
                 location = Some(val);
             }
         }
     }
-    Some((usn?, location?))
+    let loc = location?;
+    if !local_control_url(&loc) {
+        return None;
+    }
+    let usn = usn.unwrap_or_else(|| loc.clone());
+    Some((usn, loc))
 }
 
-/// Sends SSDP multicast discovery packets on the LAN and collects unique MediaRenderer locations.
-pub async fn discover_ssdp_locations(timeout: Duration) -> Result<Vec<(String, String)>, CastError> {
-    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
+async fn discover_ssdp_on_interface(local_ip: Ipv4Addr, timeout: Duration) -> Vec<(String, String)> {
+    let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
+        return Vec::new();
+    };
+    let _ = sock.set_reuse_address(true);
+    if sock.set_nonblocking(true).is_err() {
+        return Vec::new();
+    }
+    if sock.bind(&SocketAddrV4::new(local_ip, 0).into()).is_err() {
+        return Vec::new();
+    }
+    if !local_ip.is_unspecified() {
+        let _ = sock.set_multicast_if_v4(&local_ip);
+    }
+    let _ = sock.set_multicast_ttl_v4(4);
+
+    let std_sock: std::net::UdpSocket = sock.into();
+    let Ok(socket) = UdpSocket::from_std(std_sock) else {
+        return Vec::new();
+    };
+
     let target = SocketAddrV4::new(SSDP_MULTICAST_ADDR, SSDP_PORT);
-    let packet = build_ssdp_msearch_packet();
-    socket.send_to(packet.as_bytes(), target).await?;
+    let packets: Vec<String> = SSDP_SEARCH_TARGETS
+        .iter()
+        .map(|st| build_ssdp_msearch_packet_for(st))
+        .collect();
 
-    let mut found = Vec::new();
-    let mut buf = [0u8; 2048];
-    let deadline = tokio::time::Instant::now() + timeout;
+    // Round 1 (0ms)
+    for pkt in &packets {
+        let _ = socket.send_to(pkt.as_bytes(), target).await;
+    }
 
-    while let Ok(Ok((n, _))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
-        let text = String::from_utf8_lossy(&buf[..n]);
-        if let Some(pair) = parse_ssdp_response(&text) {
-            if !found.iter().any(|(_, loc)| loc == &pair.1) {
-                found.push(pair);
+    let now = tokio::time::Instant::now();
+    let deadline = now + timeout;
+    let round2_at = now + Duration::from_millis(300);
+    let mut sent_round2 = timeout <= Duration::from_millis(350);
+
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut buf = [0u8; 4096];
+
+    loop {
+        let cur = tokio::time::Instant::now();
+        if cur >= deadline {
+            break;
+        }
+        if !sent_round2 && cur >= round2_at {
+            sent_round2 = true;
+            for pkt in &packets {
+                let _ = socket.send_to(pkt.as_bytes(), target).await;
+            }
+        }
+        let next_stop = if !sent_round2 && round2_at < deadline {
+            round2_at
+        } else {
+            deadline
+        };
+        match tokio::time::timeout_at(next_stop, socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, _))) => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                if let Some((usn, loc)) = parse_ssdp_response(&text) {
+                    let key = loc.to_ascii_lowercase();
+                    if seen.insert(key) {
+                        found.push((usn, loc));
+                    }
+                }
+            }
+            Ok(Err(e)) => {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                ) {
+                    continue;
+                }
+                break;
+            }
+            Err(_) => {
+                if !sent_round2 {
+                    sent_round2 = true;
+                    for pkt in &packets {
+                        let _ = socket.send_to(pkt.as_bytes(), target).await;
+                    }
+                } else {
+                    break;
+                }
             }
         }
     }
-    Ok(found)
+    found
+}
+
+/// Sends SSDP multicast discovery packets concurrently across all physical LAN IPv4 NICs
+/// (2 staggered rounds x 3 search targets) and collects unique `(USN, LOCATION)` pairs.
+pub async fn discover_ssdp_locations(timeout: Duration) -> Result<Vec<(String, String)>, CastError> {
+    let mut bind_ips: Vec<Ipv4Addr> = crate::list_physical_lan_ipv4s()
+        .into_iter()
+        .filter_map(|iface| iface.ip.parse::<Ipv4Addr>().ok())
+        .collect();
+    if bind_ips.is_empty() {
+        bind_ips.push(Ipv4Addr::UNSPECIFIED);
+    }
+
+    let futs = bind_ips
+        .into_iter()
+        .map(|ip| discover_ssdp_on_interface(ip, timeout));
+    let batches = futures_util::future::join_all(futs).await;
+
+    let mut merged: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for batch in batches {
+        for (usn, loc) in batch {
+            let key = loc.to_ascii_lowercase();
+            if seen.insert(key) {
+                merged.push((usn, loc));
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// Parses a UPnP/DLNA device description XML document using `quick_xml` (namespace-agnostic,
+/// case-insensitive, supporting `<URLBase>` and `<![CDATA[...]]>`) and returns
+/// `(friendly_name, av_transport_control_url)`.
+pub fn parse_device_description_xml(location: &str, xml: &str) -> (String, Option<String>) {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut friendly_name: Option<String> = None;
+    let mut model_name: Option<String> = None;
+    let mut url_base: Option<String> = None;
+    let mut av_control_candidates: Vec<String> = Vec::new();
+
+    let mut in_service = false;
+    let mut cur_service_type = String::new();
+    let mut cur_control_url = String::new();
+    let mut current_tag = String::new();
+    let mut tag_buf = String::new();
+
+    let local_name = |raw: &[u8]| -> String {
+        let s = String::from_utf8_lossy(raw);
+        s.rsplit(':').next().unwrap_or("").to_ascii_lowercase()
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let tag = local_name(e.name().as_ref());
+                if tag == "service" {
+                    in_service = true;
+                    cur_service_type.clear();
+                    cur_control_url.clear();
+                }
+                current_tag = tag;
+                tag_buf.clear();
+            }
+            Ok(Event::Text(t)) => {
+                if !current_tag.is_empty() {
+                    if let Ok(unescaped) = t.unescape() {
+                        tag_buf.push_str(&unescaped);
+                    }
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if !current_tag.is_empty() {
+                    tag_buf.push_str(&String::from_utf8_lossy(c.as_ref()));
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = local_name(e.name().as_ref());
+                if tag == current_tag {
+                    let val = tag_buf.trim().to_string();
+                    if !val.is_empty() {
+                        if in_service {
+                            match tag.as_str() {
+                                "servicetype" => cur_service_type = val,
+                                "controlurl" => cur_control_url = val,
+                                _ => {}
+                            }
+                        } else {
+                            match tag.as_str() {
+                                "friendlyname" if friendly_name.is_none() => {
+                                    friendly_name = Some(val)
+                                }
+                                "modelname" if model_name.is_none() => model_name = Some(val),
+                                "urlbase" if url_base.is_none() && local_control_url(&val) => {
+                                    url_base = Some(val)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if tag == "service" {
+                    if cur_service_type.to_ascii_lowercase().contains("avtransport")
+                        && !cur_control_url.is_empty()
+                    {
+                        av_control_candidates.push(cur_control_url.clone());
+                    }
+                    in_service = false;
+                    cur_service_type.clear();
+                    cur_control_url.clear();
+                }
+                current_tag.clear();
+                tag_buf.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
+
+    let base_for_join = url_base.as_deref().unwrap_or(location);
+    let control_url = av_control_candidates.into_iter().find_map(|raw_ctrl| {
+        let resolved = url::Url::parse(base_for_join)
+            .ok()
+            .and_then(|base| base.join(&raw_ctrl).ok())
+            .or_else(|| {
+                url::Url::parse(location)
+                    .ok()
+                    .and_then(|base| base.join(&raw_ctrl).ok())
+            })
+            .map(|u| u.to_string())
+            .unwrap_or(raw_ctrl);
+        local_control_url(&resolved).then_some(resolved)
+    });
+
+    let name = friendly_name
+        .or(model_name)
+        .unwrap_or_else(|| "DLNA 智能电视".to_string());
+    (name, control_url)
 }
 
 /// Builds a UPnP `SetAVTransportURI` SOAP envelope carrying the proxied media URL and title.
@@ -298,6 +525,88 @@ mod quality_tests {
         assert!(local_control_url("http://192.168.1.2/avtransport"));
         assert!(!local_control_url("https://example.invalid/avtransport"));
         assert!(!local_control_url("http://name:secret@192.168.1.2/"));
+    }
+
+    #[test]
+    fn parses_namespaced_dlna_device_xml_and_rejects_non_local_ssdp() {
+        let xml = r#"
+        <u:root xmlns:u="urn:schemas-upnp-org:device-1-0">
+          <u:device>
+            <u:friendlyName>客厅 LG &amp; OLED</u:friendlyName>
+            <u:serviceList>
+              <u:service>
+                <u:serviceType>urn:schemas-upnp-org:service:RenderingControl:1</u:serviceType>
+                <u:controlURL>/upnp/control/RenderingControl1</u:controlURL>
+              </u:service>
+              <u:service>
+                <u:serviceType>urn:schemas-upnp-org:service:AVTransport:1</u:serviceType>
+                <u:controlURL>/upnp/control/AVTransport1</u:controlURL>
+              </u:service>
+            </u:serviceList>
+          </u:device>
+        </u:root>"#;
+        let (name, ctrl) = parse_device_description_xml("http://192.168.1.88:49152/desc.xml", xml);
+        assert_eq!(name, "客厅 LG & OLED");
+        assert_eq!(
+            ctrl.as_deref(),
+            Some("http://192.168.1.88:49152/upnp/control/AVTransport1")
+        );
+
+        // Router/non-renderer XML without AVTransport yields None control_url
+        let router_xml = r#"<root><device><friendlyName>Router</friendlyName></device></root>"#;
+        let (rname, rctrl) = parse_device_description_xml("http://192.168.1.1:5000/rootDesc.xml", router_xml);
+        assert_eq!(rname, "Router");
+        assert!(rctrl.is_none());
+
+        // Non-local SSDP location must be rejected
+        let bad_ssdp = "HTTP/1.1 200 OK\r\nLOCATION: https://evil.example.com/desc.xml\r\nUSN: uuid:bad\r\n";
+        assert!(parse_ssdp_response(bad_ssdp).is_none());
+    }
+
+    #[test]
+    fn parses_urlbase_and_cdata_in_dlna_device_xml() {
+        let xml = r#"
+        <root xmlns="urn:schemas-upnp-org:device-1-0">
+          <URLBase>http://192.168.1.99:49153/dlna/</URLBase>
+          <device>
+            <friendlyName><![CDATA[客厅小米电视 4K (主卧)]]></friendlyName>
+            <serviceList>
+              <service>
+                <serviceType><![CDATA[urn:schemas-upnp-org:service:AVTransport:1]]></serviceType>
+                <controlURL><![CDATA[avtransport/control]]></controlURL>
+              </service>
+            </serviceList>
+          </device>
+        </root>"#;
+        let (name, ctrl) =
+            parse_device_description_xml("http://192.168.1.99:49152/description.xml", xml);
+        assert_eq!(name, "客厅小米电视 4K (主卧)");
+        assert_eq!(
+            ctrl.as_deref(),
+            Some("http://192.168.1.99:49153/dlna/avtransport/control")
+        );
+
+        // Non-local URLBase must be ignored in favor of local SSDP location
+        let bad_base_xml = r#"
+        <root>
+          <URLBase>https://evil.example.com/</URLBase>
+          <device>
+            <friendlyName>客厅<![CDATA[ 海信 ]]>电视</friendlyName>
+            <serviceList>
+              <service>
+                <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+                <controlURL>/upnp/avt</controlURL>
+              </service>
+            </serviceList>
+          </device>
+        </root>"#;
+        let (name2, ctrl2) =
+            parse_device_description_xml("http://192.168.1.77:8080/desc.xml", bad_base_xml);
+        assert_eq!(name2, "客厅 海信 电视");
+        assert_eq!(
+            ctrl2.as_deref(),
+            Some("http://192.168.1.77:8080/upnp/avt")
+        );
     }
 }
 

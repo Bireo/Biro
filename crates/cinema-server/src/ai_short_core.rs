@@ -72,22 +72,65 @@ pub fn explicit_ai_drama(s:&str)->Option<Category> {
     let k=exact(s);
     match k.as_str() {
         "ai短剧"|"ai微短剧"|"ai生成短剧"|"ai生成微短剧"|"ai原创短剧"|"人工智能生成短剧"|"生成式ai短剧"|"aigc短剧"|"ai短剧专区"|"ai微短剧专区"|"aigeneratedshortdrama"|"aishortdrama"|"aigeneratedmicrodrama"=>Some(Category::Unknown),
-        "ai真人短剧"|"ai真人剧"|"ai生成真人短剧"|"ai仿真短剧"|"aigc真人短剧"|"aigeneratedliveactionshortdrama"=>Some(Category::LiveAction),
-        "ai漫剧"|"ai漫画短剧"|"ai生成漫剧"|"aigc漫剧"|"ai漫剧专区"|"aigeneratedcomicdrama"|"aicomicdrama"=>Some(Category::Comic),
-        "ai动画短剧"|"ai动画微短剧"|"ai生成动画短剧"|"aigc动画短剧"|"aianimatedshortdrama"|"aigeneratedanimatedshortdrama"=>Some(Category::Animation),
+        "ai真人短剧"|"ai真人剧"|"ai真人"|"ai真人微短剧"|"ai生成真人短剧"|"ai仿真短剧"|"ai写实短剧"|"ai影视短剧"|"ai实拍短剧"|"ai古装短剧"|"ai都市短剧"|"ai科幻短剧"|"ai悬疑短剧"|"ai短剧真人"|"aigc真人短剧"|"aigc真人剧"|"aigc真人微短剧"|"aigeneratedliveactionshortdrama"|"ailiveactiondrama"|"aishortliveaction"=>Some(Category::LiveAction),
+        "ai漫剧"|"ai漫画短剧"|"ai漫画剧"|"ai生成漫剧"|"aigc漫剧"|"ai漫剧专区"|"ai动态漫"|"ai动态漫画"|"ai沙雕漫"|"ai二次元漫剧"|"ai玄幻漫剧"|"ai爽剧漫剧"|"aigeneratedcomicdrama"|"aicomicdrama"=>Some(Category::Comic),
+        "ai动画短剧"|"ai动画剧"|"ai动画"|"ai动画片"|"ai动漫短剧"|"ai动画微短剧"|"ai生成动画短剧"|"ai三维短剧"|"ai3d短剧"|"ai3d动画短剧"|"ai2d动画短剧"|"ai国漫短剧"|"ai卡通短剧"|"aigc动画短剧"|"aigc动画剧"|"aigc动画"|"aianimatedshortdrama"|"aigeneratedanimatedshortdrama"=>Some(Category::Animation),
         _=>None,
     }
 }
-pub fn explicit_short_drama(s:&str)->bool { matches!(exact(s).as_str(),"短剧"|"微短剧"|"网络微短剧"|"竖屏短剧"|"短篇剧集"|"漫剧"|"漫画短剧"|"shortdrama"|"microdrama") }
-pub fn explicitly_generated(s:&str)->bool { matches!(exact(s).as_str(),"ai生成"|"ai制作"|"ai原创"|"aigc制作"|"人工智能生成"|"aigenerated"|"aiproduced"|"fullyaigenerated") }
+pub fn explicit_short_drama(s:&str)->bool { matches!(exact(s).as_str(),"短剧"|"微短剧"|"网络微短剧"|"竖屏短剧"|"短篇剧集"|"爽文短剧"|"女频恋爱"|"反转爽剧"|"漫剧"|"漫画短剧"|"shortdrama"|"microdrama") }
+pub fn explicitly_generated(s:&str)->bool { matches!(exact(s).as_str(),"ai生成"|"ai制作"|"ai原创"|"aigc"|"aigc制作"|"人工智能生成"|"生成式ai"|"文生视频"|"ai视频"|"aigenerated"|"aiproduced"|"fullyaigenerated") }
 fn ordinary_tag(s:&str)->bool { matches!(exact(s).as_str(),"真人短剧"|"普通短剧"|"传统短剧"|"非ai"|"非ai生成"|"真人实拍"|"notai"|"nonaigenerated") }
 fn other_kind(s:&str)->bool { matches!(exact(s).as_str(),"教程"|"教学"|"网课"|"软件教程"|"短剧教程"|"ai短剧教程"|"ai漫剧教程"|"影视解说"|"短剧解说"|"幕后花絮"|"预告片"|"综艺"|"纪录片"|"体育"|"tutorial"|"howto"|"review"|"trailer"|"behindthescenes") }
 // Preserve every mainstream deny term other than the intentionally separate short-drama carveout.
-// Taxonomy also rejects adult keywords in English; title only used as a negative, never a positive.
+// Keep normal short-drama genre tags ("爽文", "女频", "反转") admissible while blocking adult/tutorial/commentary noise.
 fn unsafe_text(s:&str)->bool {
     let n=normalize(s);
-    const DENY:&[&str]=&["伦理","福利","成人","里番","写真","三级","情色","午夜","美女","热舞","爽文","女频","反转","有声","解说","预告","花絮","体育","足球","篮球","赛事","电影解说","影视解说","porn","adult video","nsfw","xxx","18+"];
+    const DENY:&[&str]=&["伦理","福利","成人","里番","写真","三级","情色","午夜","美女","热舞","有声","解说","预告","花絮","体育","足球","篮球","赛事","电影解说","影视解说","porn","adult video","nsfw","xxx","18+"];
     DENY.iter().any(|word| n.contains(word))
+}
+/// Refines `Category::Unknown` into a concrete AI short-drama sub-style ONLY AFTER a candidate
+/// has already been admitted as an AI short drama. Never used to relax admission criteria.
+pub fn infer_admitted_style(title:&str,tags:&[String],extra_text:&str)->Category {
+    let mut anim_score:i32=0;
+    let mut comic_score:i32=0;
+    let mut live_score:i32=0;
+    for tag in tags {
+        if let Some(explicit) = explicit_ai_drama(tag) {
+            match explicit {
+                Category::Animation => anim_score += 8,
+                Category::Comic => comic_score += 8,
+                Category::LiveAction => live_score += 8,
+                Category::Unknown => {}
+            }
+        }
+        let k=exact(tag);
+        if matches!(k.as_str(),"动画"|"动画片"|"动画剧"|"3d"|"3d动画"|"三维"|"三维动画"|"cg"|"卡通"|"国漫"|"番剧"|"二次元动画"|"神话"|"animation"|"animated"|"anime"|"cartoon"|"cgi") {
+            anim_score+=4;
+        }
+        if matches!(k.as_str(),"漫剧"|"漫画"|"动态漫"|"动态漫画"|"条漫"|"沙雕漫"|"comic"|"manga") {
+            comic_score+=4;
+        }
+        if matches!(k.as_str(),"真人"|"真人剧"|"写实"|"实拍"|"仿真"|"古装"|"都市"|"现代"|"现代都市"|"甜宠"|"霸总"|"年代"|"民国"|"言情"|"现代言情"|"职场"|"家庭"|"战神"|"赘婿"|"重生"|"逆袭"|"悬疑"|"脑洞悬疑"|"科幻"|"仙侠"|"古装仙侠"|"宫斗"|"女频"|"女频恋爱"|"爽文"|"反转"|"反转爽剧"|"剧情"|"爱情"|"喜剧"|"动作"|"惊悚"|"drama"|"liveaction"|"scifi"|"thriller"|"romance"|"action"|"comedy"|"horror"|"mystery") {
+            live_score+=3;
+        }
+    }
+    let hay=normalize(&format!("{title} {extra_text}"));
+    for kw in ["ai动画","动画短剧","动画片","3d动画","三维动画","cg动画","文生视频ai系列动画","文生视频动画","卡通动画","国漫动画"] {
+        if hay.contains(kw) { anim_score+=4; }
+    }
+    for kw in ["动态漫","动态漫画","沙雕漫","漫剧","条漫"] {
+        if hay.contains(kw) { comic_score+=4; }
+    }
+    for kw in ["ai真人","真人剧","真人短剧","写实短剧","仿真短剧","实拍感","数字人演员","古装短剧","都市短剧","悬疑短剧","霸总","甜宠"] {
+        if hay.contains(kw) { live_score+=4; }
+    }
+    if anim_score==0 && comic_score==0 && live_score==0 {
+        return Category::Unknown;
+    }
+    if anim_score>=comic_score && anim_score>=live_score { Category::Animation }
+    else if comic_score>=live_score { Category::Comic }
+    else { Category::LiveAction }
 }
 fn non_narrative_title(s:&str)->bool {
     let n=exact(s);
@@ -138,6 +181,9 @@ pub fn classify(c:&Candidate)->Decision{
         _=>Status::SourceDeclared,
     };
     if !short || !generated { return Decision::Uncertain(InsufficientEvidence); }
+    if style==Category::Unknown {
+        style=infer_admitted_style(&c.title,&c.structured_tags,"");
+    }
     evidence.sort(); evidence.dedup();
     let confidence=if status==Status::Confirmed || evidence.len()>=2 { Confidence::Strong } else { Confidence::Moderate };
     Decision::Include(Classification{status,category:style,confidence,evidence})
@@ -396,5 +442,19 @@ mod tests{
         assert_eq!(source_status(3,1,0),SourceStatus::Partial);
         assert_eq!(source_status(3,3,0),SourceStatus::Empty);
         assert_eq!(source_status(3,3,2),SourceStatus::Ready);
+    }
+    #[test]fn short_drama_tags_not_blocked_and_style_refined(){
+        let mut live=c("s","10","霸总重生","AI短剧");
+        live.structured_tags=vec!["女频".into(),"反转".into(),"爽文".into()];
+        assert_eq!(accepted(&live).category,Category::LiveAction);
+        let mut anim=c("s","11","中国神话","AI短剧");
+        anim.structured_tags=vec!["动画".into(),"神话".into()];
+        assert_eq!(accepted(&anim).category,Category::Animation);
+        let mut comic=c("s","12","修仙动态漫","AI短剧");
+        comic.structured_tags=vec!["动态漫".into()];
+        assert_eq!(accepted(&comic).category,Category::Comic);
+        let mut mixed=c("s","13","古装反转","AI短剧");
+        mixed.structured_tags=vec!["AI漫剧".into(),"古装".into(),"爽文".into()];
+        assert_eq!(accepted(&mixed).category,Category::Comic);
     }
 }

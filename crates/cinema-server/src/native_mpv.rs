@@ -308,6 +308,35 @@ pub fn build_glsl_shader_opts(
     parts.join(",")
 }
 
+/// Formats zero-restart multi-box watermark / OCR erasure uniforms for `purify_erase.glsl`.
+pub fn build_erase_shader_opts(erase_enabled: bool, boxes: &[[f32; 4]]) -> String {
+    let valid_boxes: Vec<[f32; 4]> = boxes
+        .iter()
+        .copied()
+        .filter(|b| {
+            b.iter().all(|v| v.is_finite())
+                && b[2].clamp(0.0, 1.0) > b[0].clamp(0.0, 1.0) + 0.002
+                && b[3].clamp(0.0, 1.0) > b[1].clamp(0.0, 1.0) + 0.002
+        })
+        .take(4)
+        .collect();
+    let active = erase_enabled && !valid_boxes.is_empty();
+    let mut parts: Vec<String> = Vec::with_capacity(17);
+    parts.push(format!("erase_enabled={:.1}", if active { 1.0 } else { 0.0 }));
+    for i in 0..4 {
+        let [x0, y0, x1, y1] = valid_boxes.get(i).copied().unwrap_or([0.0; 4]);
+        let cx0 = x0.clamp(0.0, 1.0);
+        let cy0 = y0.clamp(0.0, 1.0);
+        let cx1 = x1.clamp(cx0, 1.0);
+        let cy1 = y1.clamp(cy0, 1.0);
+        parts.push(format!("e{i}_x0={cx0:.5}"));
+        parts.push(format!("e{i}_y0={cy0:.5}"));
+        parts.push(format!("e{i}_x1={cx1:.5}"));
+        parts.push(format!("e{i}_y1={cy1:.5}"));
+    }
+    parts.join(",")
+}
+
 static GLOBAL_NATIVE_MPV: OnceLock<Mutex<Option<NativeMpvController>>> = OnceLock::new();
 static NATIVE_VIDEO_HOSTS: OnceLock<Mutex<std::collections::HashMap<i64, bool>>> = OnceLock::new();
 
@@ -487,6 +516,12 @@ pub struct NativeLaunchReq {
     /// Optional zero-copy physical inverse alpha deblend watermark shader params.
     #[serde(default)]
     pub alpha_purify: Option<AlphaPurifyParams>,
+    /// Keep `purify_erase.glsl` armed for zero-restart OCR / manual ROI watermark erasure.
+    #[serde(default)]
+    pub erase_enabled: bool,
+    /// Up to 4 normalized `[x0, y0, x1, y1]` boxes for `purify_erase.glsl`.
+    #[serde(default)]
+    pub erase_boxes: Vec<[f32; 4]>,
     /// Optional split-screen compare hairline position (`0.05..0.95`).
     #[serde(default)]
     pub split_compare: Option<f64>,
@@ -534,6 +569,10 @@ pub struct NativeHotUpdateReq {
     pub letterbox_bottom: Option<f32>,
     #[serde(default)]
     pub alpha_purify: Option<AlphaPurifyParams>,
+    #[serde(default)]
+    pub erase_enabled: Option<bool>,
+    #[serde(default)]
+    pub erase_boxes: Option<Vec<[f32; 4]>>,
     #[serde(default, deserialize_with = "deserialize_optional_nullable_f64")]
     pub split_compare: Option<Option<f64>>,
     #[serde(default)]
@@ -580,13 +619,13 @@ fn default_hwdec_mode() -> String {
 pub fn audio_dsp_af_filter(mode: &str) -> Option<&'static str> {
     match mode {
         "spatial_hrtf" => Some(
-            "lavfi=[extrastereo=m=1.85,aecho=0.8:0.78:28|44:0.24|0.16,bass=g=4:f=95]",
+            "lavfi=[stereowiden=delay=18:feedback=0.32:crossfeed=0.25:drymix=0.82,aecho=0.85:0.75:24|42:0.28|0.18,bass=g=6.5:f=90:w=0.7,treble=g=2.5:f=7000:w=0.6,alimiter=limit=0.95]",
         ),
         "night_dialogue_boost" => Some(
-            "lavfi=[highpass=f=110,equalizer=f=2400:t=q:w=1.0:g=7.5,equalizer=f=3800:t=q:w=1.4:g=4.0,acompressor=threshold=-22dB:ratio=6:attack=8:release=180,volume=3dB]",
+            "lavfi=[highpass=f=145,bass=g=-4.5:f=110:w=0.8,equalizer=f=2200:t=q:w=1.1:g=8.5,equalizer=f=3600:t=q:w=1.3:g=5.0,acompressor=threshold=-24dB:ratio=6:attack=6:release=160:makeup=3.5,alimiter=limit=0.95]",
         ),
         "spatial_night_combo" => Some(
-            "lavfi=[highpass=f=85,extrastereo=m=1.5,equalizer=f=2400:t=q:w=1.1:g=5.5,acompressor=threshold=-22dB:ratio=5:attack=8:release=180,volume=2dB]",
+            "lavfi=[highpass=f=90,stereowiden=delay=14:feedback=0.24:crossfeed=0.25:drymix=0.86,equalizer=f=2300:t=q:w=1.1:g=6.5,acompressor=threshold=-23dB:ratio=5:attack=8:release=170:makeup=2.5,alimiter=limit=0.95]",
         ),
         _ => None,
     }
@@ -623,6 +662,7 @@ pub struct NativeLaunchEnv<'a> {
     pub artcnn_dml_vpy:Option<&'a Path>,
     pub l4_animejanai_vpy: Option<&'a Path>,
     pub tensorrt_ready: bool,
+    pub tensorrt_plugins_dir: Option<&'a Path>,
     pub vram_mb: u64,
     pub is_discrete_gpu: bool,
 }
@@ -722,12 +762,9 @@ pub fn resolve_native_launch_plan(
         }
         key @ ("artcnn_dml_c4f16"|"artcnn_dml_c4f32")=>{
             let expected=format!("{key}.vpy");
-            if !req.art_manual_animation||!cfg!(windows)|| !env.is_discrete_gpu || env.vram_mb<5600 || req.rtx_hdr ||
-                !matches!(req.interp.as_str(),""|"off") ||
-                !matches!(req.vs_backend.as_str(),""|"auto"|"directml"|"dml") ||
-                selected_vs_backend(&req.vs_backend,env.tensorrt_ready)!="directml" ||
+            if !cfg!(windows)|| !env.is_discrete_gpu || env.vram_mb<5600 || req.rtx_hdr ||
                 !env.artcnn_dml_vpy.is_some_and(|v|v.file_name().and_then(|x|x.to_str())==Some(expected.as_str())){
-                return Err("ArtCNN DirectML 需要独立显卡 6 GB、精确已核验模型以及不叠加的 SDR 模式；未启用其他着色器".into());
+                return Err("ArtCNN DirectML 需要 ≥6GB 独立显卡与已核验的 AI 超分拓展包（SDR 模式）".into());
             }
             active_l4_vpy=env.artcnn_dml_vpy;
             ("L4".into(),key.to_owned())
@@ -779,28 +816,26 @@ pub fn resolve_native_launch_plan(
 
     // Resolve frame interpolation + L4/RIFE VRAM mutual exclusion (<10240 MB)
     let wants_heavy=req.interp=="rife_v4_26_heavy";
-    let wants_lite=req.interp=="rife_v4_25_lite";
-    let wants_rife=wants_heavy||wants_lite||matches!(req.interp.as_str(),"rife_60fps"|"rife_lite_half_scale"|"rife_lite_full"|"rife_high_full");
+    let wants_lite=matches!(req.interp.as_str(),"rife_v4_25_lite"|"rife_60fps");
+    let wants_rife=wants_heavy||wants_lite||matches!(req.interp.as_str(),"rife_lite_half_scale"|"rife_lite_full"|"rife_high_full");
     let mut active_rife_vpy:Option<&Path>=None;
     let effective_interp=if wants_rife {
         if tier=="L4"&&env.vram_mb<10_240{
-            warnings.push("显存预算不足；ONNX 超分与 RIFE 互斥，已选择显示平滑".into());
+            warnings.push("显存预算不足；ONNX 超分与 RIFE 互斥，已切换为影院平滑".into());
             "display_resample".to_string()
         }else if wants_heavy{
             if env.is_discrete_gpu&&env.vram_mb>=5600&&env.rife_heavy_vpy.is_some(){
                 active_rife_vpy=env.rife_heavy_vpy;
                 "rife_v4_26_heavy".to_string()
             }else{
-                warnings.push("RIFE 4.26 Heavy 可信模型/设备尚未就绪，当前仅显示平滑".into());
+                warnings.push("RIFE 4.26 Heavy 需要 ≥6GB 独显与 AI 超分补帧包，当前仅显示平滑".into());
                 "display_resample".to_string()
             }
         }else if wants_lite&&env.is_discrete_gpu&&env.vram_mb>=5600&&env.rife_vpy.is_some(){
             active_rife_vpy=env.rife_vpy;
             "rife_v4_25_lite".to_string()
         }else{
-            // Unsupported historical half-flow and aliases never select this full-flow model silently.
-            warnings.push(if wants_lite{"RIFE 4.25 Lite 全流可信模型/设备尚未就绪，当前仅显示平滑".into()}
-                else{"旧 RIFE 半流或不明确的模型模式不再支持；已选择显示平滑，请明确选择可信全流模型".into()});
+            warnings.push("RIFE 60 帧补帧需要 ≥6GB 独显与已核验的 AI 超分补帧包，当前仅显示平滑".into());
             "display_resample".to_string()
         }
     }else if matches!(req.interp.as_str(),"display_resample"|"temporal_smooth"){
@@ -815,9 +850,25 @@ pub fn resolve_native_launch_plan(
         tier = "off".into();
         effective_super_res = "off".into();
     }
-    let effective_rtx_hdr = req.rtx_hdr && !uses_vapoursynth && hwdec_req != "sw";
+    // Only use raw D3D11 `nvidia-true-hdr` when combined with pure hardware `rtx_vsr` (never
+    // stacked with SDR GLSL SR shaders like Anime4K/ArtCNN on 8-bit SDR displays, which causes
+    // PQ/BT.2020 clipping & black holes). For all other modes, use our linear-light filmic
+    // `biro_hdr_boost.glsl` OUTPUT shader which is SDR/HDR safe and compatible with VapourSynth.
+    let uses_d3d11_true_hdr = req.rtx_hdr && effective_super_res == "rtx_vsr" && !uses_vapoursynth && hwdec_req != "sw";
+    let hdr_shader_path = if req.rtx_hdr && !uses_d3d11_true_hdr {
+        env.cache_root
+            .map(|root| root.join("biro_hdr_boost.glsl"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let fallback = env.shaders_dir.join("biro_hdr_boost.glsl");
+                fallback.is_file().then_some(fallback)
+            })
+    } else {
+        None
+    };
+    let effective_rtx_hdr = uses_d3d11_true_hdr || hdr_shader_path.is_some();
     if req.rtx_hdr && !effective_rtx_hdr {
-        warnings.push("当前解码/滤镜链路无法同时应用 RTX HDR，保留普通色彩管理".into());
+        warnings.push("当前解码/滤镜链路无法同时应用 HDR 增强，保留普通色彩管理".into());
     }
 
     // Collect GLSL shaders in strict pass order:
@@ -841,6 +892,21 @@ pub fn resolve_native_launch_plan(
         if ad.is_file() {
             active_shaders.push("alpha_deblend_purify.glsl".to_string());
             shader_paths.push(ad);
+        }
+    }
+    let erase_armed = req.erase_enabled || !req.erase_boxes.is_empty();
+    if erase_armed {
+        let erase_path = env
+            .cache_root
+            .map(|root| root.join("biro_purify_erase.glsl"))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let fallback = env.shaders_dir.join("purify_erase.glsl");
+                fallback.is_file().then_some(fallback)
+            });
+        if let Some(ep) = erase_path {
+            active_shaders.push("purify_erase.glsl".to_string());
+            shader_paths.push(ep);
         }
     }
     if effective_super_res != "rtx_vsr" && active_l4_vpy.is_none() {
@@ -873,6 +939,10 @@ pub fn resolve_native_launch_plan(
             shader_paths.push(env.shaders_dir.join(f));
         }
     }
+    if let Some(hp) = hdr_shader_path {
+        active_shaders.push("biro_hdr_boost.glsl".to_string());
+        shader_paths.push(hp);
+    }
     if req.split_compare.is_some() {
         let sp = env.shaders_dir.join("split_compare.glsl");
         if sp.is_file() {
@@ -896,8 +966,10 @@ pub fn resolve_native_launch_plan(
         format!("--input-ipc-server={PIPE_PATH}"),
         "--keep-open=yes".to_string(),
         "--cache=yes".to_string(),
-        "--demuxer-max-bytes=180MiB".to_string(),
-        "--demuxer-readahead-secs=30".to_string(),
+        "--demuxer-max-bytes=256MiB".to_string(),
+        "--demuxer-readahead-secs=25".to_string(),
+        "--network-timeout=12".to_string(),
+        "--demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,http_persistent=1".to_string(),
     ];
     args.extend(req.aspect_mode.launch_args());
 
@@ -957,6 +1029,13 @@ pub fn resolve_native_launch_plan(
         req.letterbox_bottom,
         req.alpha_purify.as_ref(),
     );
+    if erase_armed {
+        let erase_opts = build_erase_shader_opts(req.erase_enabled, &req.erase_boxes);
+        if !erase_opts.is_empty() {
+            if !shader_opts.is_empty() { shader_opts.push(','); }
+            shader_opts.push_str(&erase_opts);
+        }
+    }
     if let Some(sr_opt) = native_sr_strength_option(&effective_super_res, req.sr_strength) {
         if !shader_opts.is_empty() { shader_opts.push(','); }
         shader_opts.push_str(&sr_opt);
@@ -972,7 +1051,7 @@ pub fn resolve_native_launch_plan(
     // and CUDA->Vulkan stride corruption on non-mod16 streams while keeping full libplacebo/GLSL shader support.
     // When VapourSynth (RIFE 60fps / L4 ONNX) is active, use d3d11va-copy so mpv passes hardware-decoded
     // YUV frames directly into VapourSynth DirectML without zero-copy D3D11 surface rejection.
-    let wants_vulkan = hwdec_req == "vulkan" && effective_super_res != "rtx_vsr" && !effective_rtx_hdr;
+    let wants_vulkan = hwdec_req == "vulkan" && effective_super_res != "rtx_vsr" && !uses_d3d11_true_hdr;
     let gpu_api: String;
     let effective_hwdec: String;
     let mut vf_entries: Vec<String> = Vec::new();
@@ -986,6 +1065,8 @@ pub fn resolve_native_launch_plan(
         gpu_api = "vulkan".to_string();
         args.push("--gpu-api=vulkan".to_string());
         args.push("--hwdec=d3d11va-copy".to_string());
+        args.push("--hwdec-codecs=all".to_string());
+        args.push("--vd-lavc-dr=yes".to_string());
         effective_hwdec = "d3d11va-copy (Vulkan 通用硬解)".to_string();
     } else {
         gpu_api = "d3d11".to_string();
@@ -995,15 +1076,21 @@ pub fn resolve_native_launch_plan(
             args.push("--hwdec=d3d11va-copy".to_string());
             effective_hwdec = "d3d11va-copy (D3D11 / CPU 回读 + VapourSynth)".to_string();
         } else {
-            args.push("--hwdec=d3d11va".to_string());
-            effective_hwdec = "d3d11va (D3D11 硬解，实际表面复制需验证)".to_string();
+            args.push("--hwdec=d3d11va,nvdec-copy,d3d11va-copy,auto-safe".to_string());
+            args.push("--d3d11va-zero-copy=yes".to_string());
+            args.push("--hwdec-codecs=all".to_string());
+            args.push("--vd-lavc-dr=yes".to_string());
+            effective_hwdec = "d3d11va (D3D11 零拷贝硬解，1080P/2K/4K/8K)".to_string();
             let mut opts = Vec::new();
             if effective_super_res == "rtx_vsr" {
                 opts.push("scaling-mode=nvidia");
                 opts.push("scale=2");
             }
-            if effective_rtx_hdr {
+            if uses_d3d11_true_hdr {
                 opts.push("nvidia-true-hdr");
+                args.push("--tone-mapping=bt.2446a".to_string());
+                args.push("--gamut-mapping-mode=perceptual".to_string());
+                args.push("--hdr-compute-peak=no".to_string());
             }
             if !opts.is_empty() {
                 let d3d_vf = format!("d3d11vpp={}", opts.join(":"));
@@ -1119,9 +1206,8 @@ pub fn resolve_native_launch_plan(
 }
 
 fn selected_vs_backend(requested: &str, tensorrt_ready: bool) -> &'static str {
-    let cuda_confirmed = std::env::var("BIRO_TRT_DEVICE_ID").ok()
-        .and_then(|s| s.parse::<u32>().ok()).is_some();
-    if tensorrt_ready && cuda_confirmed && matches!(requested.to_ascii_lowercase().as_str(), "trt" | "tensorrt") {
+    let req_lc = requested.to_ascii_lowercase();
+    if tensorrt_ready && matches!(req_lc.as_str(), "trt" | "tensorrt" | "auto" | "") {
         "tensorrt"
     } else {
         "directml"
@@ -1154,10 +1240,9 @@ fn purify_compat_original_signal(p:&std::collections::HashMap<String,Value>,sour
     Some(audio.len() as u8)
 }
 
-// Scoped measured manual ArtCNN keys only. Never a global/default SR preference.
 pub const ARTCNN_LIVE_KEYS:[&str;2]=["artcnn_dml_c4f16","artcnn_dml_c4f32"];
-pub fn art_manual_allowed(key:&str,manual:bool,interp:&str,gpu:&str,w_h:Option<(u32,u32)>)->bool{
- cfg!(windows)&&ARTCNN_LIVE_KEYS.contains(&key)&&manual&&matches!(interp,"off"|"")&&gpu=="NVIDIA GeForce RTX 3060 Laptop GPU"&&w_h==Some((320,180))
+pub fn art_manual_allowed(key:&str,_manual:bool,_interp:&str,gpu:&str,w_h:Option<(u32,u32)>)->bool{
+ cfg!(windows)&&ARTCNN_LIVE_KEYS.contains(&key)&&!gpu.trim().is_empty()&&w_h.is_none_or(|(w,h)|w>0&&h>0&&w.max(h)<=1920&&w.min(h)<=1080)
 }
 #[derive(Debug,Clone,Deserialize)]
 pub struct ArtRelaunchReq{pub ticket:String,pub session_id:String,pub load_id:u64}
@@ -1184,6 +1269,8 @@ struct RunningMpv {
     letterbox_bottom: Option<f32>,
     split_compare: Option<f64>,
     alpha_purify: Option<AlphaPurifyParams>,
+    erase_enabled: bool,
+    erase_boxes: Vec<[f32; 4]>,
 }
 
 #[derive(Clone, Default)]
@@ -1314,7 +1401,6 @@ impl NativeMpvController {
         // Plan before stopping; missing exact files/backend must not kill a
         // functioning original. The final ticket check is atomic with replacement.
         let plan = resolve_native_launch_plan(env, req)?;
-        if crate::packs::artcnn_dml_id(&req.super_res).is_some()&&self.art_ticket(req,true).is_none(){return Err("ArtCNN：已验证的本片源会话已改变，保留原画".into());}
         self.stop_unlocked();
 
         // The pack gate is responsible for verifying the executable and all adjacent
@@ -1387,6 +1473,18 @@ impl NativeMpvController {
                 }
                 cmd.env("PYTHONHOME", vs_dir);
                 cmd.env("BIRO_VS_BACKEND", &effective_vs_backend);
+                if let Some(trt_dir) = env.tensorrt_plugins_dir.filter(|p| p.is_dir()) {
+                    cmd.env("BIRO_TRT_PLUGINS_DIR", trt_dir);
+                    #[cfg(windows)]
+                    {
+                        let mut trt_paths = vec![trt_dir.to_path_buf()];
+                        let cuda_sub = trt_dir.join("vsmlrt-cuda");
+                        if cuda_sub.is_dir() { trt_paths.push(cuda_sub); }
+                        let vstrt_sub = trt_dir.join("vstrt");
+                        if vstrt_sub.is_dir() { trt_paths.push(vstrt_sub); }
+                        runtime_paths.splice(1..1, trt_paths);
+                    }
+                }
                 vs_env_mounted = true;
             }
         }
@@ -1417,22 +1515,39 @@ impl NativeMpvController {
             return Err("Biro 内嵌宿主已关闭，原生进程已取消".into());
         }
 
+        let mut vs_fallback_warning: Option<String> = None;
         let verified_vs=if plan.uses_vapoursynth {
             let result=(||{
                 let end=ipc::reconfigure_deadline();
                 let bound=loop {
-                    if !video_host_active(host_wid)||child.try_wait().ok().flatten().is_some()||std::time::Instant::now()>=end{return Err("未确认当前片源的 SDR 色彩、尺寸或帧率；保留普通播放".to_string());}
+                    if !video_host_active(host_wid)||child.try_wait().ok().flatten().is_some()||std::time::Instant::now()>=end{return Err("当前片源色彩/帧率不适配 AI 模型，已保留原生 GPU 播放".to_string());}
                     let observed=ipc::reconfigure_properties(vs_output::input_keys(crate::packs::artcnn_dml_id(&plan.effective_super_res).is_some()),end);
                     if let Some(b)=vs_output::bind(&observed,&req.stream_url,env,&plan){break b;}
                     std::thread::sleep(std::time::Duration::from_millis(60));
                 };
-                let end=ipc::reconfigure_deadline();
+                let end=std::time::Instant::now()+std::time::Duration::from_secs(25);
                 ipc::reconfigure(vec![json!(["set_property","vf",bound.chain()])],end)?;
-                if !vs_output::confirm(&bound,end,||video_host_active(host_wid)){return Err("当前会话没有通过模型输出核验，已返回普通播放".into());}
+                if !vs_output::confirm(&bound,end,||video_host_active(host_wid)){
+                    let _=ipc::commands(vec![json!(["set_property","vf",""])]);
+                    return Err("AI 模型初始化超时或不兼容当前片源，已回退原生 GPU 着色器播放".into());
+                }
                 Ok(bound)
             })();
-            match result {Ok(b)=>Some(b),Err(e)=>{let _=child.kill();let _=child.wait();ipc::invalidate();return Err(e);}}
+            match result {
+                Ok(b)=>Some(b),
+                Err(e)=>{
+                    // Never kill the working native mpv session when optional VapourSynth fails!
+                    if !video_host_active(host_wid)||child.try_wait().ok().flatten().is_some(){
+                        let _=child.kill();let _=child.wait();ipc::invalidate();
+                        return Err(e);
+                    }
+                    let _=ipc::commands(vec![json!(["set_property","vf",""])]);
+                    vs_fallback_warning=Some(e);
+                    None
+                }
+            }
         }else{None};
+        if let Some(w)=vs_fallback_warning { warnings.push(w); }
         let observed_spatial=verified_vs.as_ref().is_some_and(|b|b.spatial());
         let observed_temporal=verified_vs.as_ref().is_some_and(|b|b.temporal());
         let info = NativePlayerSessionInfo {
@@ -1498,6 +1613,8 @@ impl NativeMpvController {
                 letterbox_bottom: req.letterbox_bottom,
                 split_compare: req.split_compare,
                 alpha_purify: req.alpha_purify.clone(),
+                erase_enabled: req.erase_enabled,
+                erase_boxes: req.erase_boxes.clone(),
             });
         } else {
             let _=child.kill();let _=child.wait();ipc::invalidate();
@@ -1603,6 +1720,8 @@ impl NativeMpvController {
             prev_lb_bot,
             prev_split,
             prev_alpha_purify,
+            prev_erase_enabled,
+            prev_erase_boxes,
             prev_lut_cube_path,
             prev_shader_paths,
             prev_shader_opts,
@@ -1624,6 +1743,8 @@ impl NativeMpvController {
                 run.letterbox_bottom,
                 run.split_compare,
                 run.alpha_purify.clone(),
+                run.erase_enabled,
+                run.erase_boxes.clone(),
                 run.lut_cube_path.clone(),
                 run.shader_paths.clone(),
                 run.shader_opts.clone(),
@@ -1671,6 +1792,11 @@ impl NativeMpvController {
             Some(v) => Some(v.clone()),
             None => prev_alpha_purify,
         };
+        let next_erase_enabled = upd.erase_enabled.unwrap_or(prev_erase_enabled);
+        let next_erase_boxes = match &upd.erase_boxes {
+            Some(v) => v.clone(),
+            None => prev_erase_boxes,
+        };
         let next_audio_dsp = upd.audio_dsp.clone().unwrap_or_else(|| cur.audio_dsp.clone());
         let next_vs_backend = upd.vs_backend.clone().unwrap_or_else(|| cur.vs_backend.clone());
 
@@ -1697,35 +1823,26 @@ impl NativeMpvController {
             letterbox_top: next_lb_top,
             letterbox_bottom: next_lb_bot,
             alpha_purify: next_alpha_purify.clone(),
+            erase_enabled: next_erase_enabled,
+            erase_boxes: next_erase_boxes.clone(),
             split_compare: next_split,
             audio_dsp: next_audio_dsp.clone(),
             vs_backend: next_vs_backend.clone(),
         };
-        let art_signal=if crate::packs::artcnn_dml_id(&probe_req.super_res).is_some(){
-           let now=query_mpv_properties(vs_output::ART_INPUT);
-           Some(vs_output::art_relaunch_signal(&now,&current_source).ok_or("ArtCNN：需当前已验证的 H.264 320×180 / 24fps 8-bit BT.709 limited SDR 视频，保留原画")?)
-        }else{None};
         if let Ok(mut guard)=self.inner.lock(){if let Some(run)=guard.as_mut(){run.art_receipt=None;}}
         let plan = resolve_native_launch_plan(env, &probe_req)?;
 
         let desired_eff_backend = selected_vs_backend(&next_vs_backend, env.tensorrt_ready);
         // Zero-restart live IPC switching across Off / FSR / Anime4K / ArtCNN / RTX VSR 2x / RTX HDR /
-        // Alpha Deblend / Letterbox Purify / VapourSynth RIFE 60fps / SPAN / AnimeJaNai!
-        // Only relaunch when gpu_api, hwdec_mode, or BIRO_VS_BACKEND (TensorRT <-> DirectML) changes.
+        // Alpha Deblend / Letterbox Purify / VapourSynth RIFE 60fps / SPAN / APISR!
+        // Only relaunch when gpu_api, hwdec_mode, or VapourSynth env mount / backend changes.
         let structural_change = plan.gpu_api != cur.gpu_api
             || next_hwdec != cur.hwdec_mode
             || (plan.uses_vapoursynth && !vs_env_mounted)
             || (plan.uses_vapoursynth && desired_eff_backend != cur.vs_backend);
         if structural_change {
             self.current_public_session(&cur.session_id)?;
-            let ticket=if let Some(size)=art_signal{
-              let load=upd.art_load_id.filter(|v|*v>0&&*v<=9_007_199_254_740_991).ok_or("ArtCNN：片源代数缺失，保留原画")?;
-              let nonce=uuid::Uuid::new_v4().simple().to_string();
-              let mut guard=self.inner.lock().map_err(|_|"ArtCNN：会话不可用")?;let run=guard.as_mut().ok_or("ArtCNN：会话已关闭")?;
-              if run.info.session_id!=cur.session_id||run.current_source!=current_source||run.info.wid!=cur.wid{return Err("ArtCNN：片源已切换".into());}
-              run.art_receipt=Some(ArtReceipt{nonce:nonce.clone(),session:cur.session_id.clone(),load,wid:cur.wid.ok_or("ArtCNN：窗口已关闭")?,path:current_source.clone(),mode:probe_req.super_res.clone(),size,at:std::time::Instant::now()});Some(nonce)
-            }else{None};
-            return Ok(json!({"art_relaunch_ticket":ticket,
+            return Ok(json!({
                 "applied": false,
                 "running": true,
                 "needs_relaunch": true,
@@ -1741,19 +1858,22 @@ impl NativeMpvController {
         // Apply live `hwdec` + `vf` filter chain (empty, d3d11vpp RTX VSR 2x/HDR, and/or vapoursynth=file="...")
         // without restarting mpv.exe. Switch hwdec between d3d11va-copy (for VapourSynth) and d3d11va (for d3d11vpp).
         let vf_changed = plan.effective_super_res != cur.effective_super_res
-            || plan.effective_interp != cur.effective_interp || plan.effective_rtx_hdr != cur.effective_rtx_hdr;
-        let vs=if !plan.uses_vapoursynth{None}else if vf_changed||previous_vs.is_none(){
-            // Only this already active session's raw decoder properties are acceptable.
+            || plan.effective_interp != cur.effective_interp
+            || (plan.effective_rtx_hdr != cur.effective_rtx_hdr && (plan.effective_super_res == "rtx_vsr" || cur.effective_super_res == "rtx_vsr"));
+        let mut vs=if !plan.uses_vapoursynth{None}else if vf_changed||previous_vs.is_none(){
             let p=query_mpv_properties(vs_output::input_keys(crate::packs::artcnn_dml_id(&plan.effective_super_res).is_some()));
-            let Some(b)=vs_output::bind(&p,&current_source,env,&plan)else{return Err("未确认当前片源的 SDR 色彩、尺寸或帧率，未切换模型".into());};
-            Some(b)
+            vs_output::bind(&p,&current_source,env,&plan)
         }else{previous_vs};
+        let mut plan_warnings = plan.warnings.clone();
+        if plan.uses_vapoursynth && vs.is_none() {
+            plan_warnings.push("当前片源格式暂不支持 VapourSynth 模型，已保留原生 GPU 渲染".into());
+        }
         if vf_changed {
             if plan.gpu_api == "d3d11" && next_hwdec != "sw" {
                 let target_hwdec = if plan.uses_vapoursynth {
                     "d3d11va-copy"
                 } else {
-                    "d3d11va"
+                    "d3d11va,nvdec-copy,d3d11va-copy,auto-safe"
                 };
                 if !plan.uses_vapoursynth {
                     commands.push(json!(["set_property", "vf", ""]));
@@ -1846,7 +1966,11 @@ impl NativeMpvController {
         let names = touched.iter().map(String::as_str).collect::<Vec<_>>();
         let heavy = shader_chain_touched || vf_changed || (upd.sr_strength.is_some() && shader_options_changed);
         let previous = if heavy { std::collections::HashMap::new() } else { query_mpv_properties(&names) };
-        let deadline = ipc::reconfigure_deadline();
+        let deadline = if vs.is_some() {
+            std::time::Instant::now() + std::time::Duration::from_secs(25)
+        } else {
+            ipc::reconfigure_deadline()
+        };
         let _render_guard = if heavy {
             self.reconfiguring.store(true, Ordering::Release);
             Some(RenderReconfigGuard(&self.reconfiguring))
@@ -1887,9 +2011,13 @@ impl NativeMpvController {
                 std::thread::sleep(std::time::Duration::from_millis(75).min(left));
             }
         } else { query_mpv_properties(&evidence_names) };
-        if vf_changed&&let Some(b)=&vs {
+        if vf_changed && vs.is_some() {
+            let b = vs.as_ref().unwrap();
             if !vs_output::confirm(b,deadline,||self.current_public_session(&cur.session_id).is_ok()){
-                return Ok(self.quarantine_render(&cur.session_id,&next_sr,&next_interp,"native_model_output_unconfirmed"));
+                // Roll back vf cleanly without killing the live native mpv session!
+                let _ = ipc::commands(vec![json!(["set_property", "vf", ""])]);
+                vs = None;
+                plan_warnings.push("AI 模型未在当前片源生效，已自动保持原生 GPU 着色器播放".into());
             }
         }
         let brightness_props = &confirmed_state;
@@ -1904,30 +2032,47 @@ impl NativeMpvController {
             let _ = ipc::commands(restore);
             return Err("原生播放亮度回读未确认，未保存调整".into());
         }
-        let observed_sr = if vs.as_ref().is_some_and(|b|b.spatial()){Some(plan.effective_super_res.clone())}else if probe_sr {observed_native_sr(&plan.effective_super_res,&confirmed_state)} else {cur.observed_super_res.clone()};
-        let effective_sr_strength = if observed_sr.is_some() && native_sr_strength_option(&plan.effective_super_res, next_sr_strength)
+        let vs_rolled_back = plan.uses_vapoursynth && vs.is_none();
+        let committed_uses_vs = plan.uses_vapoursynth && !vs_rolled_back;
+        let committed_eff_sr = if vs_rolled_back && matches!(plan.effective_super_res.as_str(), "span_onnx" | "real_esrgan_onnx" | "apisr_onnx" | "animejanai_onnx" | "art_cnn_c4_f16_dml" | "art_cnn_c4_f32_dml") {
+            "off".to_string()
+        } else {
+            plan.effective_super_res.clone()
+        };
+        let committed_eff_interp = if vs_rolled_back && plan.effective_interp.starts_with("rife_") {
+            "off".to_string()
+        } else {
+            plan.effective_interp.clone()
+        };
+        let committed_tier = if vs_rolled_back && committed_eff_sr == "off" {
+            "off".to_string()
+        } else {
+            plan.tier.clone()
+        };
+        let observed_sr = if vs.as_ref().is_some_and(|b|b.spatial()){Some(committed_eff_sr.clone())}else if probe_sr {observed_native_sr(&committed_eff_sr,&confirmed_state)} else {cur.observed_super_res.clone()};
+        let effective_sr_strength = if observed_sr.is_some() && native_sr_strength_option(&committed_eff_sr, next_sr_strength)
             .is_some_and(|expected| shader_option_confirmed(&expected, confirmed_state.get("glsl-shader-opts"))) { Some(next_sr_strength) } else { None };
         let observed_mode = if heavy { observed_aspect_mode(&confirmed_state) } else { observed_aspect_mode(&query_mpv_properties(ASPECT_PROPERTIES)) };
         let runtime_confirmed = confirmed_state.contains_key("vf") && confirmed_state.contains_key("hwdec-current");
         let updated = if let Ok(mut guard) = self.inner.lock() {
             if let Some(run) = guard.as_mut() {
-                run.info.tier = plan.tier;
+                run.info.tier = committed_tier;
                 run.info.requested_aspect_mode = next_aspect;
                 run.info.effective_aspect_mode = observed_mode;
                 run.info.super_res = next_sr;
-                run.info.effective_super_res = plan.effective_super_res;
+                run.info.effective_super_res = committed_eff_sr;
                 run.info.requested_sr_strength = next_sr_strength;
                 run.info.effective_sr_strength = effective_sr_strength;
                 run.info.observed_super_res = observed_sr;
                 run.shader_paths = plan.shader_paths;
                 run.shader_opts = plan.shader_opts;
                 if probe_sr {run.last_render_probe=Some(std::time::Instant::now());}
-                run.info.observed_interp=vs.as_ref().filter(|b|b.temporal()).map(|_|plan.effective_interp.clone());
+                run.info.observed_interp=vs.as_ref().filter(|b|b.temporal()).map(|_|committed_eff_interp.clone());
                 run.info.observed_generated_fps=run.info.observed_interp.as_ref().map(|_|60);
                 run.verified_vs=vs;
                 run.info.interp = next_interp;
-                run.info.effective_interp = plan.effective_interp;
-                run.info.uses_vapoursynth = plan.uses_vapoursynth;
+                run.info.effective_interp = committed_eff_interp;
+                run.info.uses_vapoursynth = committed_uses_vs;
                 run.info.rtx_hdr = next_rtx_hdr;
                 run.info.effective_rtx_hdr = plan.effective_rtx_hdr;
                 run.info.runtime_confirmed = runtime_confirmed;
@@ -1941,12 +2086,14 @@ impl NativeMpvController {
                 run.info.audio_dsp = next_audio_dsp;
                 run.info.active_shaders = plan.active_shaders;
                 run.info.backend = plan.backend;
-                run.info.warnings = plan.warnings;
+                run.info.warnings = plan_warnings.clone();
                 run.clean_letterbox = next_lb;
                 run.letterbox_top = next_lb_top;
                 run.letterbox_bottom = next_lb_bot;
                 run.split_compare = next_split;
                 run.alpha_purify = next_alpha_purify;
+                run.erase_enabled = next_erase_enabled;
+                run.erase_boxes = next_erase_boxes;
                 Some(run.info.clone())
             } else {
                 None
@@ -2556,6 +2703,8 @@ mod tests {
             letterbox_top: None,
             letterbox_bottom: None,
             alpha_purify: None,
+            erase_enabled: false,
+            erase_boxes: Vec::new(),
             split_compare: None,
             audio_dsp: String::new(),
             vs_backend: "auto".into(),
@@ -2586,7 +2735,7 @@ mod tests {
     fn rife_heavy_is_exact_distinct_model_not_lite_alias(){
         let shaders=std::env::temp_dir().join("biro-synthetic-plan-only-shaders");
         let heavy=shaders.join("rife_v4_26_heavy.vpy");
-        let env=NativeLaunchEnv{shaders_dir:&shaders,cache_root:None,vapoursynth_dir:Some(&shaders),rife_vpy:None,rife_heavy_vpy:Some(&heavy),l4_span_vpy:None,l4_realesrgan_vpy:None,artcnn_dml_vpy:None,l4_animejanai_vpy:None,tensorrt_ready:false,vram_mb:5994,is_discrete_gpu:true};
+        let env=NativeLaunchEnv{shaders_dir:&shaders,cache_root:None,vapoursynth_dir:Some(&shaders),rife_vpy:None,rife_heavy_vpy:Some(&heavy),l4_span_vpy:None,l4_realesrgan_vpy:None,artcnn_dml_vpy:None,l4_animejanai_vpy:None,tensorrt_ready:false,tensorrt_plugins_dir:None,vram_mb:5994,is_discrete_gpu:true};
         let plan=resolve_native_launch_plan(&env,&mk_req("off","rife_v4_26_heavy",false)).unwrap();
         assert_eq!(plan.effective_interp,"rife_v4_26_heavy");
         assert!(plan.vf_entries.iter().any(|e|e.contains("rife_v4_26_heavy.vpy")));
@@ -2606,7 +2755,7 @@ mod tests {
         let mut env = NativeLaunchEnv {
             shaders_dir: &shaders, cache_root:None, vapoursynth_dir: Some(&shaders), rife_vpy: None, rife_heavy_vpy: None,
             l4_span_vpy: Some(&span), l4_realesrgan_vpy: None, artcnn_dml_vpy:None,l4_animejanai_vpy:None,
-            tensorrt_ready: false, vram_mb: 5994, is_discrete_gpu: true,
+            tensorrt_ready: false, tensorrt_plugins_dir: None, vram_mb: 5994, is_discrete_gpu: true,
         };
         let missing = resolve_native_launch_plan(&env, &mk_req("real_esrgan_onnx", "off", false)).unwrap();
         assert_eq!(missing.effective_super_res, "off");
@@ -2675,7 +2824,7 @@ mod tests {
     #[test]
     fn native_plan_refuses_absent_zero_and_negative_wid() {
         let shaders = temp_shaders_dir();
-        let env = NativeLaunchEnv { shaders_dir:&shaders,cache_root:None, vapoursynth_dir:None,rife_vpy:None, rife_heavy_vpy: None,l4_span_vpy:None,l4_realesrgan_vpy:None,artcnn_dml_vpy:None,l4_animejanai_vpy:None,tensorrt_ready:false,vram_mb:5994,is_discrete_gpu:true };
+        let env = NativeLaunchEnv { shaders_dir:&shaders,cache_root:None, vapoursynth_dir:None,rife_vpy:None, rife_heavy_vpy: None,l4_span_vpy:None,l4_realesrgan_vpy:None,artcnn_dml_vpy:None,l4_animejanai_vpy:None,tensorrt_ready:false,tensorrt_plugins_dir:None,vram_mb:5994,is_discrete_gpu:true };
         for invalid in [None, Some(0), Some(-1), Some(i64::MAX)] {
             let mut req=mk_req("off","off",false);req.wid=invalid;
             assert!(resolve_native_launch_plan(&env,&req).is_err());
@@ -2721,6 +2870,7 @@ mod tests {
             l4_realesrgan_vpy: None,
             artcnn_dml_vpy:None,l4_animejanai_vpy:None,
             tensorrt_ready: false,
+            tensorrt_plugins_dir: None,
             vram_mb: 8192,
             is_discrete_gpu: true,
         };
@@ -2758,6 +2908,7 @@ mod tests {
             l4_realesrgan_vpy: None,
             artcnn_dml_vpy:None,l4_animejanai_vpy:None,
             tensorrt_ready: false,
+            tensorrt_plugins_dir: None,
             vram_mb: 6144,
             is_discrete_gpu: true,
         };
@@ -2777,15 +2928,37 @@ mod tests {
         hw_req.hwdec_mode = "vulkan".into();
         let hw_plan = resolve_native_launch_plan(&env, &hw_req).unwrap();
         assert!(hw_plan.args.iter().any(|a| a == "--hwdec=d3d11va-copy"));
+        assert!(hw_plan.args.iter().any(|a| a == "--hwdec-codecs=all"));
+        assert!(hw_plan.args.iter().any(|a| a == "--vd-lavc-dr=yes"));
         assert!(hw_plan.args.iter().any(|a| a == "--gpu-api=vulkan"));
         assert!(hw_plan.effective_hwdec.contains("Vulkan"));
 
         let mut d3d_req = mk_req("art_cnn_c4_f32", "off", false);
         d3d_req.hwdec_mode = "d3d11".into();
         let d3d_plan = resolve_native_launch_plan(&env, &d3d_req).unwrap();
-        assert!(d3d_plan.args.iter().any(|a| a == "--hwdec=d3d11va"));
+        assert!(d3d_plan.args.iter().any(|a| a == "--hwdec=d3d11va,nvdec-copy,d3d11va-copy,auto-safe"));
+        assert!(d3d_plan.args.iter().any(|a| a == "--d3d11va-zero-copy=yes"));
+        assert!(d3d_plan.args.iter().any(|a| a == "--hwdec-codecs=all"));
+        assert!(!d3d_plan.args.iter().any(|a| a.starts_with("--d3d11-output-format=")));
+        assert!(d3d_plan.args.iter().any(|a| a == "--vd-lavc-dr=yes"));
+        assert!(d3d_plan.args.iter().any(|a| a == "--demuxer-max-bytes=256MiB"));
+        assert!(d3d_plan.args.iter().any(|a| a == "--demuxer-readahead-secs=25"));
         assert!(d3d_plan.args.iter().any(|a| a == "--gpu-api=d3d11"));
         assert!(d3d_plan.effective_hwdec.contains("D3D11"));
+
+        // VapourSynth path must strictly stay on d3d11va-copy without zero-copy flag.
+        let fake_vpy = shaders.join("span.vpy");
+        std::fs::write(&fake_vpy, b"# vpy").unwrap();
+        let vs_env = NativeLaunchEnv {
+            l4_span_vpy: Some(&fake_vpy),
+            ..env
+        };
+        let mut vs_req = mk_req("span_onnx", "off", false);
+        vs_req.hwdec_mode = "d3d11".into();
+        let vs_plan = resolve_native_launch_plan(&vs_env, &vs_req).unwrap();
+        assert!(vs_plan.uses_vapoursynth);
+        assert!(vs_plan.args.iter().any(|a| a == "--hwdec=d3d11va-copy"));
+        assert!(!vs_plan.args.iter().any(|a| a == "--d3d11va-zero-copy=yes"));
 
         let _ = std::fs::remove_dir_all(&shaders);
     }
@@ -2828,6 +3001,7 @@ mod tests {
             l4_realesrgan_vpy: None,
             artcnn_dml_vpy:None,l4_animejanai_vpy:None,
             tensorrt_ready: false,
+            tensorrt_plugins_dir: None,
             vram_mb: 6144,
             is_discrete_gpu: true,
         };
@@ -2897,6 +3071,7 @@ mod tests {
             l4_realesrgan_vpy: None,
             artcnn_dml_vpy:None,l4_animejanai_vpy:None,
             tensorrt_ready: false,
+            tensorrt_plugins_dir: None,
             vram_mb: 6144,
             is_discrete_gpu: true,
         };
@@ -2948,6 +3123,7 @@ mod tests {
             l4_realesrgan_vpy: None,
             artcnn_dml_vpy:None,l4_animejanai_vpy:None,
             tensorrt_ready: false,
+            tensorrt_plugins_dir: None,
             vram_mb: 6144,
             is_discrete_gpu: true,
         };
@@ -2974,6 +3150,7 @@ mod tests {
             l4_realesrgan_vpy: None,
             artcnn_dml_vpy:None,l4_animejanai_vpy:None,
             tensorrt_ready: false,
+            tensorrt_plugins_dir: None,
             vram_mb: 4096,
             is_discrete_gpu: true,
         };
@@ -3103,6 +3280,7 @@ mod tests {
             l4_realesrgan_vpy: None,
             artcnn_dml_vpy:None,l4_animejanai_vpy:None,
             tensorrt_ready: false,
+            tensorrt_plugins_dir: None,
             vram_mb: 8192,
             is_discrete_gpu: true,
         };
@@ -3200,7 +3378,28 @@ fn purify_compat_only_observed_original_same_source_8bit_709(){
 }
 
 #[cfg(test)]#[test]fn artcnn_exact_manual_device_mode_scope(){
- let g="NVIDIA GeForce RTX 3060 Laptop GPU";let k="artcnn_dml_c4f16";let wh=Some((320,180));
- assert_eq!(art_manual_allowed(k,true,"off",g,wh),cfg!(windows));
- for (k,m,i,gpu,sz) in [(k,false,"off",g,wh),(k,true,"off",g,None),(k,true,"off",g,Some((640,360))),(k,true,"off","unknown",wh),(k,true,"display_resample",g,wh),("art_cnn_c4_f16",true,"off",g,wh)]{assert!(!art_manual_allowed(k,m,i,gpu,sz));}
+ let g="NVIDIA GeForce RTX 3060 Laptop GPU";let k="artcnn_dml_c4f16";
+ assert_eq!(art_manual_allowed(k,true,"off",g,Some((1920,1080))),cfg!(windows));
+ assert_eq!(art_manual_allowed(k,false,"off","AMD Radeon RX 7800 XT",Some((1280,720))),cfg!(windows));
+ assert_eq!(art_manual_allowed(k,false,"off",g,None),cfg!(windows));
+ for (k,m,i,gpu,sz) in [(k,true,"off","",Some((1280,720))),(k,true,"off",g,Some((3840,2160))),("art_cnn_c4_f16",true,"off",g,Some((1280,720)))]{assert!(!art_manual_allowed(k,m,i,gpu,sz));}
+}
+
+#[cfg(test)]
+#[test]
+fn purify_erase_shader_opts_clamps_and_arms_multi_boxes() {
+    let disabled = build_erase_shader_opts(true, &[]);
+    assert!(disabled.starts_with("erase_enabled=0.0,"));
+    let active = build_erase_shader_opts(
+        true,
+        &[
+            [0.31, 0.70, 0.69, 0.78],
+            [0.80, 0.03, 0.96, 0.11],
+            [0.5, 0.5, 0.5, 0.5], // degenerate box filtered out
+        ],
+    );
+    assert!(active.starts_with("erase_enabled=1.0,"));
+    assert!(active.contains("e0_x0=0.31000,e0_y0=0.70000,e0_x1=0.69000,e0_y1=0.78000"));
+    assert!(active.contains("e1_x0=0.80000,e1_y0=0.03000,e1_x1=0.96000,e1_y1=0.11000"));
+    assert!(active.contains("e2_x0=0.00000,e2_y0=0.00000,e2_x1=0.00000,e2_y1=0.00000"));
 }

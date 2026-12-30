@@ -7,7 +7,11 @@ on:
     paths:
       - 'apps/cinema_web/**'
       - 'docs/update.json'
+      - 'docs/esign-source*.json'
+      - 'docs/altstore-source.json'
+      - 'docs/assets/**'
       - 'scripts/build-pages-site.mjs'
+      - 'scripts/sync-ios-sources.mjs'
       - '.github/workflows/deploy-pages.yml'
   workflow_dispatch:
   schedule:

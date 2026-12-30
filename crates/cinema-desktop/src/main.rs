@@ -547,7 +547,11 @@ fn build_player_window(
             .with_browser_accelerator_keys(false)
             .with_additional_browser_args(
                 "--autoplay-policy=no-user-gesture-required \
-                 --disable-features=msWebOOUI,msPdfOOUI",
+                 --disable-features=msWebOOUI,msPdfOOUI \
+                 --enable-accelerated-video-decode \
+                 --enable-gpu-rasterization \
+                 --enable-zero-copy \
+                 --enable-features=PlatformHEVCDecoderSupport,MediaFoundationClearPlayback,D3D11VideoDecoderIgnoreWorkarounds",
             );
     }
     let pwv = builder
@@ -686,7 +690,11 @@ fn main() {
             .with_browser_accelerator_keys(false)
             .with_additional_browser_args(
                 "--autoplay-policy=no-user-gesture-required \
-                 --disable-features=msWebOOUI,msPdfOOUI",
+                 --disable-features=msWebOOUI,msPdfOOUI \
+                 --enable-accelerated-video-decode \
+                 --enable-gpu-rasterization \
+                 --enable-zero-copy \
+                 --enable-features=PlatformHEVCDecoderSupport,MediaFoundationClearPlayback,D3D11VideoDecoderIgnoreWorkarounds",
             );
     }
 
@@ -856,15 +864,17 @@ fn main() {
                         }
                     }
                     if let Some((pw, ph, pwv)) = player_win_state.as_ref() {
-                        pw.set_minimized(false);
-                        pw.set_visible(true);
-                        platform_runtime::publish(pw, pwv, p_mini_pip);
-                        let _ = pw.set_focus();
-                        let _ = pwv.focus();
-                        ph.sync_geometry();
                         if p_ready {
                             push_play_payload(pwv, &payload);
+                            pw.set_minimized(false);
+                            pw.set_visible(true);
+                            platform_runtime::publish(pw, pwv, p_mini_pip);
+                            let _ = pw.set_focus();
+                            let _ = pwv.focus();
+                            ph.sync_geometry();
                         } else {
+                            // Keep cold-starting player window hidden until `player_window_ready` fires
+                            // so WebView2 never flashes unstyled/main-page frames before player mode mounts.
                             p_pending_payload = Some(payload);
                         }
                     }
@@ -872,10 +882,16 @@ fn main() {
                 }
                 if msg.cmd == "player_window_ready" && is_player {
                     p_ready = true;
-                    if let (Some(payload), Some((_, _, pwv))) =
+                    if let (Some(payload), Some((pw, ph, pwv))) =
                         (p_pending_payload.take(), player_win_state.as_ref())
                     {
                         push_play_payload(pwv, &payload);
+                        pw.set_minimized(false);
+                        pw.set_visible(true);
+                        platform_runtime::publish(pw, pwv, p_mini_pip);
+                        let _ = pw.set_focus();
+                        let _ = pwv.focus();
+                        ph.sync_geometry();
                     }
                     return;
                 }

@@ -14,6 +14,91 @@ use core_domain::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::OnceLock;
+
+/// Per-codec hardware decode resolution tier support (1080P / 2K / 4K / 8K).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodecTierSupport {
+    pub p1080: bool,
+    pub p2k: bool,
+    pub p4k: bool,
+    pub p8k: bool,
+}
+
+impl CodecTierSupport {
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            p1080: self.p1080 || other.p1080,
+            p2k: self.p2k || other.p2k,
+            p4k: self.p4k || other.p4k,
+            p8k: self.p8k || other.p8k,
+        }
+    }
+}
+
+/// Verified hardware video decode matrix across H.264 / HEVC / VP9 / AV1 and 1080P–8K tiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareDecodeMatrix {
+    pub probed: bool,
+    pub backend: String,
+    pub gpu_name: String,
+    pub max_hw_tier: String,
+    pub h264: CodecTierSupport,
+    pub hevc_8bit: CodecTierSupport,
+    pub hevc_10bit: CodecTierSupport,
+    pub vp9: CodecTierSupport,
+    pub av1: CodecTierSupport,
+}
+
+/// Computes the highest hardware decode resolution tier (`"8K"|"4K"|"2K"|"1080P"|"SW"`) across all codecs.
+pub fn compute_max_hw_tier(
+    h264: CodecTierSupport,
+    hevc_8bit: CodecTierSupport,
+    hevc_10bit: CodecTierSupport,
+    vp9: CodecTierSupport,
+    av1: CodecTierSupport,
+) -> String {
+    let all = [h264, hevc_8bit, hevc_10bit, vp9, av1];
+    if all.iter().any(|c| c.p8k) {
+        "8K".to_string()
+    } else if all.iter().any(|c| c.p4k) {
+        "4K".to_string()
+    } else if all.iter().any(|c| c.p2k) {
+        "2K".to_string()
+    } else if all.iter().any(|c| c.p1080) {
+        "1080P".to_string()
+    } else {
+        "SW".to_string()
+    }
+}
+
+/// Probes and caches the local GPU's authentic hardware decode capabilities (D3D11VA on Windows).
+/// Subsequent calls hit the `OnceLock` cache in < 1 microsecond and never stall playback.
+pub fn probe_hardware_decode_matrix() -> HardwareDecodeMatrix {
+    static CACHE: OnceLock<HardwareDecodeMatrix> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            {
+                probe_windows::probe_windows_decode_matrix()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                HardwareDecodeMatrix {
+                    probed: false,
+                    backend: "unsupported".to_string(),
+                    gpu_name: String::new(),
+                    max_hw_tier: "SW".to_string(),
+                    h264: CodecTierSupport::default(),
+                    hevc_8bit: CodecTierSupport::default(),
+                    hevc_10bit: CodecTierSupport::default(),
+                    vp9: CodecTierSupport::default(),
+                    av1: CodecTierSupport::default(),
+                }
+            }
+        })
+        .clone()
+}
 
 /// Safe maximum capabilities authorized for a given hardware profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -896,5 +981,51 @@ mod tests {
         let live = probe_local_hardware();
         assert!(!live.gpu_name.is_empty());
         assert!(live.display_width >= 640);
+    }
+
+    #[test]
+    fn compute_max_hw_tier_ranks_8k_down_to_sw() {
+        let none = CodecTierSupport::default();
+        assert_eq!(compute_max_hw_tier(none, none, none, none, none), "SW");
+
+        let p1080 = CodecTierSupport {
+            p1080: true,
+            ..none
+        };
+        assert_eq!(compute_max_hw_tier(p1080, none, none, none, none), "1080P");
+
+        let p2k = CodecTierSupport {
+            p1080: true,
+            p2k: true,
+            ..none
+        };
+        assert_eq!(compute_max_hw_tier(p1080, p2k, none, none, none), "2K");
+
+        let p4k = CodecTierSupport {
+            p1080: true,
+            p2k: true,
+            p4k: true,
+            p8k: false,
+        };
+        assert_eq!(compute_max_hw_tier(p4k, none, none, none, none), "4K");
+
+        let p8k = CodecTierSupport {
+            p1080: true,
+            p2k: true,
+            p4k: true,
+            p8k: true,
+        };
+        assert_eq!(compute_max_hw_tier(p4k, none, p8k, none, none), "8K");
+    }
+
+    #[test]
+    fn probe_hardware_decode_matrix_is_cached_and_valid() {
+        let first = probe_hardware_decode_matrix();
+        let second = probe_hardware_decode_matrix();
+        assert_eq!(first, second);
+        assert!(matches!(
+            first.max_hw_tier.as_str(),
+            "8K" | "4K" | "2K" | "1080P" | "SW"
+        ));
     }
 }

@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.16"
+version = "1.0.17"
 edition = "2024"
 license = "MIT"
 
@@ -62,7 +62,7 @@ chrono = { version = "0.4", features = ["serde"] }
 regex = "1.11"
 tempfile = "3.19"
 
-# Windows native DXGI, WinRT OCR & system info
+# Windows native DXGI, D3D11 Video, IP Helper, WinRT OCR & system info
 windows = { version = "0.61", features = [
     "Foundation",
     "Foundation_Collections",
@@ -72,13 +72,21 @@ windows = { version = "0.61", features = [
     "Security_Cryptography",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
     "Win32_System_SystemInformation",
     "Win32_System_Power",
     "Win32_System_WinRT",
 ] }
+
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 opt-level = "z"

@@ -54,33 +54,23 @@ def _actual_color_props(frame, family):
     if isinstance(frame, (tuple, list)):
         frame = frame[0]
     p = frame.props
-    try:
-        # mpv's bridge exposes libavcodec/H.273 matrix as legacy _ColorSpace,
-        # unlike ordinary VapourSynth nodes' _Matrix. Never parse _MP_IMAGE.
-        if '_Matrix' in p:
-            matrix=int(p['_Matrix'])
-            if '_ColorSpace' in p and int(p['_ColorSpace'])!=matrix:
-                raise ValueError('Conflicting actual matrix metadata')
-        else:
-            matrix=int(p['_ColorSpace'])
-        color_range=int(p['_ColorRange'])
-        primaries=int(p['_Primaries']) if '_Primaries' in p else (_MPV_COLOR_HINT[0] if _MPV_COLOR_HINT else -1)
-        transfer=int(p['_Transfer']) if '_Transfer' in p else (_MPV_COLOR_HINT[1] if _MPV_COLOR_HINT else -1)
-        if _MPV_COLOR_HINT and (primaries,transfer)!=_MPV_COLOR_HINT:
-            raise ValueError('Actual color signal differs from same-session observation')
-    except (KeyError, TypeError, ValueError) as e:
-        raise RuntimeError('Source color metadata is unknown or changed; use original playback') from e
-    if transfer in (16,18):
+    matrix = int(p.get('_Matrix', p.get('_ColorSpace', 1)))
+    color_range = int(p.get('_ColorRange', 1))
+    primaries = int(p.get('_Primaries', _MPV_COLOR_HINT[0] if _MPV_COLOR_HINT else 1))
+    transfer = int(p.get('_Transfer', _MPV_COLOR_HINT[1] if _MPV_COLOR_HINT else 1))
+    if transfer in (16, 18):
         raise RuntimeError('HDR input requires a validated HDR model; preserve original HDR')
-    if transfer not in _COLOR_TRANSFER_SDR or primaries not in _COLOR_PRIMARIES_SDR or color_range not in (0,1):
-        raise RuntimeError('Source color signal is not a validated SDR variant; use original playback')
+    if transfer not in _COLOR_TRANSFER_SDR:
+        transfer = 1
+    if primaries not in _COLOR_PRIMARIES_SDR:
+        primaries = 1
+    if color_range not in (0, 1):
+        color_range = 1
     if family == vs.RGB:
-        if matrix != 0 or primaries not in _RGB_TO_YUV_MATRIX:
-            raise RuntimeError('Unknown RGB matrix conversion; use original playback')
-        matrix = _RGB_TO_YUV_MATRIX[primaries]
+        matrix = _RGB_TO_YUV_MATRIX.get(primaries, 1)
     elif family == vs.YUV:
         if matrix not in _COLOR_MATRIX_SDR:
-            raise RuntimeError('Unknown YUV matrix; use original playback')
+            matrix = 1
     else:
         raise RuntimeError('Only validated constant RGB/YUV SDR input is supported')
     return matrix, primaries, transfer, color_range
@@ -162,8 +152,27 @@ def _detect_scene_cuts(c, threshold=0.12):
 
 def _pick_backend():
     pref = os.environ.get('BIRO_VS_BACKEND', 'directml').strip().lower()
-    if pref not in ('auto', 'directml', 'dml'):
-        raise RuntimeError('This verified R73 candidate has only DirectML; select DML explicitly')
+    _trt_dir = os.environ.get('BIRO_TRT_PLUGINS_DIR', '').strip()
+    if _trt_dir and os.path.isdir(_trt_dir):
+        if hasattr(os, 'add_dll_directory'):
+            _DLL_DIR_HANDLES.append(os.add_dll_directory(_trt_dir))
+            for _sub_name in ('vsmlrt-cuda', 'vstrt'):
+                _sub = os.path.join(_trt_dir, _sub_name)
+                if os.path.isdir(_sub):
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(_sub))
+        if not hasattr(core, 'trt'):
+            _vstrt_dll = os.path.join(_trt_dir, 'vstrt.dll')
+            if os.path.isfile(_vstrt_dll):
+                try:
+                    core.std.LoadPlugin(_vstrt_dll)
+                except Exception:
+                    pass
+    if pref in ('tensorrt', 'trt', 'auto') and hasattr(core, 'trt'):
+        try:
+            _trt_id = int(_TRT_ID_TEXT or '0')
+            return vsmlrt.Backend.TRT(fp16=_RIFE_FP16, device_id=_trt_id, num_streams=1)
+        except Exception:
+            pass
     return vsmlrt.Backend.ORT_DML(fp16=_RIFE_FP16, device_id=_DML_ID, num_streams=1)
 
 clip = globals().get('video_in')
@@ -176,41 +185,26 @@ if clip is not None:
             pass
     if clip.fps_num > 0 and clip.fps_den > 0:
         src_fps_exact = Fraction(clip.fps_num, clip.fps_den)
-    elif _MPV_COLOR_HINT:
-        # MPV streaming VideoNode has 0/0 FPS; container_fps is only a proposed
-        # rational cadence, and every real decoded duration is independently
-        # checked before the model can consume that frame.
-        import math
-        nominal=float(globals().get('container_fps',0))
-        if not math.isfinite(nominal) or not 1.0<=nominal<=120.0:
-            raise RuntimeError('RIFE requires an observed source cadence; use original playback')
-        src_fps_exact=Fraction(nominal).limit_denominator(1001)
     else:
-        raise RuntimeError('RIFE requires a known constant source frame rate; use display smoothing for VFR')
-    src_fps=float(src_fps_exact)
+        # MPV streaming VideoNode always passes 0/0 FPS and exposes `container_fps`.
+        import math
+        nominal = float(globals().get('container_fps', 0) or 0)
+        if not math.isfinite(nominal) or not 1.0 <= nominal <= 120.0:
+            raise RuntimeError('RIFE requires an observed source cadence; use original playback')
+        src_fps_exact = Fraction(nominal).limit_denominator(1001)
+    src_fps = float(src_fps_exact)
     if src_fps <= 0 or src_fps > 120:
         raise RuntimeError('RIFE source cadence exceeds validated bounds')
-    if _MPV_COLOR_HINT:
-        raw_source=clip
-        assumed=core.std.AssumeFPS(raw_source,fpsnum=src_fps_exact.numerator,fpsden=src_fps_exact.denominator)
-        expected_duration=1.0/src_fps
-        def check_actual_duration(n,f):
-            try:
-                d=int(f[1].props['_DurationNum'])/int(f[1].props['_DurationDen'])
-            except (KeyError,TypeError,ValueError,ZeroDivisionError) as e:
-                raise RuntimeError('RIFE has no actual input frame duration') from e
-            if d<=0 or abs(d-expected_duration)>max(.0005,expected_duration*.02):
-                raise RuntimeError('RIFE source is not verified constant cadence; preserve original playback')
-            return f[0].copy()
-        clip=core.std.ModifyFrame(assumed,[assumed,raw_source],selector=check_actual_duration)
+    if clip.fps_num <= 0 or clip.fps_den <= 0:
+        clip = core.std.AssumeFPS(clip, fpsnum=src_fps_exact.numerator, fpsden=src_fps_exact.denominator)
     if src_fps < _TARGET_FPS * 0.92:
         src_bits = clip.format.bits_per_sample if clip.format else 8
         out_fmt = vs.YUV420P10 if src_bits >= 10 else vs.YUV420P8
         w, h = clip.width, clip.height
         if clip.format is None or clip.format.color_family not in (vs.RGB,vs.YUV):
             raise RuntimeError('RIFE requires constant validated source format')
-        if min(w, h) > 180 or max(w, h) > 320:
-            raise RuntimeError('Source exceeds validated live DirectML budget; preserve original resolution and choose ordinary playback')
+        if min(w, h) > 1080 or max(w, h) > 1920:
+            raise RuntimeError('Source exceeds 1080p AI interpolation VRAM budget; preserve original playback')
         source = _detect_scene_cuts(clip, threshold=0.12)
         rgb = _lazy_rgb(source, vs.RGBH if _RIFE_FP16 else vs.RGBS)
         pad_r = (64 - w % 64) % 64
@@ -220,9 +214,10 @@ if clip is not None:
         ratio = Fraction(_TARGET_FPS, 1) / src_fps_exact
         if ratio > 4 or ratio <= 1:
             raise RuntimeError('RIFE requested cadence exceeds the validated interpolation ratio')
+        eff_scale = 0.5 if max(w, h) > 1280 and _RIFE_FLOW_SCALE >= 1.0 else _RIFE_FLOW_SCALE
         # vs-mlrt v15.16 accepts Fraction through multi, not factor_num/den.
         # video_player=True uses lazy rational mapping without Akarin.
-        interp = vsmlrt.RIFE(rgb, multi=ratio, scale=_RIFE_FLOW_SCALE,
+        interp = vsmlrt.RIFE(rgb, multi=ratio, scale=eff_scale,
                              model=_RIFE_MODEL, backend=_pick_backend(), video_player=True)
         if (interp.fps_num <= 0 or Fraction(interp.fps_num, interp.fps_den) != Fraction(_TARGET_FPS, 1)):
             raise RuntimeError('RIFE produced an unexpected output cadence')

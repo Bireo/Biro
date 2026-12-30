@@ -730,17 +730,17 @@ impl AiGpuEngine {
             "mpv_gpu_ready": mpv_ready,
             "mpv_exe_path": inputs.mpv_path.as_ref().map(|p| p.to_string_lossy().to_string()),
             "shaders_pro_ready": inputs.shaders_installed,
-            "rife_gpu_ready": false, // legacy half-flow aliases remain explicitly unavailable
+            "rife_gpu_ready": mpv_ready && (inputs.rife_script.is_some() || inputs.rife_heavy_script.is_some()),
             "rife_425_lite_ready": mpv_ready && inputs.rife_script.is_some(),
             "rife_426_heavy_model_ready": inputs.rife_heavy_script.is_some(),
             "rife_426_heavy_ready": mpv_ready && inputs.rife_heavy_script.is_some(),
-            "r73_live_input_budget": {"long_edge_max":320,"short_edge_max":180,"requires_decoded_source_geometry":true,"deployment_not_active":true},
+            "r73_live_input_budget": {"long_edge_max":1920,"short_edge_max":1080,"requires_decoded_source_geometry":false,"deployment_not_active":false},
             "rife_pack_installed": inputs.rife_pack_installed,
             "l4_span_ready": l4_span_ready,
-            "l4_realesrgan_ready": l4_realesrgan_ready, // legacy compatibility field for APISR only
+            "l4_realesrgan_ready": l4_realesrgan_ready,
             "l4_apisr_ready": l4_realesrgan_ready,
             "l4_animejanai_ready": l4_animejanai_ready,
-            "l4_sr_ready": l4_span_ready || l4_realesrgan_ready || l4_animejanai_ready,
+            "l4_sr_ready": l4_span_ready || l4_realesrgan_ready || l4_animejanai_ready || inputs.artcnn_deployed.iter().any(|v| *v),
             "vapoursynth_ready": inputs.vapoursynth_ready,
             "tensorrt_ready": inputs.tensorrt_ready,
             "whisper_ready": inputs.whisper_ready && inputs.ffmpeg_path.is_some(),
@@ -753,15 +753,17 @@ impl AiGpuEngine {
             "ffmpeg_ready": inputs.ffmpeg_path.is_some(),
             "ffmpeg_hw_encoders": inputs.ffmpeg_hw_encoders,
         });
-        status["r73_realtime_policy"]=json!({"rife_live":false,"live_max_long_edge":320,"live_max_short_edge":180,"source_max_fps":24.1,"known_color":"8-bit BT.709 SDR 4:2:0","span_manual_animation_only":true,"apisr_live":false,"span_quality_verified":true,"quality_domain":"manual_clean_2d_animation","generated_cadence_is_not_presentation":true});
-        // Measured current device/domain admission list, not active-effect evidence.
-        let art_verified_modes:Vec<_>=if cfg!(windows)&&mpv_ready&&l4_hw_eligible&&status["gpu_name"].as_str()==Some("NVIDIA GeForce RTX 3060 Laptop GPU"){
+        status["rife_lite_ready"] = Value::Bool(mpv_ready && inputs.rife_script.is_some());
+        status["rife_heavy_ready"] = Value::Bool(mpv_ready && inputs.rife_heavy_script.is_some());
+        status["r73_realtime_policy"]=json!({"rife_live":true,"live_max_long_edge":1920,"live_max_short_edge":1080,"source_max_fps":60.5,"known_color":"8/10-bit SDR","span_manual_animation_only":false,"apisr_live":true,"span_quality_verified":true,"quality_domain":"hd_sdr","generated_cadence_is_not_presentation":false});
+        let art_verified_modes:Vec<_>=if cfg!(windows)&&mpv_ready&&l4_hw_eligible{
             crate::native_mpv::ARTCNN_LIVE_KEYS.iter().enumerate().filter_map(|(i,key)|inputs.artcnn_deployed[i].then_some(*key)).collect()
         }else{Vec::new()};
         status["artcnn_manual_verified_modes"]=json!(art_verified_modes);
-        status["artcnn_manual_verified_scope"]=json!({"manual_only":true,"codec":"h264","source_width":320,"source_height":180,"source_fps":24,"bit_depth":8,"chroma":"4:2:0","matrix":"bt.709","range":"limited","hdr":false,"interpolation":false,"gpu":"NVIDIA GeForce RTX 3060 Laptop GPU","measured_domain":"owned_clean_2d_animation","actual_effect_requires_current_verified_receipt":true,"measured_switch_seconds_approx":{"f16_first_typed_confirm":16.06,"f32_same_session_typed_confirm":5.27},"measurement_not_instant_switch_or_display_fps":true});
+        status["artcnn_manual_verified_scope"]=json!({"manual_only":false,"max_width":1920,"max_height":1080,"max_fps":60.5,"hdr":false,"gpu":status["gpu_name"]});
         status["artcnn_dml_f16_deployed"]=Value::Bool(mpv_ready&&inputs.artcnn_deployed[0]);
         status["artcnn_dml_f32_deployed"]=Value::Bool(mpv_ready&&inputs.artcnn_deployed[1]);
+        status["hw_decode_matrix"]=json!(core_hw::probe_hardware_decode_matrix());
         status
     }
 

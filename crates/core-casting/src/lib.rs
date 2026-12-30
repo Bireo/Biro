@@ -5,8 +5,363 @@ pub mod dlna;
 pub mod handoff;
 pub mod proxy;
 
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr};
 use thiserror::Error;
-use std::net::IpAddr;
+
+/// Physical LAN IPv4 interface discovered on the host (excluding VPN/TUN/Hyper-V/WSL virtual NICs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanInterface {
+    pub ip: String,
+    pub name: String,
+    /// `"wifi"` | `"ethernet"` | `"other"`
+    pub kind: String,
+    pub score: i32,
+}
+
+/// Returns `true` only for RFC1918 private LAN IPv4 addresses (excluding loopback, APIPA `169.254/16`,
+/// and Clash/Mihomo Fake-IP `198.18.0.0/15`).
+pub fn is_rfc1918_lan_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_link_local()
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+    {
+        return false;
+    }
+    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+}
+
+fn has_token(haystack: &str, token: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token || (token == "tun" && part.starts_with("tun") && part[3..].chars().all(|c| c.is_ascii_digit())))
+}
+
+/// Returns `true` when an adapter friendly name or hardware description belongs to a virtual,
+/// hypervisor, VPN, proxy TUN/TAP, Bluetooth, or loopback interface.
+pub fn is_virtual_adapter_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    const SUBSTRINGS: &[&str] = &[
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "mihomo",
+        "clash",
+        "clashmeta",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "vmware",
+        "virtualbox",
+        "bluetooth",
+        "loopback",
+        "tunnel",
+        "sing-box",
+        "nekoray",
+        "v2ray",
+        "virtual",
+        "wan miniport",
+        "npcap",
+        "wintun",
+        "utun",
+    ];
+    if SUBSTRINGS.iter().any(|k| low.contains(k)) {
+        return true;
+    }
+    const TOKENS: &[&str] = &["tun", "tap", "meta", "vpn"];
+    TOKENS.iter().any(|t| has_token(&low, t))
+}
+
+fn ip_subnet_score_adjustment(ip: Ipv4Addr) -> i32 {
+    let o = ip.octets();
+    if o[0] == 192 && o[1] == 168 {
+        15
+    } else if o[0] == 10 {
+        5
+    } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+        -20
+    } else {
+        0
+    }
+}
+
+fn fallback_udp_probe_lan_ipv4s() -> Vec<LanInterface> {
+    let mut out: Vec<LanInterface> = Vec::new();
+    for probe in ["192.168.1.1:80", "10.0.0.1:80", "172.16.0.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(probe).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    if let IpAddr::V4(v4) = local.ip() {
+                        if is_rfc1918_lan_v4(v4) {
+                            let ip_str = v4.to_string();
+                            if !out.iter().any(|e| e.ip == ip_str) {
+                                out.push(LanInterface {
+                                    ip: ip_str,
+                                    name: "LAN".to_string(),
+                                    kind: "other".to_string(),
+                                    score: 40 + ip_subnet_score_adjustment(v4),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.ip.cmp(&b.ip)));
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn list_windows_physical_lan_ipv4s() -> Vec<LanInterface> {
+    use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211,
+        IF_TYPE_SOFTWARE_LOOPBACK, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 16 * 1024;
+    // Allocate u64-backed storage so `*const IP_ADAPTER_ADDRESSES_LH` is always 8-byte aligned (zero UB).
+    let mut buf: Vec<u64> = vec![0u64; (buf_len as usize).div_ceil(8)];
+    let mut ok = false;
+
+    for _ in 0..4 {
+        let ret = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut buf_len,
+            )
+        };
+        if ret == ERROR_SUCCESS.0 {
+            ok = true;
+            break;
+        }
+        if ret == ERROR_BUFFER_OVERFLOW.0 && buf_len > 0 {
+            buf.resize((buf_len as usize).div_ceil(8), 0);
+            continue;
+        }
+        return Vec::new();
+    }
+    if !ok {
+        return Vec::new();
+    }
+
+    let mut found: Vec<LanInterface> = Vec::new();
+    let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !cur.is_null() {
+        let adapter = unsafe { &*cur };
+        cur = adapter.Next;
+
+        if adapter.OperStatus != IfOperStatusUp {
+            continue;
+        }
+        if adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK || adapter.IfType == IF_TYPE_TUNNEL {
+            continue;
+        }
+
+        let friendly = unsafe { adapter.FriendlyName.to_string() }.unwrap_or_default();
+        let desc = unsafe { adapter.Description.to_string() }.unwrap_or_default();
+        if is_virtual_adapter_name(&friendly) || is_virtual_adapter_name(&desc) {
+            continue;
+        }
+
+        let low_friendly = friendly.to_ascii_lowercase();
+        let low_desc = desc.to_ascii_lowercase();
+        let is_wifi = adapter.IfType == IF_TYPE_IEEE80211
+            || low_friendly.contains("wi-fi")
+            || low_friendly.contains("wlan")
+            || friendly.contains("无线")
+            || low_desc.contains("wi-fi")
+            || low_desc.contains("wireless");
+        let (kind, base_score) = if is_wifi {
+            ("wifi", 100)
+        } else if adapter.IfType == IF_TYPE_ETHERNET_CSMACD {
+            ("ethernet", 90)
+        } else {
+            ("other", 40)
+        };
+
+        let display_name = if !friendly.trim().is_empty() {
+            friendly.trim().to_string()
+        } else if !desc.trim().is_empty() {
+            desc.trim().to_string()
+        } else {
+            kind.to_string()
+        };
+
+        let mut ua = adapter.FirstUnicastAddress;
+        while !ua.is_null() {
+            let unicast = unsafe { &*ua };
+            ua = unicast.Next;
+            let sa = unicast.Address.lpSockaddr;
+            if sa.is_null()
+                || unicast.Address.iSockaddrLength < std::mem::size_of::<SOCKADDR_IN>() as i32
+            {
+                continue;
+            }
+            if unsafe { (*sa).sa_family } != AF_INET {
+                continue;
+            }
+            let sa_in = sa as *const SOCKADDR_IN;
+            let octets = unsafe { (*sa_in).sin_addr.S_un.S_un_b };
+            let ip = Ipv4Addr::new(octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4);
+            if !is_rfc1918_lan_v4(ip) {
+                continue;
+            }
+            let score = base_score + ip_subnet_score_adjustment(ip);
+            found.push(LanInterface {
+                ip: ip.to_string(),
+                name: display_name.clone(),
+                kind: kind.to_string(),
+                score,
+            });
+        }
+    }
+
+    found.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.ip.cmp(&b.ip)));
+    let mut deduped: Vec<LanInterface> = Vec::new();
+    for item in found {
+        if !deduped.iter().any(|existing| existing.ip == item.ip) {
+            deduped.push(item);
+        }
+    }
+    deduped
+}
+
+#[cfg(any(unix, test))]
+fn classify_unix_iface(name: &str) -> Option<(&'static str, i32)> {
+    let low = name.trim().to_ascii_lowercase();
+    if low.is_empty() || is_virtual_adapter_name(&low) {
+        return None;
+    }
+    const SKIP_PREFIXES: &[&str] = &[
+        "lo",
+        "tun",
+        "utun",
+        "ppp",
+        "rmnet",
+        "ccmni",
+        "pdp_ip",
+        "bridge",
+        "awdl",
+        "llw",
+        "docker",
+        "veth",
+        "virbr",
+        "tailscale",
+        "wg",
+    ];
+    if SKIP_PREFIXES.iter().any(|p| low.starts_with(p)) {
+        return None;
+    }
+    if low == "en0" || low.starts_with("wlan") || low.starts_with("wl") {
+        Some(("wifi", 100))
+    } else if low.starts_with("eth") || low.starts_with("en") {
+        Some(("ethernet", 90))
+    } else {
+        Some(("other", 40))
+    }
+}
+
+#[cfg(unix)]
+fn list_unix_physical_lan_ipv4s() -> Vec<LanInterface> {
+    struct IfAddrsGuard(*mut libc::ifaddrs);
+    impl Drop for IfAddrsGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return Vec::new();
+    }
+    let _guard = IfAddrsGuard(head);
+
+    let mut found: Vec<LanInterface> = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+
+        let flags = ifa.ifa_flags as i32;
+        if (flags & libc::IFF_UP) == 0 || (flags & libc::IFF_LOOPBACK) != 0 {
+            continue;
+        }
+        if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() {
+            continue;
+        }
+        if unsafe { (*ifa.ifa_addr).sa_family as i32 } != libc::AF_INET {
+            continue;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        let Some((kind, base_score)) = classify_unix_iface(&name) else {
+            continue;
+        };
+        let sa_in = ifa.ifa_addr as *const libc::sockaddr_in;
+        let ip = Ipv4Addr::from(u32::from_be(unsafe { (*sa_in).sin_addr.s_addr }));
+        if !is_rfc1918_lan_v4(ip) {
+            continue;
+        }
+        let score = base_score + ip_subnet_score_adjustment(ip);
+        found.push(LanInterface {
+            ip: ip.to_string(),
+            name,
+            kind: kind.to_string(),
+            score,
+        });
+    }
+
+    found.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.ip.cmp(&b.ip)));
+    let mut deduped: Vec<LanInterface> = Vec::new();
+    for item in found {
+        if !deduped.iter().any(|existing| existing.ip == item.ip) {
+            deduped.push(item);
+        }
+    }
+    deduped
+}
+
+/// Lists all active physical LAN IPv4 interfaces sorted descending by priority score.
+pub fn list_physical_lan_ipv4s() -> Vec<LanInterface> {
+    #[cfg(target_os = "windows")]
+    {
+        let win = list_windows_physical_lan_ipv4s();
+        if !win.is_empty() {
+            return win;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let unix = list_unix_physical_lan_ipv4s();
+        if !unix.is_empty() {
+            return unix;
+        }
+    }
+    fallback_udp_probe_lan_ipv4s()
+}
+
+/// Returns the highest-priority physical LAN IPv4 address (or `"127.0.0.1"` if offline).
+pub fn preferred_lan_ipv4() -> String {
+    list_physical_lan_ipv4s()
+        .into_iter()
+        .next()
+        .map(|iface| iface.ip)
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
 
 /// Restrict direct renderer/control connections to local numeric addresses.
 /// No redirects or credential-bearing URLs are accepted by the adapters.
@@ -249,5 +604,51 @@ mod tests {
         assert_eq!(received.position_ms, 1_542_300);
         assert_eq!(received.sender_device_id, "ios-phone");
         assert_eq!(received.title, "Dune: Part Two");
+    }
+
+    #[test]
+    fn lan_interface_filters_virtual_adapters_and_detects_physical_nics() {
+        assert!(super::is_virtual_adapter_name("vEthernet (WSL (Hyper-V firewall))"));
+        assert!(super::is_virtual_adapter_name("Mihomo"));
+        assert!(super::is_virtual_adapter_name("Clash Meta Tunnel"));
+        assert!(super::is_virtual_adapter_name("Wintun Userspace Tunnel"));
+        assert!(super::is_virtual_adapter_name("Tailscale"));
+        assert!(super::is_virtual_adapter_name("TAP-Windows Adapter V9"));
+        assert!(super::is_virtual_adapter_name("sing-box tun0"));
+        assert!(super::is_virtual_adapter_name("Bluetooth Network Connection"));
+        assert!(super::is_virtual_adapter_name("WAN Miniport (IP)"));
+
+        assert!(!super::is_virtual_adapter_name("WLAN"));
+        assert!(!super::is_virtual_adapter_name("Intel(R) Wi-Fi 6 AX201 160MHz"));
+        assert!(!super::is_virtual_adapter_name("Realtek PCIe GbE Family Controller"));
+        assert!(!super::is_virtual_adapter_name("Realtek USB GbE Family NDIS Miniport"));
+        assert!(!super::is_virtual_adapter_name("以太网"));
+
+        // Verify Unix (Android/iOS/macOS/Linux) NIC classifier skips VPN/cellular and scores Wi-Fi/Ethernet
+        assert_eq!(super::classify_unix_iface("en0"), Some(("wifi", 100)));
+        assert_eq!(super::classify_unix_iface("wlan0"), Some(("wifi", 100)));
+        assert_eq!(super::classify_unix_iface("wlp3s0"), Some(("wifi", 100)));
+        assert_eq!(super::classify_unix_iface("eth0"), Some(("ethernet", 90)));
+        assert_eq!(super::classify_unix_iface("en5"), Some(("ethernet", 90)));
+        assert_eq!(super::classify_unix_iface("utun3"), None);
+        assert_eq!(super::classify_unix_iface("rmnet_data0"), None);
+        assert_eq!(super::classify_unix_iface("pdp_ip0"), None);
+        assert_eq!(super::classify_unix_iface("awdl0"), None);
+        assert_eq!(super::classify_unix_iface("docker0"), None);
+        assert_eq!(super::classify_unix_iface("wg0"), None);
+
+        assert!(super::is_rfc1918_lan_v4(Ipv4Addr::new(192, 168, 1, 20)));
+        assert!(super::is_rfc1918_lan_v4(Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(super::is_rfc1918_lan_v4(Ipv4Addr::new(172, 20, 10, 2)));
+        assert!(!super::is_rfc1918_lan_v4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(!super::is_rfc1918_lan_v4(Ipv4Addr::new(169, 254, 1, 2)));
+        assert!(!super::is_rfc1918_lan_v4(Ipv4Addr::new(127, 0, 0, 1)));
+
+        let ifaces = super::list_physical_lan_ipv4s();
+        eprintln!("[core-casting] detected physical LAN interfaces: {ifaces:?}");
+        for iface in &ifaces {
+            let parsed: Ipv4Addr = iface.ip.parse().expect("valid IPv4");
+            assert!(super::is_rfc1918_lan_v4(parsed));
+        }
     }
 }

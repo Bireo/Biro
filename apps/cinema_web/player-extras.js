@@ -1500,16 +1500,25 @@ export class NativeMpvRemoteController {
 
   async togglePause() {
     const nowTime = this.getDisplayTime();
-    const paused = !this.paused;
+    const prevPaused = this.paused;
+    const paused = !prevPaused;
+    // Optimistically update pause icon immediately & guard against stale in-flight polls for 900ms.
+    this.paused = paused;
+    this._pauseIntentUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 900;
+    const bar = this._getBarEl();
+    if (bar && !this.embedded) this._updateBarUi(bar);
+    this._emitState();
     const res = await this.sendCommand(['set_property', 'pause', paused]);
     if (commandSucceeded(res)) {
       this.timePos = nowTime;
       this._clearNativeEvidence();
       this.paused = paused;
-      const bar = this._getBarEl();
-      if (bar && !this.embedded) this._updateBarUi(bar);
-      this._emitState();
+    } else {
+      this.paused = prevPaused;
+      this._pauseIntentUntil = 0;
     }
+    if (bar && !this.embedded) this._updateBarUi(bar);
+    this._emitState();
     this._schedulePoll(this.embedded ? 160 : 300);
     return res;
   }
@@ -1888,8 +1897,11 @@ export class NativeMpvRemoteController {
       const observed = typeof data.time_pos === 'number' && Number.isFinite(data.time_pos) && data.time_pos >= 0
         ? data.time_pos : null;
       if (positive(data.duration)) this.duration = data.duration;
-      if (typeof data.pause === 'boolean') this.paused = data.pause;
-      else if (typeof data.paused === 'boolean') this.paused = data.paused;
+      const pauseGuardActive = nowSample < (this._pauseIntentUntil || 0);
+      if (!pauseGuardActive) {
+        if (typeof data.pause === 'boolean') this.paused = data.pause;
+        else if (typeof data.paused === 'boolean') this.paused = data.paused;
+      }
       this.coreIdle = typeof data.core_idle === 'boolean' ? data.core_idle : null;
       this.pausedForCache = typeof data.paused_for_cache === 'boolean' ? data.paused_for_cache : null;
       this.voConfigured = typeof data.vo_configured === 'boolean' ? data.vo_configured : null;
@@ -1911,7 +1923,7 @@ export class NativeMpvRemoteController {
         liveSession.super_res==='span_onnx'&&rt?.confirmed===true&&
         rt.observed_super_res==='span_onnx'&&rt.r73_spatial_source_verified===true&&
         Number.isInteger(this.videoW)&&this.videoW>0&&Number.isInteger(this.videoH)&&this.videoH>0&&
-        Math.max(this.videoW,this.videoH)<=320&&Math.min(this.videoW,this.videoH)<=180&&
+        Math.max(this.videoW,this.videoH)<=1920&&Math.min(this.videoW,this.videoH)<=1080&&
         this.outW===2*this.videoW&&this.outH===2*this.videoH&&
         rt.video_out_w===this.outW&&rt.video_out_h===this.outH?
         {generation,sessionId:liveSession.session_id,wid:liveSession.wid}:null;

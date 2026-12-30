@@ -236,7 +236,7 @@ function getUpdaterCardSig(u) {
 }
 
 function renderAboutVersionHtml(u) {
-  const cur = u.current_version || '1.0.15';
+  const cur = u.current_version || '1.0.17';
   const badge =
     u.has_update && u.latest_version
       ? `<span class="meta-pill gold">发现新版本 v${esc(u.latest_version)}</span>`
@@ -268,7 +268,7 @@ function renderUpdaterMirrorLabel(u) {
 }
 
 function renderUpdaterCardInnerHtml(u) {
-  const cur = u.current_version || '1.0.15';
+  const cur = u.current_version || '1.0.17';
   const stage = u.stage || 'idle';
   const checking = stage === 'checking';
   const isDownloading = stage === 'downloading' || stage === 'verifying';
@@ -277,6 +277,9 @@ function renderUpdaterCardInnerHtml(u) {
   const autoCheck = isAutoCheckUpdateEnabled();
   const urls = resolveUpdaterUrls(u);
   const plat = u.platform || 'web';
+  const showEsignSources = plat === 'ios' || plat === 'ipad' || plat === 'web';
+  const esignDefaultUrl = 'https://bireo.github.io/Biro/esign-source.json';
+  const esignCnUrl = 'https://bireo.github.io/Biro/esign-source-cn.json';
 
   let statusPill=u.trusted_release?`<span class="meta-pill ok">已核对官方版本</span>`:`<span class="meta-pill">版本未验证</span>`;
   if (checking) {
@@ -340,6 +343,20 @@ function renderUpdaterCardInnerHtml(u) {
       </div>
       <label class="ios-switch sm"><input type="checkbox" id="chkAutoCheckUpdate" ${autoCheck ? 'checked' : ''} /><i></i></label>
     </div>
+    ${
+      showEsignSources
+        ? `<div class="setting-row col" id="biroEsignSourceCard">
+            <div>
+              <div class="setting-row-label">iOS / iPadOS 全能签 (ESign) 软件源</div>
+              <div class="setting-row-desc">点击下方按钮复制链接，在全能签中粘贴即可订阅 Biro 更新</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+              <button class="action-btn outline" type="button" data-updater-copy="${esc(esignDefaultUrl)}" data-updater-copy-label="全能签软件源（默认双线路）">复制全能签软件源（默认双线路）</button>
+              <button class="action-btn outline" type="button" data-updater-copy="${esc(esignCnUrl)}" data-updater-copy-label="全能签国内加速源">复制全能签国内加速源</button>
+            </div>
+          </div>`
+        : ''
+    }
     ${
       showDetails
         ? `<div class="setting-row col update-detail-row">
@@ -915,8 +932,22 @@ function renderHubSheetBody(kind, ctx) {
 
   if (kind === 'pansou') {
     const drives = hub.pansou?.drives || [];
+    const needsPanSouDiag = drives.length > 0 && (!hub.pansou?.enabled || !(hub.pansou?.api_url || '').trim());
     titleEl.textContent = '网盘 4K 直链';
     body.innerHTML = `
+      ${
+        needsPanSouDiag
+          ? `<div class="hub-sheet-section" id="hubPanSouDiagBanner" style="margin-bottom:12px;padding:12px 14px;border-radius:14px;border:1px solid rgba(255,159,10,0.42);background:rgba(255,159,10,0.12);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+              <div style="min-width:0;flex:1 1 220px">
+                <div style="font-size:13px;font-weight:700;color:#ffb340;margin-bottom:2px">⚠ PanSou 盘搜节点未就绪</div>
+                <div style="font-size:12px;color:var(--text-secondary);line-height:1.45">已绑定网盘账号，但未启用或未配置 PanSou 盘搜节点，搜索框将无法搜到网盘资源</div>
+              </div>
+              <button class="action-btn" id="hubPanSouQuickFixBtn" type="button" style="flex:0 0 auto">${
+                (hub.pansou?.api_url || '').trim() ? '一键启用 PanSou' : '去填写节点地址'
+              }</button>
+            </div>`
+          : ''
+      }
       <div class="biro-list-group">
         <div class="biro-list-row">
           <div>
@@ -945,8 +976,8 @@ function renderHubSheetBody(kind, ctx) {
       ${
         drives.length
           ? `<div class="hub-sheet-section">
-              <div class="hub-sheet-caption">已绑定网盘</div>
-              <div class="hub-mini-list">
+              <div class="hub-sheet-caption">已绑定网盘 (${drives.length})</div>
+              <div class="hub-mini-list hub-drives-list">
                 ${drives
                   .map(
                     (d) => `
@@ -985,7 +1016,7 @@ function renderHubSheetBody(kind, ctx) {
               <option value="openlist">OpenList / AList</option>
             </select>
             <div class="hub-drive-links">
-              <a class="hub-chip-btn" id="hubDriveGetLink" href="${DRIVE_HELP.quark.url}" target="_blank" rel="noopener noreferrer">${DRIVE_HELP.quark.btn}</a>
+              <a class="hub-chip-btn drive-help-link" id="hubDriveGetLink" data-drive-link="quark" href="${DRIVE_HELP.quark.url}" target="_blank" rel="noopener noreferrer">${DRIVE_HELP.quark.btn}</a>
               <button class="hub-chip-btn hidden" id="hubDriveCopyCmd" type="button">复制提取命令</button>
             </div>
           </div>
@@ -1036,6 +1067,18 @@ function renderHubSheetBody(kind, ctx) {
     $('#hubSavePanSouBtn', body)?.addEventListener('click', savePanSou);
     $('#hubPanSouEnabled', body)?.addEventListener('change', savePanSou);
     $('#hubPanSouAutoClean', body)?.addEventListener('change', savePanSou);
+    $('#hubPanSouQuickFixBtn', body)?.addEventListener('click', async () => {
+      const enabledChk = $('#hubPanSouEnabled', body);
+      const urlInput = $('#hubPanSouUrl', body);
+      if (enabledChk) enabledChk.checked = true;
+      if (urlInput && !(urlInput.value || '').trim()) {
+        urlInput.focus();
+        urlInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        showToast('请填入 PanSou 盘搜节点地址后点击保存');
+        return;
+      }
+      await savePanSou();
+    });
 
     $('#hubCleanTempBtn', body)?.addEventListener('click', async () => {
       const res = await apiPost('/api/hub/pansou/cleanup', {});
@@ -1057,6 +1100,7 @@ function renderHubSheetBody(kind, ctx) {
       if (link) {
         link.href = meta.url;
         link.textContent = meta.btn;
+        link.dataset.driveLink = prov;
       }
       if (hint) hint.textContent = meta.hint;
       if (cred) cred.placeholder = meta.placeholder;
@@ -1070,14 +1114,14 @@ function renderHubSheetBody(kind, ctx) {
     }
     syncDriveHelpUi();
 
-    // Keep the visible link exactly as before. Some mobile browsers (including
-    // Via) do not open target=_blank reliably. Navigate in the existing tab
-    // within the trusted click instead of awaiting a popup or guessing success
-    // from window.open (noopener may legitimately return null).
+    // Handle external drive portal links for ALL 11 DRIVE_HELP providers on
+    // iOS/Android native WebViews and mobile browsers (where target=_blank may
+    // be blocked or fail silently).
     const handleDriveHelpClick = (event) => {
-      const prov = $('#hubDriveProvider', body)?.value || '';
       const link = event.currentTarget;
+      const prov = link?.dataset?.driveLink || $('#hubDriveProvider', body)?.value || '';
       const official = Object.prototype.hasOwnProperty.call(DRIVE_HELP, prov) ? DRIVE_HELP[prov].url : '';
+      const driveName = PROVIDER_LABELS[prov] || prov || '网盘';
       let url;
       try {
         const href = link.getAttribute('href');
@@ -1088,35 +1132,27 @@ function renderHubSheetBody(kind, ctx) {
         event.preventDefault();
         return;
       }
-      // Preserve other providers, keyboard modifiers, middle clicks and the
-      // desktop anchor's existing behavior. Only Quark mobile needs this path.
-      if (prov !== 'quark' || event.type !== 'click' || event.button !== 0 ||
+      if (event.type !== 'click' || event.button !== 0 ||
           event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
           window.__CINEMA_DESKTOP__ === true) return;
       const native = window.__BIRO_NATIVE__;
-      const recognizedNative = (native?.platform === 'android' &&
-        native.updateChannel === 'android-mobile-v2' &&
-        ['io.biro.cinema.mobile','io.biro.cinema'].includes(native.applicationId) &&
-        typeof window.BiroAndroidBridge?.openExternalUrl === 'function') ||
-        (['ios','ipados'].includes(native?.platform) && Number(native?.iosVersion) > 0 &&
-        typeof window.webkit?.messageHandlers?.biroBridge?.postMessage === 'function');
-      const mobile = recognizedNative || navigator.userAgentData?.mobile === true ||
+      const hasNativeOpen = typeof native?.openExternalUrl === 'function';
+      const mobile = hasNativeOpen || navigator.userAgentData?.mobile === true ||
         /Android|iPhone|iPad|iPod|Mobile|\bVia\b/i.test(navigator.userAgent || '') ||
         (navigator.maxTouchPoints > 0 && (window.matchMedia?.('(pointer: coarse)').matches || isMobileDevice()));
-      if (!mobile || (recognizedNative && typeof native.openExternalUrl !== 'function')) return;
+      if (!mobile) return;
       event.preventDefault();
       event.stopPropagation();
       const copyOfficial = () => {
-        // The only data copied is this static public portal, never a share,
-        // credential or current source. Report failure rather than guessing.
         try {
           if (typeof navigator.clipboard?.writeText !== 'function') throw new Error('clipboard_unavailable');
           Promise.resolve(navigator.clipboard.writeText(url.href)).then(
-            () => showToast('无法直接打开，已复制夸克网盘官网地址，请粘贴到浏览器'),
-            () => showToast('无法直接打开，请手动访问夸克网盘官网 pan.quark.cn'));
-        } catch { showToast('无法直接打开，请手动访问夸克网盘官网 pan.quark.cn'); }
+            () => showToast(`无法直接打开，已复制 ${driveName} 地址，请粘贴到浏览器`),
+            () => showToast(`无法直接打开，请手动访问 ${driveName}：${url.host}`));
+        } catch { showToast(`无法直接打开，请手动访问 ${driveName}：${url.host}`); }
       };
-      if (recognizedNative && typeof native.openExternalUrl === 'function') {
+      if (hasNativeOpen) {
+        showToast(`正在外部浏览器打开 ${driveName} 登录页…`);
         try {
           const accepted = native.openExternalUrl(url.href);
           if (accepted === false) copyOfficial();
@@ -1124,8 +1160,6 @@ function renderHubSheetBody(kind, ctx) {
         } catch { copyOfficial(); }
         return;
       }
-      // Use a separate transient anchor so the user's button's href, target,
-      // rel, text, layout and styling never change. Do not send a Referer.
       const navigation = document.createElement('a');
       try {
         navigation.href = url.href;
@@ -2056,6 +2090,7 @@ export function renderRevampedSettingsPage(ctx) {
             <div class="setting-row-label">默认运动补帧</div>
             <div class="seg-row wrap">
               ${Object.entries(INTERP_LABELS)
+                .filter(([val]) => val !== 'rife_lite_half_scale')
                 .map(([val, lbl]) => `<button class="seg-btn ${s.defaultInterp === val ? 'active' : ''}" data-set-field="defaultInterp" data-val="${val}">${lbl}</button>`)
                 .join('')}
             </div>
@@ -2772,8 +2807,9 @@ export function renderRevampedSettingsPage(ctx) {
       $$('[data-updater-copy]', cardEl).forEach((btn) => {
         btn.addEventListener('click', async () => {
           const url = btn.dataset.updaterCopy;
+          const label = btn.dataset.updaterCopyLabel || '国内加速链接';
           const ok = await copyTextToClipboard(url);
-          showToast(ok ? '已复制国内加速链接' : '复制失败，请手动长按复制');
+          showToast(ok ? `已复制${label}` : '复制失败，请手动长按复制');
         });
       });
     };

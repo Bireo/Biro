@@ -9,7 +9,7 @@
   .\scripts\package-windows-installer.ps1 -Version "1.0.15"
 #>
 param(
-    [string]$Version = "1.0.16",
+    [string]$Version = "1.0.17",
     [string]$WorkRoot = ""
 )
 

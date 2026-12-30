@@ -1,0 +1,23 @@
+{
+  "name": "Biro 国内加速软件源",
+  "identifier": "io.biro.cinema.source.cn",
+  "sourceURL": "https://bireo.github.io/Biro/esign-source-cn.json",
+  "sourceicon": "https://bireo.github.io/Biro/assets/biro-app-icon.png",
+  "apps": [
+    {
+      "name": "Biro (国内加速)",
+      "bundleIdentifier": "io.biro.cinema",
+      "developerName": "Biro Team",
+      "version": "1.0.16",
+      "versionDate": "2026-12-30",
+      "versionDescription": "• 移动端（iOS / iPadOS / Android）全域移除 CSS 伪液态玻璃，重构为纯正 iOS 极简风格，零 backdrop-filter 离屏渲染，流畅度与发热量大幅优化\n• iOS 26 / iPadOS 26 正式接入系统真原生 UITabBarController 液态玻璃 Dock（iPhone 5 格不进更多），iPadOS 26 以下延续修复版底部 Dock；彻底修复 Dock 飞屏与遮挡引导按钮问题\n• 手机端搜索页彻底重构为零回流全屏极简页（消除键盘上方 ^ v ✓ 栏、Enter 文案与卡顿裁切）；首页移除挤压的悬浮小海报\n• 清理移动端所有桌面独占死功能（RTX/ArtCNN/RIFE 锁头、Windows 画面净化与路径、PC 磁力、iPhone 无效 MSE/WebCodecs、iOS 无效音效提示），色彩预设改轻量滤镜在低电量模式亦实时生效\n• 播放器横屏抽屉自动避让顶栏按钮并改为原地增量更新防跳顶；优化 iOS 画中画秒切体验，同步覆盖发布 Windows x64、Android ARM64 与 iOS/iPadOS 1.0.16 安装包",
+      "iconURL": "https://bireo.github.io/Biro/assets/biro-app-icon.png",
+      "localizedDescription": "Biro 是多源聚合与 4K 网盘直连影院客户端，支持在线高清多源、AI 短剧、PanSou 4K 网盘免囤片直连与 Emby / Jellyfin 私人片库。",
+      "tintColor": "#0A84FF",
+      "isLanZouCloud": 0,
+      "size": 6776429,
+      "type": 1,
+      "downloadURL": "https://gh-proxy.com/https://github.com/Bireo/Biro/releases/download/v1.0.16/Biro-iOS-1.0.16.ipa"
+    }
+  ]
+}

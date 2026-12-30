@@ -8,6 +8,11 @@
   <meta name="theme-color" id="metaThemeColor" content="#050608" />
   <meta name="format-detection" content="telephone=no" />
   <title>Biro</title>
+  <script>
+    if (window.__BIRO_PLAYER_WINDOW__ || /[?&]mode=player\b/.test(location.search)) {
+      document.documentElement.classList.add('is-player-window');
+    }
+  </script>
   <link rel="stylesheet" href="./assets/styles.css" />
   <link rel="stylesheet" href="./assets/mobile.css" />
   <link rel="stylesheet" href="./assets/hub-ui.css" />
@@ -44,13 +49,13 @@
     </nav>
 
     <div class="nav-right">
-      <button class="search-trigger frosted" id="openSearchBtn" title="全局搜索 (快捷键 /)" aria-label="搜索">
+      <button class="search-trigger frosted" id="openSearchBtn" aria-label="搜索">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
           <circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path>
         </svg>
         <span class="hide-sm">搜索</span>
       </button>
-      <button class="icon-circle frosted" id="openProfileBtn" title="个人中心与设置" aria-label="个人中心与设置">
+      <button class="icon-circle frosted" id="openProfileBtn" aria-label="个人中心与设置">
         <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="8" r="4"></circle>
           <path d="M4.5 20a7.5 7.5 0 0 1 15 0"></path>
@@ -63,19 +68,19 @@
   <div class="win-dock" id="winDock" aria-label="窗口控制">
     <div class="win-dock-handle" aria-hidden="true"><span></span></div>
     <div class="win-controls-panel frosted-deep" id="winControls">
-      <button class="win-btn" id="winPinBtn" title="窗口置顶" aria-label="窗口置顶">
+      <button class="win-btn" id="winPinBtn" data-tip="窗口置顶" aria-label="窗口置顶">
         <svg viewBox="0 0 24 24" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12 17v5"></path><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
         </svg>
       </button>
-      <button class="win-btn" id="winMinBtn" title="最小化" aria-label="最小化">
+      <button class="win-btn" id="winMinBtn" aria-label="最小化">
         <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.3"><line x1="1" y1="6" x2="11" y2="6"></line></svg>
       </button>
-      <button class="win-btn" id="winMaxBtn" title="最大化 / 还原" aria-label="最大化或还原">
+      <button class="win-btn" id="winMaxBtn" aria-label="最大化或还原">
         <svg class="icon-win-max" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.25"><rect x="1.5" y="1.5" width="9" height="9" rx="1.4"></rect></svg>
         <svg class="icon-win-restore" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="1.5" y="3.2" width="7.2" height="7.2" rx="1.2"></rect><path d="M3.5 3.2V2.2A1 1 0 0 1 4.5 1.2h5.3a1 1 0 0 1 1 1v5.3a1 1 0 0 1-1 1h-1"></path></svg>
       </button>
-      <button class="win-btn win-btn-close" id="winCloseBtn" title="关闭" aria-label="关闭应用">
+      <button class="win-btn win-btn-close" id="winCloseBtn" aria-label="关闭应用">
         <svg viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"><path d="M2 2l8 8M10 2l-8 8"></path></svg>
       </button>
     </div>
@@ -130,7 +135,7 @@
   <div class="search-island frosted-deep hidden" id="searchIsland" role="dialog" aria-modal="true" aria-label="全局搜索">
     <div class="search-island-inner" id="searchIslandInner">
       <div class="island-bar">
-        <button class="island-icon-btn hidden" id="collapseSearchBtn" title="收起至灵动岛" aria-label="收起搜索">
+        <button class="island-icon-btn hidden" id="collapseSearchBtn" aria-label="收起搜索">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"></path></svg>
         </button>
         <svg class="search-bar-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
@@ -140,12 +145,12 @@
         <button class="search-clear-btn hidden" id="clearSearchInputBtn" aria-label="清空输入">
           <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"></path></svg>
         </button>
-        <label class="search-lq-toggle island-expanded-only hide-sm" title="自动拦截枪版、TC/TS 与低清预览">
+        <label class="search-lq-toggle island-expanded-only hide-sm">
           <span>过滤低清</span>
           <span class="ios-switch sm"><input type="checkbox" id="searchFilterLqChk" checked /><i></i></span>
         </label>
         <button class="island-submit-btn" id="submitSearchBtn">搜索</button>
-        <button class="island-icon-btn" id="closeSearchBtn" title="关闭搜索 (ESC)" aria-label="关闭搜索">
+        <button class="island-icon-btn" id="closeSearchBtn" aria-label="关闭搜索">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"></path></svg>
         </button>
       </div>
@@ -197,8 +202,8 @@
       <div class="mini-pip-topbar hidden" id="miniPipTopbar">
         <span class="mini-pip-drag-label" id="miniPipTitle">小窗播放中 · 拖动此处移动</span>
         <div class="mini-pip-actions">
-          <button class="mini-pip-chip" id="miniPipExpandBtn" title="还原完整影院">还原 ↗</button>
-          <button class="mini-pip-chip close" id="miniPipCloseBtn" title="关闭播放">✕</button>
+          <button class="mini-pip-chip" id="miniPipExpandBtn">还原 ↗</button>
+          <button class="mini-pip-chip close" id="miniPipCloseBtn" aria-label="关闭播放">✕</button>
         </div>
       </div>
 
@@ -207,7 +212,7 @@
         <div class="split-tag split-tag-left frosted">原画</div>
         <div class="split-tag split-tag-right frosted">AI / 增强效果</div>
         <div class="split-line" id="splitLine">
-          <div class="split-handle frosted" id="splitHandle" title="左右拖动实时对比原画与增强效果">
+          <div class="split-handle frosted" id="splitHandle">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M8 7l-5 5 5 5M16 7l5 5-5 5"></path>
             </svg>
@@ -241,7 +246,7 @@
 
       <!-- Mobile & iPad Cinema Player Center Transport (Phone: single circle; iPad: -10s / Play / +10s) & Left-Edge Lock Rail -->
       <div class="m-player-center mobile-only-el" id="mobilePlayerCenter">
-        <button class="m-transport-btn secondary ipad-only-transport" id="mCenterBack10Btn" aria-label="后退 10 秒" title="后退 10 秒">
+        <button class="m-transport-btn secondary ipad-only-transport" id="mCenterBack10Btn" aria-label="后退 10 秒">
           <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
             <path d="M10.2 6.2A9.4 9.4 0 1 1 4.7 15.6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"></path>
             <path d="M11.8 2.6 6.4 6.5l5.4 3.3V2.6z" fill="currentColor"></path>
@@ -252,7 +257,7 @@
           <svg class="m-icon-play" viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M6.8 4.8a1 1 0 0 1 1.52-.85l11 7.2a1 1 0 0 1 0 1.7l-11 7.2A1 1 0 0 1 6.8 19.2V4.8z"></path></svg>
           <svg class="m-icon-pause" viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><rect x="6" y="4.5" width="4.2" height="15" rx="1.4"></rect><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.4"></rect></svg>
         </button>
-        <button class="m-transport-btn secondary ipad-only-transport" id="mCenterFwd10Btn" aria-label="前进 10 秒" title="前进 10 秒">
+        <button class="m-transport-btn secondary ipad-only-transport" id="mCenterFwd10Btn" aria-label="前进 10 秒">
           <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
             <path d="M17.8 6.2A9.4 9.4 0 1 0 23.3 15.6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"></path>
             <path d="M16.2 2.6l5.4 3.9-5.4 3.3V2.6z" fill="currentColor"></path>
@@ -261,13 +266,13 @@
         </button>
       </div>
       <div class="m-player-lock-overlay mobile-only-el" id="mobilePlayerLockOverlay">
-        <button class="m-lock-rail-btn" id="mSideLockBtn" aria-label="锁定屏幕" title="锁定屏幕">
+        <button class="m-lock-rail-btn" id="mSideLockBtn" aria-label="锁定屏幕">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <rect x="4" y="11" width="16" height="10" rx="2.5"></rect>
             <path d="M8 11V7a4 4 0 0 1 7.6-1.6"></path>
           </svg>
         </button>
-        <button class="m-unlock-pill" id="mUnlockBtn" aria-label="轻点解锁屏幕" title="轻点解锁">
+        <button class="m-unlock-pill" id="mUnlockBtn" aria-label="轻点解锁屏幕">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
             <rect x="4" y="11" width="16" height="10" rx="2.5"></rect>
             <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
@@ -336,10 +341,17 @@
       <!-- In-Player Deep Search / No-Source Rescue Overlay -->
       <div class="player-empty-overlay hidden" id="playerEmptyState" role="region" aria-labelledby="playerEmptyTitle" aria-describedby="playerEmptyDesc" aria-hidden="true">
         <div class="player-empty-card frosted-deep">
+          <div class="player-empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <path d="M12 8v4.5"></path>
+              <circle cx="12" cy="16" r="0.6" fill="currentColor"></circle>
+            </svg>
+          </div>
           <div class="player-empty-title" id="playerEmptyTitle" role="status" aria-live="polite">暂无可用片源</div>
           <div class="player-empty-desc" id="playerEmptyDesc">请重试或返回。</div>
           <div class="player-empty-actions">
-            <button class="btn-primary-cinema" id="playerEmptyRetryBtn" type="button">重试</button>
+            <button class="btn-primary-cinema" id="playerEmptyRetryBtn" type="button">重试播放</button>
             <button class="btn-secondary-cinema frosted hidden" id="playerEmptySwitchBtn" type="button">切换线路</button>
             <button class="btn-secondary-cinema frosted hidden" id="playerEmptySearchBtn" type="button">搜索片源</button>
             <button class="btn-secondary-cinema frosted" id="playerEmptyBackBtn" type="button">返回</button>
@@ -359,9 +371,9 @@
       <!-- Skip Intro Floating Capsule with One-Click Per-Series Calibration -->
       <div class="skip-intro-wrap hidden" id="skipIntroWrap">
         <div class="skip-intro-cal frosted" id="skipIntroCal">
-          <button class="skip-cal-btn" id="skipCalMinus" title="片头结束提前 5 秒">-5s</button>
-          <button class="skip-cal-btn" id="skipCalPlus" title="片头结束延后 5 秒">+5s</button>
-          <button class="skip-cal-btn accent" id="skipCalMark" title="记住当前进度为本剧片头结束">定在此处</button>
+          <button class="skip-cal-btn" id="skipCalMinus" data-tip="片头提前 5 秒">-5s</button>
+          <button class="skip-cal-btn" id="skipCalPlus" data-tip="片头延后 5 秒">+5s</button>
+          <button class="skip-cal-btn accent" id="skipCalMark" data-tip="定为片头结束">定在此处</button>
         </div>
         <button class="skip-intro-pill frosted" id="skipIntroBtn">跳过片头 →</button>
       </div>
@@ -382,7 +394,7 @@
       <!-- Clean Minimal Top Bar (Auto-Hides Smoothly) -->
       <div class="player-hud-top" id="playerHudTop">
         <div class="hud-left">
-          <button class="p-icon-btn frosted" id="closePlayerBtn" title="退出播放 (ESC)" aria-label="退出播放">
+          <button class="p-icon-btn frosted" id="closePlayerBtn" aria-label="退出播放">
             <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M15 18l-6-6 6-6"></path>
             </svg>
@@ -396,20 +408,20 @@
           <!-- Collapsible Minimal Tools Capsule (PiP + Cast folded cleanly; ZERO desktop window controls in Player!) -->
           <div class="player-tools-fold" id="playerToolsFold">
             <div class="player-tools-tray" id="playerToolsTray">
-              <button class="p-icon-btn frosted" id="playerPipBtn" title="画中画" aria-label="画中画">
+              <button class="p-icon-btn frosted" id="playerPipBtn" data-tip="画中画" aria-label="画中画">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                   <rect x="2" y="4" width="20" height="16" rx="2.5"></rect>
                   <rect x="12" y="11" width="7" height="6" rx="1.2" fill="currentColor" fill-opacity="0.25"></rect>
                 </svg>
               </button>
-              <button class="p-icon-btn frosted" id="playerCastBtn" title="投屏与多端接力" aria-label="投屏">
+              <button class="p-icon-btn frosted" id="playerCastBtn" data-tip="投屏" aria-label="投屏">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M2 16.1A5 5 0 0 1 5.9 20M2 12.05A9 9 0 0 1 9.95 20M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"></path>
                   <line x1="2" y1="20" x2="2.01" y2="20"></line>
                 </svg>
               </button>
             </div>
-            <button class="p-icon-btn frosted player-tools-trigger" id="playerToolsTrigger" title="画中画与投屏" aria-label="展开工具">
+            <button class="p-icon-btn frosted player-tools-trigger" id="playerToolsTrigger" aria-label="展开工具">
               <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor">
                 <circle cx="6" cy="12" r="1.7"></circle>
                 <circle cx="12" cy="12" r="1.7"></circle>
@@ -419,31 +431,31 @@
           </div>
           <!-- Dedicated Mobile & iPad Player Top Actions (Strictly Hidden on PC!) -->
           <div class="m-player-top-actions mobile-only-el">
-            <button class="m-icon-circle" id="mPlayerLockBtn" aria-label="锁定屏幕" title="锁定屏幕">
+            <button class="m-icon-circle" id="mPlayerLockBtn" aria-label="锁定屏幕">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="4" y="11" width="16" height="10" rx="2.5"></rect>
                 <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
               </svg>
             </button>
-            <button class="m-icon-circle" id="mPlayerPipBtn" aria-label="小窗播放" title="画中画">
+            <button class="m-icon-circle" id="mPlayerPipBtn" aria-label="小窗播放">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="4" width="18" height="15" rx="2.5"></rect>
                 <rect x="11.5" y="10.5" width="7" height="5.5" rx="1.2" fill="currentColor" stroke="none"></rect>
               </svg>
             </button>
-            <button class="m-icon-circle" id="mPlayerCastBtn" aria-label="投屏" title="投屏">
+            <button class="m-icon-circle" id="mPlayerCastBtn" aria-label="投屏">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M2 16.1A5 5 0 0 1 5.9 20M2 12.05A9 9 0 0 1 9.95 20M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"></path>
                 <line x1="2" y1="20" x2="2.01" y2="20"></line>
               </svg>
             </button>
-            <button class="m-icon-circle" id="mPlayerSideBtn" aria-label="剧场侧栏" title="剧场侧栏">
+            <button class="m-icon-circle" id="mPlayerSideBtn" aria-label="剧场侧栏">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
                 <line x1="15" y1="4" x2="15" y2="20"></line>
               </svg>
             </button>
-            <button class="m-icon-circle" id="mPlayerMoreBtn" aria-label="更多设置" title="更多设置">
+            <button class="m-icon-circle" id="mPlayerMoreBtn" aria-label="更多设置">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
                 <circle cx="6" cy="12" r="1.7"></circle>
                 <circle cx="12" cy="12" r="1.7"></circle>
@@ -454,7 +466,7 @@
         </div>
       </div>
 
-      <!-- Independent Popover 1: Slim Unified Quality & Audio Workbench (Single-Page 4 Rows, Zero Tabs) -->
+      <!-- Independent Popover 1: Slim Unified Quality & Audio Workbench (Apple HIG Minimalist Grouped Layout) -->
       <div class="player-popover frosted-deep slim-quality-pop" id="popoverAi" data-popover="ai">
         <div class="pop-header">
           <div>
@@ -462,192 +474,208 @@
             <div class="pop-sub" id="aiLiveSub">播放后显示本次运行状态</div>
           </div>
           <div class="pop-header-actions">
-            <label class="pop-compare-toggle" title="左右拖动中线实时对比原画与增强效果">
+            <label class="pop-compare-toggle">
               <span>原画对比</span>
               <span class="ios-switch sm"><input type="checkbox" id="toggleSplitCompare" /><i></i></span>
             </label>
           </div>
         </div>
 
-        <div class="pop-section">
-          <div class="pop-label">
-            <span>AI 超分</span>
-            <span class="pop-hint-val" id="aiSrStatus">关闭</span>
-          </div>
-          <div class="seg-row sr-tier-row" id="srIntentRow" data-intent-group="super_res">
-            <button class="seg-btn active" data-sr-intent="off" data-val="off">关闭</button>
-            <button class="seg-btn" data-sr-intent="fsr" data-val="fsr_easu" title="轻量通用超分 (FSR EASU)；实际算法见本次播放诊断">轻量</button>
-            <button class="seg-btn" data-sr-intent="cinema" data-val="art_cnn_c4_f32" id="chipSrCinema" title="实拍影院超分 (ArtCNN / RTX VSR)；设备和已安装扩展会影响选择">影院</button>
-            <button class="seg-btn" data-sr-intent="anime" data-val="anime4k_large" id="chipSrAnime" title="动漫专线超分 (Anime4K L)；实际着色器取决于播放后端">动漫</button>
-            <button class="seg-btn" data-sr-intent="flagship" data-val="span_onnx" id="chipSrFlagship" title="旗舰 AI 超分 (SPAN / AnimeJaNai)；安装扩展不代表本次模型已生效">旗舰</button>
-          </div>
-          <div class="sr-strength-row hidden" id="srStrengthRow">
-            <div class="pop-label" style="margin-bottom:4px">
-              <span>清晰度强度</span>
-              <span class="pop-hint-val" id="srStrengthVal">100%</span>
+        <div class="pp-group">
+          <div class="pop-section pp-sec-item">
+            <div class="pop-label">
+              <span>AI 超分</span>
+              <span class="pop-hint-val" id="aiSrStatus">关闭</span>
             </div>
-            <input type="range" class="cinema-range" id="srStrengthRange" min="50" max="150" step="5" value="100" />
+            <div class="seg-row sr-tier-row" id="srIntentRow" data-intent-group="super_res">
+              <button class="seg-btn active" data-sr-intent="off" data-val="off">关闭</button>
+              <button class="seg-btn" data-sr-intent="fsr" data-val="fsr_easu">轻量</button>
+              <button class="seg-btn" data-sr-intent="cinema" data-val="art_cnn_c4_f32" id="chipSrCinema">影院</button>
+              <button class="seg-btn" data-sr-intent="anime" data-val="anime4k_large" id="chipSrAnime">动漫</button>
+              <button class="seg-btn" data-sr-intent="flagship" data-val="span_onnx" id="chipSrFlagship">旗舰</button>
+            </div>
+            <div class="sr-strength-row hidden" id="srStrengthRow">
+              <div class="pop-label">
+                <span>清晰度强度</span>
+                <span class="pop-hint-val" id="srStrengthVal">100%</span>
+              </div>
+              <input type="range" class="cinema-range" id="srStrengthRange" min="50" max="150" step="5" value="100" />
+            </div>
+          </div>
+
+          <div class="pop-section pp-sec-item" id="aiInterpSection">
+            <div class="pop-label">
+              <span>运动补帧</span>
+              <span class="pop-hint-val" id="aiInterpStatus">原帧率</span>
+            </div>
+            <div class="seg-row" data-field="interp">
+              <button class="seg-btn active" data-val="off">关闭</button>
+              <button class="seg-btn" data-val="temporal_smooth">平滑</button>
+              <button class="seg-btn" data-val="rife_v4_25_lite">60帧</button>
+            </div>
           </div>
         </div>
 
-        <div class="pop-section" id="aiInterpSection">
-          <div class="pop-label">
-            <span>运动补帧</span>
-            <span class="pop-hint-val" id="aiInterpStatus">原帧率</span>
+        <div class="pp-group">
+          <div class="pop-section pp-sec-item">
+            <div class="pop-label">
+              <span>画面色彩</span>
+              <label class="pop-inline-switch">
+                <span>HDR 增强</span>
+                <span class="ios-switch sm"><input type="checkbox" id="toggleHdrSimple" /><i></i></span>
+              </label>
+            </div>
+            <div class="seg-row" data-field="lut">
+              <button class="seg-btn active" data-val="none">原色</button>
+              <button class="seg-btn" data-val="cinema_vivid">臻彩</button>
+              <button class="seg-btn" data-val="anime_clear">动漫</button>
+              <button class="seg-btn" data-val="night_warm">护眼</button>
+            </div>
           </div>
-          <div class="seg-row" data-field="interp">
-            <button class="seg-btn active" data-val="off">关闭</button>
-            <button class="seg-btn" data-val="temporal_smooth" title="请求平滑显示；不等同于生成新的画面">平滑</button>
-            <button class="seg-btn" data-val="rife_lite_half_scale" title="请求插帧（目标 60 fps）；实际算法与帧率取决于设备和片源">60帧</button>
+
+          <div class="pop-section pp-sec-item">
+            <div class="pop-label"><span>影院音效</span></div>
+            <div class="seg-row" data-field="audio_dsp">
+              <button class="seg-btn active" data-val="native">原声</button>
+              <button class="seg-btn" data-val="spatial_hrtf">环绕</button>
+              <button class="seg-btn" data-val="night_dialogue_boost">人声</button>
+            </div>
+          </div>
+
+          <div class="pop-section pp-sec-item" id="videoFitSection">
+            <div class="pop-label"><span>画面比例</span><span class="pop-hint-val" id="videoFitStatus" role="status"></span></div>
+            <div class="seg-row" id="videoFitRow" role="group" aria-label="画面比例">
+              <button class="seg-btn active" data-player-fit="contain" type="button" aria-pressed="true" aria-label="适应：等比完整">适应</button>
+              <button class="seg-btn" data-player-fit="cover" type="button" aria-pressed="false" aria-label="填充：等比裁切">填充</button>
+              <button class="seg-btn" data-player-fit="fill" type="button" aria-pressed="false" aria-label="铺满：拉伸画面">铺满</button>
+            </div>
           </div>
         </div>
 
-        <div class="pop-section">
-          <div class="pop-label">
-            <span>画面色彩</span>
-            <label class="pop-inline-switch" title="请求增强色彩；色调映射不代表屏幕已输出 HDR">
-              <span>HDR 增强</span>
-              <span class="ios-switch sm"><input type="checkbox" id="toggleHdrSimple" /><i></i></span>
-            </label>
-          </div>
-          <div class="seg-row" data-field="lut">
-            <button class="seg-btn active" data-val="none">原色</button>
-            <button class="seg-btn" data-val="cinema_vivid">臻彩</button>
-            <button class="seg-btn" data-val="anime_clear">动漫</button>
-            <button class="seg-btn" data-val="night_warm">护眼</button>
-          </div>
-        </div>
-
-        <div class="pop-section" style="margin-bottom:0">
-          <div class="pop-label">影院音效</div>
-          <div class="seg-row" data-field="audio_dsp">
-            <button class="seg-btn active" data-val="native">原声</button>
-            <button class="seg-btn" data-val="spatial_hrtf">环绕</button>
-            <button class="seg-btn" data-val="night_dialogue_boost">人声</button>
-          </div>
-        </div>
-
-        <div class="pop-section" id="videoFitSection" style="margin-top:12px;margin-bottom:0">
-          <div class="pop-label"><span>画面比例</span><span class="pop-hint-val" id="videoFitStatus" role="status"></span></div>
-          <div class="seg-row" id="videoFitRow" role="group" aria-label="画面比例">
-            <button class="seg-btn active" data-player-fit="contain" type="button" aria-pressed="true" aria-label="适应：等比完整" title="适应：等比完整">适应</button>
-            <button class="seg-btn" data-player-fit="cover" type="button" aria-pressed="false" aria-label="填充：等比裁切" title="填充：等比裁切">填充</button>
-            <button class="seg-btn" data-player-fit="fill" type="button" aria-pressed="false" aria-label="铺满：拉伸画面" title="铺满：拉伸画面">铺满</button>
-          </div>
-        </div>
-
-        <details class="advanced-fold biro-evidence" id="runtimeEvidencePanel">
-          <summary>本次播放诊断</summary>
-          <div class="player-option-fold-body">
-          <p class="biro-evidence-note">请求 ≠ 生效；未知表示未回读。绘制频率 ≠ 屏幕实际帧率。</p>
-          <dl>
-            <dt>播放后端</dt><dd id="runtimeEvidence-route">未知</dd>
-            <dt>超分</dt><dd id="runtimeEvidence-sr">未知</dd>
-            <dt>插帧</dt><dd id="runtimeEvidence-interp">未知</dd>
-            <dt>色彩输出</dt><dd id="runtimeEvidence-hdr">未知</dd>
-            <dt>输出尺寸</dt><dd id="runtimeEvidence-resolution">未知</dd>
-            <dt>画帧计数</dt><dd id="runtimeEvidence-frames">未知</dd>
-            <dt>绘制 / 源帧率</dt><dd id="runtimeEvidence-cadence">未知</dd>
-            <dt>CPU / GPU</dt><dd id="runtimeEvidence-timing">未知</dd>
-            <dt>设备与限制</dt><dd id="runtimeEvidence-device">未知</dd>
-            <dt>扩展包校验</dt><dd id="runtimeEvidence-packs">未知</dd>
-          </dl>
-          </div>
-        </details>
-
-        <details class="advanced-fold" id="aiEngineTuneFold" style="margin-top:12px">
+        <details class="advanced-fold pp-advanced-details" id="aiEngineTuneFold">
           <summary><span>引擎微调</span><span class="pop-hint-val" id="aiEngineTuneSummary">自动</span></summary>
-          <div class="player-option-fold-body" style="display:flex;flex-direction:column;gap:10px;padding-top:10px">
+          <div class="player-option-fold-body pp-fold-stack">
             <div>
-              <div class="pop-label" style="margin-bottom:6px"><span>超分算法</span></div>
+              <div class="pop-label"><span>超分算法</span></div>
               <div class="seg-row wrap" id="advancedSrModeRow" role="group" aria-label="超分算法">
-                <button class="seg-btn pack-locked" data-sr-mode="off" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">关闭</button>
-                <button class="seg-btn pack-locked" data-sr-mode="fsr_easu" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">FSR EASU</button>
-                <button class="seg-btn pack-locked" data-sr-mode="cas_light" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">CAS</button>
-                <button class="seg-btn pack-locked" data-sr-mode="artcnn_dml_c4f16" type="button" disabled aria-disabled="true" aria-pressed="false" title="等待当前已核验原片与运行时；首次切换本机确认约16秒">ArtCNN C4F16 DirectML ×2</button>
-                <button class="seg-btn pack-locked" data-sr-mode="artcnn_dml_c4f32" type="button" disabled aria-disabled="true" aria-pressed="false" title="等待当前已核验原片与运行时；本机已加载同窗切换确认约5秒">ArtCNN C4F32 DirectML ×2</button>
-                <button class="seg-btn pack-locked" data-sr-mode="art_cnn_c4_f16" type="button" aria-pressed="false" aria-disabled="true" title="原 GLSL C4F16 路径未通过实测，保留原画">ArtCNN GLSL C4F16</button>
-                <button class="seg-btn pack-locked" data-sr-mode="art_cnn_c4_f32" type="button" aria-pressed="false" aria-disabled="true" title="原 GLSL C4F32 路径未通过实测，保留原画">ArtCNN GLSL C4F32</button>
-                <button class="seg-btn pack-locked" data-sr-mode="anime4k_small" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">Anime4K S</button>
-                <button class="seg-btn pack-locked" data-sr-mode="anime4k_medium" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">Anime4K M</button>
-                <button class="seg-btn pack-locked" data-sr-mode="anime4k_large" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">Anime4K L</button>
-                <button class="seg-btn pack-locked" data-sr-mode="rtx_vsr" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">RTX VSR</button>
-                <button class="seg-btn pack-locked" data-sr-mode="real_esrgan_onnx" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">APISR ×2</button>
-                <button class="seg-btn pack-locked" data-sr-mode="span_onnx" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测" aria-label="SPAN 2× · 清晰二维动画（手动）"><span>SPAN 2×</span><span class="player-option-sub">清晰二维动画（手动）</span></button>
-                <button class="seg-btn pack-locked" data-sr-mode="animejanai_onnx" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">AnimeJaNai</button>
+                <button class="seg-btn" data-sr-mode="off" type="button" aria-pressed="false">关闭</button>
+                <button class="seg-btn" data-sr-mode="fsr_easu" type="button" aria-pressed="false">FSR EASU</button>
+                <button class="seg-btn" data-sr-mode="cas_light" type="button" aria-pressed="false">CAS 锐化</button>
+                <button class="seg-btn" data-sr-mode="art_cnn_c4_f16" type="button" aria-pressed="false">ArtCNN F16</button>
+                <button class="seg-btn" data-sr-mode="art_cnn_c4_f32" type="button" aria-pressed="false">ArtCNN F32</button>
+                <button class="seg-btn" data-sr-mode="anime4k_small" type="button" aria-pressed="false">Anime4K S</button>
+                <button class="seg-btn" data-sr-mode="anime4k_medium" type="button" aria-pressed="false">Anime4K M</button>
+                <button class="seg-btn" data-sr-mode="anime4k_large" type="button" aria-pressed="false">Anime4K L</button>
+                <button class="seg-btn" data-sr-mode="rtx_vsr" type="button" aria-pressed="false">RTX VSR</button>
+                <button class="seg-btn" data-sr-mode="span_onnx" type="button" aria-pressed="false">SPAN ×2</button>
+                <button class="seg-btn" data-sr-mode="real_esrgan_onnx" type="button" aria-pressed="false">APISR ×2</button>
+                <button class="seg-btn" data-sr-mode="artcnn_dml_c4f16" type="button" aria-pressed="false">ArtCNN DML F16</button>
+                <button class="seg-btn" data-sr-mode="artcnn_dml_c4f32" type="button" aria-pressed="false">ArtCNN DML F32</button>
               </div>
             </div>
             <div>
-              <div class="pop-label" style="margin-bottom:6px"><span>插帧算法</span></div>
+              <div class="pop-label"><span>插帧算法</span></div>
               <div class="seg-row wrap" id="advancedInterpModeRow" role="group" aria-label="插帧算法">
-                <button class="seg-btn pack-locked" data-interp-mode="off" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">原帧率</button>
-                <button class="seg-btn pack-locked" data-interp-mode="temporal_smooth" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">引擎平滑</button>
-                <button class="seg-btn pack-locked" data-interp-mode="rife_v4_25_lite" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">RIFE 4.25 Lite</button>
-                <button class="seg-btn pack-locked" data-interp-mode="rife_v4_26_heavy" type="button" aria-pressed="false" aria-disabled="true" title="等待能力检测">RIFE 4.26 Heavy</button>
+                <button class="seg-btn" data-interp-mode="off" type="button" aria-pressed="false">原帧率</button>
+                <button class="seg-btn" data-interp-mode="temporal_smooth" type="button" aria-pressed="false">引擎平滑</button>
+                <button class="seg-btn" data-interp-mode="rife_v4_25_lite" type="button" aria-pressed="false">RIFE 4.25 Lite</button>
+                <button class="seg-btn" data-interp-mode="rife_v4_26_heavy" type="button" aria-pressed="false">RIFE 4.26 Heavy</button>
               </div>
             </div>
-            <div class="pop-hint-val" id="advancedModeState" role="status">等待能力检测</div>
+            <div class="pop-hint-val" id="advancedModeState" role="status">就绪</div>
             <div id="advancedModeRetryRow" hidden><button class="seg-btn" id="advancedModeRetryBtn" type="button">重新检测</button></div>
-            <details class="advanced-fold" id="playerModelPreferenceFold">
+            <details class="advanced-fold pp-inner-fold" id="playerModelPreferenceFold">
               <summary><span>模型与后端偏好</span></summary>
-              <div class="player-option-fold-body">
-            <div>
-              <div class="pop-label" style="margin-bottom:6px"><span>旗舰模型</span></div>
-              <div class="seg-row wrap" id="flagshipModelRow">
-                <button class="seg-btn active" data-flagship-model="auto" type="button">自动</button>
-                <button class="seg-btn" data-flagship-model="span_onnx" type="button">SPAN</button>
-                <button class="seg-btn" data-flagship-model="real_esrgan_onnx" type="button">APISR ×2</button>
-                <button class="seg-btn" data-flagship-model="animejanai_onnx" type="button">AnimeJaNai 动漫</button>
-              </div>
-            </div>
-            <div>
-              <div class="pop-label" style="margin-bottom:6px"><span>推理后端</span></div>
-              <div class="seg-row" id="vsBackendRow">
-                <button class="seg-btn active" data-vs-backend="auto" type="button">自动</button>
-                <button class="seg-btn" data-vs-backend="tensorrt" type="button">TensorRT</button>
-                <button class="seg-btn" data-vs-backend="directml" type="button">DirectML</button>
-              </div>
-            </div>
-
+              <div class="player-option-fold-body pp-fold-stack">
+                <div>
+                  <div class="pop-label"><span>旗舰模型</span></div>
+                  <div class="seg-row wrap" id="flagshipModelRow">
+                    <button class="seg-btn active" data-flagship-model="auto" type="button">自动</button>
+                    <button class="seg-btn" data-flagship-model="span_onnx" type="button">SPAN ×2</button>
+                    <button class="seg-btn" data-flagship-model="real_esrgan_onnx" type="button">APISR ×2</button>
+                  </div>
+                </div>
+                <div>
+                  <div class="pop-label"><span>推理后端</span></div>
+                  <div class="seg-row" id="vsBackendRow">
+                    <button class="seg-btn active" data-vs-backend="auto" type="button">自动</button>
+                    <button class="seg-btn" data-vs-backend="tensorrt" type="button">TensorRT</button>
+                    <button class="seg-btn" data-vs-backend="directml" type="button">DirectML</button>
+                  </div>
+                </div>
               </div>
             </details>
           </div>
         </details>
+
+        <details class="advanced-fold biro-evidence pp-advanced-details" id="runtimeEvidencePanel">
+          <summary><span>本次播放诊断</span></summary>
+          <div class="player-option-fold-body">
+            <p class="biro-evidence-note">请求 ≠ 生效；未知表示未回读。绘制频率 ≠ 屏幕实际帧率。</p>
+            <dl>
+              <dt>播放后端</dt><dd id="runtimeEvidence-route">未知</dd>
+              <dt>超分</dt><dd id="runtimeEvidence-sr">未知</dd>
+              <dt>插帧</dt><dd id="runtimeEvidence-interp">未知</dd>
+              <dt>色彩输出</dt><dd id="runtimeEvidence-hdr">未知</dd>
+              <dt>输出尺寸</dt><dd id="runtimeEvidence-resolution">未知</dd>
+              <dt>画帧计数</dt><dd id="runtimeEvidence-frames">未知</dd>
+              <dt>绘制 / 源帧率</dt><dd id="runtimeEvidence-cadence">未知</dd>
+              <dt>CPU / GPU</dt><dd id="runtimeEvidence-timing">未知</dd>
+              <dt>设备与限制</dt><dd id="runtimeEvidence-device">未知</dd>
+              <dt>扩展包校验</dt><dd id="runtimeEvidence-packs">未知</dd>
+            </dl>
+          </div>
+        </details>
       </div>
 
-      <!-- Popover 2: Slim Decode & Native GPU Engine (Unified with Quality Workbench Style) -->
+      <!-- Popover 2: Slim Decode & Native GPU Engine (Apple HIG Minimalist Grouped Layout) -->
       <div class="player-popover frosted-deep slim-quality-pop" id="popoverDecode" data-popover="decode">
         <div class="pop-header">
           <div class="pop-title-nav">
             <button class="pop-back-btn" id="btnDecodeBackMore" type="button" title="返回更多" aria-label="返回更多">‹</button>
             <div class="pop-title"><svg class="player-option-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M7 3v3m5-3v3m5-3v3M7 18v3m5-3v3m5-3v3M3 7h3m-3 5h3m-3 5h3m12-10h3m-3 5h3m-3 5h3M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Zm2 4h4v4h-4Z"></path></svg><span>解码与引擎</span></div>
           </div>
-          <span class="pop-hint-val" id="decodeCapSummary">待检测</span>
+          <span class="pop-hint-val" id="decodeCapSummary">检测中…</span>
         </div>
 
-        <div class="pop-section">
+        <div class="pp-group decode-hw-card" id="decodeHwMatrixCard">
           <div class="pop-label">
-            <span>解码路线</span>
-            <span class="pop-hint-val" id="decodeRouteState">自动选择</span>
+            <span>硬件解码矩阵</span>
+            <span class="pop-hint-val" id="decodeHwGpuSummary">探测显卡能力…</span>
           </div>
-          <div class="seg-row decode-route-grid" id="decodeRouteSegRow">
-            <button class="seg-btn active" data-decode-route="auto" title="按能力与实际播放反馈选择候选路线">自动</button>
-            <button class="seg-btn" data-decode-route="hls_mse" title="浏览器实际解码设备未知">内置播放</button>
-            <button class="seg-btn" data-decode-route="webcodecs_hw" title="硬件优先请求；实际解码设备由浏览器决定">WebCodecs</button>
-            <button class="seg-btn" data-decode-route="mpv_d3d11" title="Windows 同窗 D3D11 硬件优先；实际结果待读回">D3D11</button>
-            <button class="seg-btn" data-decode-route="mpv_vulkan" title="Vulkan 渲染与 D3D11VA-copy 解码候选">Vulkan</button>
-            <button class="seg-btn" data-decode-route="mpv_sw" title="Windows 同窗 CPU 软件解码；实际结果待读回">CPU软解</button>
-            <button class="seg-btn" data-decode-route="ffmpeg_transcode" title="兼容重编码可能降低分辨率/色彩；不改原文件">兼容转码</button>
+          <div class="decode-hw-tiers" id="decodeHwTierRow" role="list" aria-label="硬件解码分辨率档位">
+            <div class="decode-tier-chip" data-hw-tier="1080P" role="listitem"><span class="tier-dot"></span><span>1080P</span></div>
+            <div class="decode-tier-chip" data-hw-tier="2K" role="listitem"><span class="tier-dot"></span><span>2K</span></div>
+            <div class="decode-tier-chip" data-hw-tier="4K" role="listitem"><span class="tier-dot"></span><span>4K</span></div>
+            <div class="decode-tier-chip" data-hw-tier="8K" role="listitem"><span class="tier-dot"></span><span>8K</span></div>
           </div>
-          <div class="decode-telemetry-bar" id="decodeTelemetryLine">等待视频帧…</div>
         </div>
 
-        <div class="pop-section" id="nativeGpuSection" style="margin-bottom:0;padding-top:10px;border-top:0.5px solid var(--hairline)">
-          <div class="pop-label" style="margin-bottom:10px">
+        <div class="pp-group">
+          <div class="pop-section pp-sec-item">
+            <div class="pop-label">
+              <span>解码路线</span>
+              <span class="pop-hint-val" id="decodeRouteState">自动选择</span>
+            </div>
+            <div class="seg-row decode-route-grid" id="decodeRouteSegRow">
+              <button class="seg-btn active" data-decode-route="auto" type="button" title="结合显卡硬解矩阵与播放反馈智能优选">自动</button>
+              <button class="seg-btn" data-decode-route="hls_mse" type="button" title="开箱即用的内置硬件加速解码通道">内置硬解</button>
+              <button class="seg-btn" data-decode-route="webcodecs_hw" type="button" title="WebCodecs 硬件优先低延迟解码">WebCodecs</button>
+              <button class="seg-btn" data-decode-route="mpv_d3d11" type="button" title="Windows 同窗零拷贝 D3D11VA / NVDEC 硬件解码">D3D11 硬解</button>
+              <button class="seg-btn" data-decode-route="mpv_vulkan" type="button" title="Vulkan 渲染与 D3D11VA-copy 硬件解码">Vulkan</button>
+              <button class="seg-btn" data-decode-route="mpv_sw" type="button" title="同窗 CPU 多线程软解兜底">CPU 软解</button>
+              <button class="seg-btn" data-decode-route="ffmpeg_transcode" type="button" title="8 位兼容重编码兜底，不修改原文件">兼容转码</button>
+            </div>
+            <div class="decode-telemetry-bar" id="decodeTelemetryLine">等待视频帧…</div>
+          </div>
+        </div>
+
+        <div class="pp-group pop-section" id="nativeGpuSection">
+          <div class="pop-label">
             <span>原生 GPU 引擎</span>
             <span class="pop-hint-val" id="nativeGpuStatusBadge">检测中</span>
           </div>
-          <button class="action-btn" id="btnLaunchNativeGpuPlayer" style="width:100%" type="button">切换原生 GPU 引擎播放</button>
+          <button class="action-btn pp-primary-btn" id="btnLaunchNativeGpuPlayer" type="button">切换原生 GPU 引擎播放</button>
         </div>
       </div>
 
@@ -655,272 +683,288 @@
       <div class="player-popover frosted-deep slim-quality-pop" id="popoverTracks" data-popover="tracks">
         <div class="pop-header">
           <div class="pop-title"><svg class="player-option-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M4 5.5h16a1.5 1.5 0 0 1 1.5 1.5v10A1.5 1.5 0 0 1 20 18.5H4A1.5 1.5 0 0 1 2.5 17V7A1.5 1.5 0 0 1 4 5.5ZM6.5 11h4m3 0h4m-11 4h11"></path></svg><span>字幕与音轨</span></div>
-          <button class="pop-text-btn accent" id="btnLoadLocalSub" type="button">+ 本地字幕</button>
+          <button class="pop-text-btn pp-head-pill-btn" id="btnLoadLocalSub" type="button">+ 本地字幕</button>
         </div>
 
-        <div class="pop-section">
-          <div class="pop-label"><span>字幕轨道</span></div>
-          <input type="file" id="localSubFileInput" accept=".srt,.ass,.ssa,.vtt" class="hidden" />
-          <div class="seg-row wrap" id="subTrackList">
-            <button class="seg-btn active" data-sub-track="-1" type="button">关闭字幕</button>
-          </div>
+        <div class="pp-group">
+          <div class="pop-section pp-sec-item">
+            <div class="pop-label">
+              <span>字幕</span>
+              <span class="pop-hint-val" id="subTrackHint">已关闭</span>
+            </div>
+            <input type="file" id="localSubFileInput" accept=".srt,.ass,.ssa,.vtt" class="hidden" />
+            <div class="seg-row wrap" id="subTrackList">
+              <button class="seg-btn active" data-sub-track="-1" type="button">关闭字幕</button>
+            </div>
 
-          <div class="tracks-ctrl-grid">
-            <div class="tracks-ctrl-row">
-              <span class="tracks-ctrl-label">字号</span>
-              <div class="seg-row compact">
-                <button class="seg-btn" data-sub-size="sm" type="button">小</button>
-                <button class="seg-btn active" data-sub-size="md" type="button">中</button>
-                <button class="seg-btn" data-sub-size="lg" type="button">大</button>
+            <div class="tracks-ctrl-grid">
+              <div class="tracks-ctrl-row">
+                <span class="tracks-ctrl-label">字号</span>
+                <div class="seg-row compact">
+                  <button class="seg-btn" data-sub-size="sm" type="button">小</button>
+                  <button class="seg-btn active" data-sub-size="md" type="button">中</button>
+                  <button class="seg-btn" data-sub-size="lg" type="button">大</button>
+                </div>
               </div>
-            </div>
-            <div class="tracks-ctrl-row">
-              <span class="tracks-ctrl-label">位置</span>
-              <div class="seg-row compact">
-                <button class="seg-btn active" data-sub-pos="low" type="button">偏低</button>
-                <button class="seg-btn" data-sub-pos="mid" type="button">适中</button>
-                <button class="seg-btn" data-sub-pos="high" type="button">偏高</button>
+              <div class="tracks-ctrl-row">
+                <span class="tracks-ctrl-label">位置</span>
+                <div class="seg-row compact">
+                  <button class="seg-btn active" data-sub-pos="low" type="button">偏低</button>
+                  <button class="seg-btn" data-sub-pos="mid" type="button">适中</button>
+                  <button class="seg-btn" data-sub-pos="high" type="button">偏高</button>
+                </div>
               </div>
-            </div>
-            <div class="tracks-ctrl-row">
-              <span class="tracks-ctrl-label">同步偏移</span>
-              <div class="sub-delay-ctrl">
-                <button class="seg-btn" id="btnSubDelayMinus" type="button">-0.5s</button>
-                <span class="sub-delay-val" id="subDelayVal">0.0s</span>
-                <button class="seg-btn" id="btnSubDelayPlus" type="button">+0.5s</button>
+              <div class="tracks-ctrl-row">
+                <span class="tracks-ctrl-label">同步</span>
+                <div class="sub-delay-ctrl">
+                  <button class="seg-btn" id="btnSubDelayMinus" type="button">-0.5s</button>
+                  <span class="sub-delay-val" id="subDelayVal">0.0s</span>
+                  <button class="seg-btn" id="btnSubDelayPlus" type="button">+0.5s</button>
+                </div>
               </div>
             </div>
           </div>
         </div>
 
-        <div class="pop-section" id="whisperSubSection" style="padding-top:10px;border-top:0.5px solid var(--hairline)">
+        <div class="pp-group">
+          <div class="pop-section pp-sec-item">
+            <div class="pop-label tracks-audio-head">
+              <span>音轨</span>
+              <span class="tracks-audio-meta">
+                <span class="pop-hint-val" id="audioTrackHint">单音轨</span>
+                <button class="tracks-retry-pill hidden" id="btnRetryTrackProbe" type="button">↻ 重试检测</button>
+              </span>
+            </div>
+            <div class="seg-row wrap" id="audioTrackList">
+              <button class="seg-btn active" data-audio-track="0" type="button">默认音轨</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="pp-group pop-section" id="whisperSubSection">
           <div class="pop-label">
-            <span>本地 AI 字幕 (Whisper)</span>
-            <span class="pop-hint-val" id="whisperSubStatus" role="status">尚未启动</span>
+            <span>AI 字幕</span>
+            <span class="pop-hint-val" id="whisperSubStatus" role="status">未启动</span>
           </div>
-          <p class="biro-evidence-note" id="whisperConsentNote">音频由运行 Biro 服务的设备转录。在线翻译只向 Google 翻译发送转录文字，不向其上传音频。不授权时保留原语字幕。</p>
-          <label class="biro-consent"><input type="checkbox" id="whisperOnlineConsent" autocomplete="off" aria-describedby="whisperConsentNote" />仅允许本次字幕任务在线翻译</label>
+          <p class="pp-whisper-note" id="whisperConsentNote">本机转写 · 在线翻译仅发送文字</p>
+          <label class="pop-switch-row pp-consent-switch">
+            <span>允许在线翻译</span>
+            <span class="ios-switch sm"><input type="checkbox" id="whisperOnlineConsent" autocomplete="off" aria-describedby="whisperConsentNote" /><i></i></span>
+          </label>
           <div class="seg-row" id="whisperSubActions">
-            <button class="seg-btn" data-whisper-mode="original" type="button">原语字幕</button>
-            <button class="seg-btn" data-whisper-mode="bilingual" type="button">✦ 双语字幕</button>
-            <button class="seg-btn" data-whisper-mode="zh" type="button">中文字幕</button>
-            <button class="seg-btn hidden" id="btnCancelWhisperJob" type="button">取消任务</button>
-          </div>
-        </div>
-
-        <div class="pop-section" style="margin-bottom:0;padding-top:10px;border-top:0.5px solid var(--hairline)">
-          <div class="pop-label">
-            <span>多音轨切换</span>
-            <span class="pop-hint-val" id="audioTrackHint">默认原声</span>
-          </div>
-          <button class="pop-text-btn hidden" id="btnRetryTrackProbe" type="button">重新检测音轨/字幕</button>
-          <div class="seg-row wrap" id="audioTrackList">
-            <button class="seg-btn active" data-audio-track="0" type="button">默认音轨</button>
+            <button class="seg-btn" data-whisper-mode="original" type="button">原语</button>
+            <button class="seg-btn" data-whisper-mode="bilingual" type="button">✦ 双语</button>
+            <button class="seg-btn" data-whisper-mode="zh" type="button">中文</button>
+            <button class="seg-btn hidden" id="btnCancelWhisperJob" type="button">取消</button>
           </div>
         </div>
       </div>
 
-      <!-- Popover 2.5: Slim Lossless Purification (Unified Clean Style, Opened from ⋯ or P key) -->
+      <!-- Popover 2.5: Slim Lossless Purification (Apple HIG Scannable Primary Switches + Collapsible Advanced Tuning) -->
       <div class="player-popover frosted-deep slim-quality-pop" id="popoverPurify" data-popover="purify">
         <div class="pop-header">
           <div class="pop-title-nav">
             <button class="pop-back-btn" id="btnPurifyBackMore" type="button" title="返回更多" aria-label="返回更多">‹</button>
             <div class="pop-title"><svg class="player-option-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm9 3c.5 2.5 1.8 3.8 4.5 4.5-2.7.7-4 2-4.5 4.5-.5-2.5-1.8-3.8-4.5-4.5C11.2 11.8 12.5 10.5 13 8Z"></path></svg><span>画面净化</span></div>
           </div>
-          <label class="pop-compare-toggle" title="左右拖动中线实时对比原画与净化效果">
+          <label class="pop-compare-toggle">
             <span>原画对比</span>
             <span class="ios-switch sm"><input type="checkbox" id="toggleSplitComparePurify" /><i></i></span>
           </label>
         </div>
 
-        <section class="purify-auto-stack" aria-label="本次片源自动净化">
-          <div class="purify-auto-card">
-            <div class="purify-auto-heading" id="ownedCardHeading">
-              <span class="purify-auto-icon-box"><svg class="purify-auto-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M9 9l4 3-4 3V9Zm7 0v6"/></svg></span>
-              <div><strong>整屏插播卡</strong><span>只跳过有证片段</span></div>
-            </div>
-            <label class="purify-auto-consent"><input id="ownedCardConsent" type="checkbox" autocomplete="off" aria-describedby="ownedCardScope"/><span>授权处理当前本地片源</span></label>
-            <div class="purify-auto-actions">
-              <button class="seg-btn" id="btnOwnedCardScan" type="button" disabled>检测并跳过</button>
-              <button class="seg-btn" id="btnOwnedCardKeepOriginal" type="button" disabled>停止 · 原片</button>
-            </div>
-            <p class="purify-auto-status" id="ownedCardStatus" data-state="idle" role="status" aria-live="polite">未启用 · 保持原片</p>
-            <p class="purify-auto-note" id="ownedCardScope">仅自有或获准编辑的本地素材，不改原片</p>
-          </div>
-          <div class="purify-auto-card">
-            <div class="purify-auto-heading" id="ownedMaskHeading">
-              <span class="purify-auto-icon-box"><svg class="purify-auto-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/><rect x="8" y="8" width="8" height="8" rx="2.5"/></svg></span>
-              <div><strong>局部叠层校正</strong><span>复杂背景 · 最小有证区域</span></div>
-            </div>
-            <details class="advanced-fold purify-auto-disclosure" id="ownedMaskSetup">
-              <summary><span>选择无叠层对照素材</span></summary>
-              <div class="player-option-fold-body">
-                <p class="purify-auto-note" id="ownedMaskScope">暂停短本地片段，选同场景干净视频与原色。仅限自有或获准编辑，非署名／版权／平台标识。</p>
-                <label class="purify-auto-field"><span>干净对照视频</span><input type="file" id="purifyOwnedMaskReference" accept="video/*" aria-describedby="ownedMaskScope"/></label>
-                <label class="purify-auto-field purify-auto-color"><span>已知叠层原色</span><input id="purifyOwnedMaskColor" type="color" value="#d3398f"/></label>
-                <label class="purify-auto-consent"><input id="purifyOwnedMaskConsent" type="checkbox" autocomplete="off" aria-describedby="ownedMaskScope"/><span>确认当前片源及对照均获授权</span></label>
-                <button class="seg-btn purify-auto-full" id="btnOwnedMaskStart" type="button" disabled>检测并预览</button>
-              </div>
-            </details>
-            <div class="purify-auto-footer">
-              <p class="purify-auto-status" id="purifyOwnedMaskStatus" data-state="idle" role="status" aria-live="polite">未启用 · 保持原画</p>
-              <button class="seg-btn purify-auto-restore" id="btnOwnedMaskOriginal" type="button" disabled>恢复原画</button>
-            </div>
-          </div>
-          <details class="advanced-fold purify-route-fold" id="purifyCompatRouteFold">
-            <summary><span>播放通道</span></summary>
-            <div class="player-option-fold-body">
-              <div class="purify-auto-actions">
-                <button class="seg-btn" id="btnPurifyCompatOriginal" type="button" disabled>兼容原画</button>
-                <button class="seg-btn" id="btnPurifyReturnNative" type="button" disabled>原生原画</button>
-              </div>
-              <p class="purify-auto-status" id="purifyCompatRouteStatus" role="status" aria-live="polite">播放通道待确认</p>
-              <p class="purify-auto-note">切换后需重新确认本次净化授权</p>
-            </div>
-          </details>
-        </section>
-
-        <details class="advanced-fold" id="purifyManualFold">
-          <summary><span>手动校正与区域</span></summary>
-          <div class="player-option-fold-body">
-        <div class="pop-section purify-sub-block">
-          <div class="purify-tier-row">
-            <span class="purify-tier-pill" id="purifyTierBadge">画面校正 · 待检测</span>
-          </div>
+        <div class="purify-auto-card pp-group">
           <div class="pop-label">
-            <span>静态半透明台标</span>
+            <span>去水印模式</span>
             <span class="pop-hint-val" id="purifyWmStatus">关闭</span>
           </div>
           <div class="seg-row" id="purifyWmSegRow">
             <button class="seg-btn active" data-purify-wm="off" type="button">关闭</button>
+            <button class="seg-btn" data-purify-wm="auto_temporal" type="button">智能去水印</button>
             <button class="seg-btn" data-purify-wm="alpha_deblend" type="button">物理逆混合</button>
           </div>
           <div class="purify-engine-card" id="purifyEngineCard">
             <div class="purify-engine-head">
-              <span class="purify-stat-badge" id="purifyLookaheadStatus">静态台标逆混合 · 待命</span>
-              <button class="purify-raw-btn hidden" id="btnRecalibrateAlpha" type="button" title="多帧校准当前片源静态半透明台标 Alpha 遮罩">一键校准</button>
+              <span class="purify-stat-badge" id="purifyLookaheadStatus">智能去水印 · 待命</span>
+              <button class="purify-raw-btn hidden" id="btnRecalibrateAlpha" type="button">重校准</button>
             </div>
-            <div class="purify-sub-hint" id="purifyEngineSub">仅用于自有或获授权素材的静态半透明叠层，先框选并对比预览。</div>
+            <div class="purify-sub-hint" id="purifyEngineSub">自动识别赞助文字/角标水印并实时无痕擦除，也支持下方拖拽框选</div>
           </div>
-        </div>
 
-        <div class="pop-section purify-sub-block" id="purifyManualRoiSection">
-          <div class="pop-label">
-            <span>台标区域框选</span>
-            <span class="pop-hint-val" id="purifyRoiCount">0 / 2</span>
+          <div class="pop-section purify-sub-block" id="purifyManualRoiSection">
+            <div class="pop-label">
+              <span>手动框选水印区域</span>
+              <span class="pop-hint-val" id="purifyRoiCount">0 / 2</span>
+            </div>
+            <div class="purify-roi-actions">
+              <button class="seg-btn" id="btnStartRoiDraw" type="button">拖拽框选</button>
+              <button class="seg-btn" id="btnClearRoiDraw" type="button">清空</button>
+            </div>
           </div>
-          <div class="purify-roi-actions">
-            <button class="seg-btn" id="btnStartRoiDraw" type="button">拖拽框选</button>
-            <button class="seg-btn" id="btnClearRoiDraw" type="button">清空</button>
-          </div>
+
+          <label class="pop-switch-row">
+            <span>黑边广告净化</span>
+            <span class="ios-switch sm"><input type="checkbox" id="togglePurifyLetterbox" checked /><i></i></span>
+          </label>
           <label class="pop-switch-row">
             <span>底部字幕防误伤保护</span>
             <span class="ios-switch sm"><input type="checkbox" id="toggleManualPresenceGate" checked /><i></i></span>
           </label>
         </div>
 
-        <div class="pop-section purify-sub-block" id="purifyKnownOwnedSection">
-          <details class="advanced-fold purify-inner-fold">
-            <summary><span>自有已知半透明叠层 · 参数预览</span></summary>
-            <div class="player-option-fold-body">
-              <p class="purify-auto-note">仅本地自有合成视频的恒定色/透明度矩形叠层（非署名、版权或平台标识），仅 WebGL 预览。</p>
-              <label class="biro-consent"><input id="purifyKnownOwnedConsent" type="checkbox" autocomplete="off" /><span>确认自有或获准编辑，不含署名/版权/平台标识</span></label>
-              <div class="purify-param-grid">
-                <label class="purify-auto-field" for="purifyKnownOwnedRect"><span>矩形 x,y,w,h</span><input id="purifyKnownOwnedRect" type="text" autocomplete="off" placeholder="120,70,80,40" /></label>
-                <label class="purify-auto-field" for="purifyKnownOwnedAlpha"><span>不透明度 %</span><input id="purifyKnownOwnedAlpha" type="number" min="5" max="65" step="0.1" value="35" /></label>
-              </div>
-              <label class="purify-auto-field purify-auto-color" for="purifyKnownOwnedColor"><span>叠层原色 (RGB)</span><input id="purifyKnownOwnedColor" type="color" value="#ff0000" /></label>
-              <div class="purify-roi-actions"><button type="button" class="seg-btn" id="btnOwnedOverlayRestore">预览叠层</button><button type="button" class="seg-btn" id="btnOwnedOverlayOriginal">原画</button></div>
-              <p class="purify-auto-status" role="status" aria-live="polite" id="purifyKnownOwnedStatus">未启用 · 保持原画</p>
-            </div>
-          </details>
+        <div class="purify-auto-card purify-hls-card pp-group">
+          <label class="pop-switch-row">
+            <span>HLS 插播广告过滤</span>
+            <span class="ios-switch sm"><input type="checkbox" id="togglePurifyHls" autocomplete="off" /><i></i></span>
+          </label>
+          <p class="purify-auto-status" id="purifyAdBadge" role="status" aria-live="polite">未开启 · 原始流直通</p>
+          <button class="action-btn outline purify-raw-full-btn" id="btnReloadRawStream" type="button">恢复原始清单（不删片段）</button>
         </div>
 
+        <details class="advanced-fold pp-advanced-details" id="purifyManualFold">
+          <summary><span>本地素材专校与高级</span></summary>
+          <div class="player-option-fold-body">
+            <div class="purify-tier-row">
+              <span class="purify-tier-pill" id="purifyTierBadge">画面校正 · 待检测</span>
+            </div>
+            <label class="biro-consent"><input id="purifyHlsAuthorizedCurrent" type="checkbox" autocomplete="off" /><span>自定义源严格时间轴校对（仅本次线路）</span></label>
+
+            <section class="purify-auto-stack" aria-label="本次片源自动净化">
+              <div class="purify-auto-card">
+                <div class="purify-auto-heading" id="ownedCardHeading">
+                  <span class="purify-auto-icon-box"><svg class="purify-auto-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M9 9l4 3-4 3V9Zm7 0v6"/></svg></span>
+                  <div><strong>整屏插播卡</strong><span>仅本地素材</span></div>
+                </div>
+                <label class="purify-auto-consent"><input id="ownedCardConsent" type="checkbox" autocomplete="off" aria-describedby="ownedCardScope"/><span>授权处理当前本地片源</span></label>
+                <div class="purify-auto-actions">
+                  <button class="seg-btn" id="btnOwnedCardScan" type="button" disabled>检测并跳过</button>
+                  <button class="seg-btn" id="btnOwnedCardKeepOriginal" type="button" disabled>停止 · 原片</button>
+                </div>
+                <p class="purify-auto-status" id="ownedCardStatus" data-state="idle" role="status" aria-live="polite">未启用 · 保持原片</p>
+                <p class="purify-auto-note" id="ownedCardScope">仅自有或获准编辑的本地素材，不改原片</p>
+              </div>
+              <div class="purify-auto-card">
+                <div class="purify-auto-heading" id="ownedMaskHeading">
+                  <span class="purify-auto-icon-box"><svg class="purify-auto-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m13-5v3a2 2 0 0 1-2 2h-3"/><rect x="8" y="8" width="8" height="8" rx="2.5"/></svg></span>
+                  <div><strong>局部叠层对照校正</strong><span>需无叠层对照素材</span></div>
+                </div>
+                <details class="advanced-fold purify-auto-disclosure" id="ownedMaskSetup">
+                  <summary><span>选择无叠层对照素材</span></summary>
+                  <div class="player-option-fold-body">
+                    <p class="purify-auto-note" id="ownedMaskScope">暂停短本地片段，选同场景干净视频与原色。仅限自有或获准编辑，非署名／版权／平台标识。</p>
+                    <label class="purify-auto-field"><span>干净对照视频</span><input type="file" id="purifyOwnedMaskReference" accept="video/*" aria-describedby="ownedMaskScope"/></label>
+                    <label class="purify-auto-field purify-auto-color"><span>已知叠层原色</span><input id="purifyOwnedMaskColor" type="color" value="#d3398f"/></label>
+                    <label class="purify-auto-consent"><input id="purifyOwnedMaskConsent" type="checkbox" autocomplete="off" aria-describedby="ownedMaskScope"/><span>确认当前片源及对照均获授权</span></label>
+                    <button class="seg-btn purify-auto-full" id="btnOwnedMaskStart" type="button" disabled>检测并预览</button>
+                  </div>
+                </details>
+                <div class="purify-auto-footer">
+                  <p class="purify-auto-status" id="purifyOwnedMaskStatus" data-state="idle" role="status" aria-live="polite">未启用 · 保持原画</p>
+                  <button class="seg-btn purify-auto-restore" id="btnOwnedMaskOriginal" type="button" disabled>恢复原画</button>
+                </div>
+              </div>
+            </section>
+
+            <div class="pop-section purify-sub-block" id="purifyKnownOwnedSection">
+              <details class="advanced-fold purify-inner-fold">
+                <summary><span>自有已知半透明叠层 · 参数预览</span></summary>
+                <div class="player-option-fold-body">
+                  <p class="purify-auto-note">仅本地自有合成视频的恒定色/透明度矩形叠层（非署名、版权或平台标识），仅 WebGL 预览。</p>
+                  <label class="biro-consent"><input id="purifyKnownOwnedConsent" type="checkbox" autocomplete="off" /><span>确认自有或获准编辑，不含署名/版权/平台标识</span></label>
+                  <div class="purify-param-grid">
+                    <label class="purify-auto-field" for="purifyKnownOwnedRect"><span>矩形 x,y,w,h</span><input id="purifyKnownOwnedRect" type="text" autocomplete="off" placeholder="120,70,80,40" /></label>
+                    <label class="purify-auto-field" for="purifyKnownOwnedAlpha"><span>不透明度 %</span><input id="purifyKnownOwnedAlpha" type="number" min="5" max="65" step="0.1" value="35" /></label>
+                  </div>
+                  <label class="purify-auto-field purify-auto-color" for="purifyKnownOwnedColor"><span>叠层原色 (RGB)</span><input id="purifyKnownOwnedColor" type="color" value="#ff0000" /></label>
+                  <div class="purify-roi-actions"><button type="button" class="seg-btn" id="btnOwnedOverlayRestore">预览叠层</button><button type="button" class="seg-btn" id="btnOwnedOverlayOriginal">原画</button></div>
+                  <p class="purify-auto-status" role="status" aria-live="polite" id="purifyKnownOwnedStatus">未启用 · 保持原画</p>
+                </div>
+              </details>
+            </div>
           </div>
         </details>
 
-        <div class="purify-auto-card purify-export-card" id="purifyOfflineExportSection">
-          <div class="pop-label">
-            <span>导出校正副本</span>
-            <span class="pop-hint-val">PC 专属</span>
+        <details class="advanced-fold pp-advanced-details purify-route-fold" id="purifyCompatRouteFold">
+          <summary><span>播放通道</span></summary>
+          <div class="player-option-fold-body">
+            <div class="purify-auto-actions">
+              <button class="seg-btn" id="btnPurifyCompatOriginal" type="button" disabled>兼容原画</button>
+              <button class="seg-btn" id="btnPurifyReturnNative" type="button" disabled>原生原画</button>
+            </div>
+            <p class="purify-auto-status" id="purifyCompatRouteStatus" role="status" aria-live="polite">播放通道待确认</p>
+            <p class="purify-auto-note">切换后需重新确认本次净化授权</p>
           </div>
-          <p class="purify-auto-note" id="purifyExportNote">H.264 / yuv420p，8 位有损重编码（近无损），保留原片及来源署名，不覆盖原文件。</p>
-          <label class="biro-consent"><input type="checkbox" id="purifyAuthorizedMedia" autocomplete="off" aria-describedby="purifyExportNote" /><span>我有权编辑此素材并导出副本</span></label>
-          <div class="purify-roi-actions">
-            <button class="seg-btn purify-export-btn" id="btnPurifyOfflineExport" type="button">导出 MP4 副本</button>
-            <button class="seg-btn hidden" id="btnPurifyExportCancel" type="button">取消</button>
-            <button class="seg-btn hidden" id="btnPurifyExportOpenDir" type="button">打开目录</button>
-          </div>
-          <div class="purify-export-prog-wrap hidden" id="purifyExportProgWrap">
-            <div class="purify-export-prog-track"><div class="purify-export-prog-bar" id="purifyExportProgBar"></div></div>
-            <div class="purify-sub-hint" id="purifyExportProgMsg"></div>
-          </div>
-        </div>
+        </details>
 
-        <div class="purify-auto-card purify-hls-card">
-          <label class="pop-switch-row">
-            <span>黑边区域处理</span>
-            <span class="ios-switch sm"><input type="checkbox" id="togglePurifyLetterbox" checked /><i></i></span>
-          </label>
-          <label class="pop-switch-row">
-            <span>跳过带广告标记的 HLS 片段</span>
-            <span class="ios-switch sm"><input type="checkbox" id="togglePurifyHls" autocomplete="off" /><i></i></span>
-          </label>
-          <label class="biro-consent"><input id="purifyHlsAuthorizedCurrent" type="checkbox" autocomplete="off" /><span>确认当前自定义源已获许可（仅本次线路）</span></label>
-          <p class="purify-auto-status" id="purifyAdBadge" role="status" aria-live="polite">等待片单检测；未标记片段可能保留</p>
-          <button class="action-btn outline purify-raw-full-btn" id="btnReloadRawStream" type="button" title="当 HLS 广告裁切出现误判时，一键切回原始流直通 (raw=1)">原始流直通 (raw=1)</button>
-        </div>
+        <details class="advanced-fold pp-advanced-details purify-export-card" id="purifyOfflineExportSection">
+          <summary><span>导出校正副本</span><span class="pop-hint-val">PC 专属</span></summary>
+          <div class="player-option-fold-body">
+            <p class="purify-auto-note" id="purifyExportNote">H.264 / yuv420p，8 位有损重编码（近无损），保留原片及来源署名，不覆盖原文件。</p>
+            <label class="biro-consent"><input type="checkbox" id="purifyAuthorizedMedia" autocomplete="off" aria-describedby="purifyExportNote" /><span>我有权编辑此素材并导出副本</span></label>
+            <div class="purify-roi-actions">
+              <button class="seg-btn purify-export-btn" id="btnPurifyOfflineExport" type="button">导出 MP4 副本</button>
+              <button class="seg-btn hidden" id="btnPurifyExportCancel" type="button">取消</button>
+              <button class="seg-btn hidden" id="btnPurifyExportOpenDir" type="button">打开目录</button>
+            </div>
+            <div class="purify-export-prog-wrap hidden" id="purifyExportProgWrap">
+              <div class="purify-export-prog-track"><div class="purify-export-prog-bar" id="purifyExportProgBar"></div></div>
+              <div class="purify-sub-hint" id="purifyExportProgMsg"></div>
+            </div>
+          </div>
+        </details>
       </div>
 
-      <!-- Popover 3: Local Danmaku Settings (Zero Online Posting) -->
+      <!-- Popover 3: Local Danmaku Settings (Compact 2-Column Sliders + Filter Pills) -->
       <div class="player-popover frosted-deep dm-settings-pop" id="popoverDanmaku" data-popover="danmaku">
         <div class="pop-header">
           <div class="pop-title"><svg class="player-option-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M5 4h13a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3h-6l-5 3v-3H5a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Zm1 5h11m-11 4h7"></path></svg><span>弹幕设置</span></div>
-          <div class="pop-header-actions" style="gap:10px">
-            <button class="pop-text-btn" id="btnDmReset" type="button">↻ 恢复默认</button>
+          <div class="pop-header-actions dm-head-actions">
+            <button class="pop-text-btn" id="btnDmReset" type="button">↻ 重置</button>
             <label class="ios-switch sm"><input type="checkbox" id="toggleDanmakuChk" checked /><i></i></label>
           </div>
         </div>
         <div class="dm-source-bar">
           <span class="dm-source-badge" id="danmakuSourceBadge">自动匹配弹幕</span>
           <div class="dm-source-actions">
-            <button class="pop-text-btn accent" id="btnImportDanmakuXml" type="button">导入 XML 弹幕</button>
-            <button class="pop-text-btn" id="btnRefreshDanmaku" type="button">刷新弹幕</button>
+            <button class="pop-text-btn accent" id="btnImportDanmakuXml" type="button">导入 XML</button>
+            <button class="pop-text-btn" id="btnRefreshDanmaku" type="button">刷新</button>
           </div>
           <input type="file" id="danmakuXmlInput" accept=".xml" class="hidden" />
         </div>
-        <div class="pop-section">
-          <div class="pop-label">显示类型</div>
-          <div class="dm-type-grid">
-            <label class="dm-check-pill"><input type="checkbox" id="dmTypeScroll" checked /><span>滚动</span></label>
-            <label class="dm-check-pill"><input type="checkbox" id="dmTypeTop" checked /><span>顶部</span></label>
-            <label class="dm-check-pill"><input type="checkbox" id="dmTypeBottom" checked /><span>底部</span></label>
+        <div class="pp-group">
+          <div class="pop-section pp-sec-item">
+            <div class="pop-label"><span>显示类型</span></div>
+            <div class="dm-type-grid">
+              <label class="dm-check-pill"><input type="checkbox" id="dmTypeScroll" checked /><span>滚动</span></label>
+              <label class="dm-check-pill"><input type="checkbox" id="dmTypeTop" checked /><span>顶部</span></label>
+              <label class="dm-check-pill"><input type="checkbox" id="dmTypeBottom" checked /><span>底部</span></label>
+            </div>
           </div>
-        </div>
-        <div class="pop-section dm-sliders-list">
-          <div class="dm-slider-item">
-            <div class="pop-label"><span>显示范围</span><span class="pop-hint-val" id="dmAreaVal">40%</span></div>
-            <input class="cinema-range" id="dmAreaRange" type="range" min="0.2" max="1" step="0.2" value="0.4" />
-          </div>
-          <div class="dm-slider-item">
-            <div class="pop-label"><span>不透明度</span><span class="pop-hint-val" id="dmOpacityVal">80%</span></div>
-            <input class="cinema-range" id="dmOpacityRange" type="range" min="0.2" max="1" step="0.05" value="0.8" />
-          </div>
-          <div class="dm-slider-item">
-            <div class="pop-label"><span>字体大小</span><span class="pop-hint-val" id="dmSizeVal">适中</span></div>
-            <input class="cinema-range" id="dmSizeRange" type="range" min="14" max="26" step="3" value="17" />
-          </div>
-          <div class="dm-slider-item">
-            <div class="pop-label"><span>弹幕速度</span><span class="pop-hint-val" id="dmSpeedVal">适中</span></div>
-            <input class="cinema-range" id="dmSpeedRange" type="range" min="0.6" max="1.8" step="0.3" value="1.2" />
-          </div>
-          <div class="dm-slider-item">
-            <div class="pop-label"><span>弹幕密度</span><span class="pop-hint-val" id="dmDensityVal">适中</span></div>
-            <input class="cinema-range" id="dmDensityRange" type="range" min="0.2" max="1" step="0.2" value="0.6" />
+          <div class="pop-section pp-sec-item dm-sliders-list dm-sliders-grid">
+            <div class="dm-slider-item">
+              <div class="pop-label"><span>显示范围</span><span class="pop-hint-val" id="dmAreaVal">40%</span></div>
+              <input class="cinema-range" id="dmAreaRange" type="range" min="0.2" max="1" step="0.2" value="0.4" />
+            </div>
+            <div class="dm-slider-item">
+              <div class="pop-label"><span>不透明度</span><span class="pop-hint-val" id="dmOpacityVal">80%</span></div>
+              <input class="cinema-range" id="dmOpacityRange" type="range" min="0.2" max="1" step="0.05" value="0.8" />
+            </div>
+            <div class="dm-slider-item">
+              <div class="pop-label"><span>字体大小</span><span class="pop-hint-val" id="dmSizeVal">适中</span></div>
+              <input class="cinema-range" id="dmSizeRange" type="range" min="14" max="26" step="3" value="17" />
+            </div>
+            <div class="dm-slider-item">
+              <div class="pop-label"><span>弹幕速度</span><span class="pop-hint-val" id="dmSpeedVal">适中</span></div>
+              <input class="cinema-range" id="dmSpeedRange" type="range" min="0.6" max="1.8" step="0.3" value="1.2" />
+            </div>
+            <div class="dm-slider-item dm-slider-span2">
+              <div class="pop-label"><span>弹幕密度</span><span class="pop-hint-val" id="dmDensityVal">适中</span></div>
+              <input class="cinema-range" id="dmDensityRange" type="range" min="0.2" max="1" step="0.2" value="0.6" />
+            </div>
           </div>
         </div>
         <div class="dm-footer-row">
-          <button class="seg-btn" id="btnDmClearScreen" type="button">清屏</button>
+          <button class="seg-btn dm-clear-btn" id="btnDmClearScreen" type="button">清屏</button>
           <button class="pop-text-btn accent" id="btnDmBlockToggle" type="button">屏蔽词 <span id="dmBlockCount">0</span> ›</button>
         </div>
         <div class="dm-block-panel hidden" id="dmBlockPanel">
@@ -934,73 +978,102 @@
 
       <!-- Popover 3.5: Skip Intro / Outro Dual-Slider Popover -->
       <div class="player-popover compact frosted-deep skip-pop" id="popoverSkip" data-popover="skip">
-        <div class="pop-header" style="margin-bottom:10px">
+        <div class="pop-header">
           <div class="pop-title"><svg class="player-option-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M5 5.5v13m4-13 9 6.5-9 6.5v-13Z"></path></svg><span>跳过片头 / 片尾</span></div>
           <label class="ios-switch sm"><input type="checkbox" id="toggleSkipIntroOutro" /><i></i></label>
         </div>
-        <div class="pop-section">
-          <div class="pop-label"><span>片头时长</span><span class="pop-hint-val" id="skipIntroRangeVal">0s - 90s</span></div>
-          <input class="cinema-range" id="skipIntroRange" type="range" min="0" max="180" step="5" value="90" />
+        <div class="pp-group">
+          <div class="pop-section pp-sec-item">
+            <div class="pop-label">
+              <span>片头时长</span>
+              <span class="skip-val-meta">
+                <span class="pop-hint-val" id="skipIntroRangeVal">0s - 90s</span>
+                <button class="skip-now-btn" id="btnSkipIntroNow" type="button">设为当前</button>
+              </span>
+            </div>
+            <input class="cinema-range" id="skipIntroRange" type="range" min="0" max="600" step="5" value="90" />
+          </div>
+          <div class="pop-section pp-sec-item">
+            <div class="pop-label">
+              <span>片尾时长</span>
+              <span class="skip-val-meta">
+                <span class="pop-hint-val" id="skipOutroRangeVal">倒数 0s</span>
+                <button class="skip-now-btn" id="btnSkipOutroNow" type="button">设为当前</button>
+              </span>
+            </div>
+            <input class="cinema-range" id="skipOutroRange" type="range" min="0" max="600" step="5" value="0" />
+          </div>
         </div>
-        <div class="pop-section">
-          <div class="pop-label"><span>片尾时长</span><span class="pop-hint-val" id="skipOutroRangeVal">倒数 0s</span></div>
-          <input class="cinema-range" id="skipOutroRange" type="range" min="0" max="180" step="5" value="0" />
-        </div>
-        <button class="action-btn outline" id="btnSkipReset" style="width:100%" type="button">恢复默认</button>
+        <button class="action-btn outline pp-full-btn" id="btnSkipReset" type="button">恢复默认</button>
       </div>
 
-      <!-- Popover 3.6: Compact Quick Utility Menu (⋯ — Zero Duplicate PiP/Cast, Clean Purify & Decode Entries) -->
+      <!-- Popover 3.6: Compact Quick Utility Menu (Apple HIG Quick Tile Grid + Grouped Rows) -->
       <div class="player-popover compact frosted-deep more-tools-pop" id="popoverMore" data-popover="more">
-        <div class="more-tool-group">
-          <div class="more-tool-row">
-            <span>定时关闭</span>
-            <span class="pop-hint-val" id="moreSleepStatus">关闭</span>
+        <div class="pop-header">
+          <div class="pop-title"><svg class="player-option-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><circle cx="5.5" cy="12" r="1.5" fill="currentColor" stroke="none"></circle><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"></circle><circle cx="18.5" cy="12" r="1.5" fill="currentColor" stroke="none"></circle></svg><span>更多工具</span></div>
+        </div>
+        <div class="pp-quick-grid">
+          <button class="pp-quick-tile more-decode-entry" id="btnMorePurify" type="button">
+            <span class="pp-tile-head">
+              <svg class="pp-tile-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Zm9 3c.5 2.5 1.8 3.8 4.5 4.5-2.7.7-4 2-4.5 4.5-.5-2.5-1.8-3.8-4.5-4.5C11.2 11.8 12.5 10.5 13 8Z"></path></svg>
+              <span class="pp-tile-title">画面净化<span class="purify-dot hidden" id="morePurifyDot"></span></span>
+            </span>
+            <span class="pop-hint-val pp-tile-sub" id="morePurifySummary">守护中 ›</span>
+          </button>
+          <button class="pp-quick-tile more-decode-entry" id="btnMoreDecode" type="button">
+            <span class="pp-tile-head">
+              <svg class="pp-tile-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"><path d="M7 3v3m5-3v3m5-3v3M7 18v3m5-3v3m5-3v3M3 7h3m-3 5h3m-3 5h3m12-10h3m-3 5h3m-3 5h3M8 6h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Zm2 4h4v4h-4Z"></path></svg>
+              <span class="pp-tile-title">解码与引擎</span>
+            </span>
+            <span class="pop-hint-val pp-tile-sub" id="moreDecodeSummary">智能最优 ›</span>
+          </button>
+        </div>
+        <div class="pp-group">
+          <div class="more-tool-group pp-sec-item">
+            <div class="more-tool-row">
+              <span>画面亮度</span>
+              <span class="pop-hint-val" id="moreBrightnessVal">100%</span>
+            </div>
+            <input class="cinema-range" id="moreBrightnessRange" type="range" min="50" max="130" step="1" value="100" />
           </div>
-          <div class="seg-row compact" id="moreSleepRow">
-            <button class="seg-btn active" data-sleep="0">关</button>
-            <button class="seg-btn" data-sleep="episode">本集</button>
-            <button class="seg-btn" data-sleep="15">15分</button>
-            <button class="seg-btn" data-sleep="30">30分</button>
-            <button class="seg-btn" data-sleep="60">60分</button>
+          <div class="more-tool-group pp-sec-item">
+            <div class="more-tool-row">
+              <span>定时关闭</span>
+              <span class="pop-hint-val" id="moreSleepStatus">关闭</span>
+            </div>
+            <div class="seg-row compact" id="moreSleepRow">
+              <button class="seg-btn active" data-sleep="0">关</button>
+              <button class="seg-btn" data-sleep="episode">本集</button>
+              <button class="seg-btn" data-sleep="15">15分</button>
+              <button class="seg-btn" data-sleep="30">30分</button>
+              <button class="seg-btn" data-sleep="60">60分</button>
+            </div>
           </div>
         </div>
-        <div class="more-tool-group">
-          <div class="more-tool-row">
-            <span>画面亮度</span>
-            <span class="pop-hint-val" id="moreBrightnessVal">100%</span>
-          </div>
-          <input class="cinema-range" id="moreBrightnessRange" type="range" min="50" max="130" step="1" value="100" />
+        <div class="pp-group pp-rows-card">
+          <label class="pop-switch-row more-switch-item pp-row">
+            <span>音量增强 150%</span>
+            <span class="ios-switch sm"><input type="checkbox" id="toggleVolumeBoost" /><i></i></span>
+          </label>
+          <button class="pop-menu-item pp-row" id="btnMoreCleanScreen" type="button"><span>清屏模式</span><span class="pop-hint-val">纯净画面</span></button>
         </div>
-        <label class="pop-switch-row more-switch-item">
-          <span>音量增强 150%</span>
-          <span class="ios-switch sm"><input type="checkbox" id="toggleVolumeBoost" /><i></i></span>
-        </label>
-        <button class="pop-menu-item" id="btnMoreCleanScreen" type="button"><span>清屏模式</span><span class="pop-hint-val">纯净画面</span></button>
-        <button class="pop-menu-item more-decode-entry" id="btnMorePurify" type="button">
-          <span>画面净化<span class="purify-dot hidden" id="morePurifyDot"></span></span>
-          <span class="pop-hint-val" id="morePurifySummary">守护中 ›</span>
-        </button>
-        <button class="pop-menu-item more-decode-entry" id="btnMoreDecode" type="button">
-          <span>解码与引擎</span>
-          <span class="pop-hint-val" id="moreDecodeSummary">智能最优 ›</span>
-        </button>
       </div>
 
       <!-- Popover 4: Lines / Quality -->
       <div class="player-popover compact frosted-deep" id="popoverQuality" data-popover="quality">
-        <div class="pop-header" style="margin-bottom:8px;align-items:center">
+        <div class="pop-header">
           <div class="pop-title"><svg class="player-option-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M4 8h16m-4-4 4 4-4 4M20 16H4m4-4-4 4 4 4"></path></svg><span>切换优选线路</span></div>
           <button class="purify-raw-btn" id="btnEnrichMoreLines" type="button" title="并发补搜全部启用站点并按画质/延迟/健康度自动排序">补搜更多源</button>
         </div>
-        <div class="pop-menu-list" id="qualityMenuList"></div>
+        <div class="pop-menu-list pp-list-card" id="qualityMenuList"></div>
       </div>
 
       <!-- Popover 5: Speed -->
       <div class="player-popover compact frosted-deep" id="popoverSpeed" data-popover="speed">
-        <div class="pop-header" style="margin-bottom:8px">
+        <div class="pop-header">
           <div class="pop-title"><svg class="player-option-icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" focusable="false"><path d="M4 17a9 9 0 1 1 16 0M12 12l4-4m-4 4h0"></path></svg><span>播放倍速</span></div>
         </div>
-        <div class="pop-menu-list" id="speedMenuList">
+        <div class="pop-menu-list pp-list-card" id="speedMenuList">
           <button class="pop-menu-item" data-rate="0.5">0.5×</button>
           <button class="pop-menu-item" data-rate="0.75">0.75×</button>
           <button class="pop-menu-item active" data-rate="1">1.0× 正常</button>
@@ -1012,7 +1085,7 @@
 
       <!-- Popover 6: Tencent-Video Style Paginated Episodes -->
       <div class="player-popover frosted-deep" id="popoverEpisodes" data-popover="episodes">
-        <div class="pop-header" style="margin-bottom:10px">
+        <div class="pop-header">
           <div class="pop-title" id="playerEpHeading">选集播放</div>
           <div class="pop-header-actions">
             <button class="ep-sort-btn" id="playerEpSortBtn">正序 ↑</button>
@@ -1044,17 +1117,17 @@
 
         <div class="controls-bar">
           <div class="ctrl-left">
-            <button class="p-btn play-morph-btn is-paused" id="playPauseBtn" title="播放 / 暂停 (Space)" aria-label="播放暂停">
+            <button class="p-btn play-morph-btn is-paused" id="playPauseBtn" aria-label="播放暂停">
               <svg id="iconPlay" class="morph-icon icon-play" viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M6.5 4.8a1 1 0 0 1 1.52-.85l11.2 7.2a1 1 0 0 1 0 1.7l-11.2 7.2A1 1 0 0 1 6.5 19.2V4.8z"></path></svg>
               <svg id="iconPause" class="morph-icon icon-pause" viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><rect x="6" y="4.5" width="4.2" height="15" rx="1.4"></rect><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.4"></rect></svg>
             </button>
-            <button class="p-btn next-ep-btn" id="nextEpBtn" title="下一集" aria-label="下一集">
+            <button class="p-btn next-ep-btn" id="nextEpBtn" aria-label="下一集">
               <svg viewBox="0 0 24 24" width="21" height="21" fill="currentColor">
                 <path d="M5.2 5.3a1 1 0 0 1 1.56-.83l9.2 6.4a1 1 0 0 1 0 1.66l-9.2 6.4A1 1 0 0 1 5.2 18.1V5.3z"></path>
                 <rect x="16.8" y="4.6" width="2.8" height="14.8" rx="1.2"></rect>
               </svg>
             </button>
-            <button class="p-btn skip-btn skip-back" id="skipBackBtn" title="后退 10 秒 (←)" aria-label="后退10秒">
+            <button class="p-btn skip-btn skip-back" id="skipBackBtn" aria-label="后退10秒">
               <svg class="skip-svg" viewBox="0 0 28 28" width="26" height="26" fill="none">
                 <path d="M10.2 6.2A9.4 9.4 0 1 1 4.7 15.6" stroke="currentColor" stroke-width="2.35" stroke-linecap="round"></path>
                 <path d="M11.8 2.6 6.4 6.5l5.4 3.3V2.6z" fill="currentColor"></path>
@@ -1062,7 +1135,7 @@
               <span class="skip-num">10</span>
               <span class="skip-burst" aria-hidden="true">-10s</span>
             </button>
-            <button class="p-btn skip-btn skip-fwd" id="skipFwdBtn" title="前进 10 秒 (→)" aria-label="前进10秒">
+            <button class="p-btn skip-btn skip-fwd" id="skipFwdBtn" aria-label="前进10秒">
               <svg class="skip-svg" viewBox="0 0 28 28" width="26" height="26" fill="none">
                 <path d="M17.8 6.2A9.4 9.4 0 1 0 23.3 15.6" stroke="currentColor" stroke-width="2.35" stroke-linecap="round"></path>
                 <path d="M16.2 2.6l5.4 3.9-5.4 3.3V2.6z" fill="currentColor"></path>
@@ -1071,8 +1144,8 @@
               <span class="skip-burst" aria-hidden="true">+10s</span>
             </button>
 
-            <div class="vol-group" id="volGroup" title="支持鼠标滚轮或向上拖动调节音量">
-              <button class="p-btn vol-btn" id="muteBtn" title="静音 / 取消静音 (M) · 滚轮调音量" aria-label="静音">
+            <div class="vol-group" id="volGroup">
+              <button class="p-btn vol-btn" id="muteBtn" aria-label="静音">
                 <svg class="vol-svg vol-high" id="volSvg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M11 5L6 9H2.8a.8.8 0 0 0-.8.8v4.4a.8.8 0 0 0 .8.8H6l5 4V5z" fill="currentColor" fill-opacity="0.16"></path>
                   <path class="vol-wave-1" d="M15.2 8.8a4.6 4.6 0 0 1 0 6.4"></path>
@@ -1096,23 +1169,23 @@
               <span class="time-sep">/</span>
               <span id="timeTotal">00:00</span>
             </div>
-            <button class="p-pill dm-quick-pill active" id="btnQuickDmToggle" title="弹幕开关 (D)">弹</button>
-            <button class="p-pill" id="btnPopoverDanmaku" data-open-popover="danmaku" title="弹幕设置">弹幕</button>
+            <button class="p-pill dm-quick-pill active" id="btnQuickDmToggle" aria-label="弹幕开关">弹</button>
+            <button class="p-pill" id="btnPopoverDanmaku" data-open-popover="danmaku">弹幕</button>
           </div>
 
           <div class="ctrl-right">
-            <button class="p-pill" id="btnPopoverSkip" data-open-popover="skip" title="跳过片头 / 片尾">片头/尾</button>
+            <button class="p-pill" id="btnPopoverSkip" data-open-popover="skip">片头/尾</button>
             <button class="p-pill" id="btnPopoverSpeed" data-open-popover="speed">倍速</button>
             <button class="p-pill hidden" id="btnPopoverEpisodes" data-open-popover="episodes">选集</button>
             <button class="p-pill quality-pill-wrap" id="btnPopoverQuality" data-open-popover="quality"><span id="qualityBtnText">线路</span><span class="sr-mini-badge hidden" id="qualitySrBadge">超分</span></button>
-            <button class="p-pill accent-pill" id="btnPopoverAi" data-open-popover="ai" title="画质与音效 (A / L)">✦ 画质</button>
-            <button class="p-pill" id="btnPopoverTracks" data-open-popover="tracks" title="外挂/内嵌字幕与多音轨切换">字幕</button>
-            <button class="p-btn" id="fullscreenBtn" title="全屏 (F / F11)" aria-label="全屏">
+            <button class="p-pill accent-pill" id="btnPopoverAi" data-open-popover="ai">✦ 画质</button>
+            <button class="p-pill" id="btnPopoverTracks" data-open-popover="tracks">字幕</button>
+            <button class="p-btn" id="fullscreenBtn" aria-label="全屏">
               <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path>
               </svg>
             </button>
-            <button class="p-btn more-btn-wrap" id="btnPopoverMore" data-open-popover="more" title="更多工具（定时 / 亮度 / 净化 / 解码）" aria-label="更多工具">
+            <button class="p-btn more-btn-wrap" id="btnPopoverMore" data-open-popover="more" aria-label="更多工具">
               <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor">
                 <circle cx="5.5" cy="12" r="1.75"></circle>
                 <circle cx="12" cy="12" r="1.75"></circle>
@@ -1127,17 +1200,17 @@
         <div class="m-player-quick-bar mobile-only-el" id="mobilePlayerQuickBar">
           <div class="m-quick-bar-row">
             <div class="m-quick-left">
-              <button class="m-quick-pill icon-only is-paused" id="mQuickPlayBtn" aria-label="播放暂停" title="播放 / 暂停">
+              <button class="m-quick-pill icon-only is-paused" id="mQuickPlayBtn" aria-label="播放暂停">
                 <svg class="m-icon-play" viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M6.8 4.8a1 1 0 0 1 1.52-.85l11 7.2a1 1 0 0 1 0 1.7l-11 7.2A1 1 0 0 1 6.8 19.2V4.8z"></path></svg>
                 <svg class="m-icon-pause" viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><rect x="6" y="4.5" width="4.2" height="15" rx="1.4"></rect><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.4"></rect></svg>
               </button>
-              <button class="m-quick-pill icon-only hidden" id="mQuickNextBtn" aria-label="下一集" title="下一集">
+              <button class="m-quick-pill icon-only hidden" id="mQuickNextBtn" aria-label="下一集">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
                   <path d="M5.2 5.3a1 1 0 0 1 1.56-.83l9.2 6.4a1 1 0 0 1 0 1.66l-9.2 6.4A1 1 0 0 1 5.2 18.1V5.3z"></path>
                   <rect x="16.8" y="4.6" width="2.8" height="14.8" rx="1.2"></rect>
                 </svg>
               </button>
-              <button class="m-quick-pill icon-only" id="mQuickMuteBtn" aria-label="静音切换" title="静音">
+              <button class="m-quick-pill icon-only" id="mQuickMuteBtn" aria-label="静音切换">
                 <svg class="m-vol-on" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M11 5L6 9H2.8a.8.8 0 0 0-.8.8v4.4a.8.8 0 0 0 .8.8H6l5 4V5z"></path>
                   <path d="M15.4 8.6a4.8 4.8 0 0 1 0 6.8"></path>
@@ -1212,14 +1285,21 @@
   </div>
 
   <!-- Cast & LAN Handoff Sheet (z-index strictly ABOVE player!) -->
-  <div class="overlay-backdrop cast-backdrop hidden" id="castOverlay" role="dialog" aria-modal="true" aria-label="投屏与多端接力">
-    <div class="cast-modal frosted-deep">
-      <div class="modal-head">
-        <div>
+  <div class="overlay-backdrop cast-backdrop hidden" id="castOverlay" role="dialog" aria-modal="true" aria-label="投屏与设备接力">
+    <div class="cast-modal">
+      <div class="cast-modal-head">
+        <div class="cast-head-copy">
           <h3>投屏与设备接力</h3>
-          <p>自动扫描同一 Wi-Fi 下的智能电视与桌面影院设备</p>
+          <div class="cast-lan-bar" id="castLanBar">
+            <span class="cast-lan-dot"></span>
+            <span class="cast-lan-text" id="castLanStatusText">正在检测局域网…</span>
+            <select class="cast-lan-select hidden" id="castLanIpSelect" aria-label="选择局域网网卡"></select>
+          </div>
         </div>
-        <button class="icon-circle sm" id="closeCastBtn" aria-label="关闭">✕</button>
+        <div class="cast-head-actions">
+          <button class="cast-head-icon-btn" id="btnCastRefresh" type="button" title="重新扫描附近设备" aria-label="重新扫描">↻</button>
+          <button class="cast-head-icon-btn" id="closeCastBtn" type="button" aria-label="关闭">✕</button>
+        </div>
       </div>
       <div class="cast-body" id="castBody">正在搜索附近设备…</div>
       <div class="dlna-remote-panel hidden" id="dlnaRemotePanel">

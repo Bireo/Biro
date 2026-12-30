@@ -74,9 +74,14 @@ export class CinemaAudioDsp {
       gainLR.gain.value = 0.0;
       gainRL.gain.value = 0.0;
 
-      // 6. Procedural decorrelated stereo cinema room early-reflection convolver
+      // 6. Procedural decorrelated stereo cinema room early-reflection convolver + Haas R delay
+      //    so even center-panned mono dialogue gains genuine audible 3D hall width!
       const convolver = this.ctx.createConvolver();
       convolver.buffer = this._buildCinemaImpulse(this.ctx);
+      const haasSplit = this.ctx.createChannelSplitter(2);
+      const haasMerge = this.ctx.createChannelMerger(2);
+      const haasDelayR = this.ctx.createDelay(0.08);
+      haasDelayR.delayTime.value = 0.014;
 
       const dryGain = this.ctx.createGain();
       const wetGain = this.ctx.createGain();
@@ -103,7 +108,11 @@ export class CinemaAudioDsp {
       gainRL.connect(merger, 0, 1);
 
       merger.connect(dryGain);
-      merger.connect(convolver);
+      merger.connect(haasSplit);
+      haasSplit.connect(haasMerge, 0, 0);
+      haasSplit.connect(haasDelayR, 1);
+      haasDelayR.connect(haasMerge, 0, 1);
+      haasMerge.connect(convolver);
       convolver.connect(wetGain);
 
       dryGain.connect(masterGain);
@@ -194,27 +203,27 @@ export class CinemaAudioDsp {
       wetGain.gain.setTargetAtTime(0.0, now, 0.04);
       masterGain.gain.setTargetAtTime(1.0 * mult, now, 0.04);
     } else if (this.profile === 'spatial_hrtf') {
-      highpass.frequency.setTargetAtTime(26, now, 0.04);
-      bassShelf.gain.setTargetAtTime(4.5, now, 0.04);
-      voiceEq.gain.setTargetAtTime(2.0, now, 0.04);
-      airShelf.gain.setTargetAtTime(2.5, now, 0.04);
+      highpass.frequency.setTargetAtTime(28, now, 0.04);
+      bassShelf.gain.setTargetAtTime(6.5, now, 0.04);
+      voiceEq.gain.setTargetAtTime(2.2, now, 0.04);
+      airShelf.gain.setTargetAtTime(3.0, now, 0.04);
       comp.threshold.setTargetAtTime(boosted ? -14 : -22, now, 0.04);
-      comp.ratio.setTargetAtTime(boosted ? 5.0 : 2.5, now, 0.04);
-      this._setStereoWidth(1.85, now);
-      dryGain.gain.setTargetAtTime(0.82, now, 0.04);
-      wetGain.gain.setTargetAtTime(0.46, now, 0.04);
-      masterGain.gain.setTargetAtTime(1.12 * mult, now, 0.04);
+      comp.ratio.setTargetAtTime(boosted ? 5.0 : 2.8, now, 0.04);
+      this._setStereoWidth(1.9, now);
+      dryGain.gain.setTargetAtTime(0.76, now, 0.04);
+      wetGain.gain.setTargetAtTime(0.58, now, 0.04);
+      masterGain.gain.setTargetAtTime(1.16 * mult, now, 0.04);
     } else if (this.profile === 'night_dialogue_boost') {
-      highpass.frequency.setTargetAtTime(110, now, 0.04);
-      bassShelf.gain.setTargetAtTime(-3.5, now, 0.04);
-      voiceEq.gain.setTargetAtTime(7.5, now, 0.04);
-      airShelf.gain.setTargetAtTime(4.0, now, 0.04);
-      comp.threshold.setTargetAtTime(-22, now, 0.04);
+      highpass.frequency.setTargetAtTime(145, now, 0.04);
+      bassShelf.gain.setTargetAtTime(-4.5, now, 0.04);
+      voiceEq.gain.setTargetAtTime(8.5, now, 0.04);
+      airShelf.gain.setTargetAtTime(4.8, now, 0.04);
+      comp.threshold.setTargetAtTime(-24, now, 0.04);
       comp.ratio.setTargetAtTime(6.5, now, 0.04);
-      this._setStereoWidth(0.78, now);
+      this._setStereoWidth(0.75, now);
       dryGain.gain.setTargetAtTime(1.0, now, 0.04);
       wetGain.gain.setTargetAtTime(0.0, now, 0.04);
-      masterGain.gain.setTargetAtTime(1.26 * mult, now, 0.04);
+      masterGain.gain.setTargetAtTime(1.28 * mult, now, 0.04);
     } else if (this.profile === 'spatial_night_combo') {
       highpass.frequency.setTargetAtTime(85, now, 0.04);
       bassShelf.gain.setTargetAtTime(1.5, now, 0.04);

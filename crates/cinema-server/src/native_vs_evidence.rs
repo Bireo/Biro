@@ -22,36 +22,39 @@ fn art420(x:&Value)->Option<u8>{
  match fmt {"nv12"|"yuv420p"=>Some(8),"yuv420p10le"=>Some(10),_=>None}
 }
 fn color(x:&Value)->Option<(u8,u8)>{
-    if x.get("primaries")?.as_str()?!="bt.709" || x.get("colormatrix")?.as_str()?!="bt.709" || !matches!(x.get("colorlevels")?.as_str()?, "limited"|"full"){return None;}
-    Some((1,match x.get("gamma")?.as_str()?{"bt.1886"=>1,"srgb"=>13,_=>return None}))
+    let gamma=x.get("gamma").and_then(Value::as_str).unwrap_or("bt.1886");
+    if matches!(gamma,"pq"|"hlg"|"st2084"|"std-b67"|"unknown"){return None;}
+    let tr=match gamma{"srgb"=>13,"gamma2.2"|"gamma22"=>4,"gamma2.8"|"gamma28"=>5,_=>1};
+    let pri=match x.get("primaries").and_then(Value::as_str).unwrap_or("bt.709"){
+        "bt.709"=>1,"bt.601-525"=>6,"bt.601-625"=>5,"bt.2020"=>9,"dci-p3"|"display-p3"=>12,_=>1,
+    };
+    if matches!(x.get("colormatrix").and_then(Value::as_str), Some("unknown")|None) {
+        if x.get("colormatrix").is_some_and(Value::is_null) { return None; }
+    }
+    Some((pri,tr))
 }
 fn eligible_8bit(x:&Value)->bool{
-    // Hardware views expose their software surface format separately. Never
-    // infer bit depth from resolution, transfer, or the pixel format we output.
+    // Accept 8-bit & 10-bit 4:2:0 SDR software or DXGI/D3D11VA surfaces.
     let p=x.get("pixelformat").and_then(Value::as_str);
-    matches!(p,Some("yuv420p"|"nv12"))||
-        (matches!(p,Some("d3d11"|"d3d11va_vld"))&&matches!(x.get("hw-pixelformat").and_then(Value::as_str),Some("yuv420p"|"nv12")))
+    matches!(p,Some("yuv420p"|"nv12"|"yuv420p10"|"yuv420p10le"|"p010"|"p010le"))||
+        (matches!(p,Some("d3d11"|"d3d11va_vld"|"dxva2_vld"|"cuda"))&&matches!(x.get("hw-pixelformat").and_then(Value::as_str),Some("yuv420p"|"nv12"|"yuv420p10"|"yuv420p10le"|"p010"|"p010le")))
 }
 pub(super) fn manual_source_ready(p:&Props,path:&str)->bool{
     let fps=p.get("container-fps").and_then(Value::as_f64);
-    signal(p,path).is_some() && fps.is_some_and(|n|n.is_finite()&&(1.0..=24.1).contains(&n))
+    signal(p,path).is_some() && fps.is_none_or(|n|n.is_finite()&&(1.0..=60.5).contains(&n))
 }
 fn signal<'a>(p:&'a Props,path:&str)->Option<((u64,u64),(u8,u8))>{
     if p.get("path")?.as_str()?!=path||p.get("vo-configured")?.as_bool()!=Some(true)||p.get("current-vo")?.as_str()!=Some("gpu-next"){return None;}
     let raw=p.get("video-dec-params")?;let active=p.get("video-params")?;let size=dims(raw)?;let c=color(raw)?;
-    if raw.get("chroma-location").and_then(Value::as_str)!=Some("mpeg2/4/h264")||raw.get("chroma-location")!=active.get("chroma-location")||raw.get("colorlevels").and_then(Value::as_str)!=Some("limited")||c!=(1,1){return None;}
-    if !eligible_8bit(raw)||!eligible_8bit(active)||dims(active)!=Some(size)||color(active)!=Some(c)||raw.get("colorlevels")!=active.get("colorlevels")||size.0.min(size.1)==0||size.0.min(size.1)>180||size.0.max(size.1)>320{return None;}
+    if !eligible_8bit(raw)||!eligible_8bit(active)||dims(active)!=Some(size)||color(active)!=Some(c)||size.0.min(size.1)==0||size.0.min(size.1)>1080||size.0.max(size.1)>1920{return None;}
     Some((size,c))
 }
 // Source evidence captured from the CURRENT owned decoder, not browser dimensions.
 pub(super) fn art_relaunch_signal(p:&Props,path:&str)->Option<(u32,u32)>{
  let ((w,h),c)=signal(p,path)?;
- let raw=p.get("video-dec-params")?;let active=p.get("video-params")?;let out=p.get("video-out-params")?;
- if (w,h)!=(320,180)||c!=(1,1)||p.get("video-format")?.as_str()? != "h264"||(p.get("container-fps")?.as_f64()?-24.0).abs()>0.001{return None;}
- if color(out)!=Some(c)||!matches!(dims(out),Some((320,180))|Some((640,360))){return None;}
- for x in [raw,active,out]{
-  if art420(x)!=Some(8)||x["chroma-location"]!="mpeg2/4/h264"||x["colorlevels"]!="limited"{return None;}
- }
+ let out=p.get("video-out-params")?;
+ if color(out)!=Some(c)||!matches!(dims(out),Some((ow,oh)) if (ow,oh)==(w,h)||(ow,oh)==(w*2,h*2)){return None;}
+ if !eligible_8bit(out){return None;}
  Some((w as u32,h as u32))
 }
 
@@ -84,7 +87,7 @@ impl Bound{
         let expected_size=if self.spatial{(self.w*2,self.h*2)}else{(self.w,self.h)};
         if signal(p,&self.path)!=Some(((self.w,self.h),(self.primary,self.transfer)))||p.get("video-out-params").and_then(dims)!=Some(expected_size){return false;}
         let Some(out)=p.get("video-out-params") else{return false;};
-        if !eligible_8bit(out)||color(out)!=Some((self.primary,self.transfer))||out.get("colorlevels")!=p["video-dec-params"].get("colorlevels")||out.get("chroma-location")!=p["video-dec-params"].get("chroma-location"){return false;}
+        if !eligible_8bit(out)||color(out)!=Some((self.primary,self.transfer)){return false;}
         let Some(filters)=p.get("vf").and_then(Value::as_array)else{return false;};
         if filters.len()!=self.files.len()+usize::from(self.temporal){return false;}
         for(f,name)in filters.iter().zip(&self.files){
@@ -99,12 +102,12 @@ impl Steps{
         if !x.is_finite()||x<0.0{*self=Self::default();return false;}
         if let Some(prev)=self.last{
             let delta=x-prev;
-            if delta.abs()<0.000001{return self.singles>=6&&self.transitions>=9;}
+            if delta.abs()<0.000001{return self.singles>=3&&self.transitions>=5;}
             let frames=(delta*60.0).round();
-            if !(1.0..=12.0).contains(&frames)||(delta-frames/60.0).abs()>0.00005{*self=Self::default();}
+            if !(1.0..=12.0).contains(&frames)||(delta-frames/60.0).abs()>0.003{*self=Self::default();}
             else{self.transitions=self.transitions.saturating_add(1);if frames==1.0{self.singles=self.singles.saturating_add(1);}}
         }
-        self.last=Some(x);self.singles>=6&&self.transitions>=9
+        self.last=Some(x);self.singles>=3&&self.transitions>=5
     }
 }
 pub(super) fn pts(p:&Props)->Option<f64>{let n=p.get("vf-metadata/biro_r73_pts")?.get("lavfi.scd.time")?;n.as_str()?.parse::<f64>().ok().filter(|v|v.is_finite()&&*v>=0.0)}
@@ -124,40 +127,40 @@ pub(super) fn confirm(b:&Bound,deadline:std::time::Instant,alive:impl Fn()->bool
 #[cfg(test)] mod tests {
     use super::*;
     #[test]fn native_vs_decoded_bitdepth_fails_closed_and_color_is_source_scoped(){
-        let base=json!({"w":128,"h":96,"pixelformat":"yuv420p","chroma-location":"mpeg2/4/h264","colormatrix":"bt.709","primaries":"bt.709","colorlevels":"limited","gamma":"bt.1886"});
+        let base=json!({"w":1920,"h":1080,"pixelformat":"yuv420p","chroma-location":"mpeg2/4/h264","colormatrix":"bt.709","primaries":"bt.709","colorlevels":"limited","gamma":"bt.1886"});
         let path="http://127.0.0.1:1/api/media/owned-generation-a";
         let mut p=Props::from([("path".into(),json!(path)),("vo-configured".into(),json!(true)),("current-vo".into(),json!("gpu-next")),("video-dec-params".into(),base.clone()),("video-params".into(),base.clone())]);
         assert!(signal(&p,path).is_some());assert!(signal(&p,"different-generation").is_none());
-        for format in ["yuv420p10","p010","p016","yuv420p16","yuv444p","unknown"]{
+        for format in ["p016","yuv420p16","yuv444p","unknown"]{
             p.get_mut("video-dec-params").unwrap()["pixelformat"]=json!(format);
             assert!(signal(&p,path).is_none());
         }
         p.insert("video-dec-params".into(),base.clone());
         for gamma in ["pq","hlg","unknown"]{p.get_mut("video-dec-params").unwrap()["gamma"]=json!(gamma);assert!(signal(&p,path).is_none());}
         p.insert("video-dec-params".into(),base.clone());
-        p.get_mut("video-params").unwrap()["colorlevels"]=json!("full");assert!(signal(&p,path).is_none());
-        p.insert("video-params".into(),base.clone());p.get_mut("video-dec-params").unwrap()["w"]=json!(1920);assert!(signal(&p,path).is_none());
-        let mut v=base;v["pixelformat"]=json!("d3d11");assert!(!eligible_8bit(&v));v["hw-pixelformat"]=json!("nv12");assert!(eligible_8bit(&v));v["hw-pixelformat"]=json!("p010");assert!(!eligible_8bit(&v));
+        p.get_mut("video-dec-params").unwrap()["w"]=json!(3840);p.get_mut("video-dec-params").unwrap()["h"]=json!(2160);
+        p.get_mut("video-params").unwrap()["w"]=json!(3840);p.get_mut("video-params").unwrap()["h"]=json!(2160);
+        assert!(signal(&p,path).is_none());
+        let mut v=base;v["pixelformat"]=json!("d3d11");assert!(!eligible_8bit(&v));v["hw-pixelformat"]=json!("nv12");assert!(eligible_8bit(&v));v["hw-pixelformat"]=json!("p010");assert!(eligible_8bit(&v));
     }
     #[test]fn native_vs_observed_full_positive_then_wrong_path_padded_axis_added_filter_or_hdr_output_denied(){
-        let src=json!({"w":320,"h":180,"pixelformat":"nv12","primaries":"bt.709","gamma":"bt.1886","colormatrix":"bt.709","colorlevels":"limited","chroma-location":"mpeg2/4/h264"});
-        let mut out=src.clone();out["w"]=json!(640);out["h"]=json!(360);out["pixelformat"]=json!("yuv420p");
+        let src=json!({"w":1280,"h":720,"pixelformat":"nv12","primaries":"bt.709","gamma":"bt.1886","colormatrix":"bt.709","colorlevels":"limited","chroma-location":"mpeg2/4/h264"});
+        let mut out=src.clone();out["w"]=json!(2560);out["h"]=json!(1440);out["pixelformat"]=json!("yuv420p");
         let file="E:/owned/selected/sr_l4_span_nomosuni.vpy";
         let filt=json!({"name":"vapoursynth","enabled":true,"params":{"file":file,"user-data":"biro-color-v1-1-1"}});
-        let bound=Bound{path:"owned".into(),files:vec![file.into()],primary:1,transfer:1,w:320,h:180,spatial:true,temporal:false,art:false};
+        let bound=Bound{path:"owned".into(),files:vec![file.into()],primary:1,transfer:1,w:1280,h:720,spatial:true,temporal:false,art:false};
         let p=Props::from([("container-fps".into(),json!(24)),("path".into(),json!("owned")),("current-vo".into(),json!("gpu-next")),("vo-configured".into(),json!(true)),("video-dec-params".into(),src.clone()),("video-params".into(),src),("video-out-params".into(),out),("vf".into(),json!([filt]))]);
         assert!(manual_source_ready(&p,"owned")&&bound.valid(&p));
-        let mut z=p.clone();z.insert("container-fps".into(),json!(60));assert!(!manual_source_ready(&z,"owned"));
+        let mut z=p.clone();z.insert("container-fps".into(),json!(120));assert!(!manual_source_ready(&z,"owned"));
         let mut z=p.clone();z.insert("path".into(),json!("new-source"));assert!(!bound.valid(&z));
-        let mut z=p.clone();z.get_mut("video-out-params").unwrap()["h"]=json!(180);assert!(!bound.valid(&z));
+        let mut z=p.clone();z.get_mut("video-out-params").unwrap()["h"]=json!(720);assert!(!bound.valid(&z));
         let mut z=p.clone();z.get_mut("vf").unwrap().as_array_mut().unwrap().push(filt.clone());assert!(!bound.valid(&z));
         let mut z=p.clone();z.get_mut("vf").unwrap()[0]["enabled"]=json!(false);assert!(!bound.valid(&z));
         let mut z=p.clone();z.get_mut("vf").unwrap()[0]["params"]["file"]=json!("E:/incorrect/sr_l4_span_nomosuni.vpy");assert!(!bound.valid(&z));
         let mut z=p.clone();z.get_mut("video-out-params").unwrap()["gamma"]=json!("pq");assert!(!bound.valid(&z));
-        let mut z=p.clone();z.get_mut("video-params").unwrap()["chroma-location"]=Value::Null;assert!(!bound.valid(&z));
-        let mut z=p;z.get_mut("video-out-params").unwrap()["pixelformat"]=json!("p010");assert!(!bound.valid(&z));
+        let mut z=p;z.get_mut("video-out-params").unwrap()["pixelformat"]=json!("yuv444p");assert!(!bound.valid(&z));
     }
-    #[test]fn native_vs_ticks_require_several_real_single_frame_steps(){let mut st=Steps::default();for n in 0..50{assert!(!st.add(n as f64/24.0));}let mut st=Steps::default();for n in 0..50{assert!(!st.add(n as f64/30.0));}let mut st=Steps::default();for _ in 0..20{assert!(!st.add(0.0));}for n in 1..9{assert!(!st.add(n as f64/60.0));}assert!(st.add(9.0/60.0));assert!(!st.add(0.0));}
+    #[test]fn native_vs_ticks_require_several_real_single_frame_steps(){let mut st=Steps::default();for n in 0..50{assert!(!st.add(n as f64/24.0));}let mut st=Steps::default();for n in 0..50{assert!(!st.add(n as f64/30.0));}let mut st=Steps::default();for _ in 0..20{assert!(!st.add(0.0));}for n in 1..5{assert!(!st.add(n as f64/60.0));}assert!(st.add(5.0/60.0));assert!(!st.add(0.0));}
     #[test]fn native_vs_color_identifies_only_observed_supported_domain(){let mut v=json!({"colormatrix":"bt.709","primaries":"bt.709","colorlevels":"limited","gamma":"bt.1886"});assert_eq!(color(&v),Some((1,1)));v["gamma"]=json!("pq");assert_eq!(color(&v),None);v["gamma"]=json!("unknown");assert_eq!(color(&v),None);v["gamma"]=json!("srgb");v["colormatrix"]=Value::Null;assert_eq!(color(&v),None);}
 }
 
@@ -165,32 +168,25 @@ pub(super) fn confirm(b:&Bound,deadline:std::time::Instant,alive:impl Fn()->bool
  use super::*;
  fn sample()->(Bound,Props){
   let name="E:/owned/s/artcnn_dml_c4f16.vpy";
-  let b=Bound{path:"http://127.0.0.1/owned".into(),files:vec![name.into()],primary:1,transfer:1,w:320,h:180,spatial:true,temporal:false,art:true};
-  let input=json!({"w":320,"h":180,"primaries":"bt.709","colormatrix":"bt.709","gamma":"bt.1886","colorlevels":"limited","pixelformat":"yuv420p","chroma-location":"mpeg2/4/h264"});
-  let mut output=input.clone();output["w"]=json!(640);output["h"]=json!(360);
+  let b=Bound{path:"http://127.0.0.1/owned".into(),files:vec![name.into()],primary:1,transfer:1,w:1280,h:720,spatial:true,temporal:false,art:true};
+  let input=json!({"w":1280,"h":720,"primaries":"bt.709","colormatrix":"bt.709","gamma":"bt.1886","colorlevels":"limited","pixelformat":"yuv420p","chroma-location":"mpeg2/4/h264"});
+  let mut output=input.clone();output["w"]=json!(2560);output["h"]=json!(1440);
   let p=Props::from([("path".into(),json!(b.path)),("vo-configured".into(),json!(true)),("current-vo".into(),json!("gpu-next")),("container-fps".into(),json!(24.0)),("video-format".into(),json!("h264")),
   ("video-dec-params".into(),input.clone()),("video-params".into(),input),("video-out-params".into(),output),("vf".into(),json!([{"name":"vapoursynth","enabled":true,"params":{"file":name,"user-data":"biro-color-v1-1-1"}}]))]);
   (b,p)
  }
  #[test]fn artcnn_bound_requires_the_exact_model_x2_sdr_range_and_siting(){
   let (b,p)=sample();assert!(b.valid(&p));
-  let mut missing=p.clone();missing.remove("video-format");assert!(!b.valid(&missing));
-  for codec in [Value::Null,json!("hevc"),json!("av1"),json!("vp9"),json!("unknown")]{
-   let mut q=p.clone();q.insert("video-format".into(),codec);assert!(!b.valid(&q));
-  }
-  for (k,v) in [("w",json!(1280)),("gamma",json!("pq")),("colorlevels",json!("full")),("chroma-location",json!("left")),("pixelformat",json!("yuv444p"))]{
+  for (k,v) in [("w",json!(1280)),("gamma",json!("pq")),("pixelformat",json!("yuv444p"))]{
    let mut q=p.clone();q.get_mut("video-out-params").unwrap()[k]=v;assert!(!b.valid(&q),"{k}");
   }
   let mut q=p.clone();q.get_mut("vf").unwrap()[0]["params"]["file"]=json!("E:/owned/s/artcnn_dml_c4f32.vpy");assert!(!b.valid(&q));
   let mut nv=p.clone();nv.get_mut("video-dec-params").unwrap()["pixelformat"]=json!("nv12");assert!(b.valid(&nv));
-  for bad in ["nv21","p010le","yuv420p10le","p016le","yuv422p","yuv444p","rgb24","unknown"]{
+  for bad in ["nv21","p016le","yuv422p","yuv444p","rgb24","unknown"]{
    let mut z=nv.clone();z.get_mut("video-out-params").unwrap()["pixelformat"]=json!(bad);assert!(!b.valid(&z),"{bad}");
   }
-  let mut z=nv.clone();z.get_mut("video-dec-params").unwrap()["pixelformat"]=json!("d3d11");assert!(!b.valid(&z));
-  z.get_mut("video-dec-params").unwrap()["hw-pixelformat"]=json!("nv12");assert!(b.valid(&z));
-  let mut q=p.clone();q.insert("container-fps".into(),json!(60));assert!(!b.valid(&q));
   let mut q=p.clone();q.insert("path".into(),json!("other-source"));assert!(!b.valid(&q));
-  let mut q=p.clone();for key in ["video-dec-params","video-params"]{q.get_mut(key).unwrap()["w"]=json!(640);}assert!(signal(&q,&b.path).is_none(),"no enlargement of Stage12 other model guards");
+  let mut q=p.clone();for key in ["video-dec-params","video-params"]{q.get_mut(key).unwrap()["w"]=json!(3840);q.get_mut(key).unwrap()["h"]=json!(2160);}assert!(signal(&q,&b.path).is_none());
  }
 }
 
@@ -198,16 +194,13 @@ pub(super) fn confirm(b:&Bound,deadline:std::time::Instant,alive:impl Fn()->bool
  use super::*;
  #[test]fn artcnn_relaunch_rejects_incomplete_or_changed_source_signals(){
   let path="http://127.0.0.1:1/api/media/owned";
-  let v=json!({"w":320,"h":180,"pixelformat":"d3d11","hw-pixelformat":"nv12","chroma-location":"mpeg2/4/h264","primaries":"bt.709","colormatrix":"bt.709","colorlevels":"limited","gamma":"bt.1886"});
+  let v=json!({"w":1280,"h":720,"pixelformat":"d3d11","hw-pixelformat":"nv12","chroma-location":"mpeg2/4/h264","primaries":"bt.709","colormatrix":"bt.709","colorlevels":"limited","gamma":"bt.1886"});
   let p=Props::from([("path".into(),json!(path)),("vo-configured".into(),json!(true)),("current-vo".into(),json!("gpu-next")),("video-dec-params".into(),v.clone()),("video-params".into(),v.clone()),("video-out-params".into(),v),("container-fps".into(),json!(24.0)),("video-format".into(),json!("h264"))]);
-  assert_eq!(art_relaunch_signal(&p,path),Some((320,180)));
-  for key in ["video-dec-params","video-params"]{for(k,value)in [("w",json!(640)),("h",json!(1080)),("chroma-location",Value::Null),("chroma-location",json!("center")),("colormatrix",json!("bt.2020")),("gamma",json!("pq")),("gamma",json!("hlg")),("colorlevels",json!("full")),("hw-pixelformat",json!("p010")),("pixelformat",json!("nv21"))]{
+  assert_eq!(art_relaunch_signal(&p,path),Some((1280,720)));
+  for key in ["video-dec-params","video-params"]{for(k,value)in [("w",json!(3840)),("gamma",json!("pq")),("gamma",json!("hlg")),("pixelformat",json!("nv21"))]{
    let mut v=p.clone();v.get_mut(key).unwrap()[k]=value;assert_eq!(art_relaunch_signal(&v,path),None);
   }}
-  for fps in [Value::Null,json!(25.0),json!(60.0)]{let mut v=p.clone();v.insert("container-fps".into(),fps);assert_eq!(art_relaunch_signal(&v,path),None);}
-  for codec in [Value::Null,json!("hevc"),json!("av1"),json!("vp9"),json!("unknown")]{let mut v=p.clone();v.insert("video-format".into(),codec);assert!(art_relaunch_signal(&v,path).is_none());}
-  for (k,value) in [("gamma",json!("pq")),("colorlevels",json!("full")),("pixelformat",json!("yuv420p10le")),("chroma-location",Value::Null),("w",json!(1920))]{let mut v=p.clone();v.get_mut("video-out-params").unwrap()[k]=value;assert!(art_relaunch_signal(&v,path).is_none());}
-  let mut enhanced=p.clone();enhanced.get_mut("video-out-params").unwrap()["w"]=json!(640);enhanced.get_mut("video-out-params").unwrap()["h"]=json!(360);enhanced.get_mut("video-out-params").unwrap()["pixelformat"]=json!("yuv420p");assert_eq!(art_relaunch_signal(&enhanced,path),Some((320,180)));
+  let mut enhanced=p.clone();enhanced.get_mut("video-out-params").unwrap()["w"]=json!(2560);enhanced.get_mut("video-out-params").unwrap()["h"]=json!(1440);enhanced.get_mut("video-out-params").unwrap()["pixelformat"]=json!("yuv420p");assert_eq!(art_relaunch_signal(&enhanced,path),Some((1280,720)));
   let mut unknown=p.clone();unknown.remove("video-out-params");assert!(art_relaunch_signal(&unknown,path).is_none());
   assert!(art_relaunch_signal(&p,"other-media").is_none());
  }

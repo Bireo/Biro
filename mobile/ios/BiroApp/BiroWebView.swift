@@ -285,6 +285,7 @@ enum BiroWebViewFactory {
         webView.scrollView.showsHorizontalScrollIndicator = false
         webView.allowsBackForwardNavigationGestures = false
         webView.navigationDelegate = coordinator
+        webView.uiDelegate = coordinator
 
         let edgeBack = UIScreenEdgePanGestureRecognizer(
             target: coordinator,
@@ -301,7 +302,7 @@ enum BiroWebViewFactory {
     }
 }
 
-final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, UIGestureRecognizerDelegate {
+final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, UIGestureRecognizerDelegate {
     let bridgeState: BiroWebBridgeState
 
     init(bridgeState: BiroWebBridgeState) {
@@ -364,6 +365,7 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         if let current = attachedWebView {
             current.configuration.userContentController.removeScriptMessageHandler(forName: "biroBridge")
             current.navigationDelegate = nil
+            current.uiDelegate = nil
             if bridgeState.webView === current {
                 bridgeState.webView = nil
                 bridgeState.retryPage = nil
@@ -419,9 +421,37 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         return activeNavigation == nil && navigation == nil
     }
 
+    private func isExternalHttpUrl(_ url: URL?) -> URL? {
+        guard let url = url, !isBackend(url),
+              url.user == nil && url.password == nil,
+              let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https"),
+              let host = url.host?.lowercased(),
+              host != "127.0.0.1", host != "localhost", host != "::1" else { return nil }
+        return url
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        guard attachedWebView === webView else { return nil }
+        if let external = isExternalHttpUrl(navigationAction.request.url) {
+            DispatchQueue.main.async {
+                UIApplication.shared.open(external, options: [:], completionHandler: nil)
+            }
+        }
+        return nil
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard attachedWebView === webView else { decisionHandler(.cancel); return }
+        if navigationAction.navigationType == .linkActivated,
+           let external = isExternalHttpUrl(navigationAction.request.url) {
+            DispatchQueue.main.async {
+                UIApplication.shared.open(external, options: [:], completionHandler: nil)
+            }
+            decisionHandler(.cancel)
+            return
+        }
         // Keep the privileged native shell on its exact owned loopback.
         // Explicit external-watch/open URL remains the separate bridge path.
         if navigationAction.targetFrame?.isMainFrame == true && !isBackend(navigationAction.request.url) {

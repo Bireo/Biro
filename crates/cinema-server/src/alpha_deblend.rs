@@ -744,9 +744,9 @@ pub fn solve_alpha_matte_from_images(
     let high_alpha_ratio = high_alpha_cnt as f32 / active_cnt.max(1) as f32;
     let strategy = if active_cnt < 10 {
         "empty"
-    } else if mean_alpha <= 0.68 && confidence >= 0.50 && high_alpha_ratio < 0.25 {
+    } else if mean_alpha <= 0.76 && confidence >= 0.40 && high_alpha_ratio < 0.42 {
         "deblend"
-    } else if mean_alpha <= 0.78 && confidence >= 0.45 && high_alpha_ratio < 0.35 {
+    } else if mean_alpha <= 0.88 && confidence >= 0.28 && high_alpha_ratio < 0.68 {
         "hybrid"
     } else {
         "opaque"

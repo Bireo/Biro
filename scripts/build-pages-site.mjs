@@ -14,6 +14,9 @@ const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
 const WEB_SRC_DIR = path.join(ROOT_DIR, 'apps', 'cinema_web');
 const UPDATE_MANIFEST_SRC = path.join(ROOT_DIR, 'docs', 'update.json');
+const DOCS_DIR = path.join(ROOT_DIR, 'docs');
+const IOS_SOURCE_FILES = ['esign-source.json', 'esign-source-cn.json', 'altstore-source.json'];
+const DOCS_APP_ICON_SRC = path.join(DOCS_DIR, 'assets', 'biro-app-icon.png');
 const SITE_DIR = path.join(ROOT_DIR, '_site');
 const SITE_ASSETS_DIR = path.join(SITE_DIR, 'assets');
 const SITE_DATA_DIR = path.join(SITE_DIR, 'data');
@@ -613,11 +616,24 @@ async function stageSite(discover, catalog) {
   await fs.writeFile(path.join(SITE_DATA_DIR, 'discover.json'), JSON.stringify(discover), 'utf8');
   await fs.writeFile(path.join(SITE_DATA_DIR, 'catalog.json'), JSON.stringify(catalog), 'utf8');
 
-  // 3. update.json
+  // 3. update.json + iOS ESign / AltStore software sources
   await fs.copyFile(UPDATE_MANIFEST_SRC, path.join(SITE_DIR, 'update.json'));
+  for (const filename of IOS_SOURCE_FILES) {
+    const src = path.join(DOCS_DIR, filename);
+    try {
+      await fs.copyFile(src, path.join(SITE_DIR, filename));
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+    }
+  }
 
   // 4. Static assets -> _site/assets/
   await copyWebAssets(WEB_SRC_DIR, SITE_ASSETS_DIR, true);
+  try {
+    await fs.copyFile(DOCS_APP_ICON_SRC, path.join(SITE_ASSETS_DIR, 'biro-app-icon.png'));
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
 
   // 5. index.html -> _site/index.html (with referrer meta, static web flag, relative ./assets/)
   const indexHtml = await fs.readFile(path.join(WEB_SRC_DIR, 'index.html'), 'utf8');

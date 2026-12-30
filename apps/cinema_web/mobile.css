@@ -69,10 +69,10 @@
 body.biro-mobile,
 body.biro-ipad {
   --bg-canvas: #000000;
-  --ios-surface-1: #1c1c1e;
-  --ios-surface-2: #2c2c2e;
-  --ios-surface-3: #3a3a3c;
-  --ios-hairline: rgba(255, 255, 255, 0.10);
+  --ios-surface-1: #141414;
+  --ios-surface-2: #1e1e1e;
+  --ios-surface-3: #2a2a2a;
+  --ios-hairline: rgba(255, 255, 255, 0.08);
   --ios-accent: #0a84ff;
 }
 body.biro-mobile.theme-light,
@@ -100,6 +100,10 @@ body.biro-ipad .m-popover {
   border: 0.5px solid var(--ios-hairline) !important;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34) !important;
 }
+body.biro-mobile .m-popover,
+body.biro-ipad .m-popover {
+  background: #121212 !important;
+}
 body.biro-mobile.theme-light .lg-surface,
 body.biro-mobile.theme-light .frosted,
 body.biro-mobile.theme-light .frosted-deep,
@@ -110,7 +114,7 @@ body.biro-ipad.theme-light .frosted-deep,
 body.biro-ipad.theme-light .m-popover {
   background: var(--ios-surface-1) !important;
   border: 0.5px solid var(--ios-hairline) !important;
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08) !important;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08) !important;
 }
 
 /* Global Android/iOS Zero-Blue-Box & Touch Hygiene */
@@ -222,7 +226,7 @@ body.biro-mobile .top-nav {
   padding: calc(6px + var(--m-safe-top)) 14px 6px;
   height: auto;
   min-height: calc(44px + var(--m-safe-top));
-  background: linear-gradient(180deg, rgba(5, 6, 8, 0.72) 0%, rgba(5, 6, 8, 0.16) 72%, transparent 100%);
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.72) 0%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -252,66 +256,90 @@ body.biro-mobile .brand-word {
   font-weight: 700;
   letter-spacing: -0.02em;
 }
-body.biro-mobile .search-trigger {
-  width: 36px;
-  min-width: 36px;
-  height: 36px;
+body.biro-mobile .search-trigger,
+body.biro-mobile .top-nav .nav-icon-btn,
+body.biro-mobile .top-nav .icon-btn {
+  width: 40px;
+  min-width: 40px;
+  height: 40px;
   padding: 0;
   border-radius: 999px;
   justify-content: center;
-  background: var(--ios-surface-1) !important;
-  border: 0.5px solid var(--ios-hairline) !important;
+  background: transparent !important;
+  border: none !important;
   box-shadow: none !important;
+  color: #ffffff;
+  filter: drop-shadow(0 1px 4px rgba(0, 0, 0, 0.65));
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+body.biro-mobile .search-trigger:active,
+body.biro-mobile .top-nav .nav-icon-btn:active,
+body.biro-mobile .top-nav .icon-btn:active {
+  opacity: 0.6;
+  transform: scale(0.94);
+}
+body.biro-mobile.theme-light .search-trigger,
+body.biro-mobile.theme-light .search-trigger.frosted,
+body.biro-mobile.theme-light #openSearchBtn,
+body.biro-mobile.theme-light .top-nav .nav-icon-btn,
+body.biro-mobile.theme-light .top-nav .icon-btn {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  color: var(--text-primary);
+  filter: drop-shadow(0 1px 3px rgba(255, 255, 255, 0.65));
 }
 body.biro-mobile .search-trigger svg {
-  width: 15px;
-  height: 15px;
+  width: 18px;
+  height: 18px;
 }
 
-/* ---------- 2. Pure iOS Minimalist 5-Tab Bottom Bar (Android / Web Mobile; iOS uses native UITabBarController) ---------- */
+/* ---------- 2. Floating Neutral 5-Tab Capsule Fallback (Web Mobile; iOS/Android phones use native Liquid Glass Dock) ---------- */
 body.biro-mobile .mobile-tab-bar {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   align-items: center;
   position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  width: 100%;
-  max-width: none;
-  transform: none;
-  height: calc(54px + var(--m-safe-bot));
-  padding: 4px 8px var(--m-safe-bot);
-  border-radius: 0;
+  left: 50%;
+  right: auto;
+  bottom: calc(10px + var(--m-safe-bot));
+  width: min(calc(100vw - 28px), 376px);
+  max-width: 376px;
+  transform: translate3d(-50%, 0, 0);
+  height: 60px;
+  padding: 4px 6px;
+  border-radius: 30px;
   z-index: 65;
   touch-action: manipulation;
   overflow: hidden;
-  background: #0f1014 !important;
+  background: #141414 !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  border: none !important;
-  border-top: 0.5px solid var(--ios-hairline) !important;
-  box-shadow: none !important;
-  transition: transform 0.22s ease, opacity 0.18s ease;
+  border: 0.5px solid rgba(255, 255, 255, 0.12) !important;
+  box-shadow:
+    0 10px 30px rgba(0, 0, 0, 0.48),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.16) !important;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
 }
 body.biro-mobile.theme-light .mobile-tab-bar {
   background: #ffffff !important;
-  border-top: 0.5px solid var(--ios-hairline) !important;
-  box-shadow: none !important;
+  border: 0.5px solid rgba(0, 0, 0, 0.08) !important;
+  box-shadow:
+    0 8px 26px rgba(0, 0, 0, 0.10),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.9) !important;
 }
-body.biro-mobile .mobile-tab-bar::before,
-body.biro-mobile .mobile-tab-thumb {
+body.biro-mobile .mobile-tab-bar::before {
   display: none !important;
 }
 body.biro-mobile.view-detail .mobile-tab-bar,
 body.biro-mobile.player-open .mobile-tab-bar,
-body.biro-mobile.modal-open .mobile-tab-bar,
+body.biro-mobile.modal-open:not(.onboarding-highlight-dock) .mobile-tab-bar,
 body.biro-mobile.search-island-open .mobile-tab-bar,
-body.biro-mobile.onboarding-open .mobile-tab-bar,
+body.biro-mobile.onboarding-open:not(.onboarding-highlight-dock) .mobile-tab-bar,
 body.biro-mobile.ime-open .mobile-tab-bar {
   opacity: 0;
   pointer-events: none;
-  transform: translate3d(0, 100%, 0);
+  transform: translate3d(-50%, calc(100% + 24px + var(--m-safe-bot)), 0);
 }
 body.biro-mobile.has-native-tabbar .mobile-tab-bar {
   display: none !important;
@@ -319,22 +347,18 @@ body.biro-mobile.has-native-tabbar .mobile-tab-bar {
   pointer-events: none !important;
 }
 
-/* Outer thumb: calibrated Apple spring translation; Inner lens: crystal refractive droplet */
+/* Outer thumb: calibrated spring translation; Inner lens: neutral frosted capsule */
 body.biro-mobile .mobile-tab-thumb {
   position: absolute;
-  left: 0;
-  top: 4px;
-  height: calc(100% - 8px);
+  left: 6px;
+  top: 5px;
+  height: calc(100% - 10px);
+  width: calc((100% - 12px) / 5);
   border-radius: 999px;
   pointer-events: none;
   z-index: 1;
-  will-change: transform, width;
-  transition:
-    transform 0.42s cubic-bezier(0.22, 1.16, 0.36, 1),
-    width 0.30s cubic-bezier(0.22, 1.06, 0.36, 1);
-}
-body.biro-mobile .mobile-tab-bar.is-scrubbing .mobile-tab-thumb {
-  transition: transform 0.07s linear;
+  will-change: transform;
+  transition: transform 0.36s cubic-bezier(0.22, 1.14, 0.36, 1);
 }
 
 body.biro-mobile .mobile-tab-thumb-lens {
@@ -345,60 +369,45 @@ body.biro-mobile .mobile-tab-thumb-lens {
   border-radius: 999px;
   transform-origin: center center;
   will-change: transform;
-  /* Pure neutral Apple Liquid Glass lens (crystal specular top + subtle refractive bottom rim) */
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.26) 0%,
-    rgba(255, 255, 255, 0.13) 48%,
-    rgba(255, 255, 255, 0.09) 100%
+    rgba(255, 255, 255, 0.18) 0%,
+    rgba(255, 255, 255, 0.10) 100%
   );
-  border: 0.75px solid rgba(255, 255, 255, 0.34);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.58),
-    inset 0 -0.8px 1px rgba(255, 255, 255, 0.16),
-    0 4px 12px rgba(0, 0, 0, 0.22);
-  transition: transform 0.26s cubic-bezier(0.22, 1.18, 0.36, 1), background 0.20s ease, border-color 0.20s ease, box-shadow 0.20s ease;
+  border: 0.5px solid rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.28);
+  transition: transform 0.26s cubic-bezier(0.22, 1.16, 0.36, 1), background 0.18s ease, border-color 0.18s ease;
 }
 body.biro-mobile.theme-light .mobile-tab-thumb-lens {
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.98) 0%,
-    rgba(248, 250, 255, 0.88) 100%
+    rgba(0, 0, 0, 0.07) 0%,
+    rgba(0, 0, 0, 0.04) 100%
   );
-  border: 0.9px solid #ffffff;
-  box-shadow:
-    inset 0 1.2px 0 #ffffff,
-    0 3px 10px rgba(15, 23, 42, 0.10),
-    0 1px 2px rgba(15, 23, 42, 0.06);
+  border: 0.5px solid rgba(0, 0, 0, 0.08);
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.85);
 }
 
 /* Refractive Optical Lift during Finger Scrubbing */
 body.biro-mobile .mobile-tab-bar.is-scrubbing .mobile-tab-thumb-lens {
-  transform: scale(var(--scrub-sx, 1.08), var(--scrub-sy, 1.07));
+  transform: scale(1.06, 1.04);
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.36) 0%,
-    rgba(255, 255, 255, 0.18) 55%,
+    rgba(255, 255, 255, 0.24) 0%,
     rgba(255, 255, 255, 0.14) 100%
   );
-  border-color: rgba(255, 255, 255, 0.56);
-  box-shadow:
-    inset 0 1.4px 0 rgba(255, 255, 255, 0.78),
-    inset 0 -1px 2px rgba(255, 255, 255, 0.24),
-    0 6px 18px rgba(0, 0, 0, 0.32);
+  border-color: rgba(255, 255, 255, 0.30);
 }
 body.biro-mobile.theme-light .mobile-tab-bar.is-scrubbing .mobile-tab-thumb-lens {
-  box-shadow:
-    inset 0 1.5px 0 #ffffff,
-    0 6px 18px rgba(15, 23, 42, 0.14);
+  background: rgba(0, 0, 0, 0.10);
 }
 
 /* Smooth Subtle Liquid Droplet Morph on Jump / Land */
 body.biro-mobile .mobile-tab-thumb-lens.is-morphing {
-  animation: biroLiquidDropMorph 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: biroLiquidDropMorph 0.38s cubic-bezier(0.22, 1, 0.36, 1);
 }
 body.biro-mobile .mobile-tab-thumb-lens.is-landing {
-  animation: biroLiquidDropLand 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+  animation: biroLiquidDropLand 0.30s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 body.biro-mobile .mobile-tab-item {
@@ -408,24 +417,24 @@ body.biro-mobile .mobile-tab-item {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
+  gap: 2.5px;
   height: 100%;
   border: none;
   background: transparent;
-  color: rgba(255, 255, 255, 0.52);
-  font-size: 9.5px;
+  color: rgba(255, 255, 255, 0.54);
+  font-size: 10.5px;
   font-weight: 500;
   cursor: pointer;
   padding: 0;
   transition:
-    color 0.22s ease,
-    transform 0.32s cubic-bezier(0.22, 1.18, 0.36, 1),
-    opacity 0.22s ease;
+    color 0.20s ease,
+    transform 0.30s cubic-bezier(0.22, 1.16, 0.36, 1),
+    opacity 0.20s ease;
 }
 body.biro-mobile .mobile-tab-item svg {
-  width: 18px;
-  height: 18px;
-  transition: transform 0.34s cubic-bezier(0.22, 1.22, 0.36, 1);
+  width: 20px;
+  height: 20px;
+  transition: transform 0.30s cubic-bezier(0.22, 1.20, 0.36, 1);
 }
 /* Optical Proximity Coupling: items adjacent to lens subtly respond to glass refraction */
 body.biro-mobile .mobile-tab-item[data-prox="1"] {
@@ -475,8 +484,8 @@ body.biro-mobile .hero-section.is-portrait-hero .hero-portrait-stage {
 }
 body.biro-mobile .hero-vignette {
   background:
-    linear-gradient(90deg, rgba(6, 8, 12, 0.84) 0%, rgba(6, 8, 12, 0.42) 54%, rgba(6, 8, 12, 0.14) 100%),
-    linear-gradient(180deg, rgba(5, 6, 8, 0.48) 0%, rgba(5, 6, 8, 0.04) 26%, rgba(5, 6, 8, 0.44) 60%, rgba(10, 11, 14, 0.96) 88%, var(--bg-canvas) 100%);
+    linear-gradient(90deg, rgba(0, 0, 0, 0.84) 0%, rgba(0, 0, 0, 0.42) 54%, rgba(0, 0, 0, 0.14) 100%),
+    linear-gradient(180deg, rgba(0, 0, 0, 0.48) 0%, rgba(0, 0, 0, 0.04) 26%, rgba(0, 0, 0, 0.44) 60%, rgba(0, 0, 0, 0.96) 88%, var(--bg-canvas) 100%);
 }
 body.biro-mobile.theme-light .hero-vignette {
   background:
@@ -484,8 +493,25 @@ body.biro-mobile.theme-light .hero-vignette {
     linear-gradient(180deg, rgba(245, 245, 247, 0.44) 0%, rgba(245, 245, 247, 0.04) 26%, rgba(245, 245, 247, 0.46) 60%, rgba(245, 245, 247, 0.96) 88%, var(--bg-canvas) 100%);
 }
 
-/* Clean Apple TV-style Phone Hero: hide cramped floating mini-poster so title & CTA breathe freely */
-body.biro-mobile .hero-portrait-card,
+/* Restore Hero Mini-Poster cleanly at bottom-right with non-overlapping right padding on Hero content */
+body.biro-mobile .hero-portrait-card {
+  display: block !important;
+  position: absolute;
+  top: auto;
+  right: 16px;
+  bottom: 26px;
+  width: clamp(86px, 24vw, 108px);
+  height: auto;
+  aspect-ratio: 2 / 3;
+  transform: none;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+  z-index: 4;
+}
+body.biro-mobile .hero-portrait-card:hover {
+  transform: none;
+}
 body.biro-mobile .hero-portrait-card-prev {
   display: none !important;
 }
@@ -493,15 +519,17 @@ body.biro-mobile .hero-portrait-card-prev {
 body.biro-mobile .hero-content {
   left: 16px;
   right: 16px;
-  bottom: 28px;
+  bottom: 26px;
+  padding-right: clamp(114px, 31vw, 138px);
   max-width: none;
 }
 @media (min-width: 560px) {
   body.biro-mobile .hero-content {
     left: 24px;
     right: auto;
-    width: min(62vw, 480px);
-    bottom: 28px;
+    width: min(60vw, 460px);
+    padding-right: 0;
+    bottom: 26px;
   }
 }
 body.biro-mobile .hero-channel-pill {
@@ -617,7 +645,7 @@ body.biro-mobile .hero-dot.active {
 /* ---------- 4. Dense Compact Home Rails ---------- */
 body.biro-mobile .rails-wrap {
   padding-top: 6px;
-  padding-bottom: calc(110px + var(--m-safe-bot));
+  padding-bottom: calc(88px + var(--m-safe-bot));
 }
 body.biro-mobile .rail-section {
   margin-bottom: 16px;
@@ -669,7 +697,7 @@ body.biro-mobile .poster-card {
 body.biro-mobile .poster-frame {
   height: auto;
   aspect-ratio: 2 / 3;
-  border-radius: 9px;
+  border-radius: 10px;
 }
 body.biro-mobile .poster-top-badges {
   padding: 4px;
@@ -687,7 +715,11 @@ body.biro-mobile .poster-meta {
 }
 body.biro-mobile .poster-title {
   font-size: 11.5px;
-  line-height: 1.25;
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 body.biro-mobile .poster-sub {
   font-size: 10px;
@@ -741,7 +773,7 @@ body.biro-mobile .home-tab-chip {
 /* ---------- 5. Compact Mobile Catalog, Calendar & Library ---------- */
 body.biro-mobile .page-shell,
 body.biro-mobile .settings-page-shell {
-  padding: calc(58px + var(--m-safe-top)) 14px calc(114px + var(--m-safe-bot));
+  padding: calc(58px + var(--m-safe-top)) 14px calc(88px + var(--m-safe-bot));
 }
 body.biro-mobile .calendar-page-header {
   flex-direction: column;
@@ -818,7 +850,11 @@ body.biro-mobile .mobile-cat-switcher::-webkit-scrollbar {
 }
 body.biro-mobile .mobile-cat-pill {
   flex: 0 0 auto;
-  padding: 4.5px 11px;
+  min-height: 30px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 12px;
   border-radius: 999px;
   border: 0.6px solid var(--hairline-strong);
   background: rgba(255, 255, 255, 0.06);
@@ -857,8 +893,11 @@ body.biro-mobile .catalog-sub-strip::-webkit-scrollbar {
   display: none;
 }
 body.biro-mobile .catalog-sub-strip .filter-pill {
-  padding: 4px 9px;
-  font-size: 11px;
+  min-height: 30px;
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  font-size: 11.5px;
   white-space: nowrap;
 }
 body.biro-mobile #catalogSortBar {
@@ -907,8 +946,11 @@ body.biro-mobile .catalog-drawer .facet-pills::-webkit-scrollbar {
   display: none;
 }
 body.biro-mobile .catalog-drawer .filter-pill {
+  min-height: 30px;
+  display: inline-flex;
+  align-items: center;
   white-space: nowrap;
-  padding: 4.5px 10px;
+  padding: 5px 11px;
   font-size: 11.5px;
 }
 body.biro-mobile .catalog-drawer-foot {
@@ -925,7 +967,7 @@ body.biro-mobile .catalog-drawer-foot .search-lq-toggle {
 
 body.biro-mobile .poster-grid {
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px 7px;
+  gap: 10px 8px;
 }
 @media (min-width: 460px) {
   body.biro-mobile .poster-grid {
@@ -943,11 +985,14 @@ body.biro-mobile .library-continue-bleed {
   margin: 0 -14px 16px;
 }
 body.biro-mobile .filter-bar {
-  gap: 5px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 body.biro-mobile .filter-bar .filter-pill {
-  padding: 4.5px 10px;
+  min-height: 30px;
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 11px;
   font-size: 11.5px;
 }
 
@@ -1190,9 +1235,9 @@ body.biro-mobile .search-island.is-expanded .island-bar {
 }
 body.biro-mobile .island-bar input {
   font-size: 16px !important;
-  height: 36px;
-  padding: 0 10px;
-  border-radius: 10px;
+  height: 42px;
+  padding: 0 12px;
+  border-radius: 12px;
   background: var(--ios-surface-1);
 }
 body.biro-mobile .search-bar-icon {
@@ -1226,6 +1271,12 @@ body.biro-mobile .search-body {
   -webkit-overflow-scrolling: touch;
   padding: 12px 14px calc(28px + var(--m-safe-bot)) !important;
 }
+body.biro-mobile .search-island:not(.is-expanded) .search-body {
+  display: flex !important;
+  flex-direction: column !important;
+  overflow: hidden !important;
+  padding-bottom: calc(12px + var(--m-safe-bot)) !important;
+}
 body.biro-mobile .search-result-list,
 body.biro-mobile .skel-search-grid {
   grid-template-columns: 1fr;
@@ -1249,6 +1300,25 @@ body.biro-mobile .search-hot-pill,
 body.biro-mobile .search-hist-pill {
   padding: 5px 10px;
   font-size: 11.5px;
+}
+body.biro-mobile .island-chip-row.is-hot-tags {
+  max-height: 68px;
+  overflow: hidden;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+body.biro-mobile .island-mini-list {
+  gap: 8px;
+}
+body.biro-mobile .island-mini-row {
+  padding: 8px 10px;
+  border-radius: 13px;
+  background: var(--ios-surface-1);
+  border: 0.5px solid var(--ios-hairline);
+}
+body.biro-ipad .island-chip-row.is-hot-tags {
+  max-height: 66px;
+  overflow: hidden;
 }
 
 /* iPad adopts exact PC 2-stage Dynamic Island geometry with safe-area & touch polish */
@@ -1318,7 +1388,7 @@ body.biro-mobile .setting-row {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  min-height: 48px;
+  min-height: 50px;
   padding: 11px 14px;
 }
 body.biro-mobile .setting-row.col,
@@ -1397,7 +1467,7 @@ body.biro-mobile .setting-row .seg-row:not(.wrap) .seg-btn {
   white-space: nowrap;
 }
 body.biro-mobile .setting-row .seg-row:not(.wrap) .seg-btn.active {
-  color: #050608;
+  color: #0a0a0a;
   font-weight: 700;
 }
 body.biro-mobile.theme-light .setting-row .seg-row:not(.wrap) .seg-btn.active {
@@ -1430,7 +1500,7 @@ body.biro-mobile .setting-row .seg-row.wrap .seg-btn {
 }
 body.biro-mobile .setting-row .seg-row.wrap .seg-btn.active {
   background: #ffffff;
-  color: #050608;
+  color: #0a0a0a;
   border-color: transparent;
   font-weight: 700;
 }
@@ -1448,7 +1518,7 @@ body.biro-mobile .setting-row .seg-row .sliding-glider {
   border-radius: 8px;
 }
 body.biro-mobile .global-toast {
-  bottom: calc(68px + var(--m-safe-bot));
+  bottom: calc(84px + var(--m-safe-bot));
   max-width: calc(100vw - 28px);
   font-size: 12px;
   padding: 7px 14px;
@@ -1484,6 +1554,10 @@ body.biro-ipad .m-player-top-actions {
   gap: 8px;
 }
 
+body.biro-mobile .player-hud-top #closePlayerBtn,
+body.biro-mobile .player-hud-top .p-icon-btn,
+body.biro-ipad .player-hud-top #closePlayerBtn,
+body.biro-ipad .player-hud-top .p-icon-btn,
 body.biro-mobile .m-icon-circle,
 body.biro-ipad .m-icon-circle,
 body.biro-mobile .m-lock-rail-btn,
@@ -1494,21 +1568,35 @@ body.biro-ipad .m-lock-rail-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #ffffff;
-  border: 0.5px solid rgba(255, 255, 255, 0.16);
-  background: rgba(28, 28, 30, 0.86);
+  color: rgba(255, 255, 255, 0.96);
+  border: none !important;
+  background: transparent !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  box-shadow: none;
+  box-shadow: none !important;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.75));
   cursor: pointer;
-  transition: transform 0.16s ease, background 0.14s ease, color 0.14s ease;
+  transition: transform 0.16s ease, opacity 0.14s ease, color 0.14s ease;
 }
 body.biro-mobile .m-icon-circle.active,
 body.biro-ipad .m-icon-circle.active {
-  color: #ffffff;
-  border-color: transparent;
-  background: #0a84ff;
-  box-shadow: none;
+  color: var(--ios-accent, #0a84ff);
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+body.biro-mobile .player-hud-top #closePlayerBtn:active,
+body.biro-mobile .player-hud-top .p-icon-btn:active,
+body.biro-ipad .player-hud-top #closePlayerBtn:active,
+body.biro-ipad .player-hud-top .p-icon-btn:active,
+body.biro-mobile .m-icon-circle:active,
+body.biro-ipad .m-icon-circle:active,
+body.biro-mobile .m-lock-rail-btn:active,
+body.biro-ipad .m-lock-rail-btn:active,
+body.biro-mobile .m-transport-btn:active,
+body.biro-ipad .m-transport-btn:active {
+  opacity: 0.68;
+  transform: scale(0.92);
 }
 
 /* Tactile Q-bounce press feedback for iPad too */
@@ -1586,14 +1674,15 @@ body.biro-ipad .m-transport-btn {
   align-items: center;
   justify-content: center;
   position: relative;
-  color: #ffffff;
-  border: 0.5px solid rgba(255, 255, 255, 0.18);
-  background: rgba(28, 28, 30, 0.84);
+  color: rgba(255, 255, 255, 0.96);
+  border: none !important;
+  background: transparent !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.34);
+  box-shadow: none !important;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.75));
   cursor: pointer;
-  transition: transform 0.16s ease, background 0.14s ease;
+  transition: transform 0.16s ease, opacity 0.14s ease;
 }
 body.biro-mobile .m-transport-btn.primary {
   width: 56px;
@@ -1741,8 +1830,8 @@ body.biro-ipad .m-quick-pill {
   height: 34px;
   padding: 0 10px;
   border-radius: 999px;
-  border: 0.5px solid rgba(255, 255, 255, 0.16);
-  background: rgba(28, 28, 30, 0.86);
+  border: 0.5px solid rgba(255, 255, 255, 0.12);
+  background: rgba(18, 18, 18, 0.78);
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
   box-shadow: none;
@@ -1917,59 +2006,62 @@ body.biro-ipad .player-hud-top {
 body.biro-ipad .player-hud-top .hud-left {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  padding: 5px 16px 5px 5px;
-  border-radius: 999px;
-  border: 0.5px solid rgba(255, 255, 255, 0.14);
-  background: rgba(28, 28, 30, 0.88);
+  gap: 8px;
+  padding: 2px 4px;
+  border-radius: 0;
+  border: none !important;
+  background: transparent !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  box-shadow: none !important;
   max-width: 58vw;
 }
 body.biro-ipad .player-hud-top .p-icon-btn {
-  width: 34px;
-  height: 34px;
-  border: none;
-  background: rgba(255, 255, 255, 0.08);
-  box-shadow: none;
+  width: 36px;
+  height: 36px;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
 }
 body.biro-ipad .hud-title {
   font-size: 14.5px;
   max-width: 44vw;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.75);
 }
 body.biro-ipad .hud-sub {
   display: block;
   font-size: 11px;
-  color: rgba(255, 255, 255, 0.64);
+  color: rgba(255, 255, 255, 0.78);
   margin-top: 1px;
   max-width: 42vw;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.75);
 }
 body.biro-ipad .m-player-top-actions {
-  gap: 4px;
-  padding: 4px;
-  border-radius: 999px;
-  border: 0.5px solid rgba(255, 255, 255, 0.14);
-  background: rgba(28, 28, 30, 0.88);
+  gap: 6px;
+  padding: 0;
+  border-radius: 0;
+  border: none !important;
+  background: transparent !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  box-shadow: none !important;
 }
 body.biro-ipad .m-player-top-actions .m-icon-circle {
   width: 36px;
   height: 36px;
-  border: none;
-  background: transparent;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  box-shadow: none;
+  border: none !important;
+  background: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
 }
 body.biro-ipad .m-player-top-actions .m-icon-circle.active {
-  background: rgba(59, 130, 246, 0.38);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36);
+  color: var(--ios-accent, #0a84ff);
+  background: transparent !important;
+  box-shadow: none !important;
 }
 body.biro-ipad.is-portrait #mPlayerSideBtn {
   display: none !important;
@@ -1998,18 +2090,18 @@ body.biro-ipad .m-transport-btn .m-skip-num {
   pointer-events: none;
 }
 
-/* iPad Minimalist Solid Bottom Control Bar */
+/* iPad Semi-Transparent Bottom Control Bar (Zero backdrop-filter, pure neutral) */
 body.biro-ipad .player-hud-bottom {
   left: max(22px, var(--m-safe-left));
   right: max(22px, var(--m-safe-right));
   bottom: calc(16px + var(--m-safe-bot));
   padding: 10px 16px 12px;
   border-radius: 20px;
-  border: 0.5px solid rgba(255, 255, 255, 0.14);
-  background: rgba(28, 28, 30, 0.90);
+  border: 0.5px solid rgba(255, 255, 255, 0.12);
+  background: rgba(14, 14, 14, 0.56);
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.40);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.36);
 }
 body.biro-ipad .scrubber-wrap {
   gap: 12px;
@@ -2048,10 +2140,10 @@ body.biro-ipad .skip-intro-pill {
 
 /* iPad Landscape Minimalist Solid Theater Sidebar */
 body.biro-ipad.is-landscape .player-side-panel {
-  background: #1c1c1e;
+  background: #141414;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  border-left: 0.5px solid rgba(255, 255, 255, 0.12);
+  border-left: 0.5px solid rgba(255, 255, 255, 0.08);
 }
 body.biro-ipad.is-portrait .player-side-panel {
   display: none !important;
@@ -2099,10 +2191,10 @@ body.biro-mobile.is-landscape .m-popover.is-side-sheet {
   bottom: max(10px, var(--m-safe-bot)) !important;
   right: max(10px, var(--m-safe-right)) !important;
   left: auto !important;
-  width: min(304px, 44vw) !important;
+  width: min(312px, 46vw) !important;
   max-height: none;
   border-radius: 18px;
-  background: rgba(28, 28, 30, 0.97) !important;
+  background: rgba(16, 16, 16, 0.97) !important;
   transform: translate3d(106%, 0, 0);
   opacity: 0;
   transition: transform 0.24s var(--m-spring-sheet), opacity 0.16s ease;
@@ -2171,8 +2263,8 @@ body.theme-light .m-pop-header {
 }
 .m-pop-back-btn {
   border: none;
-  background: rgba(255, 255, 255, 0.10);
-  color: #7dd3fc;
+  background: rgba(255, 255, 255, 0.08);
+  color: #e5e5e5;
   font-size: 12px;
   font-weight: 600;
   padding: 4px 9px;
@@ -2182,7 +2274,7 @@ body.theme-light .m-pop-header {
 .m-pop-link {
   background: none;
   border: none;
-  color: #7dd3fc;
+  color: #e5e5e5;
   font-size: 11.5px;
   font-weight: 600;
   padding: 0;
@@ -2214,8 +2306,8 @@ body.theme-light .m-pop-inline-switch {
   gap: 6px;
   height: 38px;
   border-radius: 12px;
-  border: 0.65px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.08);
+  border: 0.5px solid rgba(255, 255, 255, 0.06);
+  background: #242424;
   color: #ffffff;
   font-size: 12.5px;
   font-weight: 600;
@@ -2229,8 +2321,8 @@ body.theme-light .m-quick-action-tile {
 
 .m-settings-group {
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 0.5px solid rgba(255, 255, 255, 0.09);
+  background: #1a1a1a;
+  border: 0.5px solid rgba(255, 255, 255, 0.06);
   padding: 0 10px;
   margin-bottom: 10px;
 }
@@ -2326,8 +2418,8 @@ body.theme-light .m-pop-label {
 .m-chip {
   padding: 6px 10px;
   border-radius: 10px;
-  border: 0.65px solid rgba(255, 255, 255, 0.15);
-  background: rgba(255, 255, 255, 0.08);
+  border: 0.5px solid rgba(255, 255, 255, 0.06);
+  background: #242424;
   color: rgba(255, 255, 255, 0.90);
   font-size: 12px;
   font-weight: 500;
@@ -2335,7 +2427,7 @@ body.theme-light .m-pop-label {
 }
 .m-chip.active {
   background: #ffffff;
-  color: #090b10;
+  color: #0a0a0a;
   border-color: transparent;
   font-weight: 700;
 }
@@ -2412,8 +2504,8 @@ body.theme-light .m-purify-tier-pill {
 .m-purify-status-card {
   padding: 8px 10px;
   border-radius: 11px;
-  background: rgba(255, 255, 255, 0.055);
-  border: 0.5px solid rgba(255, 255, 255, 0.1);
+  background: #1a1a1a;
+  border: 0.5px solid rgba(255, 255, 255, 0.06);
 }
 body.theme-light .m-purify-status-card {
   background: rgba(17, 19, 24, 0.04);
@@ -2579,18 +2671,45 @@ body.biro-ipad .rail-section {
 .m-probe-pill {
   display: inline-flex;
   align-items: center;
-  padding: 4px 8px;
+  gap: 5px;
+  padding: 4px 9px;
   border-radius: 8px;
   font-size: 11px;
-  font-weight: 500;
-  background: rgba(255, 255, 255, 0.07);
-  color: rgba(255, 255, 255, 0.72);
-  border: 0.5px solid rgba(255, 255, 255, 0.10);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: #242424;
+  color: rgba(255, 255, 255, 0.56);
+  border: 0.5px solid rgba(255, 255, 255, 0.08);
+}
+.m-probe-pill .m-tier-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.24);
+  flex: none;
 }
 .m-probe-pill.is-good {
-  background: rgba(52, 199, 89, 0.16);
-  color: #4ade80;
-  border-color: rgba(52, 199, 89, 0.28);
+  background: #242424;
+  color: rgba(255, 255, 255, 0.92);
+  border-color: rgba(52, 211, 153, 0.28);
+}
+.m-probe-pill.is-good .m-tier-dot {
+  background: #34d399;
+}
+body.theme-light .m-probe-pill {
+  background: rgba(0, 0, 0, 0.05);
+  color: rgba(0, 0, 0, 0.52);
+  border-color: rgba(0, 0, 0, 0.08);
+}
+body.theme-light .m-probe-pill .m-tier-dot {
+  background: rgba(0, 0, 0, 0.22);
+}
+body.theme-light .m-probe-pill.is-good {
+  color: #0a0a0a;
+  border-color: rgba(16, 185, 129, 0.32);
+}
+body.theme-light .m-probe-pill.is-good .m-tier-dot {
+  background: #10b981;
 }
 .m-telemetry-line {
   margin-top: 8px;
@@ -2807,7 +2926,7 @@ body.biro-ipad:not(.has-native-ipad-nav):not(.has-native-ipad-bottom-dock) #navP
 body.biro-ipad #navPill .nav-item.active{touch-action:none;}
 body.biro-ipad #navPill.is-ipad-scrubbing #navPillGlider{transition:transform 50ms linear,width 80ms linear;}
 body.biro-ipad.has-native-ipad-bottom-dock #navPill,body.biro-ipad.has-native-ipad-bottom-dock #mobileTabBar{display:none!important;visibility:hidden!important;pointer-events:none!important;}
-body.biro-ipad.view-detail #navPill,body.biro-ipad.player-open #navPill,body.biro-ipad.modal-open #navPill,body.biro-ipad.search-island-open #navPill{visibility:hidden!important;pointer-events:none!important;}
+body.biro-ipad.view-detail #navPill,body.biro-ipad.player-open #navPill,body.biro-ipad.modal-open:not(.onboarding-highlight-dock) #navPill,body.biro-ipad.search-island-open #navPill{visibility:hidden!important;pointer-events:none!important;}
 body.biro-ipad:not(.view-detail):not(.player-open) #appMain{padding-bottom:calc(76px + var(--m-safe-bot));}
 @media(max-width:600px){
   body.biro-ipad #openSearchBtn{min-width:44px;width:44px;padding:0;}
@@ -2847,7 +2966,7 @@ body:is(.biro-mobile,.biro-ipad) #mSideLockBtn{
   box-sizing:border-box;position:relative;border:0;background:transparent;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;
 }
 body:is(.biro-mobile,.biro-ipad) #mUnlockBtn::before,body:is(.biro-mobile,.biro-ipad) #mSideLockBtn::before{
-  content:"";position:absolute;inset:4px;border-radius:50%;border:1px solid rgba(255,255,255,.38);background:rgba(22,28,40,.75);box-shadow:0 3px 10px rgba(0,0,0,.26);pointer-events:none;
+  content:"";position:absolute;inset:4px;border-radius:50%;border:1px solid rgba(255,255,255,.32);background:rgba(18,18,18,0.78);box-shadow:0 3px 10px rgba(0,0,0,.32);pointer-events:none;
 }
 body:is(.biro-mobile,.biro-ipad) #mUnlockBtn svg,body:is(.biro-mobile,.biro-ipad) #mSideLockBtn svg{
   position:relative;width:19px;height:19px;flex:none;stroke:currentColor;pointer-events:none;
@@ -2912,8 +3031,8 @@ body.biro-skel-page-hidden:is(.biro-mobile,.biro-ipad) .skel::after{animation-pl
    positioning, actual feature dispatch and existing transform/opacity slide. */
 :is(body.biro-mobile.player-open,body.biro-ipad.player-open) .m-popover {
   border-radius:24px;
-  border:1px solid rgba(255,255,255,.17);
-  box-shadow:0 16px 42px rgba(8,11,20,.26),inset 0 1px 0 rgba(255,255,255,.17);
+  border:0.5px solid rgba(255,255,255,.10);
+  box-shadow:0 16px 42px rgba(0,0,0,.44),inset 0 1px 0 rgba(255,255,255,.10);
   visibility:hidden;
   transition:transform .28s var(--m-spring-jelly),opacity .18s ease,visibility 0s linear .28s;
 }
@@ -2968,13 +3087,13 @@ body.biro-mobile.player-open.is-landscape .m-popover.is-side-sheet.is-open {
 }
 
 
-/* Pure iOS solid playback sheet — zero backdrop-filter */
+/* Pure neutral solid playback sheet — zero backdrop-filter */
 :is(body.biro-mobile.player-open,body.biro-ipad.player-open) #mobilePopover.lg-surface {
-  background:rgba(28,28,30,0.97) !important;
-  border:0.5px solid rgba(255,255,255,0.14) !important;
+  background:#121212 !important;
+  border:0.5px solid rgba(255,255,255,0.08) !important;
   backdrop-filter:none !important;
   -webkit-backdrop-filter:none !important;
-  box-shadow:0 16px 38px rgba(0,0,0,0.48) !important;
+  box-shadow:0 16px 38px rgba(0,0,0,0.52) !important;
 }
 :is(body.biro-mobile.player-open.theme-light,body.biro-ipad.player-open.theme-light) #mobilePopover.lg-surface {
   background:rgba(255,255,255,0.98) !important;
@@ -2985,4 +3104,23 @@ body.biro-mobile.player-open.is-landscape .m-popover.is-side-sheet.is-open {
 :is(body.biro-mobile.player-open,body.biro-ipad.player-open):has(#mobilePopover.is-open) #mobilePlayerCenter {
   opacity:0;pointer-events:none;visibility:hidden;
   transition:opacity .18s ease,visibility 0s linear .18s;
+}
+
+/* Native iOS TabBar downward dock pointer for Onboarding Step 1 */
+.biro-guide-dock-pointer {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(10, 132, 255, 0.14);
+  border: 0.5px solid rgba(10, 132, 255, 0.34);
+  color: #64b5ff;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  line-height: 1.4;
+}
+body.theme-light .biro-guide-dock-pointer {
+  color: #007aff;
+  background: rgba(0, 122, 255, 0.10);
+  border-color: rgba(0, 122, 255, 0.28);
 }

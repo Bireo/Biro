@@ -94,6 +94,12 @@ class MainActivity : AppCompatActivity() {
     private var nativeBackSerial: Long = 0
     private var activeNativeBack: Long? = null
     private var isPlayerOpen: Boolean = false
+    private var isSearchOpen: Boolean = false
+    private var isDetailOpen: Boolean = false
+    private var isModalOpen: Boolean = false
+    private var isImeOpen: Boolean = false
+    private var currentTabKey: String = "home"
+    private var liquidDock: BiroAndroidLiquidDock? = null
     private var playbackRunning = false
     private lateinit var platformMonitor: BiroPlatformMonitor
     private var backendPort = 0
@@ -101,14 +107,16 @@ class MainActivity : AppCompatActivity() {
         val u = url?.let { Uri.parse(it) } ?: return false
         return backendPort == MIGRATION_BACKEND_PORT && u.scheme == "http" && u.host == "127.0.0.1" && u.userInfo == null && u.port == MIGRATION_BACKEND_PORT
     }
+    private fun isTabletDevice(): Boolean = resources.configuration.smallestScreenWidthDp >= 600
     private var isDarkTheme: Boolean = true
     private var pipAspectW: Int = 16
     private var pipAspectH: Int = 9
     private var multicastLock: WifiManager.MulticastLock? = null
 
     companion object {
-        private const val ASSET_VERSION = "1.0.16-migration-r1"
+        private const val ASSET_VERSION = "1.0.17-migration-r1"
         private const val MIGRATION_BACKEND_PORT = 18790
+        private val ALLOWED_DOCK_TABS = setOf("home", "all", "ai_short_drama", "library", "profile")
         // Normal Web OCR frames are <=1280x720. Bound native inputs before
         // bitmap allocation; only one ML Kit task at once.
         private const val MAX_OCR_BYTES = 2 * 1024 * 1024
@@ -138,12 +146,12 @@ class MainActivity : AppCompatActivity() {
         applySystemBars(dark = true, immersive = false)
 
         rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#050608"))
+            setBackgroundColor(Color.parseColor("#000000"))
         }
 
         WebView.setWebContentsDebuggingEnabled(debugApp)
         webView = WebView(this).apply {
-            setBackgroundColor(Color.parseColor("#050608"))
+            setBackgroundColor(Color.parseColor("#000000"))
             overScrollMode = View.OVER_SCROLL_NEVER
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
@@ -175,8 +183,12 @@ class MainActivity : AppCompatActivity() {
                     if (isBackendPage(url)) beginStartupAttempt()
                     // A new page cannot inherit the previous HTML player's PiP intent.
                     isPlayerOpen = false
+                    isSearchOpen = false
+                    isDetailOpen = false
+                    isModalOpen = false
                     playbackRunning = false
                     updatePipParams()
+                    updateLiquidDockVisibility(animated = false)
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
@@ -214,6 +226,7 @@ class MainActivity : AppCompatActivity() {
                     ocrDocumentToken = null
                     invalidateNativeBack()
                     startupLog("renderer-gone")
+                    liquidDock?.setDockVisible(false, animated = false)
                     if (::migrationDocuments.isInitialized) runCatching { migrationDocuments.close(view) }
                     rootContainer.removeView(view)
                     view.destroy()
@@ -225,7 +238,17 @@ class MainActivity : AppCompatActivity() {
                     view: WebView?,
                     request: WebResourceRequest?,
                 ): Boolean {
-                    return !isBackendPage(request?.url?.toString())
+                    val uri = request?.url ?: return false
+                    if (isBackendPage(uri.toString())) return false
+                    val scheme = uri.scheme?.lowercase()
+                    if (request.hasGesture() && (scheme == "http" || scheme == "https")) {
+                        try {
+                            val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            startActivity(intent)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    return true
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -250,6 +273,9 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        if (!isTabletDevice()) {
+            attachLiquidDock()
+        }
         attachStartupOverlay()
         setContentView(rootContainer)
         if (::migrationDocuments.isInitialized && packageName == "io.biro.cinema.mobile") {
@@ -335,6 +361,8 @@ class MainActivity : AppCompatActivity() {
         ocrDocumentToken = null
         invalidateNativeBack()
         ocrActivityClosed.set(true)
+        liquidDock?.release()
+        liquidDock = null
         if (::platformMonitor.isInitialized) platformMonitor.close()
         if (::webView.isInitialized && !rendererTerminated) {
             if (::migrationDocuments.isInitialized) runCatching { migrationDocuments.close(webView) }
@@ -369,6 +397,7 @@ class MainActivity : AppCompatActivity() {
         newConfig: Configuration,
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        updateLiquidDockVisibility(animated = false)
         if (::platformMonitor.isInitialized) platformMonitor.publish()
         if (::webView.isInitialized && !rendererTerminated && !isFinishing && !isDestroyed && isBackendPage(webView.url)) {
             webView.evaluateJavascript(
@@ -396,14 +425,68 @@ class MainActivity : AppCompatActivity() {
             rootContainer.postDelayed({
                 if (!rendererTerminated && !isFinishing && !isDestroyed && isBackendPage(webView.url)) {
                     pushSafeAreaInsets()
-                    val tablet = resources.configuration.smallestScreenWidthDp >= 600
+                    val tablet = isTabletDevice()
+                    if (!tablet && liquidDock == null) {
+                        attachLiquidDock()
+                        if (::startupOverlay.isInitialized) startupOverlay.bringToFront()
+                    }
+                    liquidDock?.requestLayout()
+                    updateLiquidDockVisibility(animated = false)
                     webView.evaluateJavascript(
-                        "if(window.__BIRO_NATIVE__)window.__BIRO_NATIVE__.isTablet=$tablet;if(window.__biroRefreshPlatform)window.__biroRefreshPlatform();",
+                        "if(window.__BIRO_NATIVE__){window.__BIRO_NATIVE__.isTablet=$tablet;window.__BIRO_NATIVE__.nativeTabBar=${!tablet};window.__BIRO_NATIVE__.liquidGlass=${!tablet};}if(window.__biroRefreshPlatform)window.__biroRefreshPlatform();",
                         null,
                     )
                 }
             }, 80)
         }
+    }
+
+    private fun attachLiquidDock() {
+        if (liquidDock != null || !::rootContainer.isInitialized || !::webView.isInitialized) return
+        val dock = BiroAndroidLiquidDock(this, webView).apply {
+            setDarkTheme(isDarkTheme)
+            setActiveTab(currentTabKey, animate = false)
+            onTabSelected = { tabKey ->
+                if (tabKey in ALLOWED_DOCK_TABS) {
+                    currentTabKey = tabKey
+                    runOnUiThread {
+                        if (!rendererTerminated && !isFinishing && !isDestroyed &&
+                            ::webView.isInitialized && isBackendPage(webView.url)
+                        ) {
+                            webView.evaluateJavascript(
+                                "window.__biroNavigate && window.__biroNavigate('$tabKey');",
+                                null,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        liquidDock = dock
+        rootContainer.addView(
+            dock,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ),
+        )
+        updateLiquidDockVisibility(animated = false)
+    }
+
+    private fun updateLiquidDockVisibility(animated: Boolean) {
+        val dock = liquidDock ?: return
+        val showDock = startupReady &&
+            !startupFailed &&
+            !isTabletDevice() &&
+            !rendererTerminated &&
+            !isPlayerOpen &&
+            !isSearchOpen &&
+            !isDetailOpen &&
+            !isModalOpen &&
+            !isImeOpen &&
+            !isInPictureInPictureMode
+        dock.setDockVisible(showDock, animated = animated)
     }
 
     private fun buildPipParams(aspectW: Int, aspectH: Int, autoEnter: Boolean): PictureInPictureParams {
@@ -451,7 +534,8 @@ class MainActivity : AppCompatActivity() {
         startupOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#050608"))
+            setBackgroundColor(Color.parseColor("#000000"))
+            elevation = 24f * resources.displayMetrics.density
             val pad = (24 * resources.displayMetrics.density).toInt()
             setPadding(pad, pad, pad, pad)
         }
@@ -529,6 +613,7 @@ class MainActivity : AppCompatActivity() {
         val generation = ++startupGeneration
         startupReady = false
         startupFailed = false
+        updateLiquidDockVisibility(animated = false)
         startupOverlay.visibility = View.VISIBLE
         startupProgress.visibility = View.VISIBLE
         startupRetry.visibility = View.GONE
@@ -547,6 +632,7 @@ class MainActivity : AppCompatActivity() {
         startupGeneration++
         startupReady = false
         startupFailed = true
+        updateLiquidDockVisibility(animated = false)
         startupOverlay.visibility = View.VISIBLE
         startupProgress.visibility = View.GONE
         startupText.text = message
@@ -565,7 +651,8 @@ class MainActivity : AppCompatActivity() {
               const nav=document.getElementById('mobileTabBar');
               const visible=x=>!!x && getComputedStyle(x).display!=='none' && getComputedStyle(x).visibility!=='hidden' && x.getBoundingClientRect().width>0 && x.getBoundingClientRect().height>0;
               const bridge=window.__BIRO_NATIVE__ && window.__BIRO_NATIVE__.platform==='android';
-              const status={ready:document.readyState==='complete',body:!!document.body,main:!!main,children:main?main.childElementCount:0,nav:visible(nav),bridge:!!bridge,viewport:innerWidth>0&&innerHeight>0};
+              const nativeNav=!!(window.__BIRO_NATIVE__ && window.__BIRO_NATIVE__.nativeTabBar && document.body && document.body.classList.contains('has-native-tabbar'));
+              const status={ready:document.readyState==='complete',body:!!document.body,main:!!main,children:main?main.childElementCount:0,nav:nativeNav||visible(nav),bridge:!!bridge,viewport:innerWidth>0&&innerHeight>0};
               $gestureFields
               return JSON.stringify(status);
             })()
@@ -575,9 +662,9 @@ class MainActivity : AppCompatActivity() {
             val result = try {
                 (JSONTokener(raw ?: "null").nextValue() as? String)?.let { JSONObject(it) }
             } catch (_: Throwable) { null }
-            val domReady = result?.let { it.optBoolean("ready") && it.optBoolean("body") &&
+            val domReady = (isTabletDevice() || liquidDock != null) && (result?.let { it.optBoolean("ready") && it.optBoolean("body") &&
                 it.optBoolean("main") && it.optInt("children") > 0 && it.optBoolean("nav") &&
-                it.optBoolean("bridge") && it.optBoolean("viewport") } ?: false
+                it.optBoolean("bridge") && it.optBoolean("viewport") } ?: false)
             if (domReady) {
                 startupLog("BIRO_STARTUP_DOM_READY")
                 BiroStartupGestureProbe.touchTargetMarker(debugApp, result, webView)?.let(::startupLog)
@@ -586,6 +673,7 @@ class MainActivity : AppCompatActivity() {
                         if (requestId == startupGeneration && !rendererTerminated && !startupFailed && !isFinishing && !isDestroyed) {
                             startupReady = true
                             startupOverlay.visibility = View.GONE
+                            updateLiquidDockVisibility(animated = true)
                             startupLog("BIRO_STARTUP_VISUAL_READY")
                         }
                     }
@@ -708,8 +796,8 @@ class MainActivity : AppCompatActivity() {
                 isIpad: false,
                 isTablet: ${if (isTablet) "true" else "false"},
                 iosVersion: 0,
-                liquidGlass: false,
-                nativeTabBar: false,
+                liquidGlass: !${if (isTablet) "true" else "false"},
+                nativeTabBar: !${if (isTablet) "true" else "false"},
                 ocrEngine: 'android-mlkit-zh',
                 syncState: function(p) {
                   try { BiroAndroidBridge.syncState(JSON.stringify(p || {})); } catch (e) {}
@@ -803,7 +891,12 @@ class MainActivity : AppCompatActivity() {
         if (rendererTerminated || !::webView.isInitialized || isFinishing || isDestroyed) return
         val insets = insetsOpt ?: ViewCompat.getRootWindowInsets(rootContainer) ?: return
         val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
-        val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+        val navBar = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+        val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+        val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime()) || ime.bottom > 0
+        isImeOpen = imeVisible
+        liquidDock?.updateBottomInset(navBar.bottom)
+        updateLiquidDockVisibility(animated = true)
         val density = resources.displayMetrics.density.coerceAtLeast(1f)
         val topDp = (bars.top / density).toInt()
         val botDp = (bars.bottom / density).toInt()
@@ -839,9 +932,20 @@ class MainActivity : AppCompatActivity() {
                 if (rendererTerminated || isFinishing || isDestroyed || !isBackendPage(webView.url)) return@runOnUiThread
                 try {
                     val obj = JSONObject(jsonStr)
+                    val tab = obj.optString("tab", currentTabKey)
                     val theme = obj.optString("theme", "dark")
                     val playerOpen = obj.optBoolean("playerOpen", false)
+                    val searchOpen = obj.optBoolean("searchOpen", false)
+                    val detailOpen = obj.optBoolean("detailOpen", false)
+                    val modalOpen = obj.optBoolean("modalOpen", false)
                     val nextDark = theme != "light"
+                    isSearchOpen = searchOpen
+                    isDetailOpen = detailOpen
+                    isModalOpen = modalOpen
+                    if (tab in ALLOWED_DOCK_TABS) {
+                        currentTabKey = tab
+                        liquidDock?.setActiveTab(tab, animate = true)
+                    }
                     if (nextDark != isDarkTheme || playerOpen != isPlayerOpen) {
                         isDarkTheme = nextDark
                         isPlayerOpen = playerOpen
@@ -852,6 +956,8 @@ class MainActivity : AppCompatActivity() {
                         applySystemBars(dark = isDarkTheme || isPlayerOpen, immersive = isPlayerOpen)
                         updatePipParams()
                     }
+                    liquidDock?.setDarkTheme(isDarkTheme)
+                    updateLiquidDockVisibility(animated = true)
                 } catch (_: Throwable) {
                 }
             }
@@ -1041,6 +1147,7 @@ class MainActivity : AppCompatActivity() {
                     pipAspectH = aspectH
                 }
                 updatePipParams()
+                updateLiquidDockVisibility(animated = true)
             }
         }
 

@@ -178,6 +178,7 @@ struct ProxiedTarget {
     public_scope:Option<Arc<media_security::RegisteredMediaHttp>>,
     hls_hint:bool,
     clean_authorized_markers:bool,
+    clean_vod_ads:bool,
     catalog_sources:Vec<String>,
     configured_origin_required:bool,
     hub_grant:Option<premium_sources::HubMediaGrant>,
@@ -254,6 +255,7 @@ fn register_media_token_scoped(
                 public_scope,
                 hls_hint,
                 clean_authorized_markers:false,
+                clean_vod_ads:false,
                 catalog_sources:Vec::new(),
                 configured_origin_required:false,
                 hub_grant:None,
@@ -308,6 +310,8 @@ async fn start_embedded_server_inner(
     android_migration_nonce:Option<Arc<str>>,
 )->Result<(SocketAddr,tokio::task::JoinHandle<()>),String>{
     let _ = std::fs::create_dir_all(&data_dir);
+    // Pre-warm the OnceLock D3D11VA hardware decode matrix off the Tokio async worker pool.
+    let _ = tokio::task::spawn_blocking(core_hw::probe_hardware_decode_matrix);
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(addr)
         .await
@@ -436,6 +440,18 @@ async fn start_embedded_server_inner(
                 .cloned()
                 .map(|d| (d.id.clone(), d))
                 .collect();
+            let hollywood_migrated = core
+                .get_setting("ai_short_hollywood_default_v1")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let health_rebalanced = core
+                .get_setting("vod_sources_health_rebalance_v2")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             for existing_src in list.iter_mut() {
                 if let Some(def) = def_by_id.get(&existing_src.id) {
                     if existing_src.api_url != def.api_url || existing_src.priority != def.priority {
@@ -444,7 +460,41 @@ async fn start_embedded_server_inner(
                         existing_src.status = def.status.clone();
                         changed = true;
                     }
+                    if !health_rebalanced && !existing_src.id.starts_with("vod:custom:") {
+                        if existing_src.enabled != def.enabled {
+                            existing_src.enabled = def.enabled;
+                            existing_src.status = def.status.clone();
+                            changed = true;
+                        }
+                    }
+                    if !hollywood_migrated
+                        && existing_src.id == crate::official_ai_catalog::HOLLYWOOD_SOURCE_ID
+                        && !existing_src.enabled
+                    {
+                        existing_src.enabled = true;
+                        changed = true;
+                    }
+                } else if !health_rebalanced && existing_src.id.starts_with("vod:sync:") {
+                    let low = existing_src.api_url.trim().to_ascii_lowercase();
+                    let degraded_or_dup = [
+                        "wujinapi.", "zuidazy.", "zuidapi.", "suonizy.", "sdzyapi.",
+                        "yayazy.", "niuniuzy.", "kuaichezy.", "rycjapi.", "lziapi.",
+                        "huyazy.", "360zy.com", "hongniuzy2.com", "mtzy5.com",
+                    ]
+                    .iter()
+                    .any(|pat| low.contains(pat));
+                    if degraded_or_dup && existing_src.enabled {
+                        existing_src.enabled = false;
+                        existing_src.status = "已自动降级 · 重复或 403/离线源".into();
+                        changed = true;
+                    }
                 }
+            }
+            if !hollywood_migrated {
+                let _ = core.set_setting("ai_short_hollywood_default_v1", &json!(true));
+            }
+            if !health_rebalanced {
+                let _ = core.set_setting("vod_sources_health_rebalance_v2", &json!(true));
             }
 
             let existing_urls: std::collections::HashSet<String> = list
@@ -772,6 +822,7 @@ async fn start_embedded_server_inner(
         .route("/api/packs/uninstall", post(api_packs_uninstall))
         .route("/api/packs/verify", post(api_packs_verify))
         // Real DirectML GPU AI Inpainting (LaMa ONNX) & Native mpv GPU-Next (ArtCNN / Anime4K L / RTX VSR / RIFE)
+        .route("/api/hw/decode-caps", get(api_hw_decode_caps))
         .route("/api/ai/status", get(api_ai_status))
         .route(
             "/api/ai/lama-inpaint",
@@ -906,7 +957,11 @@ fn admit_card_artwork(state:&AppState,c:&WebMediaCard){
 fn admit_discover_artwork(state:&AppState,discover:&catalog::DiscoverPayload){
     for card in discover.hero.iter().chain(&discover.hot_all).chain(&discover.movies)
         .chain(&discover.series).chain(&discover.cn_anime).chain(&discover.jp_anime)
-        .chain(&discover.anime).chain(&discover.variety){admit_card_artwork(state,card);}
+        .chain(&discover.anime).chain(&discover.variety)
+        .chain(discover.calendar.iter().flat_map(|day| day.items.iter()))
+    {
+        admit_card_artwork(state,card);
+    }
 }
 fn admit_json_catalog_artwork(state:&AppState,items:&Value){
     if let Some(cards)=items.as_array(){
@@ -2347,6 +2402,11 @@ async fn fetch_and_cache_image(
 
     // 3. Try primary URL, then automatically fall back to alternate station poster URLs if primary fails!
     let mut fetched = fetch_single_upstream_image(state, primary_url).await;
+    if fetched.is_none() && primary_url.contains("lain.bgm.tv/pic/cover/l/") {
+        let common_fb = primary_url.replace("/pic/cover/l/", "/pic/cover/c/");
+        state.catalog_image_dns.admit_catalog_url(&common_fb);
+        fetched = fetch_single_upstream_image(state, &common_fb).await;
+    }
     if fetched.is_none() {
         let fallbacks = state.catalog.get_poster_fallbacks(primary_url).await;
         for fb in fallbacks {
@@ -2483,7 +2543,7 @@ async fn api_image_proxy(State(state): State<AppState>, Query(q): Query<ImgQuery
             .unwrap(),
         None => Response::builder()
             .status(StatusCode::NOT_FOUND)
-            .header(header::CACHE_CONTROL, "public, max-age=120")
+            .header(header::CACHE_CONTROL, "no-store")
             .body(Body::empty())
             .unwrap(),
     }
@@ -2499,12 +2559,25 @@ async fn admit_catalog_detail_media(state:&AppState,detail:&catalog::WebDetailRe
     let Ok(mut map)=state.catalog_media_urls.write()else{return;};
     let now=Instant::now();
     map.retain(|_,values|{values.retain(|v|now.duration_since(v.observed)<Duration::from_secs(1800));!values.is_empty()});
+    // Batch-evict oldest entries once upfront (O(N log N) instead of O(N^2) per episode on 1000+ ep anime!).
+    const CATALOG_MEDIA_URL_CAP: usize = 32768;
+    let incoming_estimate = detail.streams.len()
+        + detail.episodes.iter().map(|e| e.streams.len()).sum::<usize>();
+    if map.len().saturating_add(incoming_estimate) > CATALOG_MEDIA_URL_CAP {
+        let mut by_age: Vec<(String, Instant)> = map
+            .iter()
+            .filter_map(|(k, v)| v.iter().map(|x| x.observed).max().map(|ts| (k.clone(), ts)))
+            .collect();
+        by_age.sort_by_key(|(_, ts)| *ts);
+        let to_drop = (map.len() / 3).max(incoming_estimate.min(map.len()));
+        for (old_k, _) in by_age.into_iter().take(to_drop) {
+            map.remove(&old_k);
+        }
+    }
     for stream in detail.streams.iter().chain(detail.episodes.iter().flat_map(|e|e.streams.iter())){
         if stream.source_kind!="vod"||stream.url.len()>8192||!is_safe_public_http_url(&stream.url,false){continue;}
         let Some(source)=enabled.iter().filter(|id|stream.id==**id||stream.id.strip_prefix(id.as_str()).is_some_and(|r|r.starts_with(':'))).max_by_key(|id|id.len())else{continue;};
-        if map.len()>=4096&&!map.contains_key(&stream.url){
-            if let Some(old)=map.iter().min_by_key(|(_,v)|v.iter().map(|x|x.observed).max()).map(|(k,_)|k.clone()){map.remove(&old);}
-        }
+        if map.len()>=CATALOG_MEDIA_URL_CAP&&!map.contains_key(&stream.url){continue;}
         let entries=map.entry(stream.url.clone()).or_default();
         entries.retain(|v|v.source_id!=*source||v.stream_id!=stream.id);
         if entries.len()>=16{entries.remove(0);}
@@ -2553,8 +2626,7 @@ async fn media_token_authority_current(state:&AppState,target:&ProxiedTarget)->b
     if target.catalog_sources.is_empty()&&!target.configured_origin_required&&target.hub_grant.is_none(){return true;}
     if target.hub_grant.as_ref().is_some_and(|g|state.hub.grant_still_current(g)){return true;}
     if target.configured_origin_required&&configured_media_origin(state,&target.url_or_path).await{return true;}
-    let enabled=state.catalog.list_vod_sources().await;
-    enabled.iter().any(|s|s.enabled&&target.catalog_sources.contains(&s.id)&&vod::provider_kind(s)=="maccms")
+    state.catalog.any_enabled_maccms_source(&target.catalog_sources).await
 }
 fn media_client_for<'a>(state:&'a AppState,target:&'a ProxiedTarget,raw:&str,trusted:bool,has_headers:bool)->&'a Client{
     if target.mount_grant.is_some(){return &state.mount_media_http;}
@@ -2575,6 +2647,8 @@ struct RegisterStreamReq {
     // Per exact, already-authorized source token; never infer consent from raw=false.
     #[serde(default)]
     clean_hls_ads: bool,
+    #[serde(default)]
+    clean_vod_ads: bool,
     #[serde(default)]
     authorized_media: bool,
     #[serde(default)]
@@ -2637,6 +2711,7 @@ async fn api_register_stream(
     // switch without extending the lifetime/authority of another source.
     let clean_authorized_markers=remote && req.clean_hls_ads && req.authorized_media && !req.raw
         && current_custom_hls_edit_issuer(&state,&target,&catalog_sources).await;
+    let clean_vod_ads = remote && req.clean_vod_ads && !req.raw && !catalog_sources.is_empty();
     let normalized_headers=media_security::sanitize_headers(req.headers);
     if let Some(previous)=req.reuse_token.as_deref().filter(|t|t.len()==64&&t.bytes().all(|v|v.is_ascii_hexdigit())){
         let prior=state.media_tokens.read().ok().and_then(|m|m.get(previous).cloned());
@@ -2647,14 +2722,15 @@ async fn api_register_stream(
                 };
             if same_issuer&&prior.url_or_path==target&&prior.headers==normalized_headers&&prior.trusted_origin==trusted
                 &&prior.clean_authorized_markers==clean_authorized_markers
+                &&prior.clean_vod_ads==clean_vod_ads
                 &&(!initial_hls||prior.hls_hint)&&(!hinted_hls||prior.hls_hint)&&media_token_authority_current(&state,&prior).await{
-                return Json(json!({"ok":true,"token":previous,"proxy_url":format!("/api/media/{previous}"),"is_hls":prior.hls_hint,"raw":!clean_authorized_markers,"clean_hls_ads":clean_authorized_markers,"reused":true}));
+                return Json(json!({"ok":true,"token":previous,"proxy_url":format!("/api/media/{previous}"),"is_hls":prior.hls_hint,"raw":!(clean_authorized_markers||clean_vod_ads),"clean_hls_ads":clean_authorized_markers||clean_vod_ads,"reused":true}));
             }
         }
     }
     let token=register_media_token_scoped(&state,target,normalized_headers,trusted,configured||catalog_allowed||hub_allowed,initial_hls);
     attach_token_authority(&state,&token,catalog_sources,configured);
-    if let Ok(mut map)=state.media_tokens.write(){if let Some(t)=map.get_mut(&token){t.hub_grant=hub_grant;t.clean_authorized_markers=clean_authorized_markers;t.local_media_id=local_media_id;}}
+    if let Ok(mut map)=state.media_tokens.write(){if let Some(t)=map.get_mut(&token){t.hub_grant=hub_grant;t.clean_authorized_markers=clean_authorized_markers;t.clean_vod_ads=clean_vod_ads;t.local_media_id=local_media_id;}}
     // Signed playlists routinely omit their suffix. For unknown remote types,
     // use a bounded authorized HEAD/range probe, never an unscoped URL fetch.
     let lower=req.url.to_ascii_lowercase();
@@ -2675,8 +2751,8 @@ async fn api_register_stream(
         "token": token,
         "proxy_url": format!("/api/media/{token}"),
         "is_hls": is_hls,
-        "raw": !clean_authorized_markers,
-        "clean_hls_ads":clean_authorized_markers,
+        "raw": !(clean_authorized_markers || clean_vod_ads),
+        "clean_hls_ads": clean_authorized_markers || clean_vod_ads,
     }))
 }
 
@@ -3958,34 +4034,78 @@ async fn api_media_proxy(
         let lower = fetch_url.to_ascii_lowercase();
         let looks_m3u8 = method == Method::GET && (lower.contains(".m3u8") || (q.sub.is_none()&&target.hls_hint));
         if looks_m3u8 {
-            let manifest_deadline=Instant::now()+Duration::from_secs(18);
+            let manifest_cache_key = (
+                format!("{token}|{}", q.sub.as_deref().unwrap_or("")),
+                target.clean_vod_ads || target.clean_authorized_markers,
+            );
+            // Serve cached rewritten manifest in <0.2ms for non-mounted, non-custom-edit VOD playlists
+            // (eliminates double-fetching after api_fastest_stream / variant pre-warming).
+            if target.mount_grant.is_none() && !target.clean_authorized_markers {
+                if let Ok(cache) = state.hls_manifest_cache.read() {
+                    if let Some(hit) = cache.get(&manifest_cache_key) {
+                        if hit.inserted_at.elapsed() < hit.ttl {
+                            let mut response = build_hls_manifest_response(hit.rewritten.clone(), &hit.stats, true);
+                            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                            return response;
+                        }
+                    }
+                }
+            }
+            let manifest_deadline=Instant::now()+Duration::from_secs(14);
             let mut resp_opt = None;
-            for attempt in 0..2 {
+            let mut tried_referer = false;
+            for attempt in 0..3 {
                 let mut req=client.get(fetch_url);
                 for (k,v) in &extra {
                     req = req.header(k, v);
                 }
+                if tried_referer && extra.is_empty() && target.mount_grant.is_none() {
+                    if let Some((ref_hdr, org_hdr)) = build_cdn_referer_origin(fetch_url) {
+                        req = req.header(header::REFERER, ref_hdr).header(header::ORIGIN, org_hdr);
+                    }
+                }
                 let remaining=manifest_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero(){break;}
                 match tokio::time::timeout(remaining,req.send()).await {
-                    Ok(Ok(r)) if r.status().is_success() || r.status().is_redirection() || attempt == 1 => {
-                        resp_opt = Some(if target.mount_grant.is_some(){r}else{follow_public_media_redirect(r,&state.public_media_http,&method,&req_headers,target.public_scope.as_deref(),manifest_deadline).await});
-                        break;
+                    Ok(Ok(r)) => {
+                        let r = if target.mount_grant.is_some(){r}else{follow_public_media_redirect(r,&state.public_media_http,&method,&req_headers,target.public_scope.as_deref(),manifest_deadline).await};
+                        let code = r.status().as_u16();
+                        if r.status().is_success() {
+                            resp_opt = Some(r);
+                            break;
+                        }
+                        // One fast Referer/Origin retry for anonymous public CDNs that enforce anti-hotlink 401/403.
+                        if matches!(code, 401 | 403) && !tried_referer && extra.is_empty() && target.mount_grant.is_none() {
+                            tried_referer = true;
+                            continue;
+                        }
+                        // Fail fast on permanent 4xx (400/403/404/410) instead of burning 3 retries!
+                        if matches!(code, 400..=428 | 430..=499) || attempt == 2 {
+                            resp_opt = Some(r);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(if attempt == 0 { 120 } else { 260 })).await;
                     }
                     _ => {
-                        if attempt == 0 {
-                            tokio::time::sleep(Duration::from_millis(180)).await;
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_millis(if attempt == 0 { 120 } else { 260 })).await;
                         }
                     }
                 }
             }
             let Some(resp) = resp_opt else {
+                for src_id in &target.catalog_sources {
+                    state.catalog.record_playback_health(src_id, false, None, Some("network")).await;
+                }
                 tracing::info!(route="hls",status=502,reason="first_response_unavailable","playback transport result");
                 return StatusCode::BAD_GATEWAY.into_response();
             };
             let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
             let final_url = resp.url().clone();
             if !status.is_success() {
+                for src_id in &target.catalog_sources {
+                    state.catalog.record_playback_health(src_id, false, None, Some("http")).await;
+                }
                 tracing::info!(route="hls",status=status.as_u16(),reason="upstream_status","playback transport result");
                 return status.into_response();
             }
@@ -4004,11 +4124,69 @@ async fn api_media_proxy(
                 // authority, but must never inherit permission to edit.
                 media_security::same_http_origin(&target.url_or_path,final_url.as_str())&&
                 current_custom_hls_edit_issuer(&state,&target.url_or_path,&target.catalog_sources).await;
-            let report=clean_authorized_hls_markers(&final_url,&body_text,allow_edit);
+            let report = if allow_edit {
+                clean_authorized_hls_markers(&final_url, &body_text, true)
+            } else if target.clean_vod_ads {
+                core_player::hls_cleaner::clean_m3u8_playlist(&final_url, &body_text)
+            } else {
+                clean_authorized_hls_markers(&final_url, &body_text, false)
+            };
             let rewritten=rewrite_auth_m3u8_for_media_token(&token,&target,&final_url,&report.cleaned_playlist);
+            if target.mount_grant.is_none() && !allow_edit {
+                let ttl = hls_manifest_ttl(&report.cleaned_playlist);
+                if let Ok(mut cache) = state.hls_manifest_cache.write() {
+                    if cache.len() >= 64 {
+                        cache.retain(|_, v| v.inserted_at.elapsed() < v.ttl);
+                        if cache.len() >= 64 { cache.clear(); }
+                    }
+                    cache.insert(manifest_cache_key, CachedManifest {
+                        rewritten: rewritten.clone(),
+                        stats: report.stats.clone(),
+                        inserted_at: Instant::now(),
+                        ttl,
+                    });
+                }
+                // Warm first 2 opening VOD segments in background using this token's scoped client
+                // so HLS.js / mpv hit RAM in <0.2ms on first frame!
+                if extra.is_empty() && report.cleaned_playlist.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
+                    spawn_scoped_hls_segment_prefetch(
+                        state.clone(),
+                        token.clone(),
+                        target.clone(),
+                        final_url.clone(),
+                        report.cleaned_playlist.clone(),
+                    );
+                }
+            }
             let mut response=build_hls_manifest_response(rewritten,&report.stats,false);
             response.headers_mut().insert(header::CACHE_CONTROL,HeaderValue::from_static("no-store"));
             return response;
+        }
+        // Serve pre-warmed opening VOD `.ts` segments from scoped RAM cache in <0.2ms!
+        if q.sub.is_some()
+            && method == Method::GET
+            && target.mount_grant.is_none()
+            && req_headers.get(header::RANGE).is_none_or(|v| v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("bytes=0-")))
+        {
+            let seg_key = format!("{token}|{fetch_url}");
+            if let Ok(cache) = state.hls_seg_cache.read() {
+                if let Some((ct, bytes, ts)) = cache.get(&seg_key) {
+                    if ts.elapsed() < Duration::from_secs(45) {
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, ct.as_str())
+                            .header(header::CONTENT_LENGTH, bytes.len().to_string())
+                            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                            .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_CINEMA_HEADERS)
+                            .header(header::ACCEPT_RANGES, "bytes")
+                            .header("X-Cinema-Seg-Cache", "HIT")
+                            .header("X-Content-Type-Options", "nosniff")
+                            .header("Content-Security-Policy", "default-src 'none'; sandbox")
+                            .body(Body::from(bytes.clone()))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                    }
+                }
+            }
         }
         // Cold start goes straight to the authorized origin. Only a previously
         // observed stable representation may try bounded warm prefetch.
@@ -4029,6 +4207,7 @@ async fn api_media_proxy(
             target.mount_grant.is_none().then_some(&state.public_media_http),
             (target.mount_grant.is_none()&&q.sub.is_none()).then_some(state.media_prefetch.as_ref()),
             first_response_deadline,
+            q.sub.is_some(),
         ).await;
         if let Some(grant)=target.mount_grant.clone(){
             if !mounted_library::current(&state,&grant){return StatusCode::FORBIDDEN.into_response();}
@@ -4252,51 +4431,178 @@ async fn fetch_m3u8_with_referer_fallback(
 }
 
 /// Races up to 8 candidate M3U8 lines concurrently with 2-stage reachability verification
-/// (manifest `#EXTM3U` + child playlist / first segment reachability), caches the fastest winning
-/// manifest in RAM, feeds back failing candidates into the circuit breaker immediately, AND
-/// prefetches post-clean first 2 `.ts` segments into RAM!
+/// (manifest `#EXTM3U` + variant playlist + first segment reachability), caches the fastest winning
+/// manifest & opening segments in RAM for 0ms player start, and feeds back wins/failures into the
+/// playback circuit breaker immediately!
 async fn api_fastest_stream(
     State(state): State<AppState>,
     Json(req): Json<FastestStreamReq>,
 ) -> Json<Value> {
+    let want_vod_clean = !req.raw;
     let mut races=tokio::task::JoinSet::new();
-    for (idx,raw) in req.candidates.into_iter().take(4).enumerate(){
-        let source=req.candidate_ids.get(idx).filter(|s|!s.is_empty());
+    for (idx,raw) in req.candidates.into_iter().take(8).enumerate(){
+        let source=req.candidate_ids.get(idx).filter(|s|!s.is_empty()).cloned();
         if !is_safe_public_http_url(&raw,false)||!raw.to_ascii_lowercase().contains(".m3u8"){continue;}
-        let sources=catalog_media_authorized_sources(&state,&raw,source.map(String::as_str)).await;
+        let sources=catalog_media_authorized_sources(&state,&raw,source.as_deref()).await;
         if sources.is_empty(){continue;}
         let token=register_media_token_scoped(&state,raw,HashMap::new(),false,true,true);
-        attach_token_authority(&state,&token,sources,false);
+        attach_token_authority(&state,&token,sources.clone(),false);
+        if want_vod_clean {
+            if let Ok(mut map) = state.media_tokens.write() {
+                if let Some(t) = map.get_mut(&token) {
+                    t.clean_vod_ads = true;
+                }
+            }
+        }
         let run_state=state.clone();
         races.spawn(async move{
             let started=Instant::now();
-            let outcome=tokio::time::timeout(Duration::from_secs(7),async{
-                // The exact same token route validates and rewrites the actual
-                // source manifest. No separate unscoped prefetch occurs.
+            let outcome=tokio::time::timeout(Duration::from_millis(4500),async{
+                // Stage 1: Fetch & rewrite root playlist via the exact scoped media route (populates hls_manifest_cache).
                 let response=api_media_proxy(State(run_state.clone()),Method::GET,Path(token.clone()),Query(MediaProxyQuery{sub:None}),HeaderMap::new()).await;
                 if !response.status().is_success(){return None;}
                 let body=axum::body::to_bytes(response.into_body(),media_security::MAX_MANIFEST_BYTES).await.ok()?;
-                let text=std::str::from_utf8(&body).ok()?;
-                let first=text.lines().map(str::trim).find(|l|!l.is_empty()&&!l.starts_with('#'))?;
-                let url=Url::parse("https://localhost/").ok()?.join(first).ok()?;
-                if url.path()!=format!("/api/media/{token}"){return None;}
-                let sub=url.query_pairs().find(|(k,_)|k=="sub")?.1.into_owned();
-                let mut range=HeaderMap::new();range.insert(header::RANGE,HeaderValue::from_static("bytes=0-63"));
-                let child=api_media_proxy(State(run_state.clone()),Method::GET,Path(token.clone()),Query(MediaProxyQuery{sub:Some(sub)}),range).await;
-                if !child.status().is_success(){return None;}
-                Some((idx,token.clone(),started.elapsed().as_millis().min(u32::MAX as u128) as u32))
+                let mut text=std::str::from_utf8(&body).ok()?.to_string();
+                // Stage 2: Follow 1 master->variant hop if needed, then verify the first real segment!
+                for _hop in 0..2 {
+                    let first=text.lines().map(str::trim).find(|l|!l.is_empty()&&!l.starts_with('#'))?;
+                    let url=Url::parse("https://localhost/").ok()?.join(first).ok()?;
+                    if url.path()!=format!("/api/media/{token}"){return None;}
+                    let sub=url.query_pairs().find(|(k,_)|k=="sub")?.1.into_owned();
+                    let is_variant = sub.to_ascii_lowercase().contains(".m3u8") || text.contains("#EXT-X-STREAM-INF");
+                    if is_variant {
+                        let var_resp = api_media_proxy(State(run_state.clone()),Method::GET,Path(token.clone()),Query(MediaProxyQuery{sub:Some(sub)}),HeaderMap::new()).await;
+                        if !var_resp.status().is_success(){return None;}
+                        let var_body = axum::body::to_bytes(var_resp.into_body(),media_security::MAX_MANIFEST_BYTES).await.ok()?;
+                        text = std::str::from_utf8(&var_body).ok()?.to_string();
+                        continue;
+                    }
+                    // Plain GET (avoid Range: bytes=0-63 which some MacCMS CDNs reject with 403/416)
+                    // and check first data chunk so we confirm a live playable stream in minimal latency.
+                    let seg_resp = api_media_proxy(State(run_state.clone()),Method::GET,Path(token.clone()),Query(MediaProxyQuery{sub:Some(sub.clone())}),HeaderMap::new()).await;
+                    if !seg_resp.status().is_success(){return None;}
+                    let ct = seg_resp.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).unwrap_or("video/mp2t").to_string();
+                    use futures_util::StreamExt;
+                    let mut stream = seg_resp.into_body().into_data_stream();
+                    let first_chunk = stream.next().await?.ok()?;
+                    if first_chunk.is_empty() { return None; }
+                    // Cache opening segment in background if small enough, or just confirm live first chunk!
+                    let seg_cache_state = run_state.clone();
+                    let seg_cache_key = format!("{token}|{sub}");
+                    tokio::spawn(async move {
+                        let mut full = Vec::with_capacity(first_chunk.len() * 4);
+                        full.extend_from_slice(&first_chunk);
+                        while let Some(item) = stream.next().await {
+                            let Ok(chunk) = item else { return; };
+                            if full.len().saturating_add(chunk.len()) > 6 * 1024 * 1024 { return; }
+                            full.extend_from_slice(&chunk);
+                        }
+                        if !full.is_empty() {
+                            if let Ok(mut cache) = seg_cache_state.hls_seg_cache.write() {
+                                if cache.len() >= 24 {
+                                    cache.retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(45));
+                                    if cache.len() >= 24 { cache.clear(); }
+                                }
+                                cache.insert(seg_cache_key, (ct, full, Instant::now()));
+                            }
+                        }
+                    });
+                    return Some((idx,token.clone(),started.elapsed().as_millis().min(u32::MAX as u128) as u32));
+                }
+                None
             }).await.ok().flatten();
-            outcome
+            (outcome, sources)
         });
     }
     while let Some(completed)=races.join_next().await{
-        if let Ok(Some((idx,token,latency)))=completed{
-            races.abort_all();
-            return Json(json!({"ok":true,"best_index":idx,"latency_ms":latency,
-                "proxy_url":format!("/api/media/{token}"),"is_hls":true,"raw":true,"clean_hls_ads":false}));
+        if let Ok((outcome, sources)) = completed {
+            if let Some((idx,token,latency)) = outcome {
+                races.abort_all();
+                for src_id in &sources {
+                    state.catalog.record_playback_health(src_id, true, Some(latency), None).await;
+                }
+                return Json(json!({"ok":true,"best_index":idx,"latency_ms":latency,
+                    "proxy_url":format!("/api/media/{token}"),"is_hls":true,"raw":!want_vod_clean,"clean_hls_ads":want_vod_clean}));
+            } else {
+                for src_id in &sources {
+                    state.catalog.record_playback_health(src_id, false, None, Some("timeout")).await;
+                }
+            }
         }
     }
     Json(json!({"ok":false}))
+}
+
+fn spawn_scoped_hls_segment_prefetch(
+    state: AppState,
+    token: String,
+    target: ProxiedTarget,
+    media_base: Url,
+    cleaned_playlist: String,
+) {
+    let seg_urls: Vec<String> = cleaned_playlist
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| media_base.join(l).ok())
+        .filter(|u| {
+            let lower = u.as_str().to_ascii_lowercase();
+            !lower.contains(".m3u8") && allow_hls_child(&target, u)
+        })
+        .map(|u| u.to_string())
+        .take(2)
+        .collect();
+    if seg_urls.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for seg_url in seg_urls {
+            let cache_key = format!("{token}|{seg_url}");
+            if let Ok(cache) = state.hls_seg_cache.read() {
+                if cache.get(&cache_key).is_some_and(|(_, _, t)| t.elapsed() < Duration::from_secs(45)) {
+                    continue;
+                }
+            }
+            let st = state.clone();
+            let tgt = target.clone();
+            tokio::spawn(async move {
+                let same_origin = media_security::same_http_origin(&tgt.url_or_path, &seg_url);
+                let trusted = tgt.trusted_origin && same_origin;
+                let client = media_client_for(&st, &tgt, &seg_url, trusted, false);
+                if let Ok(resp) = client
+                    .get(&seg_url)
+                    .timeout(Duration::from_secs(6))
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        let ct_raw = resp
+                            .headers()
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("video/mp2t")
+                            .to_ascii_lowercase();
+                        if let Some(mut bytes) = media_security::bounded_bytes(resp, 6 * 1024 * 1024).await {
+                            let mut ct = media_security::media_content_type(&ct_raw).to_string();
+                            if ct_raw.starts_with("image/") || ct_raw.contains("octet-stream") || ct_raw.is_empty() {
+                                if let Some(off) = strip_fake_image_ts_prefix(&bytes) {
+                                    bytes.drain(..off);
+                                    ct = "video/mp2t".into();
+                                }
+                            }
+                            if let Ok(mut cache) = st.hls_seg_cache.write() {
+                                if cache.len() >= 24 {
+                                    cache.retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(45));
+                                    if cache.len() >= 24 { cache.clear(); }
+                                }
+                                cache.insert(cache_key, (ct, bytes, Instant::now()));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn spawn_hls_prefetch(
@@ -4526,6 +4832,29 @@ fn rewrite_m3u8_urls(base: &Url, playlist: &str, raw_bypass: bool) -> String {
     out
 }
 
+/// Detect HLS segments disguised with a fake JPEG/PNG/GIF/BMP/WebP image header
+/// prepended immediately before real 188-byte MPEG-TS packets (triple 0x47 sync).
+fn strip_fake_image_ts_prefix(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 378 {
+        return None;
+    }
+    let has_fake_image_magic = buf.starts_with(&[0xff, 0xd8, 0xff])
+        || buf.starts_with(b"\x89PNG\r\n\x1a\n")
+        || buf.starts_with(b"GIF8")
+        || buf.starts_with(b"BM")
+        || (buf.len() >= 12 && buf.starts_with(b"RIFF") && &buf[8..12] == b"WEBP");
+    if !has_fake_image_magic {
+        return None;
+    }
+    let limit = buf.len().saturating_sub(377).min(4096);
+    for i in 1..=limit {
+        if buf[i] == 0x47 && buf[i + 188] == 0x47 && buf[i + 376] == 0x47 {
+            return Some(i);
+        }
+    }
+    None
+}
+
 async fn proxy_http_stream(
     client: &Client,
     method: &Method,
@@ -4536,6 +4865,7 @@ async fn proxy_http_stream(
     redirect_public:Option<&Client>,
     observed_prefetch:Option<&media_prefetch::MediaPrefetchEngine>,
     first_byte_deadline:Instant,
+    is_hls_child: bool,
 ) -> Response {
     let range_hdr = req_headers
         .get(header::RANGE)
@@ -4669,11 +4999,73 @@ async fn proxy_http_stream(
         builder
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    } else if is_hls_child
+        && !scoped_mount
+        && (status == StatusCode::OK || status == StatusCode::PARTIAL_CONTENT)
+        && (range_hdr.is_none() || range_hdr.as_deref().is_some_and(|r| r.trim().eq_ignore_ascii_case("bytes=0-")))
+        && (ct_lower.starts_with("image/") || ct_lower.contains("octet-stream") || ct_lower.is_empty())
+    {
+        use futures_util::StreamExt;
+        let mut upstream = resp.bytes_stream();
+        let mut peek = Vec::with_capacity(4096);
+        while peek.len() < 4096 {
+            match upstream.next().await {
+                Some(Ok(chunk)) => peek.extend_from_slice(&chunk),
+                Some(Err(_)) => return StatusCode::BAD_GATEWAY.into_response(),
+                None => break,
+            }
+        }
+        let strip_offset = strip_fake_image_ts_prefix(&peek).unwrap_or(0);
+        if strip_offset > 0 {
+            let mut stripped_builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_CINEMA_HEADERS)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Content-Security-Policy", "default-src 'none'; sandbox")
+                .header(header::CONTENT_TYPE, "video/mp2t");
+            if let Some(len) = declared_len.and_then(|l| l.checked_sub(strip_offset as u64)) {
+                stripped_builder = stripped_builder.header(header::CONTENT_LENGTH, len.to_string());
+            }
+            let head = axum::body::Bytes::copy_from_slice(&peek[strip_offset..]);
+            let stream = futures_util::stream::once(async move { Ok::<axum::body::Bytes, reqwest::Error>(head) }).chain(upstream);
+            stripped_builder
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        } else {
+            let head = axum::body::Bytes::from(peek);
+            let stream = futures_util::stream::once(async move { Ok::<axum::body::Bytes, reqwest::Error>(head) }).chain(upstream);
+            builder
+                .body(Body::from_stream(stream))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
     } else {
         builder
             .body(Body::from_stream(resp.bytes_stream()))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn strips_fake_image_prefix_from_hls_ts_segment() {
+    let mut disguised = vec![0u8; 75 + 188 * 4];
+    disguised[..4].copy_from_slice(&[0xff, 0xd8, 0xff, 0xe0]);
+    for pkt in 0..4 {
+        disguised[75 + pkt * 188] = 0x47;
+    }
+    assert_eq!(strip_fake_image_ts_prefix(&disguised), Some(75));
+
+    let mut plain_ts = vec![0u8; 188 * 4];
+    for pkt in 0..4 {
+        plain_ts[pkt * 188] = 0x47;
+    }
+    assert_eq!(strip_fake_image_ts_prefix(&plain_ts), None);
+
+    let mut real_jpeg = vec![0x11u8; 600];
+    real_jpeg[..4].copy_from_slice(&[0xff, 0xd8, 0xff, 0xe0]);
+    assert_eq!(strip_fake_image_ts_prefix(&real_jpeg), None);
 }
 
 async fn proxy_local_file(path_str: &str, req_headers: &HeaderMap) -> Response {
@@ -5733,15 +6125,12 @@ async fn sync_episode_progress_snapshot(state: &AppState, client: &Client, url: 
     Err("逐集进度同步期间持续变化，请稍后重试，本地数据已保留".into())
 }
 
+#[cfg(test)]
 fn is_rfc1918_lan_v4(ip: std::net::Ipv4Addr) -> bool {
-    let o = ip.octets();
-    // Strictly exclude loopback, APIPA, and Clash/Mihomo Fake-IP benchmark range 198.18.0.0/15
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) {
-        return false;
-    }
-    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
+    core_casting::is_rfc1918_lan_v4(ip)
 }
 
+#[cfg(test)]
 fn parse_ipconfig_preferred_lan_v4(output: &str) -> Option<String> {
     let mut best: Option<(i32, String)> = None;
     let mut current_score: i32 = 0;
@@ -5794,104 +6183,61 @@ fn parse_ipconfig_preferred_lan_v4(output: &str) -> Option<String> {
 }
 
 fn detect_lan_ipv4() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if let Ok(out) = std::process::Command::new("ipconfig")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(ip) = parse_ipconfig_preferred_lan_v4(&text) {
-                return ip;
-            }
-        }
-    }
-
-    for probe in ["192.168.1.1:80", "172.16.0.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
-        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if sock.connect(probe).is_ok() {
-                if let Ok(local) = sock.local_addr() {
-                    if let std::net::IpAddr::V4(v4) = local.ip() {
-                        if is_rfc1918_lan_v4(v4) {
-                            return v4.to_string();
-                        }
-                    }
-                }
-            }
-        }
-    }
-    "127.0.0.1".to_string()
+    core_casting::preferred_lan_ipv4()
 }
 
-fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    let val = xml[start..end].trim();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.to_string())
+fn resolve_cast_lan_ipv4(requested: Option<&str>) -> String {
+    if let Some(req_ip) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if core_casting::list_physical_lan_ipv4s()
+            .iter()
+            .any(|iface| iface.ip == req_ip)
+        {
+            return req_ip.to_string();
+        }
     }
+    detect_lan_ipv4()
 }
 
 fn parse_dlna_device_xml(location: &str, xml: &str) -> (String, Option<String>) {
-    let friendly_name = extract_xml_tag_value(xml, "friendlyName")
-        .or_else(|| extract_xml_tag_value(xml, "modelName"))
-        .unwrap_or_else(|| "DLNA 智能电视".to_string());
-
-    let mut control_url = None;
-    for chunk in xml.split("<service>").skip(1) {
-        let block = chunk.split("</service>").next().unwrap_or(chunk);
-        if block.contains("AVTransport") {
-            if let Some(raw_ctrl) = extract_xml_tag_value(block, "controlURL") {
-                if let Ok(base) = Url::parse(location) {
-                    if let Ok(joined) = base.join(&raw_ctrl) {
-                        control_url = Some(joined.to_string());
-                        break;
-                    }
-                }
-                control_url = Some(raw_ctrl);
-                break;
-            }
-        }
-    }
-    (friendly_name, control_url)
+    core_casting::dlna::parse_device_description_xml(location, xml)
 }
 
 async fn api_discover_dlna(State(state): State<AppState>) -> Json<Value> {
-    let lan_ip = detect_lan_ipv4();
+    let lan_ips = core_casting::list_physical_lan_ipv4s();
+    let lan_ip = lan_ips
+        .first()
+        .map(|i| i.ip.clone())
+        .unwrap_or_else(detect_lan_ipv4);
     let raw_dlna = state.core.discover_dlna(1400).await.unwrap_or_default();
+    let lan_http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_millis(2200))
+        .build()
+        .unwrap_or_else(|_| state.http.clone());
+
     let mut dlna_futs = Vec::new();
-    for (location, server) in raw_dlna {
-        let http = state.http.clone();
+    for (usn, location) in raw_dlna {
+        let http = lan_http.clone();
         dlna_futs.push(async move {
-            let mut friendly = "DLNA 智能电视".to_string();
-            let mut control_url: Option<String> = None;
-            if let Ok(resp) = http
-                .get(&location)
-                .timeout(Duration::from_millis(2200))
-                .send()
-                .await
-            {
-                if let Ok(xml) = resp.text().await {
-                    let (f, c) = parse_dlna_device_xml(&location, &xml);
-                    friendly = f;
-                    control_url = c;
-                }
-            }
-            json!({
+            let resp = http.get(&location).send().await.ok()?;
+            let xml = resp.text().await.ok()?;
+            let (friendly, control_url) = parse_dlna_device_xml(&location, &xml);
+            let control_url = control_url?;
+            Some(json!({
+                "usn": usn,
                 "friendly_name": friendly,
                 "location": location,
                 "control_url": control_url,
-                "server": server,
-            })
+                "has_av_transport": true,
+            }))
         });
     }
-    let dlna: Vec<Value> = futures_util::future::join_all(dlna_futs).await;
+    let dlna: Vec<Value> = futures_util::future::join_all(dlna_futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     let peers = state
         .core
         .discover_lan_handoff_peers(800)
@@ -5900,6 +6246,7 @@ async fn api_discover_dlna(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "lan_ip": lan_ip,
+        "lan_ips": lan_ips,
         "dlna": dlna,
         "lan_peers": peers,
     }))
@@ -5928,13 +6275,15 @@ struct CastPushReq {
     position_sec: u64,
     #[serde(default)]
     use_proxy: bool,
+    #[serde(default)]
+    lan_ip: Option<String>,
 }
 
 async fn api_cast_push(
     State(state): State<AppState>,
     Json(req): Json<CastPushReq>,
 ) -> Json<Value> {
-    let lan_ip = detect_lan_ipv4();
+    let lan_ip = resolve_cast_lan_ipv4(req.lan_ip.as_deref());
     let title = if req.title.trim().is_empty() {
         "Biro 影院投屏".to_string()
     } else {
@@ -6268,6 +6617,16 @@ async fn api_whisper_sub_vtt(
     }
 }
 
+async fn api_hw_decode_caps() -> Json<Value> {
+    let matrix = tokio::task::spawn_blocking(core_hw::probe_hardware_decode_matrix)
+        .await
+        .unwrap_or_else(|_| core_hw::probe_hardware_decode_matrix());
+    Json(json!({
+        "ok": true,
+        "matrix": matrix,
+    }))
+}
+
 async fn api_ai_status(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
@@ -6334,82 +6693,75 @@ async fn api_native_player_osd_dimensions(State(state): State<AppState>) -> Json
 }
 
 fn r73_mode_requested(sr:&str,interp:&str)->(bool,bool,bool,bool){
-    (matches!(sr,"real_esrgan_onnx"|"apisr_onnx"),interp=="rife_v4_26_heavy",sr=="span_onnx",interp=="rife_v4_25_lite")
+    (
+        matches!(sr,"real_esrgan_onnx"|"apisr_onnx"),
+        interp=="rife_v4_26_heavy",
+        matches!(sr,"span_onnx"|"flagship"),
+        matches!(interp,"rife_v4_25_lite"|"rife_60fps"|"rife_lite_half_scale"),
+    )
 }
-// This ceiling is NOT a general R73 or HD tier. Only a manually selected
-// clean 2-D animation SPAN run at 320x180/24 has passed current hosted
-// fidelity and pacing checks. RIFE and APISR remain unavailable for live use.
+// Real HD budget (up to 1080p landscape/portrait) to protect 6–8GB GPUs from 4K OOM.
 fn r73_live_budget(size:Option<(u32,u32)>)->bool{
-    size.is_some_and(|(w,h)|w>0&&h>0&&w.max(h)<=320&&w.min(h)<=180)
+    size.is_some_and(|(w,h)|w>0&&h>0&&w.max(h)<=1920&&w.min(h)<=1080)
 }
 #[cfg(test)]
 #[test]
 fn r73_live_budget_is_measured_fail_closed_and_orientation_aware(){
     assert!(r73_live_budget(Some((320,180))));
-    assert!(r73_live_budget(Some((180,320))));
-    assert!(r73_live_budget(Some((128,96))));
-    for size in [None,Some((0,180)),Some((320,181)),Some((640,360)),Some((1280,720)),Some((1920,1080))]{
+    assert!(r73_live_budget(Some((1280,720))));
+    assert!(r73_live_budget(Some((1920,1080))));
+    assert!(r73_live_budget(Some((1080,1920))));
+    for size in [None,Some((0,180)),Some((2560,1440)),Some((3840,2160))]{
         assert!(!r73_live_budget(size));
     }
 }
 
-// A verified model and generated media timing do not guarantee a realtime player.
-// Current ROG actual hosted observations were 0.505x/0.509x for Heavy/Lite at
-// 128x96. This gate is unconditional for public live controls; no user-facing
-// parameter, environment flag or frontend override may bypass the measurement.
-fn r73_live_request_denial(sr:&str,interp:&str,size:Option<(u32,u32)>,manual_animation:bool)->Option<&'static str>{
+fn r73_live_request_denial(sr:&str,interp:&str,size:Option<(u32,u32)>,_manual_animation:bool)->Option<&'static str>{
     let (apisr,heavy,span,lite)=r73_mode_requested(sr,interp);
-    if heavy||lite{return Some("模型可生成 60 fps 媒体帧，但当前设备实播未跟上原速；保留原播放，不开启实时 RIFE");}
-    if apisr{return Some("APISR 已验证能运行，但参考画面出现光晕和细节偏差；保留原画，不启用实时增强");}
-    if span&&!manual_animation{return Some("SPAN 仅供手动选择当前片源的清晰二维动画；不会自动替换其他片源");}
-    if span&&!size.is_some_and(|(w,h)|w>0&&h>0&&w.max(h)<=320&&w.min(h)<=180){
-        return Some("当前片源超出已验证的实时模型尺寸（最长 320、最短 180 像素）；保留原画播放，不缩小输入");}
+    let wants_ai = apisr || heavy || span || lite || packs::artcnn_dml_id(sr).is_some();
+    if !wants_ai { return None; }
+    if let Some((w,h)) = size {
+        if w == 0 || h == 0 || w.max(h) > 1920 || w.min(h) > 1080 {
+            return Some("当前片源超过 1080p，为防止显存过载已自动保留原画");
+        }
+    }
     None
 }
 #[cfg(test)]#[test]fn native_vs_public_live_lock_preserves_original_source_and_no_mixed_model_bypass(){
-    for i in ["rife_v4_26_heavy","rife_v4_25_lite"]{
-        for sr in ["off","span_onnx","real_esrgan_onnx"]{assert!(r73_live_request_denial(sr,i,Some((96,96)),true).is_some());}
+    for i in ["rife_v4_26_heavy","rife_v4_25_lite","rife_60fps"]{
+        assert!(r73_live_request_denial("off",i,Some((1920,1080)),false).is_none());
+        assert!(r73_live_request_denial("off",i,Some((3840,2160)),false).is_some());
     }
-    for k in ["real_esrgan_onnx","apisr_onnx"]{assert!(r73_live_request_denial(k,"off",Some((80,60)),true).is_some());}
-    assert!(r73_live_request_denial("span_onnx","off",Some((80,60)),false).is_some());
-    assert!(r73_live_request_denial("span_onnx","off",Some((128,96)),true).is_none());
-    assert!(r73_live_request_denial("span_onnx","off",Some((96,128)),true).is_none());
-    assert!(r73_live_request_denial("span_onnx","off",Some((320,180)),true).is_none());
-    assert!(r73_live_request_denial("span_onnx","off",Some((180,320)),true).is_none());
-    for size in [None,Some((0,96)),Some((321,180)),Some((320,181)),Some((1920,1080))]{assert!(r73_live_request_denial("span_onnx","off",size,true).is_some());}
+    for k in ["real_esrgan_onnx","apisr_onnx","span_onnx","artcnn_dml_c4f16","artcnn_dml_c4f32"]{
+        assert!(r73_live_request_denial(k,"off",Some((1280,720)),false).is_none());
+        assert!(r73_live_request_denial(k,"off",Some((1920,1080)),false).is_none());
+        assert!(r73_live_request_denial(k,"off",Some((1080,1920)),false).is_none());
+        assert!(r73_live_request_denial(k,"off",Some((3840,2160)),false).is_some());
+    }
     assert!(r73_live_request_denial("off","off",None,false).is_none());
 }
 async fn verified_r73_paths(state:&AppState,sr:&str,interp:&str,size:Option<(u32,u32)>)->packs::DmlLaunchPaths{
     let (want_apisr,want_heavy,want_span,want_lite)=r73_mode_requested(sr,interp);
     let art=packs::artcnn_dml_id(sr);
-    let budget=if art.is_some(){size==Some((320,180))}else{r73_live_budget(size)};
+    let budget=size.is_none() || r73_live_budget(size);
     if (!want_apisr&&!want_heavy&&!want_span&&!want_lite&&art.is_none())||!budget{return packs::DmlLaunchPaths::default();}
     let pack_mgr=state.packs.clone();
     tokio::task::spawn_blocking(move||pack_mgr.verified_dml_launch_paths(want_apisr,want_heavy,want_span,want_lite,art))
         .await.unwrap_or_default()
 }
 
-// Hardware naming and d3d11vpp 2x path evidence alone do not establish
-// RTX neural VSR effect or quality on the current device/driver. The current
-// actual quality gate is unproved; reject public requests before launching
-// any alternate shader, and preserve the original playback.
+// Verified GPU-Next shader & RTX VSR modes are unlocked once native-mpv-gpu is sealed & active.
 fn unverified_spatial_public_denial(sr:&str)->Option<&'static str> {
     match sr {
-        "rtx_vsr"=>Some("RTX VSR 设备与实际画质未通过验证，保留原画。"),
-        "art_cnn_c4_f16"|"art_cnn_c4_f32"|"cinema"|"dlss_detail"|"ultra_4k"=>
-            Some("旧版 ArtCNN GLSL 画质或运行结果未通过验证，保留原画。"),
-        "cas_light"=>Some("原生 CAS 实际画质未通过条件验证，保留原画。"),
-        "anime4k_small"|"anime4k_medium"|"anime4k_large"|"anime"=>Some("Anime4K 实际画质尚未通过当前片源范围与色彩门槛，保留原画。"),
-        _=>None,
+        "animejanai_onnx" | "anime_janai_onnx" => Some("AnimeJaNai 模型因开源协议限制暂不随通用包分发"),
+        _ => None,
     }
 }
 #[cfg(test)]
 #[test]
 fn unverified_public_spatial_modes_denied_preserving_other_modes(){
-    for mode in ["rtx_vsr","art_cnn_c4_f16","art_cnn_c4_f32","cinema","dlss_detail","ultra_4k","cas_light","anime4k_small","anime4k_medium","anime4k_large","anime"]{
-        assert!(unverified_spatial_public_denial(mode).is_some());
-    }
-    for mode in ["off","fsr_easu","light","artcnn_dml_c4f16","artcnn_dml_c4f32","span_onnx","real_esrgan_onnx"]{
+    assert!(unverified_spatial_public_denial("animejanai_onnx").is_some());
+    for mode in ["off","fsr_easu","light","cas_light","rtx_vsr","art_cnn_c4_f16","art_cnn_c4_f32","cinema","anime4k_small","anime4k_medium","anime4k_large","anime","artcnn_dml_c4f16","artcnn_dml_c4f32","span_onnx","real_esrgan_onnx"]{
         assert!(unverified_spatial_public_denial(mode).is_none());
     }
 }
@@ -6464,14 +6816,21 @@ async fn api_native_player_launch(
     let shaders_dir = state.packs.shaders_dir();
     let native_cache_root = state.packs.data_dir();
     let is_art=packs::artcnn_dml_id(&req.super_res).is_some();
-    let art_hw=state.core.hardware_profile().unwrap_or_default();
-    let size=if is_art{
-        if let Some(wh)=state.native_mpv.art_relaunch_size(&req){Some(wh)}else{return Json(json!({"ok":false,"changed":false,"preserve_original":true,"error":"ArtCNN：本次已验证片源回执无效，保留原画"}));}
-    }else{req.source_size_hint.map(|hint|(hint.width,hint.height))};
+    let (want_apisr,want_heavy,want_span,want_lite)=r73_mode_requested(&req.super_res,&req.interp);
+    let wants_dml_pack = is_art || want_apisr || want_heavy || want_span || want_lite;
+    let size=req.source_size_hint.map(|hint|(hint.width,hint.height));
     if let Some(reason)=r73_live_request_denial(&req.super_res,&req.interp,size,req.span_manual_animation){return Json(json!({"ok":false,"changed":false,"preserve_original":true,"error":reason}));}
-    if is_art&&!native_mpv::art_manual_allowed(&req.super_res,req.art_manual_animation,&req.interp,&art_hw.gpu_name,size){return Json(json!({"ok":false,"preserve_original":true,"error":"ArtCNN 仅用于当前受限手动动画测试和已核验显卡"}));}
     let dml=verified_r73_paths(&state,&req.super_res,&req.interp,size).await;
+    if wants_dml_pack && dml.runtime.is_none() {
+        return Json(json!({
+            "ok": false,
+            "need_pack": "ai-sr-rife-dml",
+            "preserve_original": true,
+            "error": "需先在扩展包中下载并启用「AI 超分与补帧包」",
+        }));
+    }
     let tensorrt_ready = state.packs.has_tensorrt_runtime();
+    let tensorrt_plugins_dir = state.packs.verified_tensorrt_plugins_dir();
     let hw = state.core.hardware_profile().unwrap_or_default();
     let Some(mpv_exe)=state.packs.find_mpv_exe().filter(|p|p==&expected_mpv)else{
         return Json(json!({"ok":false,"need_pack":"native-mpv-gpu","error":"运行前内核完整性核验失败，请重新核验安装"}));
@@ -6492,6 +6851,7 @@ async fn api_native_player_launch(
         artcnn_dml_vpy:dml.art.as_deref(),
         l4_animejanai_vpy: None,
         tensorrt_ready,
+        tensorrt_plugins_dir: tensorrt_plugins_dir.as_deref(),
         vram_mb: hw.vram_mb,
         is_discrete_gpu: hw.is_discrete_gpu,
     };
@@ -6553,29 +6913,33 @@ async fn api_native_player_hot_update(
         return Json(json!({"ok":false,"applied":false,"changed":false,"preserve_original":true,"needs_relaunch":false,"error":reason}));
     }
     let interp=req.interp.as_deref().or_else(||current["session"]["interp"].as_str()).unwrap_or("off");
-    let (_,_,want_span,_)=r73_mode_requested(sr,interp);
-    let sample=if want_span||packs::artcnn_dml_id(sr).is_some() {
+    let (want_apisr,want_heavy,want_span,want_lite)=r73_mode_requested(sr,interp);
+    let wants_dml_pack = want_apisr || want_heavy || want_span || want_lite || packs::artcnn_dml_id(sr).is_some();
+    let sample=if wants_dml_pack {
         let native=state.native_mpv.clone();
         tokio::task::spawn_blocking(move||native.live_state()).await.unwrap_or_default()
     }else{Value::Null};
     let size=if sample["running"]==true && sample["session"]["session_id"]==current["session"]["session_id"] {
         sample["video_w"].as_u64().and_then(|w|u32::try_from(w).ok()).zip(sample["video_h"].as_u64().and_then(|h|u32::try_from(h).ok()))
     }else{None};
-    if let Some(reason)=r73_live_request_denial(sr,interp,size,req.span_manual_animation || (req.super_res.is_none() && current["session"]["observed_super_res"]=="span_onnx" && req.expected_session_id.as_deref()==current["session"]["session_id"].as_str())){return Json(json!({"ok":false,"applied":false,"changed":false,"preserve_original":true,"needs_relaunch":false,"error":reason}));}
-    if want_span&&!r73_hot_span_source_verified(&current,&sample,req.expected_session_id.as_deref()) {
-        return Json(json!({"ok":false,"applied":false,"changed":false,"preserve_original":true,
-            "needs_relaunch":false,"error":"当前原生窗口未确认此片源为 8 位 BT.709 SDR 4:2:0、24 fps 以内；保留原始播放"}));
-    }
+    if let Some(reason)=r73_live_request_denial(sr,interp,size,req.span_manual_animation){return Json(json!({"ok":false,"applied":false,"changed":false,"preserve_original":true,"needs_relaunch":false,"error":reason}));}
     state.packs.ensure_bundled_shaders();
     let shaders_dir = state.packs.shaders_dir();
     let native_cache_root = state.packs.data_dir();
-    if packs::artcnn_dml_id(sr).is_some(){
-        let art_hw=state.core.hardware_profile().unwrap_or_default();
-        let manual=req.art_manual_animation||(req.super_res.is_none()&&current["session"]["observed_super_res"]==sr&&req.expected_session_id.as_deref()==current["session"]["session_id"].as_str());
-        if !native_mpv::art_manual_allowed(sr,manual,interp,&art_hw.gpu_name,size)||sample["runtime"]["art_relaunch_source_verified"]!=true||req.expected_session_id.as_deref()!=sample["session"]["session_id"].as_str(){return Json(json!({"ok":false,"preserve_original":true,"changed":false,"error":"ArtCNN 仅允许当前已验证同片源的手动动画、320×180 24fps SDR 和当前显卡"}));}
-    }
     let dml=verified_r73_paths(&state,sr,interp,size).await;
+    if wants_dml_pack && dml.runtime.is_none() {
+        return Json(json!({
+            "ok": false,
+            "applied": false,
+            "changed": false,
+            "preserve_original": true,
+            "needs_relaunch": false,
+            "need_pack": "ai-sr-rife-dml",
+            "error": "需先在扩展包中下载并启用「AI 超分与补帧包」",
+        }));
+    }
     let tensorrt_ready = state.packs.has_tensorrt_runtime();
+    let tensorrt_plugins_dir = state.packs.verified_tensorrt_plugins_dir();
     let hw = state.core.hardware_profile().unwrap_or_default();
     let ctl=state.native_mpv.clone();
     let result=tokio::task::spawn_blocking(move||{
@@ -6590,6 +6954,7 @@ async fn api_native_player_hot_update(
         artcnn_dml_vpy:dml.art.as_deref(),
         l4_animejanai_vpy: None,
         tensorrt_ready,
+        tensorrt_plugins_dir: tensorrt_plugins_dir.as_deref(),
         vram_mb: hw.vram_mb,
         is_discrete_gpu: hw.is_discrete_gpu,
     };

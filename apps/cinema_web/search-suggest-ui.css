@@ -1,13 +1,15 @@
 /* Prediction cards replace the idle recommendation list in its original fixed-size slot. */
 .biro-suggest[hidden],#searchSuggest[hidden]{display:none!important}
-.island-rec-region{min-width:0}.island-rec-region .search-section-head{min-width:0;white-space:nowrap;overflow:hidden}
+.island-rec-region{min-width:0;flex:1 1 auto;min-height:0;display:flex;flex-direction:column;overflow:hidden}.island-rec-region .search-section-head{flex:0 0 auto;min-width:0;white-space:nowrap;overflow:hidden}
 .island-rec-region .search-section-title{min-width:0;overflow:hidden;text-overflow:ellipsis}
-.island-rec-slot{position:relative;width:100%;min-width:0;overflow:hidden;box-sizing:border-box}
+.island-rec-slot{position:relative;flex:1 1 auto;min-height:0;width:100%;min-width:0;overflow:hidden;box-sizing:border-box;display:flex;flex-direction:column}
+.island-rec-slot #searchIdlePicks{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.island-rec-slot #searchIdlePicks::-webkit-scrollbar{display:none}
 .island-idle-empty{min-height:66px;display:grid;place-content:center;color:var(--text-tertiary);font-size:12px}
 .island-rec-region[data-prediction-active="true"] #searchIdlePicks{position:relative;visibility:hidden;pointer-events:none}
-#searchSuggest.biro-suggest-cards{position:absolute;top:var(--prediction-visible-top,0px);left:0;right:0;height:var(--prediction-visible-height,100%);display:flex;flex-direction:column;min-height:0;min-width:0;width:100%;overflow:hidden;color:var(--text-primary);background:transparent;border:0;border-radius:0;margin:0;box-shadow:none;animation:searchPredictionIn .16s ease both}
-.biro-suggest-list{flex:1 1 auto;min-height:0;max-height:100%;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:rgba(150,155,170,.45) transparent;touch-action:pan-y;-webkit-overflow-scrolling:touch}
-.biro-suggest-list::-webkit-scrollbar{width:4px}.biro-suggest-list::-webkit-scrollbar-thumb{border-radius:4px;background:rgba(150,155,170,.45)}
+#searchSuggest.biro-suggest-cards{position:absolute;inset:0;height:100%;display:flex;flex-direction:column;min-height:0;min-width:0;width:100%;overflow:hidden;color:var(--text-primary);background:transparent;border:0;border-radius:0;margin:0;box-shadow:none;animation:searchPredictionIn .16s ease both}
+.biro-suggest-list{flex:1 1 auto;min-height:0;max-height:100%;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.18) transparent;touch-action:pan-y;-webkit-overflow-scrolling:touch}
+.biro-suggest-list::-webkit-scrollbar{width:4px}.biro-suggest-list::-webkit-scrollbar-button{display:none;width:0;height:0}.biro-suggest-list::-webkit-scrollbar-track{background:transparent}.biro-suggest-list::-webkit-scrollbar-thumb{border-radius:999px;background:rgba(255,255,255,.18)}
 .biro-suggest-status{font-size:12px;line-height:1.35;opacity:.82;text-align:center;padding:14px 8px;overflow-wrap:anywhere}
 .biro-suggest[data-suggest-state="ready"] .biro-suggest-status{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);padding:0;margin:-1px}
 .biro-suggest[data-suggest-state="loading"] .biro-suggest-status,.biro-suggest[data-suggest-state="empty"] .biro-suggest-status,.biro-suggest[data-suggest-state="error"] .biro-suggest-status{flex:1 1 auto;display:grid;place-content:center}

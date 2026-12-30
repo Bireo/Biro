@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, RwLock};
 const MAX_PROBE_SOURCES: usize = 32;
 const CAPABILITY_TTL: Duration = Duration::from_secs(1800);
 const CAPABILITY_ERROR_TTL: Duration = Duration::from_secs(15);
-const MAX_CATEGORIES: usize = 4;
+const MAX_CATEGORIES: usize = 6;
 const MAX_PAGES_PER_CATEGORY: u32 = 4;
 const MAX_RECORDS_PER_PAGE: usize = 100;
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
@@ -92,6 +92,39 @@ struct Snapshot {
     partial: bool,
     source_options: Vec<Value>,
     stale_sources: Vec<String>,
+    source_health: BTreeMap<String, u8>,
+}
+
+const STREAM_HEALTH_TTL: Duration = Duration::from_secs(600);
+const STREAM_HEALTH_DEGRADED_TTL: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Debug)]
+struct SourceStreamHealth {
+    probed: usize,
+    playable: usize,
+    checked: Instant,
+}
+impl SourceStreamHealth {
+    fn valid(&self) -> bool {
+        let ttl = if self.probed > 0 && (self.playable == 0 || self.playable == self.probed) {
+            STREAM_HEALTH_TTL
+        } else {
+            STREAM_HEALTH_DEGRADED_TTL
+        };
+        self.checked.elapsed() < ttl
+    }
+    fn is_dead(&self) -> bool {
+        self.probed >= 2 && self.playable == 0
+    }
+    fn tier(&self) -> u8 {
+        if self.probed == 0 {
+            1
+        } else if self.playable == self.probed {
+            2
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
@@ -130,8 +163,10 @@ impl SourceCapability {
 #[derive(Clone)]
 pub struct AiShortCatalog {
     client: Client,
+    probe_client: Client,
     grants: Arc<RwLock<Vec<AiShortGrant>>>,
     capabilities: Arc<RwLock<BTreeMap<String, SourceCapability>>>,
+    stream_health: Arc<RwLock<BTreeMap<String, SourceStreamHealth>>>,
     metadata: Arc<RwLock<BTreeMap<ProviderKey, MetadataCache>>>,
     snapshot: Arc<RwLock<BTreeMap<bool,Arc<Snapshot>>>>,
     remote_snapshots: Arc<RwLock<BTreeMap<RemoteQueryKey,Arc<Snapshot>>>>,
@@ -150,8 +185,14 @@ impl Default for AiShortCatalog {
                 .timeout(Duration::from_secs(5)).redirect(reqwest::redirect::Policy::none())
                 .user_agent("Biro AI Short Drama Catalog/1")
                 .build().expect("AI short catalog client"),
+            probe_client: Client::builder().connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(6))
+                .redirect(crate::media_security::redirect_policy(false, false))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+                .build().expect("AI short probe client"),
             grants: Arc::default(),
             capabilities: Arc::default(),
+            stream_health: Arc::default(),
             metadata: Arc::default(),
             snapshot: Arc::default(),
             remote_snapshots: Arc::default(),
@@ -359,6 +400,153 @@ async fn source_categories(client:&Client,source:&VodSourceConfig,grants:&[AiSho
     Some(candidates.into_iter().filter(|(id,name)|type_id_valid(id)&&(core::explicit_ai_drama(name).is_some()||core::explicit_short_drama(name))&&seen.insert(id.clone())).take(MAX_CATEGORIES).collect())
 }
 fn now_millis()->u64{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_millis().min(u64::MAX as u128) as u64).unwrap_or(0)}
+fn looks_like_html_bytes(bytes: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(64)]).trim_start().to_ascii_lowercase();
+    head.starts_with("<!doctype") || head.starts_with("<html") || head.starts_with("<head") || head.starts_with("<body") || head.starts_with("<?xml")
+}
+
+async fn read_bounded_probe_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    while buf.len() < max_bytes {
+        let Some(chunk) = resp.chunk().await.ok()? else { break; };
+        let take = (max_bytes - buf.len()).min(chunk.len());
+        buf.extend_from_slice(&chunk[..take]);
+    }
+    Some(buf)
+}
+
+async fn probe_segment_playable(client: &Client, url: &str) -> bool {
+    if !crate::media_security::safe_http_url(url, false) {
+        return false;
+    }
+    let Ok(Ok(resp)) = tokio::time::timeout(
+        Duration::from_millis(3500),
+        client.get(url).header(reqwest::header::RANGE, "bytes=0-511").send(),
+    ).await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Some(bytes) = read_bounded_probe_bytes(resp, 512).await else {
+        return false;
+    };
+    !bytes.is_empty() && !looks_like_html_bytes(&bytes)
+}
+
+async fn probe_stream_url_playable(client: &Client, url: &str, format: &str) -> bool {
+    if !crate::media_security::safe_http_url(url, false) {
+        return false;
+    }
+    if format == "hls" || url.to_ascii_lowercase().contains(".m3u8") {
+        let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_millis(4500), client.get(url).send()).await else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let base_url = resp.url().clone();
+        let Some(bytes) = read_bounded_probe_bytes(resp, 128 * 1024).await else {
+            return false;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        if !text.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") {
+            return false;
+        }
+        let Some(first_uri) = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')) else {
+            return false;
+        };
+        let Ok(next_url) = base_url.join(first_uri) else {
+            return false;
+        };
+        if next_url.path().to_ascii_lowercase().ends_with(".m3u8") || text.contains("#EXT-X-STREAM-INF") {
+            if !crate::media_security::safe_http_url(next_url.as_str(), false) {
+                return false;
+            }
+            let Ok(Ok(vresp)) = tokio::time::timeout(Duration::from_millis(3800), client.get(next_url.as_str()).send()).await else {
+                return false;
+            };
+            if !vresp.status().is_success() {
+                return false;
+            }
+            let vbase = vresp.url().clone();
+            let Some(vbytes) = read_bounded_probe_bytes(vresp, 128 * 1024).await else {
+                return false;
+            };
+            let vtext = String::from_utf8_lossy(&vbytes);
+            if !vtext.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") {
+                return false;
+            }
+            let Some(seg_uri) = vtext.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')) else {
+                return false;
+            };
+            let Ok(seg_url) = vbase.join(seg_uri) else {
+                return false;
+            };
+            return probe_segment_playable(client, seg_url.as_str()).await;
+        }
+        return probe_segment_playable(client, next_url.as_str()).await;
+    }
+    probe_segment_playable(client, url).await
+}
+
+async fn probe_single_source_health(
+    api_client: &Client,
+    probe_client: &Client,
+    source: &VodSourceConfig,
+    categories: &[(String, String)],
+    sample_ids: &[String],
+    preparsed_streams: Vec<(String, String)>,
+    filter_lq: bool,
+) -> Option<SourceStreamHealth> {
+    let sample_streams = if !preparsed_streams.is_empty() {
+        preparsed_streams
+    } else {
+        let ids = sample_ids.join(",");
+        let raw = tokio::time::timeout(
+            Duration::from_millis(3800),
+            get_json(api_client, source, &[("ac", "detail"), ("ids", &ids)]),
+        ).await.ok().flatten()?;
+        let list = raw.get("list").and_then(Value::as_array)?;
+        if list.is_empty() {
+            return None;
+        }
+        let mut extracted: Vec<(String, String)> = Vec::new();
+        let mut matched_rows = 0usize;
+        for row in list {
+            if let Some(record) = parse_source_record(row, source, categories, filter_lq) {
+                matched_rows += 1;
+                if let Some((_, s)) = record.streams.iter().find(|(_, s)| s.format == "hls" || s.format == "mp4")
+                    .or_else(|| record.streams.first())
+                {
+                    extracted.push((s.url.clone(), s.format.clone()));
+                }
+            }
+        }
+        if matched_rows == 0 {
+            return None;
+        }
+        if extracted.is_empty() {
+            return Some(SourceStreamHealth {
+                probed: matched_rows.max(2),
+                playable: 0,
+                checked: Instant::now(),
+            });
+        }
+        extracted
+    };
+    let probed = sample_streams.len();
+    let checks = stream::iter(sample_streams.into_iter().map(|(url, fmt)| {
+        let client = probe_client.clone();
+        async move { probe_stream_url_playable(&client, &url, &fmt).await }
+    }))
+    .buffer_unordered(3)
+    .collect::<Vec<_>>()
+    .await;
+    let playable = checks.into_iter().filter(|ok| *ok).count();
+    Some(SourceStreamHealth { probed, playable, checked: Instant::now() })
+}
+
 async fn probe_capability(client:&Client,source:&VodSourceConfig,grants:&[AiShortGrant])->SourceCapability{
     let start=Instant::now();
     let observed=source_categories(client,source,grants).await;
@@ -385,15 +573,36 @@ fn parse_record(raw:&Value,source:&VodSourceConfig,categories:&[(String,String)]
     if declared_style.is_some()&&actual_style.is_none(){return None;}
     if declared_style.is_none()&&!core::explicit_short_drama(raw_category)&&actual_style.is_none(){return None;}
     if let (Some(a),Some(b))=(declared_style,actual_style){if a!=Category::Unknown&&b!=Category::Unknown&&a!=b{return None;}}
-    let style=actual_style.filter(|c|*c!=Category::Unknown).or(declared_style).unwrap_or(Category::Unknown);
+    let style_raw=actual_style.filter(|c|*c!=Category::Unknown).or(declared_style).unwrap_or(Category::Unknown);
     let title=limited(field(raw,"vod_name"),300);
     let remarks=field(raw,"vod_remarks");
     if filter_lq&&vod::is_low_quality_release(remarks,&title){return None;}
     let tags=field(raw,"vod_class").split([',','，','/','、',';','；','|']).map(str::trim).filter(|s|!s.is_empty()).take(24).map(|s|limited(s,100)).collect::<Vec<_>>();
+    let overview_raw=field(raw,"vod_content");
+    let blurb_raw=if overview_raw.is_empty(){field(raw,"vod_blurb")}else{overview_raw};
+    let actor_raw=field(raw,"vod_actor");
+    let mut narrative=Narrative::Unknown;
+    let mut production=Production::Unknown;
+    if declared_style.is_none()&&actual_style.is_none()&&core::explicit_short_drama(raw_category) {
+        let lower_meta=format!("{blurb_raw} {remarks}").to_lowercase();
+        let has_explicit_ai_meta=tags.iter().any(|t|core::explicit_ai_drama(t).is_some()||core::explicitly_generated(t))
+            || ["ai生成","aigc","ai制作","ai短剧","ai真人","ai动画","ai漫剧","文生视频","人工智能生成","即梦ai","可灵ai"]
+                .iter().any(|kw|lower_meta.contains(kw));
+        if has_explicit_ai_meta {
+            narrative=Narrative::ShortDrama;
+            production=Production::SourceDeclaresGenerated;
+        }
+    }
     let year=id_value(raw.get("vod_year").unwrap_or(&Value::Null)).and_then(|s|s.get(..4)?.parse::<u16>().ok()).filter(|v|(1900..=2100).contains(v));
     // No arbitrary source JSON "verified" flag is trusted. Current MacCMS adapter only asserts source declaration.
-    let c=Candidate{provider:provider.clone(),authorized:true,authority:None,title:title.clone(),raw_category:raw_category.into(),structured_tags:tags.clone(),narrative:Narrative::Unknown,production:Production::Unknown,style,year,heat:raw.get("vod_hits").and_then(|v|id_value(v)?.parse::<u32>().ok()).unwrap_or(0).min(1_000_000)};
+    // Always run core::classify BEFORE inferring sub-style so explicit style tags in structured_tags
+    // (e.g. "AI漫剧,古装,爽文") are honored first and never conflict with heuristic style refinement.
+    let mut c=Candidate{provider:provider.clone(),authorized:true,authority:None,title:title.clone(),raw_category:raw_category.into(),structured_tags:tags.clone(),narrative,production,style:style_raw,year,heat:raw.get("vod_hits").and_then(|v|id_value(v)?.parse::<u32>().ok()).unwrap_or(0).min(1_000_000)};
     let Decision::Include(class)=core::classify(&c) else{return None;};
+    if class.category==Category::Unknown {
+        let refined=core::infer_admitted_style(&title,&tags,&format!("{remarks} {blurb_raw} {actor_raw}"));
+        if refined!=Category::Unknown { c.style=refined; }
+    }
     let poster=public_raster(field(raw,"vod_pic"));
     let mut by_ref=Vec::new();
     if resolve_streams {
@@ -408,16 +617,17 @@ fn parse_record(raw:&Value,source:&VodSourceConfig,categories:&[(String,String)]
     let mut line_names=BTreeSet::new();
     for (line_no,raw_line) in raw_lines.iter().enumerate(){
         let group=group_names.get(line_no).copied().unwrap_or("").trim();
-        // A named group must be unique to permit stable special-episode IDs. Unnamed groups use
-        // deterministic content-derived identity from label set, not source array position.
+        // A named group uses its stable name when unique; repeated source group names are
+        // disambiguated by line index so valid backup CDNs are never silently discarded.
         let labels=raw_line.split('#').take(MAX_EPISODES_PER_RECORD).filter_map(|s|s.split_once('$').map(|(l,_)|l.trim())).collect::<BTreeSet<_>>();
-        if !group.is_empty()&&line_counts.get(group).copied().unwrap_or(0)>1{continue;}
         let group_material=if group.is_empty(){
             let label_key=labels.into_iter().collect::<Vec<_>>().join("|");
             let hosts=raw_line.split('#').take(MAX_EPISODES_PER_RECORD)
                 .filter_map(|s|Url::parse(s.split_once('$').map(|(_,u)|u.trim()).unwrap_or(s.trim())).ok())
                 .filter_map(|u|u.host_str().map(str::to_owned)).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("|");
             format!("labels:{label_key}|hosts:{hosts}")
+        }else if line_counts.get(group).copied().unwrap_or(0)>1{
+            format!("named:{group}#line:{line_no}")
         }else{format!("named:{group}")};
         let group_key=format!("{:x}",Sha256::digest(group_material.as_bytes()));
         // Identical unnamed line signatures cannot establish alternate identity; one actual line remains.
@@ -462,18 +672,43 @@ struct ScanResult {
     source_id:String, records:Vec<SourceRecord>, checked:bool, capable:bool, succeeded:bool, truncated:bool, partial:bool,
 }
 async fn scan_source(client:&Client,source:&VodSourceConfig,cats:&[(String,String)],filter_lq:bool)->ScanResult{
-    let deadline=tokio::time::Instant::now()+Duration::from_secs(5);
+    let is_public_remote = crate::media_security::safe_http_url(&source.api_url, false);
+    let deadline=tokio::time::Instant::now()+Duration::from_secs(if is_public_remote { 7 } else { 5 });
     let mut out=ScanResult{source_id:source.id.clone(),checked:true,capable:!cats.is_empty(),..Default::default()};
     for (category_id,name) in cats{
-        let limit=if core::explicit_ai_drama(name).is_some(){MAX_PAGES_PER_CATEGORY}else{1};
+        let limit=if core::explicit_ai_drama(name).is_some(){MAX_PAGES_PER_CATEGORY}else{2};
         for page in 1..=limit{
             let page_str=page.to_string();
-            let Some(raw)=tokio::time::timeout_at(deadline,get_json(client,source,&[("ac","list"),("t",category_id),("pg",&page_str),("pagesize","30")])).await.ok().flatten() else{out.partial=true;break;};
+            // For public MacCMS sources, request `ac=detail` directly so we immediately get
+            // posters, year/region/tags, and verified playable streams in 1 HTTP call per page,
+            // filtering out unplayable/empty-stream entries at scan time. Loopback test fixtures
+            // stay on `ac=list` to preserve strict metadata-only fixture contracts.
+            let (raw, resolved_detail) = if is_public_remote {
+                match tokio::time::timeout_at(deadline,get_json(client,source,&[("ac","detail"),("t",category_id),("pg",&page_str),("pagesize","30")])).await.ok().flatten() {
+                    Some(v) if v.get("list").and_then(Value::as_array).is_some() => (v, true),
+                    _ => match tokio::time::timeout_at(deadline,get_json(client,source,&[("ac","list"),("t",category_id),("pg",&page_str),("pagesize","30")])).await.ok().flatten() {
+                        Some(v) => (v, false),
+                        None => { out.partial=true; break; }
+                    }
+                }
+            } else {
+                match tokio::time::timeout_at(deadline,get_json(client,source,&[("ac","list"),("t",category_id),("pg",&page_str),("pagesize","30")])).await.ok().flatten() {
+                    Some(v) => (v, false),
+                    None => { out.partial=true; break; }
+                }
+            };
             let Some(list)=raw.get("list").and_then(Value::as_array) else{out.partial=true;break;};
             out.succeeded=true;
             if list.len()>MAX_RECORDS_PER_PAGE{out.truncated=true;}
             let remaining=MAX_RECORDS_PER_SOURCE.saturating_sub(out.records.len());
-            let admitted=list.iter().take(MAX_RECORDS_PER_PAGE).filter_map(|row|parse_public_record(row,source,cats,filter_lq)).take(remaining.saturating_add(1)).collect::<Vec<_>>();
+            let admitted=list.iter().take(MAX_RECORDS_PER_PAGE).filter_map(|row|{
+                if resolved_detail {
+                    let rec = parse_source_record(row,source,cats,filter_lq)?;
+                    (!rec.streams.is_empty()).then_some(rec)
+                } else {
+                    parse_public_record(row,source,cats,filter_lq)
+                }
+            }).take(remaining.saturating_add(1)).collect::<Vec<_>>();
             if admitted.len()>remaining {out.truncated=true;}
             out.records.extend(admitted.into_iter().take(remaining));
             if out.records.len()>=MAX_RECORDS_PER_SOURCE {out.truncated=true;return out;}
@@ -489,7 +724,7 @@ async fn scan_source(client:&Client,source:&VodSourceConfig,cats:&[(String,Strin
 // agree with the requested category AND actual title. It never resolves media.
 async fn scan_committed_source(catalog:&AiShortCatalog,source:&VodSourceConfig,cats:&[(String,String)],key:&RemoteQueryKey,epoch:u64,deadline:tokio::time::Instant)->ScanResult{
     let mut out=ScanResult{source_id:source.id.clone(),checked:true,..Default::default()};
-    let mut categories=cats.iter().filter(|(_,name)|core::explicit_ai_drama(name).is_some_and(|c|key.category.is_none_or(|wanted|c==wanted)))
+    let mut categories=cats.iter().filter(|(_,name)|core::explicit_ai_drama(name).is_some_and(|c|key.category.is_none_or(|wanted|c==wanted||c==Category::Unknown)))
         .cloned().collect::<std::collections::VecDeque<_>>();
     out.capable=!categories.is_empty();
     let mut pages=std::collections::VecDeque::new();
@@ -516,8 +751,15 @@ async fn scan_committed_source(catalog:&AiShortCatalog,source:&VodSourceConfig,c
     out
 }
 fn official_record(series:crate::official_ai_catalog::OfficialAiSeries,source:&VodSourceConfig)->Option<SourceRecord>{
+    let mut structured_tags=series.genres.clone();
+    let style=if source.id==crate::official_ai_catalog::CCTV_SOURCE_ID {
+        if !structured_tags.iter().any(|t|t=="动画") { structured_tags.push("动画".into()); }
+        Category::Animation
+    } else {
+        core::infer_admitted_style(&series.title,&structured_tags,"")
+    };
     let candidate=Candidate{provider:ProviderKey{source_id:source.id.clone(),provider_series_id:series.id.clone()},authorized:true,authority:None,
-        title:series.title.clone(),raw_category:"AI短剧".into(),structured_tags:vec![],narrative:Narrative::ShortDrama,production:Production::SourceDeclaresGenerated,style:Category::Unknown,year:None,heat:0};
+        title:series.title.clone(),raw_category:"AI短剧".into(),structured_tags,narrative:Narrative::ShortDrama,production:Production::SourceDeclaresGenerated,style,year:None,heat:0};
     if !matches!(core::classify(&candidate),Decision::Include(_)){return None;}
     let mut badges=vec!["官方AI目录".into(),"原站观看".into()];
     if !series.language.is_empty(){badges.push(series.language.clone());}
@@ -547,19 +789,25 @@ fn normalize_display_dedup_key(title: &str) -> String {
     out
 }
 
-fn display_rep_score(g: &CardGroup, records: &BTreeMap<ProviderKey, SourceRecord>) -> (u8, u8, u8, u8, u32, u8) {
+fn display_rep_score(
+    g: &CardGroup,
+    records: &BTreeMap<ProviderKey, SourceRecord>,
+    source_health: &BTreeMap<String, u8>,
+) -> (u8, u8, u8, u8, u8, u32, u8) {
     let card = records.get(&g.representative.provider).map(|r| &r.card);
+    let health_tier = source_health.get(&g.representative.provider.source_id).copied().unwrap_or(1);
     let has_poster = u8::from(card.and_then(|c| c.poster_url.as_deref()).is_some_and(|u| !u.is_empty()));
     let has_rating = u8::from(card.and_then(|c| c.rating).is_some());
     let has_year = u8::from(g.representative.year.is_some() || card.and_then(|c| c.year.as_deref()).is_some());
     let has_remarks = u8::from(card.and_then(|c| c.runtime.as_deref()).is_some_and(|s| !s.is_empty()));
     let cat_known = u8::from(g.classification.category != Category::Unknown);
-    (has_poster, has_rating, has_year, has_remarks, g.representative.heat, cat_known)
+    (health_tier, has_poster, has_rating, has_year, has_remarks, g.representative.heat, cat_known)
 }
 
 fn dedup_and_rank_display_groups(
     rows: Vec<CardGroup>,
     records: &BTreeMap<ProviderKey, SourceRecord>,
+    source_health: &BTreeMap<String, u8>,
     sort: Sort,
     committed: bool,
 ) -> (Vec<CardGroup>, BTreeMap<String, usize>) {
@@ -598,8 +846,8 @@ fn dedup_and_rank_display_groups(
                 *existing_year = year;
             }
             existing_srcs.insert(src_id);
-            let new_score = display_rep_score(&g, records);
-            let old_score = display_rep_score(rep, records);
+            let new_score = display_rep_score(&g, records, source_health);
+            let old_score = display_rep_score(rep, records, source_health);
             if new_score > old_score || (new_score == old_score && g.id < rep.id) {
                 *rep = g;
             }
@@ -615,12 +863,12 @@ fn dedup_and_rank_display_groups(
     }
 
     let mut source_counts = BTreeMap::new();
-    let mut deduped: Vec<(u32, u8, CardGroup)> = buckets
+    let mut deduped: Vec<(u8, u8, u32, CardGroup)> = buckets
         .into_iter()
         .map(|(_, _, srcs, g)| {
             let sc = srcs.len().max(g.source_count());
             source_counts.insert(g.id.clone(), sc);
-            let (has_poster, has_rating, has_year, has_remarks, heat, cat_known) = display_rep_score(&g, records);
+            let (health_tier, has_poster, has_rating, has_year, has_remarks, heat, cat_known) = display_rep_score(&g, records, source_health);
             let multi_source_bonus = (sc.saturating_sub(1).min(4) as u32) * 300;
             let quality_score = multi_source_bonus
                 + u32::from(has_rating) * 200
@@ -628,28 +876,30 @@ fn dedup_and_rank_display_groups(
                 + u32::from(has_remarks) * 60
                 + u32::from(cat_known) * 40
                 + heat.min(5000);
-            (quality_score, has_poster, g)
+            (health_tier, has_poster, quality_score, g)
         })
         .collect();
 
     if sort == Sort::Hot {
-        // Real verified covers ALWAYS rank ahead of missing-cover placeholders; within each tier,
-        // rank by multi-source popularity + metadata richness + heat, round-robining equal scores across sources.
+        // Verified healthy sources ALWAYS outrank unverified/degraded sources, and verified covers
+        // ALWAYS outrank missing-cover placeholders; round-robin across sources within each tier so
+        // page 1 is never monopolized by a single provider.
         deduped.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| b.0.cmp(&a.0))
-                .then_with(|| a.2.id.cmp(&b.2.id))
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.id.cmp(&b.3.id))
         });
         let mut mixed = Vec::with_capacity(deduped.len());
         let mut i = 0;
         while i < deduped.len() {
-            let tier = (deduped[i].1, deduped[i].0);
+            let tier = (deduped[i].0, deduped[i].1, deduped[i].2 / 300);
             let mut j = i + 1;
-            while j < deduped.len() && (deduped[j].1, deduped[j].0) == tier {
+            while j < deduped.len() && (deduped[j].0, deduped[j].1, deduped[j].2 / 300) == tier {
                 j += 1;
             }
             let mut by_source: BTreeMap<&str, std::collections::VecDeque<CardGroup>> = BTreeMap::new();
-            for (_, _, g) in deduped[i..j].iter() {
+            for (_, _, _, g) in deduped[i..j].iter() {
                 by_source
                     .entry(g.representative.provider.source_id.as_str())
                     .or_default()
@@ -674,13 +924,14 @@ fn dedup_and_rank_display_groups(
 
     if sort == Sort::Newest {
         deduped.sort_by(|a, b| {
-            b.2.representative.year.cmp(&a.2.representative.year)
+            b.0.cmp(&a.0)
+                .then_with(|| b.3.representative.year.cmp(&a.3.representative.year))
                 .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.0.cmp(&a.0))
-                .then_with(|| a.2.id.cmp(&b.2.id))
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.3.id.cmp(&b.3.id))
         });
     }
-    (deduped.into_iter().map(|(_, _, g)| g).collect(), source_counts)
+    (deduped.into_iter().map(|(_, _, _, g)| g).collect(), source_counts)
 }
 
 fn meta(group:&CardGroup,records:&BTreeMap<ProviderKey,SourceRecord>)->Value{
@@ -731,8 +982,9 @@ fn detail_for(group:&CardGroup,records:&BTreeMap<ProviderKey,SourceRecord>)->Opt
     }
     let eps=episode_identity::group_episodes(group,inputs);
     let episodes=eps.into_iter().filter_map(|ep|{
-        let available=ep.streams.iter().filter_map(|s|streams.get(&s.stream_ref).cloned()).collect::<Vec<_>>();
+        let mut available=ep.streams.iter().filter_map(|s|streams.get(&s.stream_ref).cloned()).collect::<Vec<_>>();
         if available.is_empty(){return None;}
+        available.sort_by_key(|s| match s.format.as_str() { "hls" => 0u8, "mp4" => 1, _ => 2 });
         Some(WebEpisode{id:ep.id,season:ep.number.as_ref().map(|n|n.season).unwrap_or(1),episode:ep.number.as_ref().map(|n|n.episode).unwrap_or(0),title:ep.label,
             overview:String::new(),thumbnail:card.poster_url.clone(),released:card.year.clone(),streams:available})
     }).collect::<Vec<_>>();
@@ -767,6 +1019,7 @@ impl AiShortCatalog {
         self.remote_snapshots.write().await.clear();
         self.probe_cursor.store(0,Ordering::Release);
         self.capabilities.write().await.clear();
+        self.stream_health.write().await.clear();
         self.metadata.write().await.clear();
     }
     pub fn revision(&self)->u64{self.epoch.load(Ordering::Acquire)}
@@ -854,6 +1107,102 @@ impl AiShortCatalog {
         if self.epoch.load(Ordering::Acquire)==epoch {caps.insert(source.id.clone(),result.clone());}
         result
     }
+    async fn verify_source_stream_health(
+        &self,
+        maccms_meta: &BTreeMap<String, (VodSourceConfig, Vec<(String, String)>)>,
+        records: &BTreeMap<ProviderKey, SourceRecord>,
+        filter_lq: bool,
+        epoch: u64,
+    ) -> BTreeMap<String, SourceStreamHealth> {
+        let mut result = BTreeMap::new();
+        let mut to_probe: Vec<(VodSourceConfig, Vec<(String, String)>, Vec<String>, Vec<(String, String)>)> = Vec::new();
+        let cached = self.stream_health.read().await.clone();
+        for (source_id, (source, cats)) in maccms_meta {
+            // Only probe real public remote MacCMS CDNs; keep loopback/local test fixtures untouched.
+            if !crate::media_security::safe_http_url(&source.api_url, false) {
+                continue;
+            }
+            if let Some(h) = cached.get(source_id).filter(|h| h.valid()) {
+                result.insert(source_id.clone(), h.clone());
+                continue;
+            }
+            // Pick the 3 NEWEST records (highest numeric vod_id) rather than the oldest
+            // lexicographical BTreeMap keys so archived/expired old entries never poison health scores.
+            let mut source_recs: Vec<(&ProviderKey, &SourceRecord)> = records
+                .iter()
+                .filter(|(k, _)| &k.source_id == source_id)
+                .collect();
+            source_recs.sort_by(|(a, _), (b, _)| {
+                let na = a.provider_series_id.parse::<u64>().unwrap_or(0);
+                let nb = b.provider_series_id.parse::<u64>().unwrap_or(0);
+                nb.cmp(&na).then_with(|| b.provider_series_id.cmp(&a.provider_series_id))
+            });
+            let sample_ids: Vec<String> = source_recs
+                .iter()
+                .take(3)
+                .map(|(k, _)| k.provider_series_id.clone())
+                .collect();
+            let preparsed_streams: Vec<(String, String)> = source_recs
+                .iter()
+                .take(3)
+                .filter_map(|(_, r)| {
+                    r.streams
+                        .iter()
+                        .find(|(_, s)| s.format == "hls" || s.format == "mp4")
+                        .or_else(|| r.streams.first())
+                        .map(|(_, s)| (s.url.clone(), s.format.clone()))
+                })
+                .collect();
+            if !sample_ids.is_empty() {
+                to_probe.push((source.clone(), cats.clone(), sample_ids, preparsed_streams));
+            }
+        }
+        if to_probe.is_empty() {
+            return result;
+        }
+        let queued_ids: BTreeSet<String> = to_probe.iter().map(|(s, _, _, _)| s.id.clone()).collect();
+        let api_client = self.client.clone();
+        let probe_client = self.probe_client.clone();
+        let jobs = stream::iter(to_probe.into_iter().map(move |(source, cats, sample_ids, preparsed)| {
+            let api_client = api_client.clone();
+            let probe_client = probe_client.clone();
+            async move {
+                let health = probe_single_source_health(&api_client, &probe_client, &source, &cats, &sample_ids, preparsed, filter_lq).await;
+                (source.id, health)
+            }
+        }))
+        .buffer_unordered(16);
+        tokio::pin!(jobs);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(9500);
+        let mut fresh = Vec::new();
+        while let Ok(Some((source_id, health_opt))) = tokio::time::timeout_at(deadline, jobs.next()).await {
+            if let Some(health) = health_opt {
+                result.insert(source_id.clone(), health.clone());
+                fresh.push((source_id, health));
+            }
+        }
+        // Any source that timed out without producing a single playable sample is demoted to
+        // degraded (tier 0) instead of quietly staying unverified (tier 1) and winning page 1.
+        for id in queued_ids {
+            if !result.contains_key(&id) {
+                let h = SourceStreamHealth { probed: 1, playable: 0, checked: Instant::now() };
+                result.insert(id.clone(), h.clone());
+                fresh.push((id, h));
+            }
+        }
+        if !fresh.is_empty() && self.epoch.load(Ordering::Acquire) == epoch {
+            let mut map = self.stream_health.write().await;
+            if self.epoch.load(Ordering::Acquire) == epoch {
+                for (id, h) in fresh {
+                    map.insert(id, h);
+                }
+            }
+        }
+        let healthy_ids: Vec<&str> = result.iter().filter(|(_, h)| h.tier() == 2).map(|(id, _)| id.as_str()).collect();
+        let dead_ids: Vec<&str> = result.iter().filter(|(_, h)| h.is_dead()).map(|(id, _)| id.as_str()).collect();
+        tracing::info!(?healthy_ids, ?dead_ids, "AI short drama stream health probe finished");
+        result
+    }
     async fn refresh_snapshot(&self,sources:&[VodSourceConfig],filter_lq:bool,epoch:u64)->Option<Arc<Snapshot>>{
         let _lock=self.refresh.lock().await;
         if self.revision()!=epoch{return None;}
@@ -899,11 +1248,12 @@ impl AiShortCatalog {
         let mut generic_count=0;
         candidates.retain(|(source,c)|{
             if c.exact_count()>0{return true;}
-            if generic_count>=2{truncated=true;deferred_sources.insert(source.id.clone());return false;}
+            if generic_count>=6{truncated=true;deferred_sources.insert(source.id.clone());return false;}
             generic_count+=1;true
         });
         let mut source_options=candidates.iter().map(|(s,_)|json!({"id":s.id,"label":s.name,"provider_kind":"maccms"})).collect::<Vec<_>>();
         for source in &official{source_options.push(json!({"id":source.id,"label":source.name,"provider_kind":"official_catalog"}));}
+        let maccms_meta:BTreeMap<String,(VodSourceConfig,Vec<(String,String)>)>=candidates.iter().map(|(s,c)|(s.id.clone(),(s.clone(),c.categories.clone()))).collect();
         let mut all_candidates=Vec::new();
         let mut records=BTreeMap::<ProviderKey,SourceRecord>::new();
         let mut fresh_sources=healthy_without_category;
@@ -924,7 +1274,7 @@ impl AiShortCatalog {
         let mut completed_scan_ids=BTreeSet::new();
         let total_scans=expected_scan_ids.len();
         let (mut done,mut succeeded,mut capable)=(0,0,0);
-        let deadline=tokio::time::Instant::now()+Duration::from_secs(11);
+        let deadline=tokio::time::Instant::now()+Duration::from_secs(13);
         // Official metadata retrieval is a separate branch: no MacCMS parameters, redirects or media fetch.
         let official_task=async{
             let tasks=stream::iter(official.into_iter().map(|source|async move{
@@ -998,8 +1348,18 @@ impl AiShortCatalog {
             if c.year.is_none(){c.year=records.get(&c.provider).and_then(|r|r.candidate.year);}
         }
         drop(cache);
+        let source_health=self.verify_source_stream_health(&maccms_meta,&records,filter_lq,epoch).await;
+        if self.epoch.load(Ordering::Acquire)!=epoch{return None;}
+        let dead_sources:BTreeSet<String>=source_health.iter().filter_map(|(id,h)|h.is_dead().then_some(id.clone())).collect();
+        if !dead_sources.is_empty() && records.keys().any(|k|!dead_sources.contains(&k.source_id)){
+            tracing::info!(dead_sources=?dead_sources,"AI short drama catalog filtered dead/unplayable sources");
+            records.retain(|k,_|!dead_sources.contains(&k.source_id));
+            all_candidates.retain(|c|!dead_sources.contains(&c.provider.source_id));
+            source_options.retain(|opt|opt.get("id").and_then(Value::as_str).is_none_or(|id|!dead_sources.contains(id)));
+        }
+        let health_tiers:BTreeMap<String,u8>=source_health.into_iter().map(|(id,h)|(id,h.tier())).collect();
         let groups=core::group_candidates(all_candidates);
-        let snapshot=Arc::new(Snapshot{id:uuid::Uuid::new_v4().simple().to_string(),created:Instant::now(),epoch,filter_low_quality:filter_lq,groups,records,queried:count,succeeded,capable,checked:checked_sources.len(),failed:failed_sources.len(),deferred:deferred_sources.len(),truncated,partial,source_options,stale_sources});
+        let snapshot=Arc::new(Snapshot{id:uuid::Uuid::new_v4().simple().to_string(),created:Instant::now(),epoch,filter_low_quality:filter_lq,groups,records,queried:count,succeeded,capable,checked:checked_sources.len(),failed:failed_sources.len(),deferred:deferred_sources.len(),truncated,partial,source_options,stale_sources,source_health:health_tiers});
         let mut slot=self.snapshot.write().await;
         if self.epoch.load(Ordering::Acquire)!=epoch{return None;}
         slot.insert(filter_lq,snapshot.clone());
@@ -1085,7 +1445,8 @@ impl AiShortCatalog {
             for(provider,r)in records.iter_mut(){if !complete.contains(&provider.source_id)&&r.fetched_at.elapsed()>REMOTE_SEARCH_BUDGET{r.stale=true;stale_sources.insert(provider.source_id.clone());}}
         }
         let groups=core::group_candidates(candidates);
-        let snapshot=Arc::new(Snapshot{id:uuid::Uuid::new_v4().simple().to_string(),created:Instant::now(),epoch,filter_low_quality:key.filter_lq,groups,records,queried:used,succeeded,capable,checked,failed,deferred:source_count.saturating_sub(checked),truncated,partial,source_options,stale_sources:stale_sources.into_iter().collect()});
+        let health_tiers:BTreeMap<String,u8>=self.stream_health.read().await.iter().filter(|(_,h)|h.valid()).map(|(id,h)|(id.clone(),h.tier())).collect();
+        let snapshot=Arc::new(Snapshot{id:uuid::Uuid::new_v4().simple().to_string(),created:Instant::now(),epoch,filter_low_quality:key.filter_lq,groups,records,queried:used,succeeded,capable,checked,failed,deferred:source_count.saturating_sub(checked),truncated,partial,source_options,stale_sources:stale_sources.into_iter().collect(),source_health:health_tiers});
         let mut slot=self.remote_snapshots.write().await;
         if self.revision()!=epoch{return None;}
         // Keep a bounded number of independent immutable query generations.
@@ -1130,7 +1491,7 @@ impl AiShortCatalog {
             matches_year(record.card.year.as_deref(),year)&&(matches!(region,"all"|"全部")||record.card.region.as_deref()==Some(region))
         }).cloned().collect::<Vec<_>>();
         let raw_rows=core::select_groups(&filtered,&f);
-        let (mut rows, merged_source_counts)=dedup_and_rank_display_groups(raw_rows,&snapshot.records,f.sort,committed.is_some());
+        let (mut rows, merged_source_counts)=dedup_and_rank_display_groups(raw_rows,&snapshot.records,&snapshot.source_health,f.sort,committed.is_some());
         if q.sort.as_deref()==Some("rating"){
             let rating=|g:&CardGroup|snapshot.records.get(&g.representative.provider).and_then(|r|r.card.rating);
             let has_poster=|g:&CardGroup|snapshot.records.get(&g.representative.provider).and_then(|r|r.card.poster_url.as_deref()).is_some_and(|u|!u.is_empty());
@@ -1192,7 +1553,47 @@ impl AiShortCatalog {
         if let Some(s)=snapshot{
             if let Some(g)=s.groups.iter().find(|g|g.id==id){
                 if s.records.get(&g.representative.provider).is_some_and(|r|r.official.is_some()||!r.streams.is_empty()){
-                    let detail=detail_for(g,&s.records);
+                    let mut detail=detail_for(g,&s.records);
+                    // Attach verified backup lines from OTHER already-admitted healthy AI short-drama
+                    // sources in the same snapshot with the exact same normalized title & episode.
+                    if let Some((ref mut d, _)) = detail {
+                        let norm_title = normalize_display_dedup_key(&g.representative.title);
+                        if !norm_title.is_empty() && s.records.get(&g.representative.provider).is_some_and(|r| r.official.is_none()) {
+                            let mut alt_groups: Vec<&CardGroup> = s.groups.iter().filter(|other| {
+                                other.id != g.id
+                                    && other.representative.provider.source_id != g.representative.provider.source_id
+                                    && normalize_display_dedup_key(&other.representative.title) == norm_title
+                                    && match (g.representative.year, other.representative.year) { (Some(a), Some(b)) => a == b, _ => true }
+                                    && s.records.get(&other.representative.provider).is_some_and(|r| r.official.is_none() && !r.streams.is_empty())
+                            }).collect();
+                            alt_groups.sort_by(|a, b| {
+                                let ha = s.source_health.get(&a.representative.provider.source_id).copied().unwrap_or(1);
+                                let hb = s.source_health.get(&b.representative.provider.source_id).copied().unwrap_or(1);
+                                hb.cmp(&ha).then_with(|| a.id.cmp(&b.id))
+                            });
+                            for alt in alt_groups.into_iter().take(4) {
+                                let Some((alt_d, _)) = detail_for(alt, &s.records) else { continue; };
+                                let both_single = d.episodes.len() == 1 && alt_d.episodes.len() == 1;
+                                for ep in &mut d.episodes {
+                                    let matching = alt_d.episodes.iter().find(|aep| {
+                                        both_single
+                                            || (ep.episode > 0 && aep.season == ep.season && aep.episode == ep.episode)
+                                            || (ep.episode == 0 && aep.title == ep.title)
+                                    });
+                                    if let Some(mep) = matching {
+                                        for st in &mep.streams {
+                                            if !ep.streams.iter().any(|ex| ex.url == st.url) {
+                                                ep.streams.push(st.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(first) = d.episodes.first() {
+                                d.streams = first.streams.clone();
+                            }
+                        }
+                    }
                     return (self.epoch.load(Ordering::Acquire)==epoch).then_some(detail).flatten();
                 }
             }
@@ -1357,13 +1758,44 @@ mod tests{
             records.insert(g.representative.provider.clone(), r);
             groups.push(g);
         }
-        let (out, counts) = dedup_and_rank_display_groups(groups, &records, Sort::Hot, false);
+        let (out, counts) = dedup_and_rank_display_groups(groups, &records, &BTreeMap::new(), Sort::Hot, false);
         assert_eq!(out.len(), 3, "6 raw rows must collapse into 3 unique titles");
         assert_eq!(out[2].representative.title, "中国神话");
         assert_eq!(normalize_display_dedup_key(&out[0].representative.title), "燃春续昼第四季");
         assert_eq!(counts.get(&out[0].id), Some(&3));
         assert!(records.get(&out[0].representative.provider).unwrap().card.poster_url.is_some());
         assert_eq!(counts.get(&out[1].id), Some(&2));
+
+        // Healthy source (tier 2) must win representative selection over degraded source (tier 0)
+        // even when the degraded source has higher heat.
+        let health = BTreeMap::from([("vod:b".to_owned(), 2u8), ("vod:c".to_owned(), 0u8)]);
+        let (out_h, _) = dedup_and_rank_display_groups(
+            vec![
+                mk("vod:b", "3", "燃春续昼 第四季", Some("https://cdn.example.com/rc.jpg"), 40).0,
+                mk("vod:c", "4", "燃春续昼第四季", Some("https://cdn.example.com/rc2.jpg"), 999).0,
+            ],
+            &records,
+            &health,
+            Sort::Hot,
+            false,
+        );
+        assert_eq!(out_h.len(), 1);
+        assert_eq!(out_h[0].representative.provider.source_id, "vod:b");
+    }
+    #[test]fn duplicate_play_from_groups_preserve_backup_lines_and_filter_html_share(){
+        let source = fixture_source();
+        let cats = vec![("56".into(), "AI动画短剧".into())];
+        let mut item = raw(99, 56, "AI动画短剧");
+        item["vod_play_from"] = json!("ffm3u8$$$ffm3u8");
+        item["vod_play_url"] = json!("第01集$http://127.0.0.1:9/share/abc123$$$第01集$http://127.0.0.1:9/2026/a/index.m3u8");
+        let rec = parse_source_record(&item, &source, &cats, true).unwrap();
+        assert_eq!(rec.candidate.style, Category::Animation);
+        let group = core::group_candidates(vec![rec.candidate.clone()]).remove(0);
+        let (detail, _) = detail_for(&group, &BTreeMap::from([(rec.candidate.provider.clone(), rec)])).unwrap();
+        assert_eq!(detail.episodes.len(), 1);
+        assert_eq!(detail.episodes[0].streams.len(), 1);
+        assert_eq!(detail.episodes[0].streams[0].format, "hls");
+        assert!(detail.episodes[0].streams[0].url.ends_with("/index.m3u8"));
     }
     #[test]fn source_permission_and_encoded_request(){
         let mut s=fixture_source();s.api_url="http://127.0.0.1:9/vod?token=fixture&wd=old".into();

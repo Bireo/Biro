@@ -92,10 +92,10 @@ function triggerClassAnim(el, cls) {
   );
 }
 
-/* ==================== Pixel-Exact iOS 26 Liquid Glass Dock (Zero Jitter, Unified Optical Coupling) ==================== */
+/* ==================== Zero-Reflow Floating Capsule Tab Bar (Web Fallback) ==================== */
 export function syncMobileTabBarThumb(
   overrideIdx = null,
-  { dragging = false, stretchX = 1.0, popIdx = -1, animateJump = false, landDrop = false } = {}
+  { dragging = false, popIdx = -1, animateJump = false, landDrop = false } = {}
 ) {
   const bar = $('#mobileTabBar');
   const thumb = $('#mobileTabThumb');
@@ -113,7 +113,6 @@ export function syncMobileTabBarThumb(
       triggerClassAnim(btn, 'just-popped');
     }
   });
-  // Optical proximity coupling so neighboring tabs subtly respond to the refractive lens
   items.forEach((btn, idx) => {
     const dist = Math.abs(idx - activeIdx);
     btn.dataset.prox = dist <= 1 ? String(dist) : '2';
@@ -122,27 +121,14 @@ export function syncMobileTabBarThumb(
   const movedDist = Math.abs(activeIdx - lastRenderedTabIdx);
   lastRenderedTabIdx = activeIdx;
 
-  const activeBtn = items[activeIdx];
-  if (activeBtn && activeBtn.offsetWidth > 0) {
-    thumb.style.left = '0px';
-    thumb.style.width = `${activeBtn.offsetWidth}px`;
-    thumb.style.transform = `translate3d(${activeBtn.offsetLeft}px, 0, 0)`;
-    const centerPct = ((activeBtn.offsetLeft + activeBtn.offsetWidth * 0.5) / Math.max(1, bar.clientWidth)) * 100;
-    bar.style.setProperty('--dock-light-x', `${centerPct.toFixed(1)}%`);
-  } else {
-    const count = Math.max(1, items.length);
-    thumb.style.left = '4px';
-    thumb.style.width = `calc((100% - 8px) / ${count})`;
-    thumb.style.transform = `translate3d(${activeIdx * 100}%, 0, 0)`;
-    bar.style.setProperty('--dock-light-x', `${(((activeIdx + 0.5) / count) * 100).toFixed(1)}%`);
-  }
+  // Pure GPU transform without reading offsetWidth/offsetLeft (zero synchronous reflow)
+  const count = Math.max(1, items.length);
+  thumb.style.left = '6px';
+  thumb.style.width = `calc((100% - 12px) / ${count})`;
+  thumb.style.transform = `translate3d(${activeIdx * 100}%, 0, 0)`;
 
   bar.classList.toggle('is-scrubbing', dragging);
   if (dragging) {
-    const sx = Math.min(1.16, Math.max(1.06, stretchX));
-    const sy = Math.max(0.96, Math.min(1.08, 1.15 / sx));
-    lens.style.setProperty('--scrub-sx', sx.toFixed(3));
-    lens.style.setProperty('--scrub-sy', sy.toFixed(3));
     lens.classList.remove('is-morphing', 'is-landing');
   } else if (animateJump && movedDist > 0) {
     lens.classList.remove('is-landing');
@@ -161,12 +147,13 @@ function bindJellyTabBar() {
   let active = false;
   let isDragging = false;
   let startX = 0;
-  let lastX = 0;
   let lastIdx = -1;
+  let cachedRect = null;
 
   const idxFromX = (clientX) => {
-    const rect = bar.getBoundingClientRect();
-    const rel = Math.max(0, Math.min(0.9999, (clientX - rect.left) / Math.max(1, rect.width)));
+    const rect = cachedRect;
+    if (!rect || rect.width <= 0) return Math.max(0, lastIdx);
+    const rel = Math.max(0, Math.min(0.9999, (clientX - rect.left) / rect.width));
     return Math.min(TAB_ORDER.length - 1, Math.floor(rel * TAB_ORDER.length));
   };
 
@@ -175,32 +162,25 @@ function bindJellyTabBar() {
     active = true;
     isDragging = false;
     startX = e.clientX;
-    lastX = e.clientX;
+    // Cache layout rect once per gesture — zero getBoundingClientRect() inside pointermove
+    cachedRect = bar.getBoundingClientRect();
     lastIdx = idxFromX(e.clientX);
     bar.setPointerCapture?.(e.pointerId);
-    const rect = bar.getBoundingClientRect();
-    if (rect.width > 0 && rect.height > 0) {
-      const pctX = (((e.clientX - rect.left) / rect.width) * 100).toFixed(1);
-      bar.style.setProperty('--lg-x', `${pctX}%`);
-      bar.style.setProperty('--lg-y', `${(((e.clientY - rect.top) / rect.height) * 100).toFixed(1)}%`);
-    }
   });
 
   bar.addEventListener('pointermove', (e) => {
     if (!active) return;
-    const totalDx = Math.abs(e.clientX - startX);
-    if (!isDragging && totalDx > 6) {
+    if (!isDragging && Math.abs(e.clientX - startX) > 8) {
       isDragging = true;
+      bar.classList.add('is-scrubbing');
     }
     if (!isDragging) return;
-    const vx = Math.abs(e.clientX - lastX);
-    lastX = e.clientX;
-    const stretch = 1.07 + Math.min(0.09, vx * 0.006);
     const idx = idxFromX(e.clientX);
     if (idx !== lastIdx) {
       lastIdx = idx;
+      syncMobileTabBarThumb(idx, { dragging: true });
+      haptic('light');
     }
-    syncMobileTabBarThumb(idx, { dragging: true, stretchX: stretch });
   });
 
   const finish = (e) => {
@@ -209,6 +189,7 @@ function bindJellyTabBar() {
     const wasDragging = isDragging;
     isDragging = false;
     const idx = e && Number.isFinite(e.clientX) ? idxFromX(e.clientX) : lastIdx;
+    cachedRect = null;
     const finalIdx = idx >= 0 ? idx : 0;
     const target = TAB_ORDER[finalIdx];
     syncMobileTabBarThumb(finalIdx, {
@@ -227,6 +208,7 @@ function bindJellyTabBar() {
   bar.addEventListener('pointercancel', () => {
     active = false;
     isDragging = false;
+    cachedRect = null;
     lastIdx = -1;
     syncMobileTabBarThumb(null, { dragging: false, landDrop: true });
   });
@@ -881,13 +863,13 @@ function readMobileMoreState() {
   const wmActive = wmMode !== 'off';
   const roiCnt = pur.fallback_rois?.length || 0;
   const purifySummary = wmActive
-    ? isIpadShell()
-      ? '物理逆混合'
-      : '局部校正'
+    ? wmMode === 'auto_temporal'
+      ? '智能去水印'
+      : '物理逆混合'
     : roiCnt > 0
       ? `手动框选(${roiCnt})`
-      : pur.clean_hls_ads !== false
-        ? '守护中'
+      : pur.clean_hls_ads === true
+        ? '广告过滤'
         : '关闭';
   const dInfo = ctx?.getDecodeRouteInfo?.() || {};
   const decodeSummary = getDecodeShortLabel(dInfo);
@@ -1196,10 +1178,10 @@ function buildPurifyPopoverHtml() {
       <div id="mobilePurifyLegacyContent">
       <div class="m-purify-tier-pill">${esc(tier.label)} · ${esc(tier.badge)}</div>
 
-      <div class="m-pop-label"><span>叠层校正</span><span class="m-nav-row-val">${wmActive ? (isIpad ? '物理逆混合' : '局部校正') : '关闭'}</span></div>
+      <div class="m-pop-label"><span>去水印模式</span><span class="m-nav-row-val">${wmActive ? (wmMode === 'auto_temporal' ? '智能去水印' : '物理逆混合') : '关闭'}</span></div>
       <div class="m-pop-chips" style="margin-bottom:8px">
         <button class="m-chip ${!wmActive ? 'active' : ''}" type="button" data-m-wm-mode="off">关闭</button>
-        <button class="m-chip ${wmActive ? 'active' : ''}" type="button" data-m-wm-mode="auto_temporal">${isIpad ? '物理逆混合' : '局部校正'}</button>
+        <button class="m-chip ${wmActive ? 'active' : ''}" type="button" data-m-wm-mode="auto_temporal">智能去水印</button>
       </div>
 
       <div class="m-purify-status-card">
@@ -1243,7 +1225,7 @@ function buildPurifyPopoverHtml() {
             <div>按广告标记跳过</div>
             <div class="m-pop-hint">未标记片段可能保留</div>
           </div>
-          <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_hls" /><i></i></label>
+          <label class="ios-switch sm"><input type="checkbox" data-m-toggle="purify_hls" ${pur.clean_hls_ads === true ? 'checked' : ''} /><i></i></label>
         </div>
         <label class="purify-auto-consent"><input type="checkbox" data-m-purify-proxy-check="purifyHlsAuthorizedCurrent" autocomplete="off"/><span>授权处理当前自有线路</span></label>
         <p class="purify-auto-status" data-m-purify-mirror-status="purifyAdBadge" role="status" aria-live="polite">等待片单检测</p>
@@ -1374,21 +1356,42 @@ function buildDecodePopoverHtml() {
   const info = ctx?.getDecodeRouteInfo?.() || {
     route: 'auto',
     active: 'browser_native',
-    reason: '系统播放',
+    reason: '',
     telemetry: '',
     caps: null,
-    ffmpegReady: false,
-    hasHlsCompat: false,
   };
   const caps = info.caps;
-  const badge = (label, c) => {
-    const exactEstimate=c?.evidence==='media-capabilities-estimate'&&c.width===3840&&c.height===2160&&c.bitrate===25000000&&c.framerate===60;
-    const predictedEfficient=exactEstimate&&c.configurationSupported===true&&c.supported===true&&c.smooth===true&&c.powerEfficient===true;
-    const mark=!c?'未探测':exactEstimate&&c.configurationSupported===false?'不支持':c.supported!==true?'未确认':predictedEfficient?'高效支持':c.evidence==='mime-only'?'支持':exactEstimate&&c.configurationSupported===true&&c.smooth===false?'可能掉帧':'支持';
-    const cls=predictedEfficient?'is-good':'';
-    const detail=exactEstimate?'4K60 / 25 Mb/s 指定配置预测，非当前实际解码':c?.evidence==='mime-only'?'仅格式声明，当前解码器和码率未验证':'当前解码能力未验证';
-    return `<span class="m-probe-pill ${cls}" title="${esc(detail)}" aria-label="${esc(label+' '+mark)}">${esc(label)} · ${esc(mark)}</span>`;
+  const fallback4kCodecs = [
+    ['H.264', caps?.h264_4k],
+    ['HEVC', caps?.hevc_4k],
+    ['AV1', caps?.av1_4k],
+    ['VP9', caps?.vp9_4k],
+  ]
+    .filter(([, c]) => c && (c.supported === true || (c.configurationSupported === true && c.smooth !== false)))
+    .map(([lbl]) => lbl);
+  const fallback4kOk = fallback4kCodecs.length > 0;
+  const tierSpec = (tierKey) => {
+    const t = caps?.tiers?.[tierKey];
+    if (t && typeof t === 'object') {
+      const ok = Boolean(t.supported);
+      const codecs = Array.isArray(t.codecs) && t.codecs.length ? t.codecs.join('/') : '';
+      const tip = ok ? `${tierKey} 支持${codecs ? ` (${codecs})` : ''}` : `${tierKey} 未确认`;
+      return { ok, tip };
+    }
+    const ok = tierKey === '8K' ? false : fallback4kOk;
+    const tip = ok
+      ? `${tierKey} 支持${fallback4kCodecs.length ? ` (${fallback4kCodecs.join('/')})` : ''}`
+      : `${tierKey} 未确认`;
+    return { ok, tip };
   };
+  const tierChipsHtml = ['1080P', '2K', '4K', '8K']
+    .map((tierKey) => {
+      const { ok, tip } = tierSpec(tierKey);
+      return `<span class="m-probe-pill ${ok ? 'is-good' : ''}" title="${esc(tip)}" aria-label="${esc(tip)}"><span class="m-tier-dot" aria-hidden="true"></span>${tierKey}</span>`;
+    })
+    .join('');
+
+  // Strictly mobile-platform-scoped routes only (never render desktop-only D3D11/Vulkan/CPU/FFmpeg routes)
   const isIos = isIosTouchShell();
   const mseAvail = !isIos && Boolean(window.Hls && window.Hls.isSupported?.());
   const webcodecsAvail = !isIos && typeof VideoDecoder === 'function' && info.webcodecsSupported !== false;
@@ -1397,25 +1400,15 @@ function buildDecodePopoverHtml() {
     { key: 'browser_native', label: '原生直解', hint: '系统原生硬件解码' },
   ];
   if (mseAvail) {
-    opts.push({ key: 'hls_mse', label: 'Hls.js MSE', hint: 'MSE 软容器播放' });
+    opts.push({ key: 'hls_mse', label: 'Hls.js MSE', hint: 'MSE 容器播放' });
   }
   if (webcodecsAvail) {
     opts.push({ key: 'webcodecs_hw', label: 'WebCodecs', hint: 'WebCodecs 解码' });
-  }
-  if (info.hasHlsCompat) {
-    opts.push({ key: 'hls_compat', label: 'AAC HLS', hint: '有声兼容流畅流' });
-  }
-  if (info.ffmpegReady) {
-    opts.push({ key: 'remux_aac', label: '兼容封装', hint: '视频直通 + AAC 音频' });
-    opts.push({ key: 'ffmpeg_transcode', label: '兼容转码', hint: '请求 H.264 / AAC 兼容输出' });
   }
   const activeMap = {
     browser_native: '系统原生',
     hls_mse: 'Hls.js MSE',
     webcodecs_hw: 'WebCodecs',
-    hls_compat: 'AAC HLS',
-    remux_aac: 'Remux',
-    ffmpeg_transcode: '兼容转码',
   };
   const extraBits = [];
   if (typeof info.prefetch === 'string' && info.prefetch) {
@@ -1441,12 +1434,9 @@ function buildDecodePopoverHtml() {
         <span class="m-pop-title">解码与引擎</span>
       </div>
 
-      <div class="m-pop-label"><span>设备解码能力参考</span></div>
+      <div class="m-pop-label"><span>硬解规格</span></div>
       <div class="m-pop-chips" style="margin-bottom:10px">
-        ${badge('H.264', caps?.h264_4k)}
-        ${badge('HEVC', caps?.hevc_4k)}
-        ${badge('AV1', caps?.av1_4k)}
-        ${badge('VP9', caps?.vp9_4k)}
+        ${tierChipsHtml}
       </div>
 
       <div class="m-pop-label"><span>解码路线</span><span class="m-pop-hint" data-m-decode-active>${esc(activeMap[info.active] || '系统原生')}</span></div>
@@ -1454,11 +1444,10 @@ function buildDecodePopoverHtml() {
         ${opts
           .map(
             (o) =>
-              `<button class="m-chip ${info.route === o.key ? 'active' : ''}" type="button" data-m-decode-route="${o.key}" title="${esc(o.hint)}"${o.disabled ? ' disabled style="opacity:0.42;cursor:not-allowed"' : ''}>${esc(o.label)}</button>`
+              `<button class="m-chip ${info.route === o.key ? 'active' : ''}" type="button" data-m-decode-route="${o.key}" title="${esc(o.hint)}">${esc(o.label)}</button>`
           )
           .join('')}
       </div>
-      <div class="m-pop-hint" data-m-decode-reason style="margin-top:8px">${esc(info.reason)}</div>
       <div class="m-telemetry-line" data-m-decode-telemetry${telemetryLine ? '' : ' hidden'}>${esc(telemetryLine)}</div>
     </div>
   `;

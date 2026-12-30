@@ -75,7 +75,7 @@ function writeStorage(key, val) {
 }
 
 let state = {
-  current_version: '1.0.16',
+  current_version: '1.0.17',
   latest_version: '',
   has_update:false,
   trusted_release:false,

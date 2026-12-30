@@ -785,14 +785,21 @@ vec4 tryAlphaMatteDeblend(vec2 uv, vec3 src) {
   a *= edgeF;
 
   if (a <= 0.025) {
-    return vec4(src, 0.0);
+    return vec4(src, -1.0);
   }
 
-  // Exact physical inverse alpha blending
-  float invOneMinusA = 1.0 / max(1.0 - a, 0.22);
-  vec3 deblended = clamp((src - matte.rgb * a) * invOneMinusA, 0.0, 1.0);
+  // Exact physical inverse alpha blending with severe-distortion / tearing guard
+  float invOneMinusA = 1.0 / max(1.0 - a, 0.20);
+  vec3 rawInv = (src - matte.rgb * a) * invOneMinusA;
+  float outOfGamut = max(
+    max(max(-rawInv.r, -rawInv.g), -rawInv.b),
+    max(max(rawInv.r - 1.0, rawInv.g - 1.0), rawInv.b - 1.0)
+  );
+  vec3 deblended = clamp(rawInv, 0.0, 1.0);
+  // High-threshold anti-tearing guard: only intervenes when 1/(1-a) blows far outside [0,1] gamut
+  float severeTear = smoothstep(0.32, 0.72, outOfGamut);
 
-  if (a <= 0.74) {
+  if (a <= 0.74 && severeTear < 0.35) {
     // Low alpha hint (0.05..0.24) tells Pass 0C to run adaptive deband/denoise + micro-sharpen ONLY!
     float denoiseHint = 0.05 + smoothstep(0.05, 0.74, a) * 0.19;
     return vec4(deblended, denoiseHint);
@@ -821,7 +828,7 @@ vec4 tryAlphaMatteDeblend(vec2 uv, vec3 src) {
   if (aiRef.a > 0.55) {
     residualCol = mix(residualCol, aiRef.rgb, aiRef.a * 0.82);
   }
-  float opaqueT = smoothstep(0.74, 0.92, a);
+  float opaqueT = max(smoothstep(0.74, 0.92, a), severeTear * 0.88);
   vec3 outRgb = mix(deblended, residualCol, opaqueT);
   return vec4(outRgb, 0.34 + opaqueT * 0.45);
 }
@@ -4517,7 +4524,11 @@ export class WebGLCinemaPipeline {
         );
         const validPhysicalMatte = this.alphaMatteMeta?.strategy === 'deblend' &&
           Number(this.alphaMatteMeta?.confidence) >= 0.38;
-        gl.uniform1i(this.uPurify.hasAlphaMatte, this.hasAlphaMatte && (wmModeInt !== 3 || validPhysicalMatte) ? 1 : 0);
+        const usableAlphaMatte =
+          this.hasAlphaMatte &&
+          this.alphaMatteMeta?.strategy !== 'opaque' &&
+          (wmModeInt !== 3 || validPhysicalMatte);
+        gl.uniform1i(this.uPurify.hasAlphaMatte, usableAlphaMatte ? 1 : 0);
         gl.uniform1f(this.uPurify.alphaStrength, this.alphaMatteStrength);
         let proofEntry=null;
         if(knownOwned?.proof&&!v.seeking&&Number.isFinite(this._uploadedMediaTime)&&

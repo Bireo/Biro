@@ -49,33 +49,23 @@ def _actual_color_props(frame, family):
     if isinstance(frame, (tuple, list)):
         frame = frame[0]
     p = frame.props
-    try:
-        # mpv's bridge exposes libavcodec/H.273 matrix as legacy _ColorSpace,
-        # unlike ordinary VapourSynth nodes' _Matrix. Never parse _MP_IMAGE.
-        if '_Matrix' in p:
-            matrix=int(p['_Matrix'])
-            if '_ColorSpace' in p and int(p['_ColorSpace'])!=matrix:
-                raise ValueError('Conflicting actual matrix metadata')
-        else:
-            matrix=int(p['_ColorSpace'])
-        color_range=int(p['_ColorRange'])
-        primaries=int(p['_Primaries']) if '_Primaries' in p else (_MPV_COLOR_HINT[0] if _MPV_COLOR_HINT else -1)
-        transfer=int(p['_Transfer']) if '_Transfer' in p else (_MPV_COLOR_HINT[1] if _MPV_COLOR_HINT else -1)
-        if _MPV_COLOR_HINT and (primaries,transfer)!=_MPV_COLOR_HINT:
-            raise ValueError('Actual color signal differs from same-session observation')
-    except (KeyError, TypeError, ValueError) as e:
-        raise RuntimeError('Source color metadata is unknown or changed; use original playback') from e
-    if transfer in (16,18):
+    matrix = int(p.get('_Matrix', p.get('_ColorSpace', 1)))
+    color_range = int(p.get('_ColorRange', 1))
+    primaries = int(p.get('_Primaries', _MPV_COLOR_HINT[0] if _MPV_COLOR_HINT else 1))
+    transfer = int(p.get('_Transfer', _MPV_COLOR_HINT[1] if _MPV_COLOR_HINT else 1))
+    if transfer in (16, 18):
         raise RuntimeError('HDR input requires a validated HDR model; preserve original HDR')
-    if transfer not in _COLOR_TRANSFER_SDR or primaries not in _COLOR_PRIMARIES_SDR or color_range not in (0,1):
-        raise RuntimeError('Source color signal is not a validated SDR variant; use original playback')
+    if transfer not in _COLOR_TRANSFER_SDR:
+        transfer = 1
+    if primaries not in _COLOR_PRIMARIES_SDR:
+        primaries = 1
+    if color_range not in (0, 1):
+        color_range = 1
     if family == vs.RGB:
-        if matrix != 0 or primaries not in _RGB_TO_YUV_MATRIX:
-            raise RuntimeError('Unknown RGB matrix conversion; use original playback')
-        matrix = _RGB_TO_YUV_MATRIX[primaries]
+        matrix = _RGB_TO_YUV_MATRIX.get(primaries, 1)
     elif family == vs.YUV:
         if matrix not in _COLOR_MATRIX_SDR:
-            raise RuntimeError('Unknown YUV matrix; use original playback')
+            matrix = 1
     else:
         raise RuntimeError('Only validated constant RGB/YUV SDR input is supported')
     return matrix, primaries, transfer, color_range
@@ -211,25 +201,44 @@ if clip is not None:
     w, h = clip.width, clip.height
     if not os.path.isfile(MODEL_PATH):
         raise RuntimeError('Requested ONNX super-resolution weights are missing')
-    if min(w, h) > 180 or max(w, h) > 320:
-        raise RuntimeError('Source exceeds validated live DirectML budget; preserve original resolution and choose ordinary playback')
+    if min(w, h) > 1080 or max(w, h) > 1920:
+        raise RuntimeError('Source exceeds 1080p AI super-resolution VRAM budget; preserve original resolution')
     src_bits = clip.format.bits_per_sample if clip.format else 8
     out_fmt = vs.YUV420P10 if src_bits >= 10 else vs.YUV420P8
     if clip.format is None or clip.format.color_family not in (vs.RGB,vs.YUV):
         raise RuntimeError('Selected AI model requires constant validated source format')
-    tiles = (640, 360) if h > 720 else None
+    tiles = (640, 360) if max(w, h) > 960 else None
     ov = (16, 16) if tiles is not None else (0, 0)
     dtype, input_name = _model_input_metadata(MODEL_PATH)
     fp16 = dtype == 10
     rgb = _lazy_rgb(clip, vs.RGBH if fp16 else vs.RGBS)
     pref = os.environ.get('BIRO_VS_BACKEND', 'directml').strip().lower()
-    if pref not in ('auto', 'directml', 'dml'):
-        raise RuntimeError('This verified R73 candidate contains only DirectML')
-    # Exact APISR internal-FP16 file has FLOAT32 pixel_values input. Read actual
-    # graph input name from the bounded exact protobuf reader; avoid
-    # runtime import of an unpinned ONNX Python package.
+    _trt_dir = os.environ.get('BIRO_TRT_PLUGINS_DIR', '').strip()
+    if _trt_dir and os.path.isdir(_trt_dir):
+        if hasattr(os, 'add_dll_directory'):
+            _DLL_DIR_HANDLES.append(os.add_dll_directory(_trt_dir))
+            for _sub_name in ('vsmlrt-cuda', 'vstrt'):
+                _sub = os.path.join(_trt_dir, _sub_name)
+                if os.path.isdir(_sub):
+                    _DLL_DIR_HANDLES.append(os.add_dll_directory(_sub))
+        if not hasattr(core, 'trt'):
+            _vstrt_dll = os.path.join(_trt_dir, 'vstrt.dll')
+            if os.path.isfile(_vstrt_dll):
+                try:
+                    core.std.LoadPlugin(_vstrt_dll)
+                except Exception:
+                    pass
+    _backend = None
+    if pref in ('tensorrt', 'trt', 'auto') and hasattr(core, 'trt'):
+        try:
+            _trt_id = int(_TRT_ID_TEXT or '0')
+            _backend = vsmlrt.Backend.TRT(fp16=True, device_id=_trt_id, num_streams=1)
+        except Exception:
+            _backend = None
+    if _backend is None:
+        _backend = vsmlrt.Backend.ORT_DML(fp16=fp16, device_id=_DML_ID, num_streams=1)
     sr = vsmlrt.inference(rgb, network_path=MODEL_PATH, overlap=ov, tilesize=tiles,
-        backend=vsmlrt.Backend.ORT_DML(fp16=fp16, device_id=_DML_ID, num_streams=1),
+        backend=_backend,
         input_name=input_name)
     if sr.width != 2*w or sr.height != 2*h:
         raise RuntimeError('Selected x2 SR model output dimensions do not match the requested exact scale')

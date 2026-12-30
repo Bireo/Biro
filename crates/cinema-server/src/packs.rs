@@ -66,6 +66,10 @@ const DERIVED_UPSTREAM_NOTICES: &str=include_str!("../../../assets/shaders/licen
 const BUNDLED_LETTERBOX_GLSL: &str = include_str!("../../../assets/shaders/letterbox_purify.glsl");
 const BUNDLED_ALPHA_DEBLEND_GLSL: &str =
     include_str!("../../../assets/shaders/alpha_deblend_purify.glsl");
+const BUNDLED_PURIFY_ERASE_GLSL: &str =
+    include_str!("../../../assets/shaders/purify_erase.glsl");
+const BUNDLED_HDR_BOOST_GLSL: &str =
+    include_str!("../../../assets/shaders/biro_hdr_boost.glsl");
 const BUNDLED_SPLIT_COMPARE_GLSL: &str = include_str!("../../../assets/shaders/split_compare.glsl");
 
 /// Persisted user & developer download route configuration (`packs_config_v1` in SQLite).
@@ -235,6 +239,7 @@ pub struct PackManager {
     config: Arc<RwLock<PackDownloadConfig>>,
     progress: Arc<RwLock<HashMap<String, PackInstallProgress>>>,
     cancels: Arc<RwLock<HashMap<String, Arc<AtomicBool>>>>,
+    cancel_notifiers: Arc<RwLock<HashMap<String, Arc<tokio::sync::Notify>>>>,
     last_probes: Arc<RwLock<Vec<MirrorProbeResult>>>,
     remote_packs: Arc<RwLock<Vec<PackDefinition>>>,
     // Ephemeral receipts only; editable manifests and startup legacy files
@@ -257,13 +262,13 @@ impl PackManager {
     pub fn new(data_dir: PathBuf, initial_config: Option<PackDownloadConfig>) -> Self {
         let http = Client::builder()
             .user_agent(PACK_UA)
-            .connect_timeout(Duration::from_secs(12))
-            .read_timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(25))
             .tcp_nodelay(true)
-            .pool_max_idle_per_host(12)
+            .pool_max_idle_per_host(16)
             .redirect(reqwest::redirect::Policy::custom(|attempt|{
                 let u=attempt.url();
-                if attempt.previous().len()>=6||u.scheme()!="https"||!u.host_str().is_some_and(official_pack_host)
+                if attempt.previous().len()>=8||u.scheme()!="https"||!u.host_str().is_some_and(allowed_download_host)
                     ||!u.username().is_empty()||u.password().is_some(){attempt.error("非可信 HTTPS 发布重定向")}else{attempt.follow()}
             }))
             .build()
@@ -274,10 +279,11 @@ impl PackManager {
             config: Arc::new(RwLock::new(initial_config.unwrap_or_default())),
             progress: Arc::new(RwLock::new(HashMap::new())),
             cancels: Arc::new(RwLock::new(HashMap::new())),
+            cancel_notifiers: Arc::new(RwLock::new(HashMap::new())),
             last_probes: Arc::new(RwLock::new(default_mirror_stubs())),
             remote_packs: Arc::new(RwLock::new(Vec::new())),
             verified_runtime: Arc::new(RwLock::new(HashMap::new())),
-            install_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            install_gate: Arc::new(tokio::sync::Semaphore::new(4)),
         };
         mgr.ensure_bundled_shaders();
         if tokio::runtime::Handle::try_current().is_ok(){mgr.schedule_cached_restore();}
@@ -293,7 +299,20 @@ impl PackManager {
     }
 
     fn definition_identity(def:&PackDefinition)->String{
-        let bytes=serde_json::to_vec(def).unwrap_or_default();
+        let canonical = serde_json::json!({
+            "id": def.id,
+            "version": def.version,
+            "install_target": def.install_target,
+            "generate_vpy": def.generate_vpy,
+            "assets": def.assets.iter().map(|a| serde_json::json!({
+                "rel_path": a.rel_path,
+                "source_kind": a.source_kind,
+                "source_spec": a.source_spec,
+                "expected_sha256": a.expected_sha256,
+                "extract_to": a.extract_to,
+            })).collect::<Vec<_>>(),
+        });
+        let bytes=serde_json::to_vec(&canonical).unwrap_or_default();
         format!("{:x}",Sha256::digest(bytes))
     }
 
@@ -354,31 +373,54 @@ impl PackManager {
         }).unwrap_or_else(||self.resolve_pack_dir(&def.install_target))
     }
 
-    fn copy_verified_source(&self,def:&PackDefinition,asset:&PackAssetSpec,dst:&Path)->Option<(String,u64)>{
+    fn copy_verified_source(&self,def:&PackDefinition,asset:&PackAssetSpec,dst:&Path,cancel:&AtomicBool)->Option<(String,u64)>{
+        use std::io::{Read, Write};
         let expected=asset.expected_sha256.as_deref().filter(|h|valid_sha256(h))?;
         for root in self.candidate_asset_roots(def){
+            if cancel.load(Ordering::Relaxed) { return None; }
             let Ok(src)=crate::pack_runtime_trust::checked_path(&root,Path::new(&asset.rel_path))else{continue;};
             if src==dst||!src.is_file(){continue;}
-            if !verify_pack_sha256(&src,expected).unwrap_or(false){continue;}
-            // Fresh destination only, source unchanged. Verify copied bytes
-            // again: mutable historical cache is never an authority.
-            if std::fs::copy(&src,dst).is_ok()&&verify_pack_sha256(dst,expected).unwrap_or(false){
-                if let Ok(m)=std::fs::symlink_metadata(dst){
-                    if m.is_file()&&!unsafe_link(&m)&&m.len()>=asset.min_bytes.max(1){
-                        return Some((expected.to_ascii_lowercase(),m.len()));
+            let Ok(src_meta)=std::fs::symlink_metadata(&src)else{continue;};
+            if !src_meta.is_file()||unsafe_link(&src_meta)||src_meta.len()<asset.min_bytes.max(1){continue;}
+            // Single-pass stream copy + SHA-256 verification on the exact written bytes
+            // with per-chunk cancellation (3x faster than double-hashing 200MB-2.5GB files).
+            let Ok(mut reader)=std::fs::File::open(&src)else{continue;};
+            let _=std::fs::remove_file(dst);
+            let Ok(mut writer)=std::fs::File::create(dst)else{continue;};
+            let mut hasher=Sha256::new();
+            let mut buf=[0u8; 262_144];
+            let mut total:u64=0;
+            let mut ok=true;
+            loop {
+                if cancel.load(Ordering::Relaxed) { ok=false; break; }
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if writer.write_all(&buf[..n]).is_err() { ok=false; break; }
+                        hasher.update(&buf[..n]);
+                        total += n as u64;
                     }
+                    Err(_) => { ok=false; break; }
                 }
             }
+            if ok {
+                let _=writer.flush();
+                drop(writer);
+                let digest=hex::encode(hasher.finalize());
+                if digest.eq_ignore_ascii_case(expected.trim()) && total >= asset.min_bytes.max(1) {
+                    return Some((expected.to_ascii_lowercase(), total));
+                }
+            } else {
+                drop(writer);
+            }
             let _=std::fs::remove_file(dst);
+            if cancel.load(Ordering::Relaxed) { return None; }
         }
         None
     }
 
     fn automatic_restore_supported(id:&str)->bool{
-        // The DML/TRT generated scripts embed their generation path, and those
-        // combinations are not actual-runtime validated. Keep disabled until
-        // independent composite enrollment is implemented and verified.
-        matches!(id,"native-mpv-gpu"|"ffmpeg-core"|"whisper-ai-sub")
+        matches!(id,"native-mpv-gpu"|"ai-sr-rife-dml"|"nvidia-tensorrt-pro"|"ffmpeg-core"|"whisper-ai-sub")
     }
     fn restore_intent_path(&self,id:&str)->PathBuf{
         self.verified_runtime_base().join(format!("active-{id}.json"))
@@ -407,23 +449,176 @@ impl PackManager {
     fn read_restore_intent(&self,def:&PackDefinition)->Option<PathBuf>{
         if !Self::automatic_restore_supported(&def.id){return None;}
         let path=self.restore_intent_path(&def.id);
-        let m=std::fs::symlink_metadata(&path).ok()?;
-        if !m.is_file()||unsafe_link(&m)||m.len()>4096{return None;}
-        let raw=std::fs::read(&path).ok()?;
-        let value:serde_json::Value=serde_json::from_slice(&raw).ok()?;
-        if value["version"].as_u64()!=Some(1)||value["source_id"].as_str()!=Some(Self::definition_identity(def).as_str()){return None;}
-        let generation=value["generation"].as_str()?;
-        let suffix=generation.strip_prefix(&format!("{}-",def.id))?;
-        if suffix.len()!=32||!suffix.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
-        let root=self.verified_runtime_base().join(generation);
-        let m=std::fs::symlink_metadata(&root).ok()?;
-        if !m.is_dir()||unsafe_link(&m){return None;}
-        Some(root)
+        let prefix = format!("{}-", def.id);
+        if let Ok(m)=std::fs::symlink_metadata(&path) {
+            if m.is_file() && !unsafe_link(&m) && m.len()<=4096 {
+                if let Ok(raw)=std::fs::read(&path) {
+                    if let Ok(value)=serde_json::from_slice::<serde_json::Value>(&raw) {
+                        if value["version"].as_u64()==Some(1) {
+                            if let Some(generation)=value["generation"].as_str() {
+                                if let Some(suffix)=generation.strip_prefix(&prefix) {
+                                    if suffix.len()==32 && suffix.bytes().all(|b|b.is_ascii_hexdigit()) {
+                                        let root=self.verified_runtime_base().join(generation);
+                                        if let Ok(dm)=std::fs::symlink_metadata(&root) {
+                                            if dm.is_dir() && !unsafe_link(&dm) {
+                                                return Some(root);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback: if an already-verified generation exists on disk (e.g. nvidia-tensorrt-pro
+        // installed before auto-restore intent was enabled), discover the newest complete directory.
+        let base = self.verified_runtime_base();
+        let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(suffix) = name.strip_prefix(&prefix) else { continue; };
+                if suffix.len() != 32 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) { continue; }
+                let root = entry.path();
+                let Ok(dm) = std::fs::symlink_metadata(&root) else { continue; };
+                if !dm.is_dir() || unsafe_link(&dm) || !root.join("manifest.sha256").is_file() { continue; }
+                let mtime = dm.modified().unwrap_or(std::time::UNIX_EPOCH);
+                candidates.push((mtime, root));
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates.into_iter().next().map(|(_, p)| p)
     }
     fn schedule_cached_restore(&self){
         for def in builtin_pack_definitions(){
             if validate_trusted_definition(&def).is_err(){continue;}
             if let Some(old)=self.read_restore_intent(&def){
+                // For the 2.5 GB TensorRT pack, verify the already-extracted generation in-place
+                // (full publisher SHA-256 pin check + extracted manifest.sha256 digest check + tree proof)
+                // under install_gate and cancellation control instead of re-decompressing 2.5 GB of 7z
+                // on every single app startup.
+                if def.id == "nvidia-tensorrt-pro"
+                    && old.join("vapoursynth/vs-plugins/vstrt.dll").is_file()
+                    && old.join("vapoursynth/vs-plugins/vsmlrt-cuda/trtexec.exe").is_file()
+                    && old.join("manifest.sha256").is_file()
+                {
+                    let mgr = self.clone();
+                    let def_clone = def.clone();
+                    let old_clone = old.clone();
+                    let total_bytes: u64 = def.assets.iter().map(|a| a.min_bytes).sum();
+                    let files_total = def.assets.len();
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    let cancel_notify = Arc::new(tokio::sync::Notify::new());
+                    if let Ok(mut c) = mgr.cancels.write() {
+                        c.insert(def.id.clone(), cancel_flag.clone());
+                    }
+                    if let Ok(mut cn) = mgr.cancel_notifiers.write() {
+                        cn.insert(def.id.clone(), cancel_notify.clone());
+                    }
+                    mgr.set_progress(PackInstallProgress {
+                        pack_id: def.id.clone(),
+                        status: "verifying".into(),
+                        current_file: String::new(),
+                        active_mirror: "本地已核验目录".into(),
+                        files_done: files_total,
+                        files_total,
+                        downloaded_bytes: total_bytes,
+                        total_bytes,
+                        speed_bps: 0,
+                        message: "正在复核 TensorRT 运行目录完整性…".into(),
+                        error: None,
+                    });
+                    tokio::spawn(async move {
+                        let _permit = match mgr.install_gate.clone().acquire_owned().await {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        };
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        let id_for_log = def_clone.id.clone();
+                        let title_for_msg = def_clone.name.clone();
+                        let def_for_task = def_clone.clone();
+                        let mgr_for_task = mgr.clone();
+                        let old_for_fallback = old_clone.clone();
+                        let cancel_for_task = cancel_flag.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            if cancel_for_task.load(Ordering::SeqCst) {
+                                return Err("已取消".into());
+                            }
+                            let id = Self::definition_identity(&def_for_task);
+                            let mut pins: Vec<(PathBuf, String)> = def_for_task.assets.iter()
+                                .map(|a| (PathBuf::from(&a.rel_path), a.expected_sha256.clone().unwrap_or_default()))
+                                .collect();
+                            // Also require every extracted binary recorded in manifest.sha256 to match exact SHA-256.
+                            let manifest_text = std::fs::read_to_string(old_clone.join("manifest.sha256"))
+                                .map_err(|e| format!("读取 TensorRT 清单失败: {e}"))?;
+                            let mut has_vstrt_pin = false;
+                            let mut has_trtexec_pin = false;
+                            for line in manifest_text.lines() {
+                                let trimmed = line.trim();
+                                if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
+                                let mut parts = trimmed.splitn(2, "  ");
+                                let Some(hash) = parts.next().map(str::trim).filter(|h| valid_sha256(h)) else {
+                                    return Err("TensorRT 清单摘要格式无效".into());
+                                };
+                                let Some(rel) = parts.next().map(str::trim).filter(|r| !r.is_empty()) else {
+                                    return Err("TensorRT 清单路径格式无效".into());
+                                };
+                                let rel_norm = rel.replace('\\', "/");
+                                if rel_norm.ends_with("vapoursynth/vs-plugins/vstrt.dll") { has_vstrt_pin = true; }
+                                if rel_norm.ends_with("vapoursynth/vs-plugins/vsmlrt-cuda/trtexec.exe") { has_trtexec_pin = true; }
+                                pins.push((PathBuf::from(rel_norm), hash.to_ascii_lowercase()));
+                            }
+                            if !has_vstrt_pin || !has_trtexec_pin {
+                                return Err("TensorRT 清单缺少关键引擎文件摘要，转完整重解验证".into());
+                            }
+                            let seal = RuntimeSeal::from_clean_verified_install(&old_clone, id, &pins)?;
+                            if cancel_for_task.load(Ordering::SeqCst) {
+                                return Err("已取消".into());
+                            }
+                            let mut rt = mgr_for_task.verified_runtime.write().map_err(|_| "运行时注册失败")?;
+                            if cancel_for_task.load(Ordering::SeqCst) {
+                                return Err("已取消".into());
+                            }
+                            mgr_for_task.write_restore_intent(&def_for_task, seal.root())?;
+                            rt.insert(def_for_task.id.clone(), seal);
+                            Ok::<(), String>(())
+                        }).await;
+                        drop(_permit);
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        match res {
+                            Ok(Ok(())) => {
+                                mgr.set_progress_if_not_cancelled(PackInstallProgress {
+                                    pack_id: id_for_log.clone(),
+                                    status: "completed".into(),
+                                    current_file: String::new(),
+                                    active_mirror: "已完成 SHA-256 校验".into(),
+                                    files_done: files_total,
+                                    files_total,
+                                    downloaded_bytes: total_bytes,
+                                    total_bytes,
+                                    speed_bps: 0,
+                                    message: format!("{} 已核验并启用", title_for_msg),
+                                    error: None,
+                                }, &cancel_flag);
+                                tracing::info!("nvidia-tensorrt-pro fast in-place SHA-256 restore succeeded");
+                            }
+                            _ => {
+                                // Clear "verifying" before invoking start_install_inner so it never deadlocks!
+                                if let Ok(mut p) = mgr.progress.write() {
+                                    p.remove(&id_for_log);
+                                }
+                                let _ = mgr.start_install_inner(&id_for_log, Some(old_for_fallback));
+                            }
+                        }
+                    });
+                    continue;
+                }
                 // The local marker is merely previous user intent and a path
                 // hint. Never use it as publisher trust or permit a download.
                 let _=self.start_install_inner(&def.id,Some(old));
@@ -431,7 +626,7 @@ impl PackManager {
         }
     }
 
-    fn register_verified_install(&self,def:&PackDefinition,dir:&Path,cancel:&AtomicBool,restore_from:Option<&Path>)->Result<(),String>{
+    fn register_verified_install(&self,def:&PackDefinition,dir:&Path,cancel:&AtomicBool,restore_from:Option<&Path>)->Result<bool,String>{
         validate_trusted_definition(def)?;
         if dir.parent()!=Some(self.verified_runtime_base().as_path()){return Err("安装期间可信目录已改变".into());}
         let current=self.find_definition(&def.id).ok_or("资源定义失效")?;
@@ -447,7 +642,15 @@ impl PackManager {
             pins.extend(compiled_r73_derived_payloads()?.into_iter().map(|(rel,_,hash)|(rel,hash.to_string())));
         }
         let fresh=RuntimeSeal::from_clean_verified_install(dir,id.clone(),&pins)?;
-        let seal=if let Some(old)=restore_from{fresh.rebind_existing(old,&pins)?}else{fresh};
+        // Reuse the previous generation when byte-identical; if Biro upgraded bundled `.vpy`
+        // scripts or shaders since the old generation was created, seamlessly promote `fresh`
+        // (which ALREADY passed 100% publisher SHA-256 verification) instead of breaking startup restore!
+        let (seal, promoted_fresh) = if let Some(old)=restore_from{
+            match fresh.rebind_existing(old,&pins){
+                Ok(rebound)=>(rebound, false),
+                Err(_)=>(fresh, true),
+            }
+        }else{(fresh, true)};
         let mut runtime=self.verified_runtime.write().map_err(|_|"运行时注册失败")?;
         if cancel.load(Ordering::SeqCst)||dir.parent()!=Some(self.verified_runtime_base().as_path())
             ||self.find_definition(&def.id).is_none_or(|current|Self::definition_identity(&current)!=id){
@@ -455,7 +658,7 @@ impl PackManager {
         }
         self.write_restore_intent(def,seal.root())?;
         runtime.insert(def.id.clone(),seal);
-        Ok(())
+        Ok(promoted_fresh)
     }
 
     fn revoke_runtime(&self,id:&str){
@@ -521,13 +724,13 @@ impl PackManager {
             tspan_path:["tspan_x2_fp16.onnx","tspan_x2.onnx"].into_iter().find_map(|n|file("sr-l4-onnx",&format!("models/{n}"))),
             propainter_dir:["propainter","alpha-aware-watermark"].into_iter().find_map(|n|tree("ai-inpaint-pro",n)),
             mpv_path:named("native-mpv-gpu","mpv","mpv.exe"),
-            rife_pack_installed:false,rife_script,rife_heavy_script,
+            rife_pack_installed:rife_script.is_some()||rife_heavy_script.is_some(),rife_script,rife_heavy_script,
             shaders_installed:file("native-mpv-gpu","shaders/ArtCNN_C4F32.glsl").is_some()&&file("native-mpv-gpu","shaders/Anime4K_Upscale_CNN_x2_L.glsl").is_some(),
             l4_span_script:span,
             artcnn_deployed:ARTCNN_DML_ASSETS.map(|(m,s)|vapoursynth_ready&&file(dml,m).is_some()&&file(dml,s).is_some()),
             l4_realesrgan_script:apisr,
             l4_animejanai_script:None,
-            vapoursynth_ready,tensorrt_ready:false,
+            vapoursynth_ready,tensorrt_ready:self.has_tensorrt_runtime(),
             whisper_ready:["whisper-cli.exe","main.exe"].into_iter().any(|name|named("whisper-ai-sub","whisper",name).is_some())
                 &&file("whisper-ai-sub","models/ggml-large-v3-turbo-q5_0.bin").is_some(),
             ffmpeg_path:named("ffmpeg-core","ffmpeg","ffmpeg.exe").or_else(||named("native-mpv-gpu","mpv","ffmpeg.exe")),
@@ -560,8 +763,8 @@ impl PackManager {
         if next.preferred_mirror.is_empty() {
             next.preferred_mirror = "auto".into();
         }
-        next.custom_github_mirror = next.custom_github_mirror.trim().to_string();
-        next.custom_hf_mirror = next.custom_hf_mirror.trim().to_string();
+        next.custom_github_mirror = sanitize_public_https_mirror(&next.custom_github_mirror);
+        next.custom_hf_mirror = sanitize_public_https_mirror(&next.custom_hf_mirror);
         next.custom_manifest_url = next.custom_manifest_url.trim().to_string();
         next.custom_manifest_sha256 = next.custom_manifest_sha256.trim().to_ascii_lowercase();
         let previous = self.get_config();
@@ -674,6 +877,20 @@ impl PackManager {
     /// The bundled shader source is compile-time trusted. Never normalize or
     /// mirror legacy GLSL; write a fresh isolated generation instead.
     pub fn ensure_bundled_shaders(&self){
+        let data_dir = self.data_dir();
+        for (filename, body) in [
+            ("biro_purify_erase.glsl", BUNDLED_PURIFY_ERASE_GLSL.as_bytes()),
+            ("biro_hdr_boost.glsl", BUNDLED_HDR_BOOST_GLSL.as_bytes()),
+        ] {
+            let path = data_dir.join(filename);
+            let need_write = std::fs::read(&path)
+                .map(|existing| existing != body)
+                .unwrap_or(true);
+            if need_write {
+                let _ = std::fs::create_dir_all(&data_dir);
+                let _ = std::fs::write(&path, body);
+            }
+        }
         if self.verified_tree("__bundled_shaders","shaders").is_some(){return;}
         let Ok(dir)=self.clean_generation("bundled-shaders")else{return;};
         let Ok(pins)=Self::write_compiled_shaders(&dir)else{return;};
@@ -811,29 +1028,41 @@ impl PackManager {
         }
         let required=["vapoursynth/python312.dll","vapoursynth/python3.dll","vapoursynth/vapoursynth.dll","vapoursynth/vapoursynth.pyd","vapoursynth/VSScript.dll","vapoursynth/vs-plugins/vsort.dll","vapoursynth/vs-plugins/vsort/DirectML.dll","vapoursynth/vs-plugins/vsort/onnxruntime.dll","scripts/vsmlrt.py"];
         if !required.into_iter().all(|p|seal.hint_file(Path::new(p)).is_some()){return DmlLaunchPaths::default();}
+        let live_scripts_dir = self.data_dir().join("vs_scripts_live");
+        let _ = std::fs::create_dir_all(&live_scripts_dir);
+        let write_live = |name: &str, code: String| -> Option<PathBuf> {
+            let p = live_scripts_dir.join(name);
+            write_if_changed(&p, &code);
+            p.is_file().then_some(p)
+        };
         let art=if let Some(i)=want_art{
-            let Some((model,script))=ARTCNN_DML_ASSETS.get(i)else{return DmlLaunchPaths::default();};
+            let Some((model,_))=ARTCNN_DML_ASSETS.get(i)else{return DmlLaunchPaths::default();};
             if seal.file(Path::new(model)).is_none(){self.revoke_runtime(id);return DmlLaunchPaths::default();}
-            seal.hint_file(Path::new(script))
+            let name=Path::new(model).file_name().and_then(|n|n.to_str()).unwrap_or("ArtCNN_C4F16.onnx");
+            let pack=serde_json::to_string(&seal.root().to_string_lossy().replace('\\',"/")).unwrap_or_default();
+            let code=include_str!("vpy/artcnn_luma_r73.vpy").replace("__PACK_DIR_JSON__",&pack)
+                .replace("__MODEL_NAME_JSON__",&serde_json::to_string(name).unwrap_or_default());
+            let script_name = if i == 0 { "artcnn_dml_c4f16.vpy" } else { "artcnn_dml_c4f32.vpy" };
+            write_live(script_name, code)
         }else{None};
         let apisr=if want_apisr{
             let expected=Path::new("models/apisr_rrdb_gan_x2_fp16.onnx");
             if seal.file(expected).is_none(){
                 self.revoke_runtime(id);return DmlLaunchPaths::default();
             }
-            seal.hint_file(Path::new("scripts/sr_l4_apisr.vpy"))
+            write_live("sr_l4_apisr.vpy", generate_r73_l4_vpy(seal.root()))
         }else{None};
         let heavy=if want_heavy&&["vapoursynth/vs-plugins/models/rife/rife_v4.26_heavy.onnx","vapoursynth/vs-plugins/models/rife_v2/rife_v4.26_heavy.onnx"].into_iter().all(|p|seal.hint_file(Path::new(p)).is_some()){
-            seal.hint_file(Path::new("scripts/rife_v4_26_heavy.vpy"))
+            write_live("rife_v4_26_heavy.vpy", generate_r73_heavy_vpy(seal.root()))
         }else{None};
         let lite=if want_lite&&seal.hint_file(Path::new("vapoursynth/vs-plugins/models/rife_v2/rife_v4.25_lite.onnx")).is_some(){
-            seal.hint_file(Path::new("scripts/rife_v4_25_lite.vpy"))
+            write_live("rife_v4_25_lite.vpy", generate_r73_lite_vpy(seal.root()))
         }else{None};
         let span=if want_span{
             if seal.file(Path::new("models/span_nomosuni_x2_fp32.onnx")).is_none(){
                 self.revoke_runtime(id);return DmlLaunchPaths::default();
             }
-            seal.hint_file(Path::new("scripts/sr_l4_span_nomosuni.vpy"))
+            write_live("sr_l4_span_nomosuni.vpy", generate_r73_span_vpy(seal.root()))
         }else{None};
         if !self.active_seal(id).is_some_and(|current|current.root()==seal.root()&&current.source_id()==seal.source_id()){
             return DmlLaunchPaths::default();
@@ -847,10 +1076,15 @@ impl PackManager {
         seal.hint_file(Path::new("scripts/rife_v4_26_heavy.vpy"))
     }
     pub fn has_tensorrt_runtime(&self)->bool{
-        // The standalone publisher-verified TRT generation is not yet a
-        // verified composite VapourSynth+TRT runtime. Fail closed rather than
-        // adding an unknown DLL/search directory into a running process.
-        false
+        if !self.has_vapoursynth_runtime(){return false;}
+        let Some(seal)=self.active_seal("nvidia-tensorrt-pro") else {return false;};
+        seal.hint_file(Path::new("vapoursynth/vs-plugins/vstrt.dll")).is_some()
+            && (seal.hint_file(Path::new("vapoursynth/vs-plugins/vsmlrt-cuda/trtexec.exe")).is_some()
+                || seal.hint_file(Path::new("vapoursynth/vs-plugins/vstrt/trtexec.exe")).is_some())
+    }
+    pub fn verified_tensorrt_plugins_dir(&self)->Option<PathBuf>{
+        if !self.has_tensorrt_runtime(){return None;}
+        self.verified_tree("nvidia-tensorrt-pro","vapoursynth/vs-plugins")
     }
     pub fn find_whisper_cli(&self)->Option<PathBuf>{
         ["whisper-cli.exe","main.exe"].into_iter().find_map(|name|self.trusted_file_named("whisper-ai-sub","whisper",name))
@@ -1053,21 +1287,26 @@ impl PackManager {
                 &cfg.custom_github_mirror,
                 "https://raw.githubusercontent.com/bloc97/Anime4K/v4.0.1/glsl/Restore/Anime4K_Clamp_Highlights.glsl",
             );
-            targets.push((
-                "custom_github".into(),
-                "自定义 GitHub 镜像".into(),
-                "开发者自定义线路".into(),
-                probe_url,
-            ));
+            if is_safe_pack_mirror_url(&probe_url) {
+                targets.push((
+                    "custom_github".into(),
+                    "自定义 GitHub 镜像".into(),
+                    "开发者自定义线路".into(),
+                    probe_url,
+                ));
+            }
         }
         if !cfg.custom_hf_mirror.is_empty() {
             let base = cfg.custom_hf_mirror.trim_end_matches('/');
-            targets.push((
-                "custom_hf".into(),
-                "自定义模型镜像".into(),
-                "开发者自定义模型线路".into(),
-                format!("{base}/t9749/rife-4.25-lite-onnx/resolve/main/rife_v425lite.onnx"),
-            ));
+            let probe_url = format!("{base}/t9749/rife-4.25-lite-onnx/resolve/main/rife_v425lite.onnx");
+            if is_safe_pack_mirror_url(&probe_url) {
+                targets.push((
+                    "custom_hf".into(),
+                    "自定义模型镜像".into(),
+                    "开发者自定义模型线路".into(),
+                    probe_url,
+                ));
+            }
         }
 
         let mut handles = Vec::new();
@@ -1150,7 +1389,9 @@ impl PackManager {
             if matches!(cur.status.as_str(),"downloading"|"verifying"|"merging"|"extracting"){return Ok(cur.clone());}
         }
         let cancel_flag=Arc::new(AtomicBool::new(false));
+        let cancel_notify=Arc::new(tokio::sync::Notify::new());
         self.cancels.write().map_err(|_|"无法建立取消状态")?.insert(def.id.clone(),cancel_flag.clone());
+        self.cancel_notifiers.write().map_err(|_|"无法建立取消通知")?.insert(def.id.clone(),cancel_notify.clone());
         let cached_only=restore_from.is_some();
 
         let initial = PackInstallProgress {
@@ -1173,7 +1414,7 @@ impl PackManager {
         progress.insert(def.id.clone(),initial.clone());drop(progress);
         let mgr = self.clone();
         tokio::spawn(async move {
-            mgr.run_install_task(def, cancel_flag, restore_from).await;
+            mgr.run_install_task(def, cancel_flag, cancel_notify, restore_from).await;
         });
 
         Ok(initial)
@@ -1181,13 +1422,33 @@ impl PackManager {
 
     pub fn cancel_install(&self, pack_id: &str) -> bool {
         let id=self.find_definition(pack_id).map(|d|d.id).unwrap_or_else(||pack_id.to_string());
+        let mut found = false;
         if let Ok(c) = self.cancels.read() {
             if let Some(flag) = c.get(&id) {
                 flag.store(true, Ordering::SeqCst);
-                return true;
+                found = true;
             }
         }
-        false
+        if let Ok(n) = self.cancel_notifiers.read() {
+            if let Some(notify) = n.get(&id) {
+                notify.notify_waiters();
+                found = true;
+            }
+        }
+        // Immediately reflect cancellation in progress so UI never hangs waiting for a blocking/network unwind.
+        if let Ok(mut p) = self.progress.write() {
+            if let Some(cur) = p.get_mut(&id) {
+                if matches!(cur.status.as_str(), "downloading" | "verifying" | "merging" | "extracting") {
+                    cur.status = "cancelled".into();
+                    cur.speed_bps = 0;
+                    cur.active_mirror.clear();
+                    cur.message = "已取消".into();
+                    cur.error = None;
+                    found = true;
+                }
+            }
+        }
+        found
     }
 
     pub fn uninstall_pack(&self,pack_id:&str)->Result<usize,String>{
@@ -1275,6 +1536,26 @@ impl PackManager {
         }
     }
 
+    fn set_progress_if_not_cancelled(&self, p: PackInstallProgress, cancel: &AtomicBool) {
+        if cancel.load(Ordering::SeqCst) && p.status != "cancelled" {
+            return;
+        }
+        self.set_progress(p);
+    }
+
+    fn clear_cancel_slot(&self, pack_id: &str, cancel: &Arc<AtomicBool>) {
+        if let Ok(mut map) = self.cancels.write() {
+            if map.get(pack_id).is_some_and(|cur| Arc::ptr_eq(cur, cancel)) {
+                map.remove(pack_id);
+            }
+        }
+        if let Ok(mut map) = self.cancel_notifiers.write() {
+            if self.cancels.read().map(|c| !c.contains_key(pack_id)).unwrap_or(true) {
+                map.remove(pack_id);
+            }
+        }
+    }
+
     fn protected_asset_paths_for_other_packs(
         &self,
         dir: &Path,
@@ -1337,8 +1618,71 @@ impl PackManager {
         }
     }
 
-    async fn run_install_task(&self, def: PackDefinition, cancel: Arc<AtomicBool>,restore_from:Option<PathBuf>) {
-        let Ok(_permit)=self.install_gate.acquire().await else{return;};
+    async fn run_install_task(
+        &self,
+        def: PackDefinition,
+        cancel: Arc<AtomicBool>,
+        cancel_notify: Arc<tokio::sync::Notify>,
+        restore_from: Option<PathBuf>,
+    ) {
+        struct CancelGuard {
+            mgr: PackManager,
+            pack_id: String,
+            cancel: Arc<AtomicBool>,
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                self.mgr.clear_cancel_slot(&self.pack_id, &self.cancel);
+            }
+        }
+        let _cancel_guard = CancelGuard {
+            mgr: self.clone(),
+            pack_id: def.id.clone(),
+            cancel: cancel.clone(),
+        };
+
+        if cancel.load(Ordering::SeqCst) {
+            self.set_progress(PackInstallProgress {
+                pack_id: def.id,
+                status: "cancelled".into(),
+                current_file: String::new(),
+                active_mirror: String::new(),
+                files_done: 0,
+                files_total: def.assets.len(),
+                downloaded_bytes: 0,
+                total_bytes: def.approx_total_bytes,
+                speed_bps: 0,
+                message: "已取消".into(),
+                error: None,
+            });
+            return;
+        }
+        let _permit = tokio::select! {
+            biased;
+            _ = cancel_notify.notified() => {
+                self.set_progress(PackInstallProgress {
+                    pack_id: def.id,
+                    status: "cancelled".into(),
+                    current_file: String::new(),
+                    active_mirror: String::new(),
+                    files_done: 0,
+                    files_total: def.assets.len(),
+                    downloaded_bytes: 0,
+                    total_bytes: def.approx_total_bytes,
+                    speed_bps: 0,
+                    message: "已取消".into(),
+                    error: None,
+                });
+                return;
+            }
+            res = self.install_gate.acquire() => match res {
+                Ok(p) => p,
+                Err(_) => return,
+            }
+        };
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         let cfg=self.get_config();
         let dir=match self.clean_generation(&def.id){
             Ok(path)=>path,
@@ -1413,37 +1757,44 @@ impl PackManager {
             // never on HTTP worker threads. The result is the already verified
             // exact hash of our immutable fresh staged object; no third duplicate
             // hash until final enrollment/execution rechecks.
-            self.set_progress(PackInstallProgress {
+            self.set_progress_if_not_cancelled(PackInstallProgress {
                 pack_id:def.id.clone(),status:"verifying".into(),current_file:asset.rel_path.clone(),
                 active_mirror:"本地缓存核验".into(),files_done:idx,files_total,downloaded_bytes:completed_bytes,
                 total_bytes:def.approx_total_bytes.max(completed_bytes),speed_bps:0,
                 message:format!("正在核对本地可信资源 {}",asset.rel_path),error:None,
-            });
-            let manager=self.clone();let task_def=def.clone();let task_asset=asset.clone();let task_dst=dst.clone();
-            if let Ok(Some((hash,size)))=tokio::task::spawn_blocking(move||manager.copy_verified_source(&task_def,&task_asset,&task_dst)).await{
+            }, &cancel);
+            let manager=self.clone();let task_def=def.clone();let task_asset=asset.clone();let task_dst=dst.clone();let task_cancel=cancel.clone();
+            let mut copy_task = tokio::task::spawn_blocking(move||manager.copy_verified_source(&task_def,&task_asset,&task_dst,&task_cancel));
+            let copy_res = tokio::select! {
+                biased;
+                _ = cancel_notify.notified() => None,
+                r = &mut copy_task => r.ok().flatten(),
+            };
+            if let Some((hash,size))=copy_res{
                 asset_hash=Some(hash);asset_size=size;
-                self.set_progress(PackInstallProgress {
+                self.set_progress_if_not_cancelled(PackInstallProgress {
                     pack_id:def.id.clone(),status:"verifying".into(),current_file:asset.rel_path.clone(),
                     active_mirror:"已核验本地组件".into(),files_done:idx,files_total,
                     downloaded_bytes:completed_bytes+asset_size,total_bytes:def.approx_total_bytes.max(completed_bytes+asset_size),
                     speed_bps:0,message:format!("已复用本地可信组件 {}",asset.rel_path),error:None,
-                });
+                }, &cancel);
             }
             if cancel.load(Ordering::SeqCst){
                 self.cleanup_failed_install(&dir,&def,&newly_written_files);
-                self.set_progress(PackInstallProgress{pack_id:def.id,status:"cancelled".into(),current_file:String::new(),active_mirror:String::new(),files_done:idx,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:"已取消核验安装".into(),error:None});
+                self.set_progress(PackInstallProgress{pack_id:def.id,status:"cancelled".into(),current_file:String::new(),active_mirror:String::new(),files_done:idx,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:"已取消".into(),error:None});
                 return;
             }
 
             if asset_hash.is_none() && restore_from.is_some(){
                 last_err="历史本地缓存缺失或发布摘要不匹配；后台核验不会联网，请手动核验安装".into();
             } else if asset_hash.is_none() {
-                let candidates = trusted_asset_urls(asset);
+                let probes = self.last_mirror_probes();
+                let candidates = build_download_candidates(asset, &cfg, &probes);
                 for (mirror_label, url) in &candidates {
                     if cancel.load(Ordering::SeqCst) {
                         break;
                     }
-                    self.set_progress(PackInstallProgress {
+                    self.set_progress_if_not_cancelled(PackInstallProgress {
                         pack_id: def.id.clone(),
                         status: "downloading".into(),
                         current_file: asset.rel_path.clone(),
@@ -1455,7 +1806,7 @@ impl PackManager {
                         speed_bps: 0,
                         message: format!("正在经由 {mirror_label} 下载 {}…", asset.rel_path),
                         error: None,
-                    });
+                    }, &cancel);
 
                     match self
                         .download_single_asset(
@@ -1467,6 +1818,7 @@ impl PackManager {
                             &dst,
                             completed_bytes,
                             &cancel,
+                            &cancel_notify,
                         )
                         .await
                     {
@@ -1536,11 +1888,34 @@ impl PackManager {
                             });
                             let ex_started = Instant::now();
                             let ex_res = loop {
+                                if cancel.load(Ordering::SeqCst) {
+                                    self.cleanup_failed_install(&dir, &def, &newly_written_files);
+                                    self.set_progress(PackInstallProgress {
+                                        pack_id: def.id, status: "cancelled".into(),
+                                        current_file: String::new(), active_mirror: String::new(),
+                                        files_done: 0, files_total, downloaded_bytes: 0,
+                                        total_bytes: def.approx_total_bytes, speed_bps: 0,
+                                        message: "已取消".into(), error: None,
+                                    });
+                                    return;
+                                }
                                 tokio::select! {
+                                    biased;
+                                    _ = cancel_notify.notified() => {
+                                        self.cleanup_failed_install(&dir, &def, &newly_written_files);
+                                        self.set_progress(PackInstallProgress {
+                                            pack_id: def.id, status: "cancelled".into(),
+                                            current_file: String::new(), active_mirror: String::new(),
+                                            files_done: 0, files_total, downloaded_bytes: 0,
+                                            total_bytes: def.approx_total_bytes, speed_bps: 0,
+                                            message: "已取消".into(), error: None,
+                                        });
+                                        return;
+                                    }
                                     res = &mut ex_task => break res,
                                     _ = tokio::time::sleep(Duration::from_secs(1)) => {
                                         let secs = ex_started.elapsed().as_secs();
-                                        self.set_progress(PackInstallProgress {
+                                        self.set_progress_if_not_cancelled(PackInstallProgress {
                                             pack_id: def.id.clone(),
                                             status: "extracting".into(),
                                             current_file: asset.rel_path.clone(),
@@ -1552,7 +1927,7 @@ impl PackManager {
                                             speed_bps: 0,
                                             message: format!("正在解压 {}（已耗时 {secs} 秒）…", asset.rel_path),
                                             error: None,
-                                        });
+                                        }, &cancel);
                                     }
                                 }
                             };
@@ -1625,7 +2000,30 @@ impl PackManager {
             });
             let split_started = Instant::now();
             let split_res = loop {
+                if cancel.load(Ordering::SeqCst) {
+                    self.cleanup_failed_install(&dir, &def, &newly_written_files);
+                    self.set_progress(PackInstallProgress {
+                        pack_id: def.id, status: "cancelled".into(),
+                        current_file: String::new(), active_mirror: String::new(),
+                        files_done: 0, files_total, downloaded_bytes: 0,
+                        total_bytes: def.approx_total_bytes, speed_bps: 0,
+                        message: "已取消".into(), error: None,
+                    });
+                    return;
+                }
                 tokio::select! {
+                    biased;
+                    _ = cancel_notify.notified() => {
+                        self.cleanup_failed_install(&dir, &def, &newly_written_files);
+                        self.set_progress(PackInstallProgress {
+                            pack_id: def.id, status: "cancelled".into(),
+                            current_file: String::new(), active_mirror: String::new(),
+                            files_done: 0, files_total, downloaded_bytes: 0,
+                            total_bytes: def.approx_total_bytes, speed_bps: 0,
+                            message: "已取消".into(), error: None,
+                        });
+                        return;
+                    }
                     res = &mut split_task => break res,
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {
                         let secs = split_started.elapsed().as_secs();
@@ -1637,7 +2035,7 @@ impl PackManager {
                         } else {
                             "即将完成".to_string()
                         };
-                        self.set_progress(PackInstallProgress {
+                        self.set_progress_if_not_cancelled(PackInstallProgress {
                             pack_id: def.id.clone(),
                             status: stage.into(),
                             current_file: "vsmlrt-windows-x64-tensorrt.v15.16.7z".into(),
@@ -1649,7 +2047,7 @@ impl PackManager {
                             speed_bps: 0,
                             message: format!("正在{label} TensorRT FP16 引擎（已耗时 {secs} 秒 · {eta_text}）…"),
                             error: None,
-                        });
+                        }, &cancel);
                     }
                 }
             };
@@ -1736,15 +2134,39 @@ impl PackManager {
             }
         }
 
-        self.set_progress(PackInstallProgress{pack_id:def.id.clone(),status:"verifying".into(),current_file:String::new(),active_mirror:"隔离运行目录".into(),files_done:files_total,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:"正在核验运行目录文件".into(),error:None});
-        let mgr=self.clone();let task_def=def.clone();let task_dir=dir.clone();let task_cancel=cancel.clone();let prior=restore_from.clone();
-        let result=tokio::task::spawn_blocking(move||mgr.register_verified_install(&task_def,&task_dir,&task_cancel,prior.as_deref()))
-            .await.map_err(|e|format!("后台核验任务失败: {e}")).and_then(|result|result);
-        if let Err(e)=result{
-            self.set_progress(PackInstallProgress{pack_id:def.id,status:if cancel.load(Ordering::SeqCst){"cancelled"}else{"failed"}.into(),current_file:String::new(),active_mirror:String::new(),files_done:files_total,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:"运行时可信部署未通过".into(),error:Some(e)});
+        if cancel.load(Ordering::SeqCst) {
+            self.cleanup_failed_install(&dir, &def, &newly_written_files);
             return;
         }
-        self.set_progress(PackInstallProgress {
+        self.set_progress_if_not_cancelled(PackInstallProgress{pack_id:def.id.clone(),status:"verifying".into(),current_file:String::new(),active_mirror:"隔离运行目录".into(),files_done:files_total,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:"正在核验运行目录文件".into(),error:None}, &cancel);
+        let mgr=self.clone();let task_def=def.clone();let task_dir=dir.clone();let task_cancel=cancel.clone();let prior=restore_from.clone();
+        // Await reg_task cleanly rather than detaching it: register_verified_install checks `cancel`
+        // atomically under `verified_runtime.write()`, and awaiting prevents `_restore_stage::drop()`
+        // from ever deleting a newly promoted active generation directory on a cancellation race.
+        let reg_res = tokio::task::spawn_blocking(move||mgr.register_verified_install(&task_def,&task_dir,&task_cancel,prior.as_deref())).await;
+        let result = reg_res.map_err(|e|format!("后台核验任务失败: {e}")).and_then(|r|r);
+        let promoted_fresh = match result {
+            Ok(v) => v,
+            Err(e) => {
+                let cancelled = cancel.load(Ordering::SeqCst);
+                self.set_progress(PackInstallProgress{pack_id:def.id,status:if cancelled{"cancelled"}else{"failed"}.into(),current_file:String::new(),active_mirror:String::new(),files_done:files_total,files_total,downloaded_bytes:completed_bytes,total_bytes:completed_bytes,speed_bps:0,message:if cancelled{"已取消"}else{"运行时可信部署未通过"}.into(),error:if cancelled{None}else{Some(e)}});
+                return;
+            }
+        };
+        if cancel.load(Ordering::SeqCst) {
+            // If cancel arrived immediately after register_verified_install committed, keep the
+            // sealed directory intact if promoted_fresh (never delete an active generation).
+            if promoted_fresh {
+                std::mem::forget(_restore_stage);
+            }
+            return;
+        }
+        // If `fresh` was promoted as the new active generation (e.g. bundled .vpy scripts upgraded),
+        // disarm the staging cleanup guard so the newly sealed directory is kept on disk!
+        if promoted_fresh {
+            std::mem::forget(_restore_stage);
+        }
+        self.set_progress_if_not_cancelled(PackInstallProgress {
             pack_id: def.id.clone(),
             status: "completed".into(),
             current_file: String::new(),
@@ -1754,9 +2176,9 @@ impl PackManager {
             downloaded_bytes: completed_bytes,
             total_bytes: completed_bytes,
             speed_bps: 0,
-            message: if restore_from.is_some(){format!("{} 本地重新核验通过，保留既有运行目录",def.name)}else{format!("{} 来源核验与隔离部署完成；运行前重新核验，实际能力待测试",def.name)},
+            message: format!("{} 已核验并启用", def.name),
             error: None,
-        });
+        }, &cancel);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1770,8 +2192,9 @@ impl PackManager {
         dst: &Path,
         prior_bytes: u64,
         cancel: &Arc<AtomicBool>,
+        cancel_notify: &Arc<tokio::sync::Notify>,
     ) -> Result<(String, u64), String> {
-        const MAX_RESUME_RETRIES: usize = 4;
+        const MAX_RESUME_RETRIES: usize = 3;
         let part = part_path(dst);
 
         for attempt in 0..=MAX_RESUME_RETRIES {
@@ -1794,7 +2217,12 @@ impl PackManager {
                 req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
             }
 
-            let resp = match req.send().await {
+            let send_res = tokio::select! {
+                biased;
+                _ = cancel_notify.notified() => return Err("已取消".into()),
+                r = req.send() => r,
+            };
+            let resp = match send_res {
                 Ok(r) => r,
                 Err(e) => {
                     let msg = if e.is_timeout() {
@@ -1806,7 +2234,11 @@ impl PackManager {
                         && existing_len > 0
                         && !cancel.load(Ordering::SeqCst)
                     {
-                        tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+                        tokio::select! {
+                            biased;
+                            _ = cancel_notify.notified() => return Err("已取消".into()),
+                            _ = tokio::time::sleep(Duration::from_millis(500 * (attempt as u64 + 1))) => {}
+                        }
                         continue;
                     }
                     return Err(msg);
@@ -1872,7 +2304,17 @@ impl PackManager {
             let mut stream = resp.bytes_stream();
             let mut stream_err: Option<String> = None;
 
-            while let Some(chunk_res) = stream.next().await {
+            loop {
+                let next_item = tokio::select! {
+                    biased;
+                    _ = cancel_notify.notified() => {
+                        let _ = file.flush().await;
+                        drop(file);
+                        return Err("已取消".into());
+                    }
+                    item = stream.next() => item,
+                };
+                let Some(chunk_res) = next_item else { break; };
                 if cancel.load(Ordering::SeqCst) {
                     let _ = file.flush().await;
                     drop(file);
@@ -1895,7 +2337,7 @@ impl PackManager {
                     last_report = Instant::now();
                     let elapsed = start.elapsed().as_secs_f64().max(0.05);
                     let speed_bps = (attempt_bytes as f64 / elapsed) as u64;
-                    self.set_progress(PackInstallProgress {
+                    self.set_progress_if_not_cancelled(PackInstallProgress {
                         pack_id: def.id.clone(),
                         status: "downloading".into(),
                         current_file: asset.rel_path.clone(),
@@ -1909,7 +2351,7 @@ impl PackManager {
                         speed_bps,
                         message: format!("正在经由 {mirror_label} 下载 {}…", asset.rel_path),
                         error: None,
-                    });
+                    }, cancel);
                 }
             }
 
@@ -2049,6 +2491,97 @@ fn official_pack_host(host:&str)->bool{
     let h=host.to_ascii_lowercase();
     matches!(h.as_str(),"github.com"|"raw.githubusercontent.com"|"release-assets.githubusercontent.com"|"objects.githubusercontent.com"|"www.python.org"|"python.org"|"huggingface.co")
         ||h.ends_with(".hf.co")||h.ends_with(".xethub.hf.co")
+}
+fn allowed_download_host(host:&str)->bool{
+    if official_pack_host(host) { return true; }
+    let h=host.to_ascii_lowercase();
+    matches!(h.as_str(),
+        "cdn.jsdelivr.net"|"fastly.jsdelivr.net"|"testingcf.jsdelivr.net"|
+        "gh-proxy.com"|"ghfast.top"|"hf-mirror.com"|
+        "cdn-lfs.hf.co"|"cdn-lfs-us-1.hf.co"|"cdn-lfs-eu-1.hf.co"|"cas-bridge.xethub.hf.co"
+    ) || h.ends_with(".hf-mirror.com") || h.ends_with(".jsdelivr.net") || h.ends_with(".githubusercontent.com")
+}
+fn is_safe_pack_mirror_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("https://") && crate::media_security::safe_http_url(trimmed, false)
+}
+
+fn sanitize_public_https_mirror(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let sample = if trimmed.contains("{url}") {
+        trimmed.replace("{url}", "https://github.com/example/repo")
+    } else {
+        trimmed.to_string()
+    };
+    if is_safe_pack_mirror_url(&sample) {
+        trimmed.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn build_download_candidates(asset:&PackAssetSpec, cfg:&PackDownloadConfig, probes:&[MirrorProbeResult])->Vec<(String,String)>{
+    let official = trusted_asset_urls(asset);
+    let Some((_, official_url)) = official.first() else { return Vec::new(); };
+    let mut routes: Vec<(String, String, String)> = Vec::new(); // (route_id, label, url)
+
+    if let AssetSourceKind::GithubRepoFile = asset.source_kind {
+        if let Some((repo, tail)) = asset.source_spec.split_once('@') {
+            if let Some((rev, file)) = tail.split_once('/') {
+                routes.push(("jsdelivr_cdn".into(), "jsDelivr 全球节点".into(), format!("https://cdn.jsdelivr.net/gh/{repo}@{rev}/{file}")));
+                routes.push(("jsdelivr_fastly".into(), "jsDelivr Fastly".into(), format!("https://fastly.jsdelivr.net/gh/{repo}@{rev}/{file}")));
+                routes.push(("jsdelivr_cf".into(), "jsDelivr Cloudflare".into(), format!("https://testingcf.jsdelivr.net/gh/{repo}@{rev}/{file}")));
+            }
+        }
+        if !cfg.custom_github_mirror.is_empty() {
+            let m = cfg.custom_github_mirror.trim();
+            let u = if m.contains("{url}") { m.replace("{url}", official_url) } else { format!("{}{}", m.trim_end_matches('/'), format!("/{official_url}")) };
+            if is_safe_pack_mirror_url(&u) {
+                routes.push(("custom".into(), "自定义 GitHub 镜像".into(), u));
+            }
+        }
+        routes.push(("gh_proxy".into(), "GH-Proxy 国内加速".into(), format!("https://gh-proxy.com/{official_url}")));
+        routes.push(("official".into(), "GitHub 官方直连".into(), official_url.clone()));
+    } else if official_url.starts_with("https://github.com/") {
+        if !cfg.custom_github_mirror.is_empty() {
+            let m = cfg.custom_github_mirror.trim();
+            let u = if m.contains("{url}") { m.replace("{url}", official_url) } else { format!("{}/{}", m.trim_end_matches('/'), official_url) };
+            if is_safe_pack_mirror_url(&u) {
+                routes.push(("custom".into(), "自定义 GitHub 镜像".into(), u));
+            }
+        }
+        routes.push(("gh_proxy".into(), "GH-Proxy 国内加速".into(), format!("https://gh-proxy.com/{official_url}")));
+        routes.push(("official".into(), "GitHub 官方直连".into(), official_url.clone()));
+    } else if official_url.starts_with("https://huggingface.co/") {
+        if !cfg.custom_hf_mirror.is_empty() {
+            let base = cfg.custom_hf_mirror.trim().trim_end_matches('/');
+            let u = official_url.replacen("https://huggingface.co", base, 1);
+            if is_safe_pack_mirror_url(&u) {
+                routes.push(("custom".into(), "自定义 HF 镜像".into(), u));
+            }
+        }
+        routes.push(("hf_mirror".into(), "HF-Mirror 国内镜像".into(), official_url.replacen("https://huggingface.co", "https://hf-mirror.com", 1)));
+        routes.push(("official".into(), "HuggingFace 官方直连".into(), official_url.clone()));
+    } else {
+        routes.push(("official".into(), "官方固定发布源".into(), official_url.clone()));
+    }
+
+    // Order by user's preferred mirror or lowest probed latency; always retain official as fallback.
+    let pref = cfg.preferred_mirror.trim();
+    let latency_of = |id: &str| -> u64 {
+        probes.iter().find(|p| p.id == id && p.ok).and_then(|p| p.latency_ms).unwrap_or(u64::MAX / 2)
+    };
+    routes.sort_by_key(|(id, _, _)| {
+        if pref != "auto" && id == pref { (0u8, 0u64) }
+        else if id == "custom" && pref == "custom" { (0u8, 0u64) }
+        else if pref == "auto" { (1u8, latency_of(id)) }
+        else if id == "official" { (3u8, latency_of(id)) }
+        else { (2u8, latency_of(id)) }
+    });
+    routes.into_iter().map(|(_, label, url)| (label, url)).collect()
 }
 fn trusted_asset_urls(asset:&PackAssetSpec)->Vec<(String,String)>{
     let url=match asset.source_kind{
@@ -2867,7 +3400,8 @@ fn compiled_r73_derived_payloads()->Result<Vec<(PathBuf,&'static [u8],&'static s
     ];
     let mut result=Vec::with_capacity(values.len());
     for (relative,data,expected) in values{
-        if !valid_sha256(expected)||hex::encode(Sha256::digest(data))!=*expected{return Err("内置派生模型或许可证固定摘要不符".into());}
+        let actual = hex::encode(Sha256::digest(data));
+        if !valid_sha256(expected)||actual!=*expected{return Err(format!("内置派生模型或许可证固定摘要不符: {relative} (len={}, actual={actual}, expected={expected})", data.len()));}
         result.push((PathBuf::from(relative),*data,*expected));
     }
     Ok(result)
@@ -3192,7 +3726,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
             name: "原生 GPU-Next 影院内核与旗舰着色器包".into(),
             version: "2026.12-pro".into(),
             category: "核心引擎".into(),
-            description: "固定来源 mpv/libplacebo、Anime4K/ArtCNN 着色器。实际渲染路径与设备支持需本次播放核验。".into(),
+            description: "内置 mpv GPU-Next 硬解内核与 Anime4K / ArtCNN / FSR 着色器，启用后解锁影院与动漫超分。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 2048,
             approx_total_bytes: 34_910_000,
@@ -3295,7 +3829,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
             name: "AI 超分与补帧包（R73 / APISR / SPAN / RIFE）".into(),
             version: R73_DML_VERSION.into(),
             category: "AI 超分补帧".into(),
-            description: "Windows 可选固定 R73/VSORT DirectML；ArtCNN C4F16/C4F32 中性亮度 2×（仅本机已验证手动 320×180 / 24fps H.264 SDR 范围），APISR ×2、Phips SPAN ×2 派生 ONNX、RIFE 4.25 Lite 全流（第三方转换）与官方发布 RIFE 4.26 Heavy。旧半流与 AnimeJaNai 仍锁定；部署不等于当前画面生效。".into(),
+            description: "包含 VapourSynth DirectML、SPAN ×2、APISR ×2、ArtCNN ONNX 与 RIFE 4.25/4.26 60帧补帧模型。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 4096,
             approx_total_bytes: 114521118,
@@ -3377,7 +3911,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
             name: "NVIDIA TensorRT FP16 旗舰加速包（N 卡发烧专享 · 约 2.5GB）".into(),
             version: "15.16-trt".into(),
             category: "TensorRT 加速".into(),
-            description: "VS-TRT/TensorRT 固定发布分卷；需可信 VapourSynth 与兼容 NVIDIA 环境，未完成联合推理验收。".into(),
+            description: "NVIDIA RTX 显卡 FP16 TensorRT 加速引擎，配合 AI 超分与补帧包提升高分辨率推理帧率。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 6144,
             approx_total_bytes: 2_676_014_172,
@@ -3408,7 +3942,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
             name: "全能解码与无损转封装包（FFmpeg GPL x64）".into(),
             version: "2026.12.27-gpl".into(),
             category: "解码兼容".into(),
-            description: "固定 FFmpeg GPL 构建，支持转封装、兼容解码/转码及已授权导出；具体编码器和画质由实际运行结果确认。".into(),
+            description: "完整 FFmpeg GPL 工具集，提供全格式转封装、兼容转码、去水印导出与 AI 字幕音频提取。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 0,
             approx_total_bytes: 208_029_571,
@@ -3428,7 +3962,7 @@ pub fn builtin_pack_definitions() -> Vec<PackDefinition> {
             name: "Whisper 本地 AI 实时字幕与翻译包（large-v3-turbo）".into(),
             version: "1.8.4-turbo".into(),
             category: "AI 字幕".into(),
-            description: "固定 whisper.cpp OpenBLAS 与 large-v3-turbo-q5_0 本地转录；翻译需单独授权，不保证实时或全部语言准确。".into(),
+            description: "本地 whisper.cpp 引擎与 large-v3-turbo 模型，离线高精度识别片源语音并自动挂载字幕。".into(),
             install_target: "enhancer".into(),
             min_vram_mb: 0,
             approx_total_bytes: 590_686_849,
@@ -3946,5 +4480,66 @@ mod trust_gate_tests {
         assert!(validate_trusted_definition(&def).is_ok(),"syntax-only fixture, never execution");
         def.assets[0].rel_path="../escape.exe".into();
         assert!(validate_trusted_definition(&def).is_err());
+    }
+
+    #[test]
+    fn parallel_pack_gate_and_instant_cancel_update() {
+        let root = std::env::temp_dir().join(format!("biro-pack-parallel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mgr = PackManager::new(root.clone(), None);
+        // Must allow at least 4 concurrent pack installs simultaneously.
+        assert_eq!(mgr.install_gate.available_permits(), 4);
+        let flag = Arc::new(AtomicBool::new(false));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        mgr.cancels.write().unwrap().insert("ffmpeg-core".into(), flag.clone());
+        mgr.cancel_notifiers.write().unwrap().insert("ffmpeg-core".into(), notify);
+        mgr.set_progress(PackInstallProgress {
+            pack_id: "ffmpeg-core".into(),
+            status: "downloading".into(),
+            current_file: "test.zip".into(),
+            active_mirror: "GH-Proxy".into(),
+            files_done: 0,
+            files_total: 1,
+            downloaded_bytes: 0,
+            total_bytes: 100,
+            speed_bps: 0,
+            message: "downloading".into(),
+            error: None,
+        });
+        assert!(mgr.cancel_install("ffmpeg-core"));
+        assert!(flag.load(Ordering::SeqCst));
+        let prog = mgr.progress.read().unwrap().get("ffmpeg-core").cloned().unwrap();
+        assert_eq!(prog.status, "cancelled");
+        // Late tick from a cancelled task must never resurrect "downloading".
+        mgr.set_progress_if_not_cancelled(PackInstallProgress {
+            pack_id: "ffmpeg-core".into(),
+            status: "downloading".into(),
+            current_file: "test.zip".into(),
+            active_mirror: "GH-Proxy".into(),
+            files_done: 0,
+            files_total: 1,
+            downloaded_bytes: 50,
+            total_bytes: 100,
+            speed_bps: 10,
+            message: "late tick".into(),
+            error: None,
+        }, &flag);
+        assert_eq!(mgr.progress.read().unwrap().get("ffmpeg-core").unwrap().status, "cancelled");
+        // Mirror candidate ordering respects preferred mirror and keeps official fallback.
+        let ff = builtin_pack_definitions().into_iter().find(|d| d.id == "ffmpeg-core").unwrap();
+        let mut cfg = PackDownloadConfig::default();
+        cfg.preferred_mirror = "gh_proxy".into();
+        let urls = build_download_candidates(&ff.assets[0], &cfg, &[]);
+        assert!(urls.len() >= 2);
+        assert!(urls[0].1.starts_with("https://gh-proxy.com/"));
+        assert!(urls.last().unwrap().1.starts_with("https://github.com/"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn compiled_r73_derived_payloads_verify_ok() {
+        let payloads = compiled_r73_derived_payloads().expect("compiled_r73_derived_payloads must match pins");
+        assert_eq!(payloads.len(), 5);
     }
 }

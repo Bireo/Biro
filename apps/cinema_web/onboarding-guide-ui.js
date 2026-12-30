@@ -42,33 +42,75 @@ function isTouchMobileGuide() {
   );
 }
 
+function isNativeIosTabBarActive() {
+  return (
+    document.body.classList.contains('biro-ios-native-tabbar') ||
+    document.body.classList.contains('has-native-tabbar') ||
+    document.body.classList.contains('has-native-ipad-nav') ||
+    document.body.classList.contains('has-native-ipad-bottom-dock')
+  );
+}
+
 function buildSteps({ sourceOnly = false } = {}) {
   if (isTouchMobileGuide()) {
+    const nativeTabBar = isNativeIosTabBarActive();
+    const isNonNativeIpad = document.body.classList.contains('biro-ipad') && !nativeTabBar;
     const mobileSteps = [
       {
         id: 'welcome',
         badge: '快速上手',
         title: '欢迎来到 Biro 影院',
-        desc: '底部导航可快速切换发现、分类、AI 短剧、片库与我的，点击右上角放大镜随时全局搜片。',
+        desc: nativeTabBar
+          ? '底部原生导航栏可快速切换发现、分类、AI 短剧、片库与我的。'
+          : '底部导航栏可快速切换发现、分类、AI 短剧、片库与我的。',
         tips: [
           '支持深色 / 浅色外观自适应，专注清爽流畅观影',
           '随时可点「跳过」，之后可在「我的」顶部再次打开本引导',
         ],
-        selectors: ['#openSearchBtn', '.top-nav'],
+        selectors: nativeTabBar ? [] : isNonNativeIpad ? ['#navPill'] : ['.mobile-tab-bar'],
+        highlightDock: true,
+        anchorBottom: nativeTabBar,
+        dockHint: nativeTabBar ? '↓ 底部原生导航栏：发现 · 分类 · AI短剧 · 片库 · 我的' : '',
+        prepare: async (ctx) => {
+          if (ctx.getView?.() !== 'home') ctx.goHome?.();
+        },
+      },
+      {
+        id: 'global-search',
+        badge: '全局搜索',
+        title: '全局聚合搜索',
+        desc: '全局聚合搜索：一键检索在线高清、AI短剧与 4K 网盘',
+        tips: [
+          '点击右上角放大镜随时搜片，自动排重并拦截低清源',
+          '配置 PanSou 盘搜节点后，4K 网盘通道将自动异步呈现结果',
+        ],
+        selectors: ['#openSearchBtn'],
         prepare: async (ctx) => {
           if (ctx.getView?.() !== 'home') ctx.goHome?.();
         },
       },
       {
         id: 'source-overview',
-        badge: '片源配置',
-        title: '自由接入你的影视来源',
-        desc: '在「我的」页面中可按需组合多种移动端可用片源：',
+        badge: '在线影视源',
+        title: '配置在线影视源',
+        desc: '进入「我的 → 在线影视源」，一键同步健康站或导入 JSON / MacCMS 订阅：',
         tips: [
-          '在线影视源：一键同步健康站，或导入 JSON / MacCMS 订阅',
-          '网盘 4K 直链：接入 PanSou 与夸克 / 阿里等网盘',
-          '媒体服务器：连接 Emby / Jellyfin、WebDAV / AList 私人片库',
-          '扩展源：安装 Stremio 插件拓展 4K 片源',
+          '最快方式：点「一键同步」自动拉取高速清晰站点',
+          '自定义订阅：支持粘贴 MoonTV / LibreTV / TVBox 订阅链接导入',
+        ],
+        selectors: ['#profilePageShell .biro-list-group', '#profilePageShell'],
+        prepare: async (ctx) => {
+          await ctx.openProfile?.(null);
+        },
+      },
+      {
+        id: 'cloud-local',
+        badge: '网盘与片库',
+        title: '接入 4K 网盘与私人媒体服',
+        desc: '在同一页面按需开启 4K 网盘直链、Emby / Jellyfin、WebDAV 或 Stremio 插件：',
+        tips: [
+          '网盘 4K 直链：配置 PanSou 盘搜并绑定夸克 / 阿里等网盘，播完自动清理',
+          '媒体服务器：连接 Emby / Jellyfin、WebDAV / AList 私人片库原画直连',
         ],
         selectors: ['#profilePageShell .biro-list-group', '#profilePageShell'],
         prepare: async (ctx) => {
@@ -84,14 +126,14 @@ function buildSteps({ sourceOnly = false } = {}) {
           '横屏播放时点击右下角菜单可切换选集、线路、色彩与画面比例',
           '如需再次查看指南，随时在「我的」页面点击「使用引导」',
         ],
-        selectors: ['#openSearchBtn', '.top-nav'],
+        selectors: [],
         prepare: async (ctx) => {
           ctx.closeSubpage?.();
           if (!sourceOnly) ctx.goHome?.();
         },
       },
     ];
-    return sourceOnly ? mobileSteps.slice(1) : mobileSteps;
+    return sourceOnly ? mobileSteps.slice(2) : mobileSteps;
   }
 
   const fullSteps = [
@@ -207,6 +249,7 @@ function ensureDom() {
       <h3 class="biro-guide-title" id="biroGuideTitle"></h3>
       <p class="biro-guide-desc" id="biroGuideDesc"></p>
       <div class="biro-guide-tips" id="biroGuideTips"></div>
+      <div class="biro-guide-dock-pointer hidden" id="biroGuideDockPointer"></div>
       <div class="biro-guide-footer">
         <div class="biro-guide-dots" id="biroGuideDots" aria-hidden="true"></div>
         <div class="biro-guide-actions">
@@ -310,7 +353,12 @@ function positionStepCard() {
   } else {
     rootEl.classList.remove('has-target');
     cardEl.style.left = `${Math.round(Math.max(12, (vw - cw) / 2))}px`;
-    cardEl.style.top = `${Math.round(Math.max(16, (vh - ch) / 2))}px`;
+    if (step.anchorBottom) {
+      const bottomGap = step.dockHint ? 108 : 24;
+      cardEl.style.top = `${Math.round(Math.max(16, vh - ch - bottomGap))}px`;
+    } else {
+      cardEl.style.top = `${Math.round(Math.max(16, (vh - ch) / 2))}px`;
+    }
     cardEl.style.transform = 'none';
   }
 }
@@ -330,6 +378,13 @@ async function goToStep(index) {
     }
   }
   if (seq !== stepSeq) return;
+
+  const prevHighlightDock = document.body.classList.contains('onboarding-highlight-dock');
+  const nextHighlightDock = Boolean(step.highlightDock);
+  document.body.classList.toggle('onboarding-highlight-dock', nextHighlightDock);
+  if (prevHighlightDock !== nextHighlightDock) {
+    guideCtx?.onToggle?.(true);
+  }
 
   // Wait two frames for DOM render after view switch
   await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -370,6 +425,12 @@ async function goToStep(index) {
     .join('');
   tipsEl.classList.toggle('hidden', tips.length === 0);
 
+  const dockPtrEl = rootEl.querySelector('#biroGuideDockPointer');
+  if (dockPtrEl) {
+    dockPtrEl.textContent = step.dockHint || '';
+    dockPtrEl.classList.toggle('hidden', !step.dockHint);
+  }
+
   const dotsEl = rootEl.querySelector('#biroGuideDots');
   dotsEl.innerHTML = activeSteps
     .map((_, i) => `<span class="biro-guide-dot ${i === currentIndex ? 'is-active' : ''}"></span>`)
@@ -396,6 +457,8 @@ export async function openOnboardingGuide({ sourceOnly = false, startStep = 0 } 
   activeSteps = buildSteps({ sourceOnly });
   ensureDom();
   guideOpen = true;
+  const initialIdx = Math.max(0, Math.min(activeSteps.length - 1, startStep));
+  document.body.classList.toggle('onboarding-highlight-dock', Boolean(activeSteps[initialIdx]?.highlightDock));
   document.body.classList.add('onboarding-open');
   guideCtx?.onToggle?.(true);
   await goToStep(startStep);
@@ -419,7 +482,7 @@ export function closeOnboardingGuide({ markDone = true } = {}) {
   stepSeq++;
   guideOpen = false;
   clearTimeout(repositionTimer);
-  document.body.classList.remove('onboarding-open');
+  document.body.classList.remove('onboarding-open', 'onboarding-highlight-dock');
   if (rootEl) {
     rootEl.classList.add('hidden');
     rootEl.classList.remove('has-target');

@@ -179,6 +179,7 @@ pub struct LiveCatalogCache {
     enriching_inflight: Arc<RwLock<HashSet<(String,u64)>>>,
     source_health: Arc<RwLock<HashMap<String, vod::SourceHealthRecord>>>,
     playback_source_health: Arc<RwLock<HashMap<String, vod::SourceHealthRecord>>>,
+    vod_class_cache: Arc<RwLock<HashMap<String, (Instant, Vec<(String, String)>)>>>,
     revision_salt:Arc<String>,
 }
 
@@ -375,8 +376,106 @@ impl LiveCatalogCache {
             enriching_inflight: Arc::new(RwLock::new(HashSet::new())),
             source_health: Arc::new(RwLock::new(HashMap::new())),
             playback_source_health: Arc::new(RwLock::new(HashMap::new())),
+            vod_class_cache: Arc::new(RwLock::new(HashMap::new())),
             revision_salt:Arc::new(uuid::Uuid::new_v4().simple().to_string()),
         }
+    }
+
+    /// Dynamically discovers MacCMS `?ac=list` category trees (`type_id -> type_name`) for
+    /// all enabled sources (built-in and user custom), caching results for 6 hours.
+    async fn discover_source_classes(
+        &self,
+        sources: &[VodSourceConfig],
+    ) -> HashMap<String, Vec<(String, String)>> {
+        const CLASS_TTL: Duration = Duration::from_secs(6 * 3600);
+        const EMPTY_TTL: Duration = Duration::from_secs(300);
+        let mut out = HashMap::new();
+        let mut missing = Vec::new();
+        {
+            let cache = self.vod_class_cache.read().await;
+            for src in sources {
+                if let Some((ts, classes)) = cache.get(&src.id) {
+                    let ttl = if classes.is_empty() { EMPTY_TTL } else { CLASS_TTL };
+                    if ts.elapsed() < ttl {
+                        if !classes.is_empty() {
+                            out.insert(src.id.clone(), classes.clone());
+                        }
+                        continue;
+                    }
+                }
+                missing.push(src.clone());
+            }
+        }
+        if missing.is_empty() {
+            return out;
+        }
+        use futures_util::StreamExt;
+        let http = self.http.clone();
+        let missing_ids: Vec<String> = missing.iter().map(|s| s.id.clone()).collect();
+        let futs = futures_util::stream::iter(missing.into_iter().map(move |src| {
+            let http = http.clone();
+            async move {
+                let sep = if src.api_url.contains('?') { '&' } else { '?' };
+                let url = format!("{}{}ac=list&pg=1&pagesize=1", src.api_url, sep);
+                let resp = tokio::time::timeout(
+                    Duration::from_millis(2200),
+                    http.get(&url).send(),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+                let mut classes = Vec::new();
+                if let Some(r) = resp {
+                    if let Some(bytes) = crate::media_security::bounded_bytes(r, 2 * 1024 * 1024).await {
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if let Some(arr) = val.get("class").and_then(|c| c.as_array()) {
+                            for row in arr {
+                                let tid = row
+                                    .get("type_id")
+                                    .and_then(|v| {
+                                        v.as_str()
+                                            .map(str::to_string)
+                                            .or_else(|| v.as_u64().map(|n| n.to_string()))
+                                    })
+                                    .unwrap_or_default();
+                                let tname = row
+                                    .get("type_name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if !tid.is_empty() && !tname.is_empty() {
+                                    classes.push((tid, tname));
+                                }
+                            }
+                        }
+                    }
+                    }
+                }
+                (src.id, classes)
+            }
+        }))
+        .buffer_unordered(12);
+        tokio::pin!(futs);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
+        let mut discovered = HashMap::new();
+        while let Ok(Some((sid, classes))) = tokio::time::timeout_at(deadline, futs.next()).await {
+            discovered.insert(sid, classes);
+        }
+        {
+            let mut cache = self.vod_class_cache.write().await;
+            let now = Instant::now();
+            for sid in missing_ids {
+                let classes = discovered.remove(&sid).unwrap_or_default();
+                if !classes.is_empty() {
+                    out.insert(sid.clone(), classes.clone());
+                }
+                // Cache both populated trees (6h) and empty/timed-out probes (5m) so
+                // unreachable stations never add a repeated 2.4s blocking stall.
+                cache.insert(sid, (now, classes));
+            }
+        }
+        out
     }
 
     fn revision_label(&self,generation:u64)->String{format!("{}:{generation}",self.revision_salt)}
@@ -417,13 +516,18 @@ impl LiveCatalogCache {
     /// must not make enabled-source resources permanently invisible.
     async fn select_healthy_sources(&self, mut sources:Vec<VodSourceConfig>)->Vec<VodSourceConfig>{
         let health_snap=self.source_health.read().await;
+        let play_snap=self.playback_source_health.read().await;
         sources.retain(|s|s.enabled);
         sources.sort_by(|a,b|{
             let ar=health_snap.get(&a.id);let br=health_snap.get(&b.id);
-            ar.is_some_and(vod::SourceHealthRecord::is_in_cooldown).cmp(&br.is_some_and(vod::SourceHealthRecord::is_in_cooldown))
-                .then_with(||b.ad_free.cmp(&a.ad_free)).then_with(||a.priority.cmp(&b.priority))
-                .then_with(||ar.and_then(|r|r.ema_latency_ms).or(a.last_latency_ms).unwrap_or(9999)
-                    .cmp(&br.and_then(|r|r.ema_latency_ms).or(b.last_latency_ms).unwrap_or(9999)))
+            let ap=play_snap.get(&a.id);let bp=play_snap.get(&b.id);
+            let a_cool = ar.is_some_and(vod::SourceHealthRecord::is_in_cooldown) || ap.is_some_and(vod::SourceHealthRecord::is_in_cooldown);
+            let b_cool = br.is_some_and(vod::SourceHealthRecord::is_in_cooldown) || bp.is_some_and(vod::SourceHealthRecord::is_in_cooldown);
+            a_cool.cmp(&b_cool)
+                .then_with(||a.priority.cmp(&b.priority))
+                .then_with(||b.ad_free.cmp(&a.ad_free))
+                .then_with(||ap.and_then(|r|r.ema_latency_ms).or_else(||ar.and_then(|r|r.ema_latency_ms)).or(a.last_latency_ms).unwrap_or(9999)
+                    .cmp(&bp.and_then(|r|r.ema_latency_ms).or_else(||br.and_then(|r|r.ema_latency_ms)).or(b.last_latency_ms).unwrap_or(9999)))
                 .then_with(||a.id.cmp(&b.id))
         });
         sources
@@ -526,6 +630,17 @@ impl LiveCatalogCache {
         self.vod_sources.read().await.clone()
     }
 
+    /// Zero-clone hot-path authorization check for per-segment HLS proxying.
+    pub async fn any_enabled_maccms_source(&self, ids: &[String]) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
+        let sources = self.vod_sources.read().await;
+        sources
+            .iter()
+            .any(|s| s.enabled && ids.contains(&s.id) && vod::provider_kind(s) == "maccms")
+    }
+
     async fn apply_source_registry(&self,current:&mut Vec<VodSourceConfig>,next:Vec<VodSourceConfig>){
         let unchanged=current.iter().filter(|old|old.enabled&&next.iter().any(|n|n.enabled&&n.id==old.id&&n.api_url==old.api_url))
             .map(|s|s.id.clone()).collect::<HashSet<_>>();
@@ -553,6 +668,7 @@ impl LiveCatalogCache {
         self.enriching_inflight.write().await.clear();
         self.source_health.write().await.retain(|id,_|unchanged.contains(id));
         self.playback_source_health.write().await.retain(|id,_|unchanged.contains(id));
+        self.vod_class_cache.write().await.retain(|id,_|unchanged.contains(id));
         *self.discover_cache.write().await=None;
         self.catalog_page_cache.write().await.clear();
         self.catalog_refresh.write().await.clear();
@@ -665,6 +781,7 @@ impl LiveCatalogCache {
             db_cn_series,
             db_kr_series,
             db_us_series,
+            db_cn_anime,
             db_jp_anime,
             db_variety,
             calendar_res,
@@ -676,6 +793,7 @@ impl LiveCatalogCache {
             self.fetch_douban_hot("tv", "国产剧", "series", Some("国产剧"), Some("中国大陆"), 22),
             self.fetch_douban_hot("tv", "韩剧", "series", Some("韩剧"), Some("韩国"), 12),
             self.fetch_douban_hot("tv", "美剧", "series", Some("欧美剧"), Some("欧美"), 10),
+            self.fetch_douban_hot("tv", "国产动画", "anime", Some("国漫"), Some("中国大陆"), 16),
             self.fetch_douban_hot("tv", "日本动画", "anime", Some("日漫"), Some("日本"), 20),
             self.fetch_douban_hot("tv", "综艺", "variety", Some("大陆综艺"), Some("中国大陆"), 20),
             self.fetch_bangumi_calendar(),
@@ -734,6 +852,7 @@ impl LiveCatalogCache {
         push_unique(&mut series, db_cn_series.unwrap_or_default(), 22);
         push_unique(&mut series, db_kr_series.unwrap_or_default(), 32);
         push_unique(&mut series, db_us_series.unwrap_or_default(), 40);
+        push_unique(&mut cn_anime, db_cn_anime.unwrap_or_default(), 16);
         push_unique(&mut jp_anime, db_jp_anime.unwrap_or_default(), 20);
         push_unique(&mut variety, db_variety.unwrap_or_default(), 20);
 
@@ -750,6 +869,7 @@ impl LiveCatalogCache {
             for c in movies
                 .iter()
                 .chain(series.iter())
+                .chain(cn_anime.iter())
                 .chain(jp_anime.iter())
                 .chain(variety.iter())
             {
@@ -927,25 +1047,37 @@ impl LiveCatalogCache {
         // Skip circuit-broken dead stations & prioritize highest-trust, lowest-latency stations first
         let enabled = self.select_healthy_sources(enabled_raw).await;
 
-        // Map (kind, sub) -> exact MacCMS type_ids on mapped stations, AND fan out universal
-        // `ac=detail&pg={page}` queries across up to 12 additional fast clean stations (built-in
-        // and user-imported) so catalog aggregation isn't artificially bottled up to 4 sources.
+        // Map (kind, sub) -> dynamically discovered live MacCMS type_ids (falling back to static
+        // verified mappings when a station's class list wasn't cached yet), covering all built-in
+        // AND user-imported sources without stale hardcoded ID drift.
+        let discovered_classes = self.discover_source_classes(&enabled).await;
         let mut tasks: Vec<(VodSourceConfig, String)> = Vec::new();
         let mut queried_sources = HashSet::new();
         let mut unmapped_clean: Vec<VodSourceConfig> = Vec::new();
         let mut unmapped_fallback: Vec<VodSourceConfig> = Vec::new();
 
         for src in enabled.iter() {
-            let tids = resolve_vod_type_ids(&src.id, kind, sub);
-            if !tids.is_empty() {
-                for tid in tids {
+            let dyn_tids = discovered_classes
+                .get(&src.id)
+                .map(|cls| match_dynamic_type_ids(cls, kind, sub))
+                .unwrap_or_default();
+            if !dyn_tids.is_empty() {
+                for tid in dyn_tids {
                     queried_sources.insert(src.id.clone());
                     tasks.push((src.clone(), format!("ac=detail&t={tid}&pg={page}")));
                 }
-            } else if src.priority < 180 {
-                unmapped_clean.push(src.clone());
             } else {
-                unmapped_fallback.push(src.clone());
+                let tids = resolve_vod_type_ids(&src.id, kind, sub);
+                if !tids.is_empty() {
+                    for tid in tids {
+                        queried_sources.insert(src.id.clone());
+                        tasks.push((src.clone(), format!("ac=detail&t={tid}&pg={page}")));
+                    }
+                } else if src.priority < 180 {
+                    unmapped_clean.push(src.clone());
+                } else {
+                    unmapped_fallback.push(src.clone());
+                }
             }
         }
 
@@ -1004,6 +1136,9 @@ impl LiveCatalogCache {
                 ("series", "韩剧") => Some(("tv", "韩剧", "series", Some("韩剧"), Some("韩国"))),
                 ("series", "日剧") => Some(("tv", "日剧", "series", Some("日剧"), Some("日本"))),
                 ("series", "欧美剧") => Some(("tv", "美剧", "series", Some("欧美剧"), Some("欧美"))),
+                ("anime", "全部") | ("anime", "国漫") => {
+                    Some(("tv", "国产动画", "anime", Some("国漫"), Some("中国大陆")))
+                }
                 ("anime", "日漫") => Some(("tv", "日本动画", "anime", Some("日漫"), Some("日本"))),
                 ("variety", "全部") | ("variety", "大陆综艺") => {
                     Some(("tv", "综艺", "variety", Some("大陆综艺"), Some("中国大陆")))
@@ -1109,12 +1244,45 @@ impl LiveCatalogCache {
             .filter(|t| t.chars().count() >= 2)
             .collect();
 
+        // Cross-exclude confirmed live-action series/variety works from anime views using
+        // (normalized_title, release_year) matching while preserving genuine donghua that share
+        // a title with a live-action adaptation (e.g. 凡人修仙传 / 斗罗大陆 / 一人之下).
+        let known_non_anime_keys: HashSet<(String, String)> = if kind == "anime" {
+            let mut set = HashSet::new();
+            if let Some((_, _, disc)) = self.discover_cache.read().await.as_ref() {
+                for c in disc.series.iter().chain(disc.variety.iter()) {
+                    let norm = vod::normalize_dedup_title(&c.title);
+                    if let Some(yr) = c.year.as_deref().and_then(|s| s.get(..4)) {
+                        if norm.chars().count() >= 2 && yr.bytes().all(|b| b.is_ascii_digit()) {
+                            set.insert((norm, yr.to_string()));
+                        }
+                    }
+                }
+            }
+            set
+        } else {
+            HashSet::new()
+        };
+
         // Apply fine-grained client-selected facet filters (kind, sub, region, year)
         cards.retain(|c| {
             if !ai_short_titles.is_empty() && matches!(c.kind.as_str(), "anime" | "series") {
                 let norm = vod::normalize_dedup_title(&c.title);
                 if ai_short_titles.contains(&norm) {
                     return false;
+                }
+            }
+            if !known_non_anime_keys.is_empty() && c.kind == "anime" && !c.id.starts_with("db:") {
+                let norm = vod::normalize_dedup_title(&c.title);
+                let has_explicit_anim_tag = c.genres.iter().skip(1).any(|g| {
+                    matches!(g.trim(), "动画" | "动漫" | "国漫" | "日漫" | "番剧")
+                });
+                if !has_explicit_anim_tag {
+                    if let Some(yr) = c.year.as_deref().and_then(|s| s.get(..4)) {
+                        if known_non_anime_keys.contains(&(norm, yr.to_string())) {
+                            return false;
+                        }
+                    }
                 }
             }
             if kind != "all" && c.kind != kind {
@@ -2088,6 +2256,74 @@ impl LiveCatalogCache {
         }
         Ok(days)
     }
+}
+
+/// Matches a MacCMS station's live `?ac=list` `class` list against `(kind, sub)` while
+/// strictly excluding blocked, adult, commentary, trailer, and AI/short-drama buckets.
+fn match_dynamic_type_ids(classes: &[(String, String)], kind: &str, sub: &str) -> Vec<String> {
+    let mut matched = Vec::new();
+    let mut push_id = |tid: &str| {
+        if matched.len() < 4 && !matched.iter().any(|x| x == tid) {
+            matched.push(tid.to_string());
+        }
+    };
+    for (tid, raw_name) in classes {
+        let n = raw_name.trim();
+        if n.is_empty()
+            || vod::is_blocked_category(n, "")
+            || crate::ai_short_core::explicit_ai_drama(n).is_some()
+            || n.contains("短剧")
+            || n.contains("漫剧")
+            || n.contains("解说")
+            || n.contains("预告")
+        {
+            continue;
+        }
+        let is_anime_cat = n.contains("动漫") || n.contains("动画") || n.contains("番剧") || n.contains("国漫") || n.contains("日漫") || n.contains("美漫");
+        let is_anime_movie = (n.contains("动漫") || n.contains("动画")) && (n.contains("电影") || n.contains("片") || n.contains("剧场"));
+        let is_variety_cat = n.contains("综艺") || n.contains("真人秀") || n.contains("脱口秀");
+        let is_series_cat = !is_anime_cat && !is_variety_cat && (n.contains("剧") || n.contains("连续"));
+        let is_movie_cat = (!is_anime_cat || is_anime_movie) && !is_variety_cat && !is_series_cat && (n.contains("片") || n.contains("电影") || n.contains("纪录") || n.contains("记录"));
+
+        let ok = match (kind, sub) {
+            ("anime", "国漫") | ("all", "国漫") => is_anime_cat && !is_anime_movie && (n.contains("国产") || n.contains("中国") || n.contains("国漫") || n.contains("大陆")),
+            ("anime", "日漫") | ("all", "日漫") => is_anime_cat && !is_anime_movie && (n.contains("日本") || n.contains("日漫") || n.contains("日韩")),
+            ("anime", "欧美动漫") | ("all", "欧美动漫") => is_anime_cat && !is_anime_movie && (n.contains("欧美") || n.contains("美漫")),
+            ("anime", "动漫电影") | ("all", "动漫电影") => is_anime_movie,
+            ("anime", "全部") => is_anime_cat && !is_anime_movie && (n.contains("国产") || n.contains("中国") || n.contains("国漫") || n.contains("日本") || n.contains("日漫") || n.contains("日韩") || n.contains("欧美")),
+            ("series", "国产剧") | ("all", "国产剧") => is_series_cat && (n.contains("国产") || n.contains("大陆") || n.contains("内地")),
+            ("series", "韩剧") | ("all", "韩剧") => is_series_cat && n.contains("韩"),
+            ("series", "日剧") | ("all", "日剧") => is_series_cat && n.contains("日") && !n.contains("日韩"),
+            ("series", "欧美剧") | ("all", "欧美剧") => is_series_cat && (n.contains("欧美") || n.contains("美剧")),
+            ("series", "港台剧") | ("all", "港台剧") => is_series_cat && (n.contains("港") || n.contains("台")),
+            ("series", "泰剧") | ("all", "泰剧") => is_series_cat && n.contains("泰"),
+            ("series", "全部") => is_series_cat && (n.contains("国产") || n.contains("大陆") || n.contains("内地") || n.contains("韩") || n.contains("欧美") || n.contains("美剧")),
+            ("variety", "大陆综艺") | ("all", "大陆综艺") => is_variety_cat && (n.contains("大陆") || n.contains("国产") || n == "综艺"),
+            ("variety", "日韩综艺") | ("all", "日韩综艺") => is_variety_cat && (n.contains("日韩") || n.contains("韩")),
+            ("variety", "港台综艺") | ("all", "港台综艺") => is_variety_cat && n.contains("港台"),
+            ("variety", "欧美综艺") | ("all", "欧美综艺") => is_variety_cat && n.contains("欧美"),
+            ("variety", "全部") => is_variety_cat,
+            ("movie", "动作片") | ("all", "动作片") => is_movie_cat && n.contains("动作"),
+            ("movie", "喜剧片") | ("all", "喜剧片") => is_movie_cat && n.contains("喜剧"),
+            ("movie", "爱情片") | ("all", "爱情片") => is_movie_cat && n.contains("爱情"),
+            ("movie", "科幻片") | ("all", "科幻片") => is_movie_cat && n.contains("科幻"),
+            ("movie", "恐怖片") | ("all", "恐怖片") => is_movie_cat && n.contains("恐怖"),
+            ("movie", "剧情片") | ("all", "剧情片") => is_movie_cat && n.contains("剧情"),
+            ("movie", "战争片") | ("all", "战争片") => is_movie_cat && n.contains("战争"),
+            ("movie", "悬疑片") | ("all", "悬疑片") => is_movie_cat && n.contains("悬疑"),
+            ("movie", "纪录片") | ("all", "纪录片") => is_movie_cat && (n.contains("纪录") || n.contains("记录")),
+            ("movie", "动画片") | ("all", "动画片") => is_anime_movie,
+            ("movie", "全部") | ("movie", "华语电影") | ("all", "华语电影") => is_movie_cat && (n == "电影" || n == "电影片" || n.contains("动作") || n.contains("科幻") || n.contains("剧情")),
+            ("all", "全部") => (is_series_cat && (n.contains("国产") || n.contains("大陆")))
+                || (is_anime_cat && !is_anime_movie && (n.contains("国产") || n.contains("国漫") || n.contains("日本") || n.contains("日漫")))
+                || (is_movie_cat && (n == "电影" || n.contains("动作"))),
+            _ => false,
+        };
+        if ok {
+            push_id(tid);
+        }
+    }
+    matched
 }
 
 /// Exact MacCMS v10 `type_id` router per verified live station for full paginated sub-category browsing!

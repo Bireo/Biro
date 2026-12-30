@@ -3390,24 +3390,29 @@ struct DerivedR73File{from:String,to:String,sha256:String,bytes:u64}
 // only, and deployed only on an explicitly requested enhancer-pack install.
 // iOS/Android/macOS do not embed these weights or offer a Windows DML install.
 #[cfg(target_os="windows")]
-fn compiled_r73_derived_payloads()->Result<Vec<(PathBuf,&'static [u8],&'static str)>,String>{
-    let values:&[(&str,&[u8],&str)]=&[
-        ("models/span_nomosuni_x2_fp32.onnx",include_bytes!("../../../assets/models/windows-r73/span_nomosuni_x2_fp32.onnx").as_slice(),"81355ea6ffaae853582a5afc4c9f20ad4628ecc562e6ab6a6a9335b943aca7a6"),
-        ("vapoursynth/vs-plugins/models/rife_v2/rife_v4.25_lite.onnx",include_bytes!("../../../assets/models/windows-r73/rife_v4.25_lite.onnx").as_slice(),"3c70afd31871bc8c86c14c298fdedbad53ab2b1ebdb83b33ac357b327ab4f647"),
-        ("vapoursynth/licenses/BIRO-DERIVED-MODEL-PROVENANCE.json",include_bytes!("../../../assets/models/windows-r73/BIRO-DERIVED-MODEL-PROVENANCE.json").as_slice(),"ac8c700bafbfa8408b4aaf701c63ac6b3925f1a03e524cfc3b8058a904b03d1d"),
-        ("vapoursynth/licenses/RIFE-MIT-LICENSE.txt",include_bytes!("../../../assets/models/windows-r73/RIFE-MIT-LICENSE.txt").as_slice(),"7932fb49341512b959b1744a6d9cbb39e5a1ec89da438a34d0454d5d8df9fecd"),
-        ("vapoursynth/licenses/SPAN-CC-BY-4.0-NOTICE.txt",include_bytes!("../../../assets/models/windows-r73/SPAN-CC-BY-4.0-NOTICE.txt").as_slice(),"91f3c5dc5f27be9e669628406929cf32f76d10b846a1712ce610798dedd0859d"),
+fn compiled_r73_derived_payloads()->Result<Vec<(PathBuf,Vec<u8>,&'static str)>,String>{
+    let values:&[(&str,&[u8],bool,&str)]=&[
+        ("models/span_nomosuni_x2_fp32.onnx",include_bytes!("../../../assets/models/windows-r73/span_nomosuni_x2_fp32.onnx").as_slice(),false,"81355ea6ffaae853582a5afc4c9f20ad4628ecc562e6ab6a6a9335b943aca7a6"),
+        ("vapoursynth/vs-plugins/models/rife_v2/rife_v4.25_lite.onnx",include_bytes!("../../../assets/models/windows-r73/rife_v4.25_lite.onnx").as_slice(),false,"3c70afd31871bc8c86c14c298fdedbad53ab2b1ebdb83b33ac357b327ab4f647"),
+        ("vapoursynth/licenses/BIRO-DERIVED-MODEL-PROVENANCE.json",include_bytes!("../../../assets/models/windows-r73/BIRO-DERIVED-MODEL-PROVENANCE.json").as_slice(),true,"ac8c700bafbfa8408b4aaf701c63ac6b3925f1a03e524cfc3b8058a904b03d1d"),
+        ("vapoursynth/licenses/RIFE-MIT-LICENSE.txt",include_bytes!("../../../assets/models/windows-r73/RIFE-MIT-LICENSE.txt").as_slice(),true,"7932fb49341512b959b1744a6d9cbb39e5a1ec89da438a34d0454d5d8df9fecd"),
+        ("vapoursynth/licenses/SPAN-CC-BY-4.0-NOTICE.txt",include_bytes!("../../../assets/models/windows-r73/SPAN-CC-BY-4.0-NOTICE.txt").as_slice(),true,"91f3c5dc5f27be9e669628406929cf32f76d10b846a1712ce610798dedd0859d"),
     ];
     let mut result=Vec::with_capacity(values.len());
-    for (relative,data,expected) in values{
-        let actual = hex::encode(Sha256::digest(data));
+    for (relative,raw,normalize_lf,expected) in values{
+        let data = if *normalize_lf {
+            String::from_utf8_lossy(raw).replace("\r\n", "\n").into_bytes()
+        } else {
+            raw.to_vec()
+        };
+        let actual = hex::encode(Sha256::digest(&data));
         if !valid_sha256(expected)||actual!=*expected{return Err(format!("内置派生模型或许可证固定摘要不符: {relative} (len={}, actual={actual}, expected={expected})", data.len()));}
-        result.push((PathBuf::from(relative),*data,*expected));
+        result.push((PathBuf::from(relative),data,*expected));
     }
     Ok(result)
 }
 #[cfg(not(target_os="windows"))]
-fn compiled_r73_derived_payloads()->Result<Vec<(PathBuf,&'static [u8],&'static str)>,String>{
+fn compiled_r73_derived_payloads()->Result<Vec<(PathBuf,Vec<u8>,&'static str)>,String>{
     Err("R73 派生模型仅用于 Windows 桌面".into())
 }
 fn write_r73_derived_payloads(pack_root:&Path)->Result<(),String>{
@@ -3416,7 +3421,7 @@ fn write_r73_derived_payloads(pack_root:&Path)->Result<(),String>{
         let dst=scoped_install_path(pack_root,relative.to_str().ok_or("派生模型路径编码无效")?)?;
         if let Some(parent)=dst.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
         let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&dst).map_err(|e|e.to_string())?;
-        file.write_all(data).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;drop(file);
+        file.write_all(&data).map_err(|e|e.to_string())?;file.sync_all().map_err(|e|e.to_string())?;drop(file);
         if !verify_pack_sha256(&dst,hash).unwrap_or(false){return Err("派生模型/许可部署后摘要不符".into());}
     }
     Ok(())

@@ -9,3 +9,7 @@ assets/shaders/licenses/biro-cas-linear-envelope-20261228-r2/** text eol=lf
 # Composite includes byte-exact official upstream shader blocks (including original whitespace).
 assets/shaders/Biro_Anime4K_*_Guarded.glsl text eol=lf -whitespace
 assets/shaders/licenses/biro-anime-composite-20261228-r2/** text eol=lf
+assets/models/windows-r73/*.onnx binary
+assets/models/windows-r73/*.json text eol=lf
+assets/models/windows-r73/*.txt text eol=lf
+crates/cinema-server/src/vpy/*.vpy text eol=lf

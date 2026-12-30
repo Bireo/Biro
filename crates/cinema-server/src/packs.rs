@@ -657,7 +657,23 @@ impl PackManager {
             return Err("安装已取消，或可信代际/定义已变化".into());
         }
         self.write_restore_intent(def,seal.root())?;
+        let active_root = seal.root().to_path_buf();
         runtime.insert(def.id.clone(),seal);
+        drop(runtime);
+        // Best-effort prune superseded generations for this pack so .biro_verified_runtime_v2
+        // does not accumulate gigabytes of stale folders across restarts/upgrades.
+        let base = self.verified_runtime_base();
+        let prefix = format!("{}-", def.id);
+        if let Ok(rd) = std::fs::read_dir(&base) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p == active_root { continue; }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&prefix) && std::fs::symlink_metadata(&p).ok().is_some_and(|m| m.is_dir() && !unsafe_link(&m)) {
+                    let _ = std::fs::remove_dir_all(&p);
+                }
+            }
+        }
         Ok(promoted_fresh)
     }
 

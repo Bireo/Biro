@@ -237,26 +237,26 @@ export function buildOptimalDecodeLadder({
     );
   }
 
-  // 2. Desktop embedded mpv: D3D11 direct-surface candidate / Vulkan copy / CPU.
+  // 2. Desktop embedded mpv: ALWAYS default native GPU player on Windows Desktop
+  // when native-mpv-gpu is ready (zero-copy D3D11VA + full HDR/Audio/Shader/10-bit support).
+  // Falls back cleanly to browser/MSE only if mpv fails and accumulates runtime penalties.
   if (mpvReady) {
-    let nativeScore = 78;
-    if (isPcDesktop) nativeScore += 16;
-    if (is8k) nativeScore += 30;
-    else if (is4k) nativeScore += 18;
-    else if (is2k) nativeScore += 10;
+    let nativeScore = isPcDesktop ? 120 : 88;
+    if (is8k) nativeScore += 22;
+    else if (is4k) nativeScore += 14;
+    else if (is2k) nativeScore += 8;
     if (isMkvOrRemux) nativeScore += 14;
     if (isHevc || is10bit || isAv1) nativeScore += 10;
     if (hasAudioRisk) nativeScore += 12;
-    if (isHls && !needsHeavyNative) nativeScore -= 10;
     // On our Windows embedded host, the D3D11 plan keeps decoder surfaces
     // zero-copy on GPU; boost further when Win32 ID3D11VideoDevice confirmed ASIC support.
-    const d3d11HwBoost = hwTierConfirmed ? 12 : 0;
+    const d3d11HwBoost = hwTierConfirmed ? 8 : 0;
     add(
       'mpv_d3d11',
       nativeScore + 2 + d3d11HwBoost,
-      hwTierConfirmed ? 'mpv D3D11VA GPU 硬件解码（已探测支持）' : 'mpv D3D11 解码候选（实际待读回）',
+      hwTierConfirmed ? 'mpv D3D11VA GPU 硬件解码（已探测支持）' : 'mpv D3D11 原生 GPU 引擎（默认优先）',
     );
-    add('mpv_vulkan', nativeScore - 2, 'mpv Vulkan 渲染 / D3D11VA-copy 候选');
+    add('mpv_vulkan', nativeScore - 4, 'mpv Vulkan 渲染 / D3D11VA-copy 候选');
     let swScore = 44;
     if (isMkvOrRemux) swScore += 8;
     if (hasAudioRisk) swScore += 8;

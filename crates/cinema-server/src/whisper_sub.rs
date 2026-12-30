@@ -119,6 +119,16 @@ impl WhisperSubManager {
         }
     }
 
+    fn update_progress(&self, job_id: &str, progress: u8) {
+        if let Ok(mut map) = self.jobs.write() {
+            if let Some(job) = map.get_mut(job_id) {
+                if matches!(job.status.as_str(), "extracting" | "transcribing") && progress > job.progress {
+                    job.progress = progress;
+                }
+            }
+        }
+    }
+
     pub fn cancel_job(&self, job_id: &str) -> bool {
         let flag=self.cancellations.lock().ok().and_then(|map|map.get(job_id).cloned());
         let Some(flag)=flag else{return false;};
@@ -238,13 +248,15 @@ impl WhisperSubManager {
             let out_prefix = work_dir.join("transcript");
             let raw_vtt_path = work_dir.join("transcript.vtt");
 
-            // Step 1: Extract mono 16kHz PCM WAV via local FFmpeg
+            // Step 1: Extract mono 16kHz PCM WAV via local FFmpeg (with live progress 8% -> 34%)
             let ff_res = tokio::task::spawn_blocking({
                 let ffmpeg_exe = ffmpeg_exe.clone();
                 let stream_url = stream_url.clone();
                 let wav_path = wav_path.clone();
                 let flag = cancelled.clone();
-                move || extract_audio_wav(&ffmpeg_exe, &stream_url, start_sec, duration_sec, &wav_path, &flag)
+                let mgr_p = mgr.clone();
+                let jid_p = job_id.clone();
+                move || extract_audio_wav(&ffmpeg_exe, &stream_url, start_sec, duration_sec, &wav_path, &flag, move |pct| mgr_p.update_progress(&jid_p, pct))
             })
             .await;
 
@@ -312,7 +324,9 @@ impl WhisperSubManager {
                 let raw_vtt_path = raw_vtt_path.clone();
                 let lang = lang.clone();
                 let flag = cancelled.clone();
-                move || run_whisper_cli(&whisper_cli, &whisper_model, &wav_path, &out_prefix, &raw_vtt_path, &lang, &flag)
+                let mgr_p = mgr.clone();
+                let jid_p = job_id.clone();
+                move || run_whisper_cli(&whisper_cli, &whisper_model, &wav_path, &out_prefix, &raw_vtt_path, &lang, &flag, move |pct| mgr_p.update_progress(&jid_p, pct))
             })
             .await;
 
@@ -435,16 +449,34 @@ pub struct VttCue {
     pub zh_text: Option<String>,
 }
 
-fn extract_audio_wav(
+fn extract_audio_wav<F>(
     ffmpeg_exe: &Path,
     stream_url: &str,
     start_sec: f64,
     duration_sec: f64,
     wav_path: &Path,
     cancelled: &AtomicBool,
-) -> Result<(), String> {
+    on_progress: F,
+) -> Result<(), String>
+where
+    F: Fn(u8) + Send + 'static,
+{
     let mut cmd = crate::pack_runtime_trust::verified_tool_command(ffmpeg_exe).map_err(|e|format!("FFmpeg音轨提取：{e}"))?;
     cmd.arg("-y").arg("-nostdin");
+    if stream_url.starts_with("http://") || stream_url.starts_with("https://") {
+        cmd.arg("-rw_timeout")
+            .arg("15000000")
+            .arg("-reconnect")
+            .arg("1")
+            .arg("-reconnect_streamed")
+            .arg("1")
+            .arg("-reconnect_delay_max")
+            .arg("2")
+            .arg("-probesize")
+            .arg("500000")
+            .arg("-analyzeduration")
+            .arg("1000000");
+    }
     if start_sec > 0.5 {
         cmd.arg("-ss").arg(format!("{start_sec:.2}"));
     }
@@ -459,22 +491,45 @@ fn extract_audio_wav(
         .arg("16000")
         .arg("-c:a")
         .arg("pcm_s16le")
+        .arg("-nostats")
+        .arg("-progress")
+        .arg("pipe:1")
         .arg(wav_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::null());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    run_bounded(&mut cmd, cancelled, Duration::from_secs(180), "FFmpeg音轨提取")?;
+    let dur_us = (duration_sec.max(1.0) * 1_000_000.0).max(1.0);
+    run_bounded_with_pipe(
+        &mut cmd,
+        cancelled,
+        Duration::from_secs(240),
+        "FFmpeg音轨提取",
+        true,
+        move |line| {
+            let trimmed = line.trim();
+            if let Some(raw) = trimmed.strip_prefix("out_time_us=").or_else(|| trimmed.strip_prefix("out_time_ms=")) {
+                if let Ok(us) = raw.trim().parse::<f64>() {
+                    if us >= 0.0 {
+                        let ratio = (us / dur_us).clamp(0.0, 1.0);
+                        let pct = 8u8.saturating_add((ratio * 26.0).round() as u8).min(34);
+                        on_progress(pct);
+                    }
+                }
+            }
+        },
+    )?;
     if !wav_path.is_file() {
         return Err("FFmpeg 未生成有效音轨".into());
     }
     Ok(())
 }
 
-fn run_whisper_cli(
+fn run_whisper_cli<F>(
     whisper_cli: &Path,
     whisper_model: &Path,
     wav_path: &Path,
@@ -482,7 +537,11 @@ fn run_whisper_cli(
     raw_vtt_path: &Path,
     lang: &str,
     cancelled: &AtomicBool,
-) -> Result<String, String> {
+    on_progress: F,
+) -> Result<String, String>
+where
+    F: Fn(u8) + Send + 'static,
+{
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 8))
         .unwrap_or(4);
@@ -500,47 +559,107 @@ fn run_whisper_cli(
         .arg("-ovtt")
         .arg("-of")
         .arg(out_prefix)
-        .arg("--no-prints")
+        .arg("-pp")
         .stdin(Stdio::null())
-        .stdout(Stdio::null());
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    run_bounded(&mut cmd, cancelled, Duration::from_secs(1800), "Whisper语音识别")?;
+    run_bounded_with_pipe(
+        &mut cmd,
+        cancelled,
+        Duration::from_secs(1800),
+        "Whisper语音识别",
+        false,
+        move |line| {
+            // Parse only the numeric percentage from whisper-cli `-pp` lines; never expose raw text.
+            if let Some(idx) = line.find("progress =") {
+                let tail = &line[idx + "progress =".len()..];
+                let digits: String = tail.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(p) = digits.parse::<u32>() {
+                    let ratio = (p.min(100) as f64) / 100.0;
+                    let pct = 35u8.saturating_add((ratio * 41.0).round() as u8).min(76);
+                    on_progress(pct);
+                }
+            }
+        },
+    )?;
     if !raw_vtt_path.is_file() {
         return Err("Whisper 未生成有效字幕文件".into());
     }
     std::fs::read_to_string(raw_vtt_path).map_err(|e| format!("读取 Whisper VTT 输出失败: {e}"))
 }
 
-fn run_bounded(cmd: &mut std::process::Command, cancelled: &AtomicBool, timeout: Duration, stage: &'static str) -> Result<(), String> {
+fn run_bounded_with_pipe<F>(
+    cmd: &mut std::process::Command,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+    stage: &'static str,
+    read_stdout: bool,
+    on_line: F,
+) -> Result<(), String>
+where
+    F: Fn(&str) + Send + 'static,
+{
     if cancelled.load(Ordering::Acquire) { return Err("字幕作业已取消".into()); }
     // Do not propagate potentially sensitive URL/credential/text from subprocess logs.
-    let mut child = cmd.stderr(Stdio::null()).spawn().map_err(|error| {
+    let mut child = cmd.spawn().map_err(|error| {
         if let Some(code)=error.raw_os_error(){
             format!("{stage}子进程无法启动（系统错误 {code}）")
         }else{format!("{stage}子进程无法启动（{:?}）",error.kind())}
     })?;
+    let reader_handle = if read_stdout {
+        child.stdout.take().map(|out| {
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let mut r = BufReader::new(out);
+                let mut buf = String::new();
+                while let Ok(n) = r.read_line(&mut buf) {
+                    if n == 0 { break; }
+                    on_line(&buf);
+                    buf.clear();
+                }
+            })
+        })
+    } else {
+        child.stderr.take().map(|err| {
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader};
+                let mut r = BufReader::new(err);
+                let mut buf = String::new();
+                while let Ok(n) = r.read_line(&mut buf) {
+                    if n == 0 { break; }
+                    on_line(&buf);
+                    buf.clear();
+                }
+            })
+        })
+    };
     let started = Instant::now();
-    loop {
+    let res = loop {
         if cancelled.load(Ordering::Acquire) || started.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(if cancelled.load(Ordering::Acquire) { "字幕作业已取消" } else { "本地字幕子进程超时" }.into());
+            break Err(if cancelled.load(Ordering::Acquire) { "字幕作业已取消" } else { "本地字幕子进程超时" }.into());
         }
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("{stage}子进程退出失败（退出码 {}）",status.code().map(|v|v.to_string()).unwrap_or_else(||"未知".into()))),
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(status)) => break Err(format!("{stage}子进程退出失败（退出码 {}）",status.code().map(|v|v.to_string()).unwrap_or_else(||"未知".into()))),
             Ok(None) => std::thread::sleep(Duration::from_millis(80)),
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("无法监测本地字幕子进程".into());
+                break Err("无法监测本地字幕子进程".into());
             }
         }
+    };
+    if let Some(h) = reader_handle {
+        let _ = h.join();
     }
+    res
 }
 
 fn parse_vtt_ts_ms(s: &str) -> Option<u64> {

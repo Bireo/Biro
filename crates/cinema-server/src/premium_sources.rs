@@ -1241,6 +1241,140 @@ impl PremiumHubManager {
         }
     }
 
+    /// Probes a Baidu Netdisk public share to filter cancelled/deleted (`errno=-21`/`105`/`-9`/`-7`/`140`)
+    /// or empty shares before surfacing them to the user.
+    async fn probe_baidu_share_status(
+        &self,
+        share_url: &str,
+        passcode: &str,
+    ) -> ShareProbeStatus {
+        if self.is_share_dead(share_url) {
+            return ShareProbeStatus::ConfirmedDead;
+        }
+        let Some(surl_raw) = extract_share_segment(share_url) else {
+            return ShareProbeStatus::ConfirmedDead;
+        };
+        let surl = surl_raw.strip_prefix('1').unwrap_or(&surl_raw).to_string();
+        let effective_pwd = if passcode.trim().is_empty() {
+            extract_share_passcode_from_url(share_url).unwrap_or_default()
+        } else {
+            passcode.trim().to_string()
+        };
+        let user_cookie: String = self
+            .snapshot()
+            .pansou
+            .drives
+            .into_iter()
+            .find(|d| d.enabled && d.provider == "baidu" && !d.credential.trim().is_empty())
+            .map(|d| d.credential.trim().to_string())
+            .unwrap_or_default();
+        let mut combined_cookie = user_cookie.clone();
+
+        if !effective_pwd.is_empty() {
+            let verify_referer = format!("https://pan.baidu.com/share/init?surl={surl}");
+            let mut v_req = self
+                .http
+                .post(format!(
+                    "https://pan.baidu.com/share/verify?surl={}&app_id=250528&web=1&channel=chunlei&clienttype=0",
+                    urlencoding_simple(&surl)
+                ))
+                .header("User-Agent", USER_AGENT)
+                .header("Origin", "https://pan.baidu.com")
+                .header("Referer", &verify_referer)
+                .timeout(Duration::from_millis(2600))
+                .form(&[("pwd", effective_pwd.as_str()), ("vcode", ""), ("vcode_str", "")]);
+            if !user_cookie.is_empty() {
+                v_req = v_req.header("Cookie", user_cookie.as_str());
+            }
+            let Ok(v_resp) = v_req.send().await else {
+                return ShareProbeStatus::Unknown;
+            };
+            let mut bdclnd_from_header: Option<String> = None;
+            for hdr in v_resp.headers().get_all(reqwest::header::SET_COOKIE) {
+                if let Ok(raw_sc) = hdr.to_str() {
+                    if let Some(val) = extract_cookie_value(raw_sc, "BDCLND") {
+                        bdclnd_from_header = Some(val);
+                        break;
+                    }
+                }
+            }
+            let Ok(vj) = v_resp.json::<Value>().await else {
+                return ShareProbeStatus::Unknown;
+            };
+            let errno = vj.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+            if matches!(errno, -21 | -9 | -7 | 105 | 140 | -12) {
+                self.mark_share_dead(share_url);
+                return ShareProbeStatus::ConfirmedDead;
+            }
+            if errno != 0 {
+                return ShareProbeStatus::Unknown;
+            }
+            let bdclnd_from_json = vj
+                .get("randsk")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(normalize_baidu_bdclnd);
+            if let Some(bdclnd) = bdclnd_from_header.or(bdclnd_from_json) {
+                combined_cookie = if user_cookie.is_empty() {
+                    format!("BDCLND={bdclnd}")
+                } else {
+                    upsert_cookie_pair(&user_cookie, "BDCLND", &bdclnd)
+                };
+            }
+        }
+
+        let share_referer = format!("https://pan.baidu.com/s/1{surl}");
+        let mut l_req = self
+            .http
+            .get(format!(
+                "https://pan.baidu.com/share/list?web=1&channel=chunlei&clienttype=0&root=1&shorturl={}&page=1&num=20",
+                urlencoding_simple(&surl)
+            ))
+            .header("User-Agent", USER_AGENT)
+            .header("Referer", &share_referer)
+            .timeout(Duration::from_millis(2600));
+        if !combined_cookie.is_empty() {
+            l_req = l_req.header("Cookie", combined_cookie.as_str());
+        }
+        let Ok(l_resp) = l_req.send().await else {
+            return ShareProbeStatus::Unknown;
+        };
+        let Ok(lj) = l_resp.json::<Value>().await else {
+            return ShareProbeStatus::Unknown;
+        };
+        let list_errno = lj.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+        if matches!(list_errno, -21 | -9 | -7 | 105 | 140 | -1) {
+            self.mark_share_dead(share_url);
+            return ShareProbeStatus::ConfirmedDead;
+        }
+        if list_errno != 0 {
+            return ShareProbeStatus::Unknown;
+        }
+        let Some(arr) = lj.get("list").and_then(|v| v.as_array()) else {
+            return ShareProbeStatus::Unknown;
+        };
+        if arr.is_empty() {
+            self.mark_share_dead(share_url);
+            return ShareProbeStatus::ConfirmedDead;
+        }
+        let has_playable_or_dir = arr.iter().any(|f| {
+            let is_dir = f.get("isdir").and_then(|v| v.as_i64()).unwrap_or(0) == 1;
+            if is_dir {
+                return true;
+            }
+            let name = f.get("server_filename").and_then(|v| v.as_str()).unwrap_or("");
+            let mut norm = f.clone();
+            norm["file_name"] = json!(name);
+            is_playable_video_item(&norm)
+        });
+        if has_playable_or_dir {
+            ShareProbeStatus::Alive
+        } else {
+            self.mark_share_dead(share_url);
+            ShareProbeStatus::ConfirmedDead
+        }
+    }
+
     pub async fn search_pansou_with_stats(
         &self,
         keyword: &str,
@@ -1334,14 +1468,14 @@ impl PremiumHubManager {
             let mut verifiable: Vec<PanSouHit> = Vec::new();
             let mut others: Vec<PanSouHit> = Vec::new();
             for h in hits {
-                if matches!(h.provider.as_str(), "quark" | "uc") {
+                if matches!(h.provider.as_str(), "quark" | "uc" | "baidu") {
                     verifiable.push(h);
                 } else {
                     others.push(h);
                 }
             }
-            let sem = Arc::new(tokio::sync::Semaphore::new(4));
-            let probe_slice: Vec<PanSouHit> = verifiable.into_iter().take(16).collect();
+            let sem = Arc::new(tokio::sync::Semaphore::new(10));
+            let probe_slice: Vec<PanSouHit> = verifiable.into_iter().take(24).collect();
             let mut statuses = vec![ShareProbeStatus::Unknown; probe_slice.len()];
             let mut futs = futures_util::stream::FuturesUnordered::new();
             for (idx, h) in probe_slice.iter().enumerate() {
@@ -1352,15 +1486,21 @@ impl PremiumHubManager {
                 futs.push(async move {
                     let _permit = sem_c.acquire().await.ok();
                     let status = tokio::time::timeout(
-                        Duration::from_millis(2800),
-                        self.probe_quark_uc_share_status(&provider, &share_url, &passcode),
+                        Duration::from_millis(3500),
+                        async {
+                            if provider == "baidu" {
+                                self.probe_baidu_share_status(&share_url, &passcode).await
+                            } else {
+                                self.probe_quark_uc_share_status(&provider, &share_url, &passcode).await
+                            }
+                        },
                     )
                     .await
                     .unwrap_or(ShareProbeStatus::Unknown);
                     (idx, status)
                 });
             }
-            let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(4500);
+            let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(7500);
             use futures_util::StreamExt;
             while let Ok(Some((idx, status))) =
                 tokio::time::timeout_at(probe_deadline, futs.next()).await
@@ -1658,6 +1798,9 @@ impl PremiumHubManager {
         if let Err(ref err_msg) = res {
             if err_msg.contains("未找到可播放视频")
                 || err_msg.contains("分享已失效")
+                || err_msg.contains("分享地址已失效")
+                || err_msg.contains("已被取消")
+                || err_msg.contains("分享校验失败")
                 || err_msg.contains("已过期")
                 || err_msg.contains("不存在")
                 || err_msg.contains("提取码错误")
@@ -1994,16 +2137,17 @@ impl PremiumHubManager {
         let mut combined_cookie = cookie.clone();
 
         if !effective_pwd.is_empty() {
+            let verify_referer = format!("https://pan.baidu.com/share/init?surl={surl}");
             if let Ok(v_resp) = self
                 .http
                 .post(format!(
-                    "https://pan.baidu.com/share/verify?surl={}&web=1&channel=chunlei&clienttype=0",
+                    "https://pan.baidu.com/share/verify?surl={}&app_id=250528&web=1&channel=chunlei&clienttype=0",
                     urlencoding_simple(&surl)
                 ))
                 .header("User-Agent", USER_AGENT)
                 .header("Cookie", &cookie)
                 .header("Origin", "https://pan.baidu.com")
-                .header("Referer", &share_referer)
+                .header("Referer", &verify_referer)
                 .form(&[("pwd", effective_pwd.as_str()), ("vcode", ""), ("vcode_str", "")])
                 .send()
                 .await
@@ -2018,18 +2162,18 @@ impl PremiumHubManager {
                     }
                 }
                 let v_text = v_resp.text().await.unwrap_or_default();
-                let bdclnd_from_json = serde_json::from_str::<Value>(&v_text)
-                    .ok()
-                    .and_then(|vj| {
-                        let errno = vj.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
-                        if errno != 0 {
-                            return None;
-                        }
-                        vj.get("randsk")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.trim().is_empty())
-                            .map(|s| normalize_baidu_bdclnd(s))
-                    });
+                let mut bdclnd_from_json: Option<String> = None;
+                if let Ok(vj) = serde_json::from_str::<Value>(&v_text) {
+                    let errno = vj.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if errno != 0 {
+                        return Err(baidu_errno_message(errno, "校验提取码"));
+                    }
+                    bdclnd_from_json = vj
+                        .get("randsk")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| normalize_baidu_bdclnd(s));
+                }
                 if let Some(bdclnd) = bdclnd_from_header.or(bdclnd_from_json) {
                     combined_cookie = upsert_cookie_pair(&cookie, "BDCLND", &bdclnd);
                 }
@@ -3330,6 +3474,7 @@ impl PremiumHubManager {
                     let seeder_bonus: i32 = seeders
                         .map(|n| (n.min(200) as i32) / 2)
                         .unwrap_or(0);
+                    let tracker_bonus: i32 = if is_magnet && c.url.contains("&tr=") { 30 } else { 0 };
                     let final_url = if is_http {
                         wrap_mediaflow_stream_url(&c.url, &proxy_url, &proxy_pw)
                     } else {
@@ -3345,7 +3490,7 @@ impl PremiumHubManager {
                         passcode: None,
                         provider: Some(addon.id.clone()),
                         magnet: if is_magnet { Some(c.url) } else { None },
-                        score: (if is_http { 920 } else { 840 }) + q_score + seeder_bonus,
+                        score: (if is_http { 920 } else { 840 }) + q_score + seeder_bonus + tracker_bonus,
                     });
                 }
                 out
@@ -3531,12 +3676,12 @@ impl PremiumHubManager {
         }
 
         // Fast Step 1: Resolve torrent file list with `list_only=true` (ZERO disk allocation for 200GB+ season packs!)
-        // Capped at 3.8s so dead/low-seeder magnets never stall player failover past frontend timeout!
+        // Allow 6.0s for P2P DHT/tracker metadata handshake on cold magnets.
         let mut preselected_only_files: Option<(usize, String, u64)> = None;
         if let Ok(lo_resp) = self
             .http
             .post(format!("{base}/torrents?list_only=true"))
-            .timeout(Duration::from_millis(3800))
+            .timeout(Duration::from_millis(6000))
             .body(enriched_magnet.clone())
             .send()
             .await
@@ -3579,7 +3724,7 @@ impl PremiumHubManager {
         let add_http_resp = self
             .http
             .post(&add_url)
-            .timeout(Duration::from_millis(5500))
+            .timeout(Duration::from_millis(14000))
             .body(enriched_magnet)
             .send()
             .await
@@ -5387,7 +5532,7 @@ fn upsert_cookie_pair(cookie: &str, name: &str, value: &str) -> String {
 
 fn baidu_errno_message(errno: i64, ctx: &str) -> String {
     match errno {
-        -9 | -7 | 105 => "百度网盘分享已失效或已被取消".to_string(),
+        -21 | -9 | -7 | 105 | 140 => "百度网盘分享已失效或已被取消".to_string(),
         -6 => "百度网盘 Cookie 未登录或已过期，请重新获取完整 Cookie（含 BDUSS 与 STOKEN）".to_string(),
         -12 => "百度网盘分享提取码错误或缺少提取码".to_string(),
         12 | -30 | -32 => "百度网盘目标目录已存在同名文件或网盘空间不足".to_string(),
@@ -6058,25 +6203,25 @@ pub fn parse_vod_subscription_json(raw_json: &str) -> Result<Vec<VodSourceConfig
 pub fn curated_stremio_presets() -> Vec<Value> {
     vec![
         json!({
-            "id": "preset.mediafusion.4k",
-            "name": "MediaFusion 4K",
-            "manifest_url": "https://mediafusion.elfhosted.com/manifest.json",
-            "tag": "4K HDR / Debrid / 开源",
-            "description": "开源全能 Stremio 4K 聚合插件（支持 Real-Debrid / TorBox / 直连与 MediaFlow 代理）",
-        }),
-        json!({
             "id": "preset.torrentio.4k",
             "name": "Torrentio 4K",
             "manifest_url": "https://torrentio.strem.fun/manifest.json",
-            "tag": "4K Remux / 磁力 / Debrid",
-            "description": "经典高码率 4K Remux / 杜比视界资源聚合（配合 Debrid 或本地 rqbit 极速起播）",
+            "tag": "推荐 · 本地 rqbit 免配置",
+            "description": "经典高码率 4K Remux / 杜比视界资源聚合（配合本地 rqbit 或 Debrid 即可直接边下边播）",
+        }),
+        json!({
+            "id": "preset.mediafusion.4k",
+            "name": "MediaFusion 4K",
+            "manifest_url": "https://mediafusion.elfhosted.com/manifest.json",
+            "tag": "4K HDR · 需自配 Debrid",
+            "description": "开源 Stremio 4K 聚合插件（ElfHosted 公网需粘贴个人 Debrid 配置后的 manifest 链接）",
         }),
         json!({
             "id": "preset.comet.4k",
             "name": "Comet 4K",
             "manifest_url": "https://comet.elfhosted.com/manifest.json",
-            "tag": "4K 极速检索 / 开源",
-            "description": "高速低延迟 Stremio 4K 资源索引器（支持多 Debrid 服务与 MediaFlow 代理转发）",
+            "tag": "4K 索引 · 需自配 Debrid",
+            "description": "高速 Stremio 4K 资源索引器（ElfHosted 公网需粘贴个人 Debrid 配置后的 manifest 链接）",
         }),
     ]
 }
@@ -6324,15 +6469,15 @@ mod tests {
     fn stremio_presets_and_mediaflow_proxy_wrapping_work() {
         let presets = curated_stremio_presets();
         assert_eq!(presets.len(), 3);
-        assert_eq!(presets[0]["name"], "MediaFusion 4K");
+        assert_eq!(presets[0]["name"], "Torrentio 4K");
         assert_eq!(
             presets[0]["manifest_url"],
-            "https://mediafusion.elfhosted.com/manifest.json"
+            "https://torrentio.strem.fun/manifest.json"
         );
-        assert_eq!(presets[1]["name"], "Torrentio 4K");
+        assert_eq!(presets[1]["name"], "MediaFusion 4K");
         assert_eq!(
             presets[1]["manifest_url"],
-            "https://torrentio.strem.fun/manifest.json"
+            "https://mediafusion.elfhosted.com/manifest.json"
         );
         assert_eq!(presets[2]["name"], "Comet 4K");
         assert_eq!(
@@ -6479,6 +6624,7 @@ mod tests {
             upsert_cookie_pair("BDUSS=111; BDCLND=old; STOKEN=222", "BDCLND", "newval"),
             "BDUSS=111; STOKEN=222; BDCLND=newval"
         );
+        assert!(baidu_errno_message(-21, "读取").contains("失效"));
         assert!(baidu_errno_message(-9, "读取").contains("失效"));
         assert!(baidu_errno_message(-6, "读取").contains("Cookie"));
         assert!(baidu_errno_message(12, "转存").contains("空间不足"));

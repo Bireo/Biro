@@ -71,4 +71,18 @@ const hdr10Ladder=buildOptimalDecodeLadder({
 assert.notEqual(hdr10Ladder.primary,'ffmpeg_transcode','HDR/10-bit must never auto-downgrade to 8-bit ffmpeg_transcode');
 assert.equal(hdr10Ladder.ladder.some(x=>x.engine==='ffmpeg_transcode'),false,'HDR/10-bit auto ladder must exclude 8-bit transcode');
 assert.equal(hdr10Ladder.primary,'remux_aac');
-console.log('PASS PlaybackSession generation/timeline/recovery; actual 650s expression + Vulkan dispatch; WebCodecs tail drain/exact close; single penalty/window baseline; HDR/10-bit no silent 8-bit downgrade.');
+const winHlsLadder=buildOptimalDecodeLadder({
+  deviceClass:'pc_desktop',
+  codecCaps:{h264_1080p:{supported:true,smooth:true,powerEfficient:true}},
+  streamProfile:{is4k:false,is2k:false,isHevc:false,is10bit:false,isHdr:false,isMkvOrRemux:false,hasAudioRisk:false},
+  availableEngines:{mpvReady:true,ffmpegReady:true,hasProxyToken:true,isHls:true},
+});
+assert.equal(winHlsLadder.primary,'mpv_d3d11','Windows desktop with native mpv ready must default to mpv_d3d11 for 1080p HLS');
+const winMp4Ladder=buildOptimalDecodeLadder({
+  deviceClass:'pc_desktop',
+  codecCaps:{h264_1080p:{supported:true,smooth:true,powerEfficient:true}},
+  streamProfile:{is4k:false,is2k:false,isHevc:false,is10bit:false,isHdr:false,isMkvOrRemux:false,hasAudioRisk:false},
+  availableEngines:{mpvReady:true,ffmpegReady:true,hasProxyToken:true,isHls:false},
+});
+assert.equal(winMp4Ladder.primary,'mpv_d3d11','Windows desktop with native mpv ready must default to mpv_d3d11 for MP4');
+console.log('PASS PlaybackSession generation/timeline/recovery; actual 650s expression + Vulkan dispatch; WebCodecs tail drain/exact close; single penalty/window baseline; HDR/10-bit no silent 8-bit downgrade; Windows default mpv_d3d11.');

@@ -1895,11 +1895,19 @@ impl LiveCatalogCache {
         let mut matched_lines = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(budget_ms);
         use futures_util::StreamExt;
+        let target_norm = vod::normalize_dedup_title(&agg.card.title);
         while let Ok(Some((sid, items, lat))) = tokio::time::timeout_at(deadline, futs.next()).await {
             self.record_source_health_at(generation,&sid,lat.is_some(),lat).await;
             for item in items {
-                // Never merge a same-name remake, different year or unknown provider-scoped identity.
-                if vod::vod_work_id(&item)==exact_id{
+                // Match exact canonical work ID, or allow safe no-year merge when a station
+                // omitted `vod_year` on the exact same normalized title and media kind.
+                let exact_match = vod::vod_work_id(&item) == exact_id;
+                let safe_noyear_match = !exact_match
+                    && item.year.is_none()
+                    && item.kind == agg.card.kind
+                    && !target_norm.is_empty()
+                    && vod::normalize_dedup_title(&item.title) == target_norm;
+                if exact_match || safe_noyear_match {
                     if let Some(pic) = item.poster_url.clone() {
                         match agg.card.poster_url.clone() {
                             None => {
@@ -1955,7 +1963,7 @@ impl LiveCatalogCache {
                 }
             }
             let _ = this
-                .enrich_agg_across_all_sources(&id,agg,3400,24,true,false,generation)
+                .enrich_agg_across_all_sources(&id,agg,3600,32,true,false,generation)
                 .await;
             this.enriching_inflight.write().await.remove(&(id,generation));
         });
@@ -2036,20 +2044,21 @@ impl LiveCatalogCache {
                     .get(id)
                     .is_some_and(|ts| ts.elapsed() < Duration::from_secs(1200))
             };
-            if agg.lines.is_empty() || (agg.lines.len() < 2 && (!recently_enriched || deep_rescue)) {
+            if agg.lines.is_empty() || (agg.lines.len() < 8 && (!recently_enriched || deep_rescue)) {
+                let budget = if agg.lines.is_empty() { 2600 } else { 1800 };
                 agg = self
-                    .enrich_agg_across_all_sources(id,agg,2600,12,true,deep_rescue,generation)
+                    .enrich_agg_across_all_sources(id,agg,budget,24,true,deep_rescue,generation)
                     .await;
                 if agg.lines.is_empty() {
                     agg = self
-                        .enrich_agg_across_all_sources(id,agg,3600,12,true,true,generation)
+                        .enrich_agg_across_all_sources(id,agg,3600,24,true,true,generation)
                         .await;
                 }
             } else {
                 let health_snap = self.playback_source_health.read().await.clone();
                 vod::rank_vod_lines(&mut agg.lines, &health_snap);
-                // Instant 0ms detail load when >= 2 lines exist; silently enrich remaining sources in background!
-                if agg.lines.len() < 12 && !recently_enriched {
+                // Instant 0ms detail load when >= 8 lines exist; silently enrich remaining sources in background!
+                if agg.lines.len() < 24 && !recently_enriched {
                     self.spawn_background_enrich(id.to_string(),agg.clone(),generation);
                 }
             }

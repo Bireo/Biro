@@ -1052,7 +1052,7 @@ function renderHubSheetBody(kind, ctx) {
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:var(--text-secondary)">
             <span id="hubPanSouFilterSummary">${
               pansouFilterStats
-                ? `有效 ${pansouTestHits.length} 条${pansouFilterStats.filtered_dead_count > 0 ? ` · 已自动剔除 ${pansouFilterStats.filtered_dead_count} 条失效分享` : ''}`
+                ? formatPanSouFilterSummary(pansouTestHits, pansouFilterStats)
                 : '自动验活并剔除已取消/失效分享链接'
             }</span>
             <label style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;cursor:pointer">
@@ -1254,11 +1254,7 @@ function renderHubSheetBody(kind, ctx) {
           : null;
         const sum = $('#hubPanSouFilterSummary', body);
         if (sum && pansouFilterStats) {
-          sum.textContent = `有效 ${pansouTestHits.length} 条${
-            pansouFilterStats.filtered_dead_count > 0
-              ? ` · 已自动剔除 ${pansouFilterStats.filtered_dead_count} 条失效分享`
-              : ''
-          }`;
+          sum.textContent = formatPanSouFilterSummary(pansouTestHits, pansouFilterStats);
         }
         const box = $('#hubPanSouTestResults', body);
         if (box) {
@@ -1705,6 +1701,19 @@ function renderHubSheetBody(kind, ctx) {
   }
 }
 
+function formatPanSouFilterSummary(hits, stats) {
+  const list = Array.isArray(hits) ? hits : [];
+  const alive = list.filter((h) => h && h.verified_alive).length;
+  const unverified = Math.max(0, list.length - alive);
+  const dead = Number(stats?.filtered_dead_count || 0);
+  const parts = [];
+  if (alive > 0) parts.push(`已验活 ${alive} 条`);
+  if (unverified > 0) parts.push(`待核验 ${unverified} 条`);
+  if (!parts.length) parts.push('暂无有效资源');
+  if (dead > 0) parts.push(`已自动剔除 ${dead} 条失效分享`);
+  return parts.join(' · ');
+}
+
 function renderPanSouHitsHtml(hits) {
   if (!hits || !hits.length) {
     return `<div style="font-size:12px;color:var(--text-tertiary)">暂无有效结果（失效链接已自动过滤）</div>`;
@@ -1720,7 +1729,7 @@ function renderPanSouHitsHtml(hits) {
             <div class="hub-mini-item-title">
               <span>${esc(h.display_title || h.title)}</span>
               ${h.rating ? `<span class="meta-pill gold">★ ${Number(h.rating).toFixed(1)}</span>` : ''}
-              ${h.verified_alive ? '<span class="meta-pill ok">已验活</span>' : ''}
+              ${h.verified_alive ? '<span class="meta-pill ok">已验活</span>' : '<span class="meta-pill">待核验</span>'}
               <span class="meta-pill">${esc(h.quality_tag || '4K')}</span>
               ${h.resource_badge ? `<span class="meta-pill">${esc(h.resource_badge)}</span>` : ''}
               <span class="meta-pill">${esc(PROVIDER_LABELS[h.provider] || h.provider)}</span>
@@ -1804,7 +1813,11 @@ function bindPanSouHitActions(container, ctx, hitsOverride = null, mediaItem = n
             quality: baseItem.qualityTag,
           });
         } else {
-          ctx.showToast(res.error || '直链解析失败', 3800);
+          const errMsg = String(res.error || '直链解析失败');
+          ctx.showToast(errMsg, 3800);
+          if (/已失效|已被取消|未找到可播放视频|不存在|提取码错误/.test(errMsg)) {
+            btn.closest('.hub-mini-item')?.remove();
+          }
         }
       } catch (e) {
         ctx.showToast(`直链解析失败：${e.message}`);

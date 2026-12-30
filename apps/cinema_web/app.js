@@ -19248,7 +19248,7 @@ function bindPlayerControls() {
         // cancelled meanwhile, the late receipt below cancels its exact job id.
         const res = await apiPost('/api/subtitles/whisper/start', {
           stream_url: streamUrl, start_sec: Math.max(0, Math.floor(getActivePlaybackTime())),
-          duration_sec: 600, mode, language: 'auto', allow_online_translation: allowOnline
+          duration_sec: 120, mode, language: 'auto', allow_online_translation: allowOnline
         }, {timeoutMs:120000,retries:0});
         const id = res?.job?.job_id;
         if (!current()) { if (id) apiPost('/api/subtitles/whisper/cancel', { job_id: id }).catch(() => {}); return; }

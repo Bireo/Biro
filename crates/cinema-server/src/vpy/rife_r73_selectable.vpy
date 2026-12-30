@@ -1,5 +1,6 @@
 # Biro exact published RIFE pipeline; model and internal flow scale are selected explicitly
 import sys, os
+sys.dont_write_bytecode = True
 from fractions import Fraction
 _PACK_DIR = __PACK_DIR_JSON__
 _DLL_DIR_HANDLES = []  # retain directory cookies throughout plugin loading/inference

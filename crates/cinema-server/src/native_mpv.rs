@@ -1427,6 +1427,7 @@ impl NativeMpvController {
             cmd.env_remove(key);
         }
         cmd.env("PYTHONNOUSERSITE", "1");
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
         #[cfg(windows)]
         let mut runtime_paths: Vec<PathBuf> = {
             let root = std::env::var_os("SystemRoot").map(PathBuf::from)
@@ -1475,6 +1476,11 @@ impl NativeMpvController {
                 cmd.env("BIRO_VS_BACKEND", &effective_vs_backend);
                 if let Some(trt_dir) = env.tensorrt_plugins_dir.filter(|p| p.is_dir()) {
                     cmd.env("BIRO_TRT_PLUGINS_DIR", trt_dir);
+                    if let Some(cache_root) = env.cache_root {
+                        let trt_cache = cache_root.join("trt_engine_cache");
+                        let _ = std::fs::create_dir_all(&trt_cache);
+                        cmd.env("BIRO_TRT_CACHE_DIR", trt_cache);
+                    }
                     #[cfg(windows)]
                     {
                         let mut trt_paths = vec![trt_dir.to_path_buf()];

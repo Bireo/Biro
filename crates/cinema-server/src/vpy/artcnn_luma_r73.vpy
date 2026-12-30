@@ -2,6 +2,7 @@
 # __PACK_DIR_JSON__, __MODEL_NAME_JSON__ are generated from a sealed runtime.
 from pathlib import Path
 import sys,os,re,hashlib,threading
+sys.dont_write_bytecode=True
 _pack=Path(__PACK_DIR_JSON__); _vs=_pack/'vapoursynth'
 _dll_handles=[os.add_dll_directory(str(_vs/x)) for x in ('','vs-plugins','vs-plugins/vsort')]
 sys.path.insert(0,str(_vs))

@@ -1,7 +1,7 @@
 {
   "version": "1.0.17",
   "tag": "v1.0.17",
-  "released_at": "2026-12-30T12:58:00.000Z",
+  "released_at": "2026-12-30T13:29:18.732Z",
   "repo": "Bireo/Biro",
   "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.17",
   "web_url": "https://bireo.github.io/Biro/",
@@ -46,8 +46,8 @@
     "windows": {
       "filename": "Biro_1.0.17_x64-setup.exe",
       "url": "https://github.com/Bireo/Biro/releases/download/v1.0.17/Biro_1.0.17_x64-setup.exe",
-      "size": 26744531,
-      "sha256": "c89a3ddf521b9f02e5768ef21417c3dfa14d6cc8d964738b7a667c19dc16cf49"
+      "size": 26745903,
+      "sha256": "885d7f0c4a0c5200614a16955c3934d6f1865b12e142c7a881d98888b03fb48c"
     },
     "android": {
       "filename": "Biro-Android-1.0.17.apk",

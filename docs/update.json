@@ -1,16 +1,19 @@
 {
-  "version": "1.0.16",
-  "tag": "v1.0.16",
-  "released_at": "2026-12-30T00:14:00.000Z",
+  "version": "1.0.17",
+  "tag": "v1.0.17",
+  "released_at": "2026-12-30T12:58:00.000Z",
   "repo": "Bireo/Biro",
-  "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.16",
+  "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.17",
   "web_url": "https://bireo.github.io/Biro/",
+  "esign_source_url": "https://bireo.github.io/Biro/esign-source.json",
+  "esign_source_cn_url": "https://bireo.github.io/Biro/esign-source-cn.json",
+  "altstore_source_url": "https://bireo.github.io/Biro/altstore-source.json",
   "notes": [
-    "移动端（iOS / iPadOS / Android）全域移除 CSS 伪液态玻璃，重构为纯正 iOS 极简风格，零 backdrop-filter 离屏渲染，流畅度与发热量大幅优化",
-    "iOS 26 / iPadOS 26 正式接入系统真原生 UITabBarController 液态玻璃 Dock（iPhone 5 格不进更多），iPadOS 26 以下延续修复版底部 Dock；彻底修复 Dock 飞屏与遮挡引导按钮问题",
-    "手机端搜索页彻底重构为零回流全屏极简页（消除键盘上方 ^ v ✓ 栏、Enter 文案与卡顿裁切）；首页移除挤压的悬浮小海报",
-    "清理移动端所有桌面独占死功能（RTX/ArtCNN/RIFE 锁头、Windows 画面净化与路径、PC 磁力、iPhone 无效 MSE/WebCodecs、iOS 无效音效提示），色彩预设改轻量滤镜在低电量模式亦实时生效",
-    "播放器横屏抽屉自动避让顶栏按钮并改为原地增量更新防跳顶；优化 iOS 画中画秒切体验，同步覆盖发布 Windows x64、Android ARM64 与 iOS/iPadOS 1.0.16 安装包"
+    "全网点播源健康重排与极速起播：实测筛选置顶高速源、默认降级 403/404 失效源；重建 HLS 清单与首发双分片内存缓存、8 线并发极速竞速、双节点 DoH 容错与长剧 O(N log N) 授权优化，大长番与在线片源秒开起播",
+    "AI 短剧专精修复：代理层透明剥离伪图头 MPEG-TS 切片（如爱奇艺云源），新增实时流探活过滤与跨源备用线聚合，彻底修复 AI 短剧播放失败与重复源问题",
+    "画质增强与拓展包全链路实测修复：新增线性光 Filmic HDR 着色器（彻底消除红斑/黑斑）、真正挂载 TensorRT 引擎与 VapourSynth RIFE/SPAN/APISR/ArtCNN 全模型、强化全端影院音效与画面比例切换、实现拓展包 4 路并行下载/秒取消与原地快速 SHA-256 复核",
+    "Android 多厂商原生液态玻璃 Dock 与中性影院黑视觉：适配小米/OPPO/vivo/荣耀/华为/三星原生模糊及 AGSL 液态玻璃折射弹性动效，全面消除面板发蓝发白与文字溢出",
+    "桌面端与移动端体验精修：新增 Windows 1080P/2K/4K/8K D3D11VA 硬解能力探测与多网卡 DLNA 投屏、真实 GPU 去水印着色器、跳过片头尾 10 分钟范围、两段式 4K 网盘检索与全能签双线路软件源"
   ],
   "mirrors": [
     {
@@ -41,22 +44,22 @@
   ],
   "platforms": {
     "windows": {
-      "filename": "Biro_1.0.16_x64-setup.exe",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.16/Biro_1.0.16_x64-setup.exe",
-      "size": 26633634,
-      "sha256": "ee7bba62f7885c9d4a70928661a4ae7234cd86a8b1845f1358865c074de4b692"
+      "filename": "Biro_1.0.17_x64-setup.exe",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.17/Biro_1.0.17_x64-setup.exe",
+      "size": 26744531,
+      "sha256": "c89a3ddf521b9f02e5768ef21417c3dfa14d6cc8d964738b7a667c19dc16cf49"
     },
     "android": {
-      "filename": "Biro-Android-1.0.16.apk",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.16/Biro-Android-1.0.16.apk",
-      "size": 32969291,
-      "sha256": "4ec71e71c3c6155d4e3721d7fdf577ad0d6c64c6cd65acdf24a131f4e137e211"
+      "filename": "Biro-Android-1.0.17.apk",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.17/Biro-Android-1.0.17.apk",
+      "size": 33342689,
+      "sha256": "25f4850b2f62119145f36d2a2e641ad4e3d1287a937b03f874e9ae62e1597afc"
     },
     "ios": {
-      "filename": "Biro-iOS-1.0.16.ipa",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.16/Biro-iOS-1.0.16.ipa",
-      "size": 6776429,
-      "sha256": "b74c7da69270b861b73a600b126c457a42d2e62fb35e0ab046c205d7ee149fbf"
+      "filename": "Biro-iOS-1.0.17.ipa",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.17/Biro-iOS-1.0.17.ipa",
+      "size": 6955512,
+      "sha256": "96d972d548722de23a5d1701299ba65024a82d27fe5d562ff9d03ffe2bf5f225"
     }
   }
 }

@@ -219,6 +219,7 @@ jobs:
           python3 scripts/ci-mobile-smoke.py fixture >"$RUNNER_TEMP/biro-fixture.log" 2>&1 &
           fixture_pid=$!
           trap 'kill "$fixture_pid" "$emu_pid" 2>/dev/null || true' EXIT
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
           export ANDROID_SERIAL=emulator-5554
           timeout 300 adb wait-for-device
           for i in $(seq 1 100); do

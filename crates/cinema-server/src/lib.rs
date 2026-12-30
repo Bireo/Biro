@@ -446,8 +446,8 @@ async fn start_embedded_server_inner(
                 .flatten()
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let health_rebalanced = core
-                .get_setting("vod_sources_health_rebalance_v2")
+            let rich_pool_restored = core
+                .get_setting("vod_sources_restore_rich_pool_v3")
                 .ok()
                 .flatten()
                 .and_then(|v| v.as_bool())
@@ -460,7 +460,7 @@ async fn start_embedded_server_inner(
                         existing_src.status = def.status.clone();
                         changed = true;
                     }
-                    if !health_rebalanced && !existing_src.id.starts_with("vod:custom:") {
+                    if !rich_pool_restored && !existing_src.id.starts_with("vod:custom:") {
                         if existing_src.enabled != def.enabled {
                             existing_src.enabled = def.enabled;
                             existing_src.status = def.status.clone();
@@ -474,27 +474,13 @@ async fn start_embedded_server_inner(
                         existing_src.enabled = true;
                         changed = true;
                     }
-                } else if !health_rebalanced && existing_src.id.starts_with("vod:sync:") {
-                    let low = existing_src.api_url.trim().to_ascii_lowercase();
-                    let degraded_or_dup = [
-                        "wujinapi.", "zuidazy.", "zuidapi.", "suonizy.", "sdzyapi.",
-                        "yayazy.", "niuniuzy.", "kuaichezy.", "rycjapi.", "lziapi.",
-                        "huyazy.", "360zy.com", "hongniuzy2.com", "mtzy5.com",
-                    ]
-                    .iter()
-                    .any(|pat| low.contains(pat));
-                    if degraded_or_dup && existing_src.enabled {
-                        existing_src.enabled = false;
-                        existing_src.status = "已自动降级 · 重复或 403/离线源".into();
-                        changed = true;
-                    }
                 }
             }
             if !hollywood_migrated {
                 let _ = core.set_setting("ai_short_hollywood_default_v1", &json!(true));
             }
-            if !health_rebalanced {
-                let _ = core.set_setting("vod_sources_health_rebalance_v2", &json!(true));
+            if !rich_pool_restored {
+                let _ = core.set_setting("vod_sources_restore_rich_pool_v3", &json!(true));
             }
 
             let existing_urls: std::collections::HashSet<String> = list

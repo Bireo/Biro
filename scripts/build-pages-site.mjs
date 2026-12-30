@@ -26,13 +26,14 @@ const PAGES_PER_SOURCE = [1, 2];
 const MAX_LINES_PER_ITEM = 4;
 
 const CURATED_SOURCES = [
-  { id: 'jyzy', name: '金鹰高清', api_url: 'https://jyzyapi.com/provide/vod/' },
-  { id: 'jszy', name: '极速极清', api_url: 'https://jszyapi.com/api.php/provide/vod/' },
-  { id: 'guangsu', name: '光速影院', api_url: 'https://api.guangsuapi.com/api.php/provide/vod/' },
-  { id: 'huya', name: '虎牙高清', api_url: 'https://www.huyaapi.com/api.php/provide/vod/' },
-  { id: 'ffzy', name: '非凡 1080P', api_url: 'https://cj.ffzyapi.com/api.php/provide/vod/' },
+  { id: 'ikun', name: '爱坤高清', api_url: 'https://ikunzyapi.com/api.php/provide/vod/' },
+  { id: 'iqiyi', name: '爱奇艺云源', api_url: 'https://iqiyizyapi.com/api.php/provide/vod' },
+  { id: 'maotai', name: '茅台高清', api_url: 'https://caiji.maotaizy.cc/api.php/provide/vod/' },
   { id: 'mdzy', name: '魔都 1080P', api_url: 'https://www.mdzyapi.com/api.php/provide/vod/' },
-  { id: 'lzi', name: '量子高清', api_url: 'https://cj.lziapi.com/api.php/provide/vod/' },
+  { id: 'jyzy', name: '金鹰高清', api_url: 'https://jyzyapi.com/provide/vod/' },
+  { id: 'hongniu', name: '红牛影源', api_url: 'https://www.hongniuzy2.com/api.php/provide/vod/' },
+  { id: '360zy', name: '360 高清', api_url: 'https://360zy.com/api.php/provide/vod/' },
+  { id: 'yinghua', name: '樱花动漫', api_url: 'https://m3u8.apiyhzy.com/api.php/provide/vod/' },
 ];
 
 const BLOCK_LQ_NSFW_RE =

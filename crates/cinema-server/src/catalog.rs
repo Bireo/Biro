@@ -321,10 +321,67 @@ fn recovery_match(base:&WebMediaCard,requested:&str,cards:&[WebMediaCard],index:
     let norm=vod::normalize_dedup_title(&base.title);
     let legacy=requested.strip_prefix("vod:").and_then(|rest|rest.split_once(':')).map(|(_,v)|v);
     let year=base.year.as_deref().and_then(|y|y.get(..4));
+    let is_editorial_card = requested.starts_with("db:") || requested.starts_with("bgm:");
+
     let mut matches=cards.iter().filter(|c|c.kind==base.kind&&(legacy.map(|v|vod::legacy_normalize_dedup_title(&c.title)==v).unwrap_or_else(||vod::normalize_dedup_title(&c.title)==norm))&&
       year.is_none_or(|y|c.year.as_deref().and_then(|s|s.get(..4))==Some(y))).filter_map(|c|index.get(&c.id)).collect::<Vec<_>>();
     matches.sort_by(|a,b|a.card.id.cmp(&b.card.id));matches.dedup_by(|a,b|a.card.id==b.card.id);
-    if matches.len()==1&&(year.is_some()||complete){Some(matches[0].clone())}else{None}
+    if matches.len()==1&&(year.is_some()||complete||is_editorial_card){return Some(matches[0].clone());}
+
+    // Editorial recommendation cards (Douban Hot `db:*` / Bangumi Calendar `bgm:*`) do not carry
+    // a fixed year or provider-scoped VOD ID. Never discard valid playable streams just because
+    // one slow source timed out (`complete == false`), multiple years exist, or Douban classified
+    // an anime under `tv`/`series` while VOD stations tag it as `anime`.
+    if is_editorial_card {
+        let pick_best = |mut pool: Vec<&AggregatedVodItem>| -> Option<AggregatedVodItem> {
+            pool.sort_by(|a, b| a.card.id.cmp(&b.card.id));
+            pool.dedup_by(|a, b| a.card.id == b.card.id);
+            pool.retain(|agg| !agg.lines.is_empty());
+            pool.into_iter()
+                .max_by(|a, b| {
+                    let a_same_kind = a.card.kind == base.kind;
+                    let b_same_kind = b.card.kind == base.kind;
+                    let a_yr = a.card.year.as_deref().and_then(|y| y.get(..4)).and_then(|y| y.parse::<u16>().ok()).unwrap_or(0);
+                    let b_yr = b.card.year.as_deref().and_then(|y| y.get(..4)).and_then(|y| y.parse::<u16>().ok()).unwrap_or(0);
+                    a_same_kind.cmp(&b_same_kind)
+                        .then_with(|| a_yr.cmp(&b_yr))
+                        .then_with(|| a.lines.len().cmp(&b.lines.len()))
+                        .then_with(|| b.card.id.cmp(&a.card.id))
+                })
+                .cloned()
+        };
+        if !matches.is_empty() {
+            if let Some(best) = pick_best(matches) {
+                return Some(best);
+            }
+        }
+        // Fallback 1: exact normalized title across compatible kinds (e.g., Douban `series` <-> VOD `anime`)
+        let cross_kind: Vec<&AggregatedVodItem> = cards
+            .iter()
+            .filter(|c| vod::normalize_dedup_title(&c.title) == norm && year.is_none_or(|y| c.year.as_deref().and_then(|s| s.get(..4)) == Some(y)))
+            .filter_map(|c| index.get(&c.id))
+            .collect();
+        if let Some(best) = pick_best(cross_kind) {
+            return Some(best);
+        }
+        // Fallback 2: stripped title match (e.g. season/subtitle differences)
+        let stripped_norm = vod::normalize_dedup_title(&strip_deep_search_title(&base.title));
+        if !stripped_norm.is_empty() && stripped_norm.chars().count() >= 2 {
+            let fuzzy: Vec<&AggregatedVodItem> = cards
+                .iter()
+                .filter(|c| {
+                    let cn = vod::normalize_dedup_title(&c.title);
+                    let cs = vod::normalize_dedup_title(&strip_deep_search_title(&c.title));
+                    cn == stripped_norm || cs == stripped_norm
+                })
+                .filter_map(|c| index.get(&c.id))
+                .collect();
+            if let Some(best) = pick_best(fuzzy) {
+                return Some(best);
+            }
+        }
+    }
+    None
 }
 
 fn registered_health_source(sources:&[VodSourceConfig],raw:&str)->Option<String>{
@@ -2049,15 +2106,37 @@ impl LiveCatalogCache {
             }
         };
         if base_card.kind!=kind{return None;}
-        // Recover only an exact canonical work, a known-year exact metadata work,
-        // or an unambiguous legacy identity after every source completed its result.
+        let is_editorial_card = id.starts_with("db:") || id.starts_with("bgm:");
+        // Fast 0ms path: if an editorial Douban/Bangumi card's exact title is already indexed
+        // with playable streams in `vod_index`, resolve immediately without waiting for network!
+        let mut matched_agg = if is_editorial_card {
+            let vidx = self.vod_index.read().await;
+            let all_cards: Vec<WebMediaCard> = vidx.values().map(|a| a.card.clone()).collect();
+            recovery_match(&base_card, id, &all_cards, &vidx, false)
+        } else {
+            None
+        };
+        // Recover an exact canonical work, editorial Douban/Bangumi recommendation, known-year
+        // exact metadata work, or unambiguous legacy identity via multi-source search.
         let query=base_card.title.clone();
-        let (matched_cards,_,complete)=self.search_all_inner(&query,true,deep_rescue).await;
-        let mut matched_agg={let vidx=self.vod_index.read().await;recovery_match(&base_card,id,&matched_cards,&vidx,complete)};
         let stripped=strip_deep_search_title(&query);
-        if matched_agg.is_none()&&canonical_vod_id(id)&&stripped!=query&&stripped.chars().count()>=2{
+        if matched_agg.is_none() {
+            let (matched_cards,_,complete)=self.search_all_inner(&query,true,deep_rescue).await;
+            let vidx=self.vod_index.read().await;
+            matched_agg = recovery_match(&base_card,id,&matched_cards,&vidx,complete);
+        }
+        if matched_agg.is_none()&&(canonical_vod_id(id)||is_editorial_card)&&stripped!=query&&stripped.chars().count()>=2{
             let (cards,_,complete)=self.search_all_inner(&stripped,true,deep_rescue).await;
-            let vidx=self.vod_index.read().await;matched_agg=recovery_match(&base_card,id,&cards,&vidx,complete);
+            let vidx=self.vod_index.read().await;
+            matched_agg=recovery_match(&base_card,id,&cards,&vidx,complete);
+        }
+        // For brand-new trending Douban/Bangumi hits that only have newly uploaded releases,
+        // retry once with `filter_low_quality = false` instead of returning zero streams.
+        if matched_agg.is_none() && is_editorial_card {
+            let q2 = if stripped.chars().count() >= 2 { stripped.as_str() } else { query.as_str() };
+            let (cards,_,complete)=self.search_all_inner(q2,false,true).await;
+            let vidx=self.vod_index.read().await;
+            matched_agg=recovery_match(&base_card,id,&cards,&vidx,complete);
         }
         if self.item_index.read().await.generation!=generation{return None;}
 
@@ -2081,9 +2160,9 @@ impl LiveCatalogCache {
             if self.item_index.read().await.generation!=generation{return None;}
             let (episodes,streams)=if agg.lines.is_empty(){(vec![],vec![])}else{vod::build_vod_detail_parts(&agg)};
             let danmaku_samples = build_cinema_danmaku(&agg.card.title);
-            // Do not silently persist a legacy alias with unknown identity. The UI
-            // receives the actual canonical work ID and can ask the user to reselect.
-            if canonical_vod_id(id)||base_card.year.is_some(){let mut vidx=self.vod_index.write().await;let cidx=self.item_index.read().await;if cidx.generation!=generation{return None;}vidx.insert(id.to_owned(),agg.clone());}
+            // Do not silently persist a legacy alias with unknown identity. Cache canonical,
+            // known-year, and editorial Douban/Bangumi cards so repeat playback is instant.
+            if canonical_vod_id(id)||base_card.year.is_some()||is_editorial_card{let mut vidx=self.vod_index.write().await;let cidx=self.item_index.read().await;if cidx.generation!=generation{return None;}vidx.insert(id.to_owned(),agg.clone());}
             return Some(WebDetailResponse {
                 item: agg.card,
                 episodes,
@@ -2796,6 +2875,15 @@ mod tests {
         assert_eq!(recovery_match(&legacy,&legacy.id,&cards[..1],&index,true).unwrap().card.id,b.card.id);
         let mut db=a.card.clone();db.id="db:movie:synthetic".into();
         assert_eq!(recovery_match(&db,&db.id,&cards,&index,false).unwrap().card.id,a.card.id);
+        // Real Douban Hot cards have year=None; must still recover newest playable match even when
+        // search is incomplete (complete=false) or multiple years exist!
+        let mut db_no_year=a.card.clone();db_no_year.id="db:movie:hot123".into();db_no_year.year=None;
+        assert_eq!(recovery_match(&db_no_year,&db_no_year.id,&cards,&index,false).unwrap().card.id,a.card.id);
+        // Cross-kind Douban tv/series -> VOD anime match
+        let mut anime_agg=sample_agg("vod:anime:凡人修仙传:y2025",2);anime_agg.card.kind="anime".into();anime_agg.card.title="凡人修仙传".into();
+        let idx2=HashMap::from([(anime_agg.card.id.clone(),anime_agg.clone())]);
+        let mut db_tv=anime_agg.card.clone();db_tv.id="db:series:999".into();db_tv.kind="series".into();db_tv.year=None;
+        assert_eq!(recovery_match(&db_tv,&db_tv.id,&[anime_agg.card.clone()],&idx2,false).unwrap().card.id,anime_agg.card.id);
         assert_ne!(display_work_identity(&a.card),display_work_identity(&b.card));
     }
 

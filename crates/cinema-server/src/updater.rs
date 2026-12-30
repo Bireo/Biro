@@ -255,10 +255,19 @@ pub fn resolve_mirrors_for_asset(asset_url:&str,_manifest_mirrors:&[UpdateMirror
     if canonical_asset_platform(asset_url).is_none(){return Vec::new();}
     let mut candidates=default_mirrors();
     // No manifest-provided mirror additions, and a custom string may only
-    // prioritize a built-in transport. An arbitrary host is never requested.
-    if let Some(custom)=custom_mirror.filter(|s|trusted_transport_prefix(s)){
-        let normalized=custom.trim().trim_end_matches('/');
-        if let Some(idx)=candidates.iter().position(|m|m.prefix.trim_end_matches('/')==normalized){
+    // prioritize a built-in transport (by ID or prefix). An arbitrary host is never requested.
+    if let Some(custom)=custom_mirror.map(str::trim).filter(|s|!s.is_empty() && !s.eq_ignore_ascii_case("auto")){
+        let norm_id = custom.to_ascii_lowercase().replace('_', "-");
+        let norm_prefix = custom.trim_end_matches('/');
+        let by_id = candidates.iter().position(|m| {
+            m.id == norm_id || (norm_id == "official" && m.id == "direct")
+        });
+        let by_prefix = if trusted_transport_prefix(custom) {
+            candidates.iter().position(|m| m.prefix.trim_end_matches('/') == norm_prefix)
+        } else {
+            None
+        };
+        if let Some(idx) = by_id.or(by_prefix) {
             let chosen=candidates.remove(idx);candidates.insert(0,chosen);
         }
     }

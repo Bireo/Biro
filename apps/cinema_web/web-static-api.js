@@ -8,13 +8,14 @@ const OFFICIAL_RELEASES_PAGE='https://github.com/Bireo/Biro/releases';
 const OFFICIAL_RELEASE_API='https://api.github.com/repos/Bireo/Biro/releases/latest';
 
 const CURATED_VOD_SOURCES = [
-  { id: 'jyzy', name: '金鹰高清', api_url: 'https://jyzyapi.com/provide/vod/', enabled: true, ad_free: true, readonly: true },
-  { id: 'jszy', name: '极速极清', api_url: 'https://jszyapi.com/api.php/provide/vod/', enabled: true, ad_free: true, readonly: true },
-  { id: 'guangsu', name: '光速影院', api_url: 'https://api.guangsuapi.com/api.php/provide/vod/', enabled: true, ad_free: true, readonly: true },
-  { id: 'huya', name: '虎牙高清', api_url: 'https://www.huyaapi.com/api.php/provide/vod/', enabled: true, ad_free: true, readonly: true },
-  { id: 'ffzy', name: '非凡 1080P', api_url: 'https://cj.ffzyapi.com/api.php/provide/vod/', enabled: true, ad_free: true, readonly: true },
+  { id: 'ikun', name: '爱坤高清', api_url: 'https://ikunzyapi.com/api.php/provide/vod/', enabled: true, ad_free: true, readonly: true },
+  { id: 'iqiyi', name: '爱奇艺云源', api_url: 'https://iqiyizyapi.com/api.php/provide/vod', enabled: true, ad_free: false, readonly: true },
+  { id: 'maotai', name: '茅台高清', api_url: 'https://caiji.maotaizy.cc/api.php/provide/vod/', enabled: true, ad_free: true, readonly: true },
   { id: 'mdzy', name: '魔都 1080P', api_url: 'https://www.mdzyapi.com/api.php/provide/vod/', enabled: true, ad_free: true, readonly: true },
-  { id: 'lzi', name: '量子高清', api_url: 'https://cj.lziapi.com/api.php/provide/vod/', enabled: true, ad_free: true, readonly: true },
+  { id: 'jyzy', name: '金鹰高清', api_url: 'https://jyzyapi.com/provide/vod/', enabled: true, ad_free: true, readonly: true },
+  { id: 'hongniu', name: '红牛影源', api_url: 'https://www.hongniuzy2.com/api.php/provide/vod/', enabled: true, ad_free: true, readonly: true },
+  { id: '360zy', name: '360 高清', api_url: 'https://360zy.com/api.php/provide/vod/', enabled: true, ad_free: false, readonly: true },
+  { id: 'yinghua', name: '樱花动漫', api_url: 'https://m3u8.apiyhzy.com/api.php/provide/vod/', enabled: true, ad_free: false, readonly: true },
 ];
 
 const LQ_RE = /(TC|TS|CAM|HDTC|HDTS|抢版|枪版|预告|先导|片花|解说|伦理|福利|写真|色情|三级|里番|情色|成人)/i;
@@ -22,10 +23,56 @@ const LQ_RE = /(TC|TS|CAM|HDTC|HDTS|抢版|枪版|预告|先导|片花|解说|�
 // independently of the optional low-quality filter.
 const SUGGEST_BLOCKED = /(伦理|福利|成人|里番|写真|三级|情色|色情|午夜|美女|热舞|短剧|爽文|女频|反转|有声|解说|预告|花絮|体育|足球|篮球|赛事)/u;
 
-const DEFAULT_MANIFEST={
-  version:null,tag:null,released_at:null,repo:'Bireo/Biro',release_url:OFFICIAL_RELEASES_PAGE,web_url:OFFICIAL_RELEASES_PAGE,
-  notes:['请从 Biro 官方发布页选择安装包；网页不会绕过摘要或代码签名校验。'],mirrors:[],platforms:{},trusted_release:false,
+const DEFAULT_MIRRORS = [
+  { id: 'gh_proxy_com', label: '国内加速 1', prefix: 'https://gh-proxy.com/' },
+  { id: 'gh_proxy_org', label: '国内加速 2', prefix: 'https://gh-proxy.org/' },
+  { id: 'hk_gh_proxy', label: '香港加速', prefix: 'https://hk.gh-proxy.org/' },
+  { id: 'moeyy', label: '国内加速 3', prefix: 'https://github.moeyy.xyz/' },
+  { id: 'official', label: 'GitHub 直连', prefix: '' },
+];
+const ESIGN_SOURCE_DEFAULT = 'https://bireo.github.io/Biro/esign-source.json';
+const ESIGN_SOURCE_CN = 'https://bireo.github.io/Biro/esign-source-cn.json';
+const FALLBACK_UPDATE_JSON_URL = 'https://cdn.jsdelivr.net/gh/Bireo/Biro@main/docs/update.json';
+const DEFAULT_MANIFEST = {
+  version: '1.0.17',
+  tag: 'v1.0.17',
+  released_at: null,
+  repo: 'Bireo/Biro',
+  release_url: `${OFFICIAL_RELEASES_PAGE}/tag/v1.0.17`,
+  web_url: 'https://bireo.github.io/Biro/',
+  esign_source_url: ESIGN_SOURCE_DEFAULT,
+  esign_source_cn_url: ESIGN_SOURCE_CN,
+  notes: ['全网源重排与极速起播', '国内加速下载与全能签源'],
+  mirrors: DEFAULT_MIRRORS,
+  platforms: {
+    windows: { filename: 'Biro_1.0.17_x64-setup.exe', url: `${OFFICIAL_RELEASES_PAGE}/download/v1.0.17/Biro_1.0.17_x64-setup.exe`, size: 0, sha256: '' },
+    android: { filename: 'Biro-Android-1.0.17.apk', url: `${OFFICIAL_RELEASES_PAGE}/download/v1.0.17/Biro-Android-1.0.17.apk`, size: 0, sha256: '' },
+    ios: { filename: 'Biro-iOS-1.0.17.ipa', url: `${OFFICIAL_RELEASES_PAGE}/download/v1.0.17/Biro-iOS-1.0.17.ipa`, size: 0, sha256: '' },
+  },
+  trusted_release: false,
 };
+function normalizePagesManifest(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const version = String(raw.version || '').trim();
+  if (!/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(version)) return null;
+  const tag = String(raw.tag || `v${version}`).trim();
+  const mirrors = Array.isArray(raw.mirrors) && raw.mirrors.length ? raw.mirrors : DEFAULT_MIRRORS;
+  const notes = Array.isArray(raw.notes) ? raw.notes.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8) : [];
+  const platforms = raw.platforms && typeof raw.platforms === 'object' ? raw.platforms : DEFAULT_MANIFEST.platforms;
+  return {
+    ...DEFAULT_MANIFEST,
+    ...raw,
+    version,
+    tag,
+    release_url: `${OFFICIAL_RELEASES_PAGE}/tag/${tag}`,
+    esign_source_url: String(raw.esign_source_url || ESIGN_SOURCE_DEFAULT),
+    esign_source_cn_url: String(raw.esign_source_cn_url || ESIGN_SOURCE_CN),
+    notes,
+    mirrors,
+    platforms,
+    trusted_release: true,
+  };
+}
 function officialStaticMetadata(body){
   const tag=String(body?.tag_name||'');
   if(!/^[v](?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(tag)||body?.draft!==false||body?.prerelease!==false||
@@ -400,24 +447,41 @@ export function createStaticWebApi() {
     await suggestCatalogLoad;
   }
 
-  async function loadUpdateManifest(){
-    if(manifestCache?.trusted_release)return manifestCache;
-    const ctrl=new AbortController();
-    const timer=setTimeout(()=>ctrl.abort(),6000);
-    try{
-      const res=await fetch(OFFICIAL_RELEASE_API,{redirect:'error',cache:'no-store',credentials:'omit',signal:ctrl.signal,headers:{Accept:'application/vnd.github+json'}});
-      if(!res.ok||res.url!==OFFICIAL_RELEASE_API)throw Error('Official release unavailable');
-      const declared=Number(res.headers.get('content-length')||0);if(declared>2*1024*1024)throw Error('Release metadata too large');
-      const reader=res.body?.getReader();if(!reader)throw Error('Missing response');
-      let size=0;
-      const parts=[];
-      try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>2*1024*1024){await reader.cancel();throw Error('Release metadata too large');}parts.push(value);}}
-      finally{reader.releaseLock();}
-      const bytes=new Uint8Array(size);let offset=0;for(const part of parts){bytes.set(part,offset);offset+=part.byteLength;}
-      const data=officialStaticMetadata(JSON.parse(new TextDecoder().decode(bytes)));
-      if(data)manifestCache=data;
-    }catch{}finally{clearTimeout(timer);}
-    return manifestCache?.trusted_release?manifestCache:{...DEFAULT_MANIFEST};
+  async function loadUpdateManifest() {
+    if (manifestCache?.trusted_release) return manifestCache;
+    const sources = [
+      `./update.json?t=${Math.floor(Date.now() / 60000)}`,
+      FALLBACK_UPDATE_JSON_URL,
+    ];
+    for (const url of sources) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 5000);
+      try {
+        const res = await fetch(url, { cache: 'no-store', credentials: 'omit', signal: ctrl.signal });
+        if (!res.ok) continue;
+        const parsed = normalizePagesManifest(await res.json());
+        if (parsed) {
+          manifestCache = parsed;
+          return manifestCache;
+        }
+      } catch {
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    try {
+      const res = await fetch(OFFICIAL_RELEASE_API, { redirect: 'error', cache: 'no-store', credentials: 'omit', signal: ctrl.signal, headers: { Accept: 'application/vnd.github+json' } });
+      if (res.ok && res.url === OFFICIAL_RELEASE_API) {
+        const data = officialStaticMetadata(await res.json());
+        if (data) manifestCache = data;
+      }
+    } catch {
+    } finally {
+      clearTimeout(timer);
+    }
+    return manifestCache?.trusted_release ? manifestCache : { ...DEFAULT_MANIFEST };
   }
 
   function getLocalContinueWatching() {
@@ -840,7 +904,8 @@ export function createStaticWebApi() {
       const manifest=await loadUpdateManifest();
       return {ok:true,has_update:false,trusted_release:manifest.trusted_release===true,download_allowed:false,
         stage:'idle',platform:'web',current_version:'Web',latest_version:manifest.version,tag:manifest.tag,released_at:manifest.released_at,
-        notes:manifest.notes,release_url:manifest.release_url,web_url:OFFICIAL_RELEASES_PAGE,asset:null,platforms:{},mirrors:[],mirrors_resolved:[],checked_at:Date.now()};
+        notes:manifest.notes,release_url:manifest.release_url,web_url:manifest.web_url||OFFICIAL_RELEASES_PAGE,asset:null,
+        platforms:manifest.platforms||{},mirrors:manifest.mirrors||DEFAULT_MIRRORS,mirrors_resolved:[],checked_at:Date.now()};
     }
     if(pathname==='/api/updater/download'||pathname==='/api/updater/install'){
       return {ok:false,error:'网页仅提供官方发布页，无法校验或启动本地安装程序',release_url:OFFICIAL_RELEASES_PAGE};
@@ -1096,16 +1161,141 @@ function ensureDownloadModalStyles() {
 
 /**
  * Injects a compact "下载客户端" pill into `#topNav .nav-right` ONLY when running in static GitHub Pages mode,
- * opening a sleek glass modal with one-click China-accelerated download links for Windows / Android / iOS.
+ * opening a sleek glass modal with one-click China-accelerated download links for Windows / Android / iOS
+ * and one-click ESign (全能签) dual-route / CN source copy.
  */
-export function mountStaticWebClientDownloadButton(_updateManifest){
-  if(!isStaticWebRuntime()||typeof document==='undefined')return null;
-  if(document.getElementById('biroClientDownloadBtn'))return document.getElementById('biroClientDownloadBtn');
-  const navRight=document.querySelector('#topNav .nav-right');if(!navRight)return null;
+export function mountStaticWebClientDownloadButton(updateManifest) {
+  if (!isStaticWebRuntime() || typeof document === 'undefined') return null;
+  if (document.getElementById('biroClientDownloadBtn')) return document.getElementById('biroClientDownloadBtn');
+  const navRight = document.querySelector('#topNav .nav-right');
+  if (!navRight) return null;
   ensureDownloadModalStyles();
-  const link=document.createElement('a');link.id='biroClientDownloadBtn';link.className='biro-dl-pill frosted';link.href=OFFICIAL_RELEASES_PAGE;
-  link.target='_blank';link.rel='noopener noreferrer';link.title='前往 Biro 官方发布页';link.setAttribute('aria-label','Biro 官方客户端发布页');
-  link.innerHTML='<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"></path><path d="m7 10 5 5 5-5"></path><path d="M5 20h14"></path></svg><span>下载客户端</span>';
-  const profileBtn=navRight.querySelector('#openProfileBtn');if(profileBtn)navRight.insertBefore(link,profileBtn);else navRight.appendChild(link);
-  return link;
+
+  const manifest = updateManifest && updateManifest.version ? updateManifest : DEFAULT_MANIFEST;
+  const ver = String(manifest.version || '1.0.17');
+  const mirrors = Array.isArray(manifest.mirrors) && manifest.mirrors.length ? manifest.mirrors : DEFAULT_MIRRORS;
+  const platforms = manifest.platforms || DEFAULT_MANIFEST.platforms;
+  const notes = Array.isArray(manifest.notes) ? manifest.notes.slice(0, 5) : [];
+  const esignDefault = manifest.esign_source_url || ESIGN_SOURCE_DEFAULT;
+  const esignCn = manifest.esign_source_cn_url || ESIGN_SOURCE_CN;
+  let activeMirrorIdx = 0;
+
+  const formatMB = (b) => (Number(b) > 0 ? ` · ${(Number(b) / 1048576).toFixed(1)} MB` : '');
+  const shortMirrorLabel = (m, idx) => {
+    const raw = String(m?.label || '');
+    if (!m?.prefix) return 'GitHub 直连';
+    if (raw.includes('香港')) return '香港加速';
+    return `国内加速 ${idx + 1}`;
+  };
+
+  let backdrop = document.getElementById('biroStaticDlBackdrop');
+  if (!backdrop) {
+    backdrop = document.createElement('div');
+    backdrop.id = 'biroStaticDlBackdrop';
+    backdrop.className = 'biro-dl-backdrop hidden';
+    document.body.appendChild(backdrop);
+  }
+
+  const renderModal = () => {
+    const mirror = mirrors[activeMirrorIdx] || mirrors[0] || { prefix: '' };
+    const prefix = String(mirror.prefix || '');
+    const items = [
+      { key: 'windows', label: 'Windows x64', meta: platforms.windows },
+      { key: 'android', label: 'Android ARM64', meta: platforms.android },
+      { key: 'ios', label: 'iOS / iPadOS (IPA)', meta: platforms.ios },
+    ].filter((x) => x.meta && x.meta.url);
+
+    backdrop.innerHTML = `
+      <div class="biro-dl-modal" role="dialog" aria-modal="true" aria-label="下载 Biro 客户端">
+        <div class="biro-dl-head">
+          <div>
+            <h3 class="biro-dl-title">下载 Biro <span class="biro-dl-ver">v${escHtml(ver)}</span></h3>
+            ${notes.length ? `<p class="biro-dl-notes">${notes.map((n) => escHtml(n)).join(' · ')}</p>` : ''}
+          </div>
+          <button class="biro-dl-close" type="button" data-dl-close aria-label="关闭">✕</button>
+        </div>
+        <div class="biro-dl-mirrors" role="group" aria-label="下载线路">
+          ${mirrors
+            .map(
+              (m, idx) =>
+                `<button class="biro-dl-mirror-chip ${idx === activeMirrorIdx ? 'active' : ''}" type="button" data-dl-mirror="${idx}">${escHtml(shortMirrorLabel(m, idx))}</button>`
+            )
+            .join('')}
+        </div>
+        <div class="biro-dl-cards">
+          ${items
+            .map(({ label, meta }) => {
+              const href = buildMirrorUrl(meta.url, prefix);
+              return `
+                <a class="biro-dl-card" href="${escHtml(href)}" target="_blank" rel="noopener noreferrer">
+                  <div>
+                    <div class="biro-dl-card-name">${escHtml(label)}</div>
+                    <div class="biro-dl-card-file">${escHtml(meta.filename || '')}${escHtml(formatMB(meta.size))}</div>
+                  </div>
+                  <span class="biro-dl-card-cta">${prefix ? '加速下载' : '直连下载'}</span>
+                </a>
+              `;
+            })
+            .join('')}
+        </div>
+        <div class="biro-dl-mirrors" style="margin:14px 0 0;align-items:center">
+          <span style="font-size:12px;color:rgba(235,240,248,0.68);margin-right:4px">全能签源</span>
+          <button class="biro-dl-mirror-chip" type="button" data-dl-copy="${escHtml(esignDefault)}">复制双线路源</button>
+          <button class="biro-dl-mirror-chip" type="button" data-dl-copy="${escHtml(esignCn)}">复制国内加速源</button>
+        </div>
+        <div class="biro-dl-foot">
+          <span>免梯子国内镜像加速</span>
+          <a href="${escHtml(manifest.release_url || OFFICIAL_RELEASES_PAGE)}" target="_blank" rel="noopener noreferrer">GitHub 发布页 ↗</a>
+        </div>
+      </div>
+    `;
+  };
+
+  backdrop.addEventListener('click', async (e) => {
+    if (e.target === backdrop || e.target.closest('[data-dl-close]')) {
+      backdrop.classList.add('hidden');
+      return;
+    }
+    const chip = e.target.closest('[data-dl-mirror]');
+    if (chip) {
+      activeMirrorIdx = Number(chip.dataset.dlMirror) || 0;
+      renderModal();
+      return;
+    }
+    const copyBtn = e.target.closest('[data-dl-copy]');
+    if (copyBtn) {
+      const text = copyBtn.dataset.dlCopy || '';
+      const orig = copyBtn.textContent;
+      try {
+        if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+        else {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.cssText = 'position:fixed;opacity:0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+        }
+        copyBtn.textContent = '已复制';
+        setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = orig; }, 1600);
+      } catch {}
+    }
+  });
+
+  const btn = document.createElement('button');
+  btn.id = 'biroClientDownloadBtn';
+  btn.type = 'button';
+  btn.className = 'biro-dl-pill frosted';
+  btn.title = '国内加速下载全端客户端';
+  btn.setAttribute('aria-label', '下载 Biro 客户端');
+  btn.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"></path><path d="m7 10 5 5 5-5"></path><path d="M5 20h14"></path></svg><span>下载客户端</span>';
+  btn.addEventListener('click', () => {
+    renderModal();
+    backdrop.classList.remove('hidden');
+  });
+  const profileBtn = navRight.querySelector('#openProfileBtn');
+  if (profileBtn) navRight.insertBefore(btn, profileBtn);
+  else navRight.appendChild(btn);
+  return btn;
 }

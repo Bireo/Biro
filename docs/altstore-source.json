@@ -17,7 +17,7 @@
         {
           "version": "1.0.17",
           "date": "2026-12-30",
-          "localizedDescription": "• 全网点播源健康重排与极速起播：实测筛选置顶高速源、默认降级 403/404 失效源；重建 HLS 清单与首发双分片内存缓存、8 线并发极速竞速、双节点 DoH 容错与长剧 O(N log N) 授权优化，大长番与在线片源秒开起播\n• AI 短剧专精修复：代理层透明剥离伪图头 MPEG-TS 切片（如爱奇艺云源），新增实时流探活过滤与跨源备用线聚合，彻底修复 AI 短剧播放失败与重复源问题\n• 画质增强与拓展包全链路实测修复：新增线性光 Filmic HDR 着色器（彻底消除红斑/黑斑）、真正挂载 TensorRT 引擎与 VapourSynth RIFE/SPAN/APISR/ArtCNN 全模型、强化全端影院音效与画面比例切换、实现拓展包 4 路并行下载/秒取消与原地快速 SHA-256 复核\n• Android 多厂商原生液态玻璃 Dock 与中性影院黑视觉：适配小米/OPPO/vivo/荣耀/华为/三星原生模糊及 AGSL 液态玻璃折射弹性动效，全面消除面板发蓝发白与文字溢出\n• 桌面端与移动端体验精修：新增 Windows 1080P/2K/4K/8K D3D11VA 硬解能力探测与多网卡 DLNA 投屏、真实 GPU 去水印着色器、跳过片头尾 10 分钟范围、两段式 4K 网盘检索与全能签双线路软件源",
+          "localizedDescription": "• 全网源重排与极速起播\n• AI 短剧解码与去重修复\n• HDR / 音效 / TensorRT 修复\n• Android 原生液态玻璃 Dock\n• 国内加速下载与全能签源",
           "downloadURL": "https://github.com/Bireo/Biro/releases/download/v1.0.17/Biro-iOS-1.0.17.ipa",
           "size": 6955512
         }

@@ -584,7 +584,10 @@ impl PackManager {
                                 return Err("已取消".into());
                             }
                             mgr_for_task.write_restore_intent(&def_for_task, seal.root())?;
+                            let active_root = seal.root().to_path_buf();
                             rt.insert(def_for_task.id.clone(), seal);
+                            drop(rt);
+                            mgr_for_task.prune_superseded_generations(&def_for_task.id, &active_root);
                             Ok::<(), String>(())
                         }).await;
                         drop(_permit);
@@ -662,19 +665,36 @@ impl PackManager {
         drop(runtime);
         // Best-effort prune superseded generations for this pack so .biro_verified_runtime_v2
         // does not accumulate gigabytes of stale folders across restarts/upgrades.
-        let base = self.verified_runtime_base();
-        let prefix = format!("{}-", def.id);
-        if let Ok(rd) = std::fs::read_dir(&base) {
-            for entry in rd.flatten() {
-                let p = entry.path();
-                if p == active_root { continue; }
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with(&prefix) && std::fs::symlink_metadata(&p).ok().is_some_and(|m| m.is_dir() && !unsafe_link(&m)) {
-                    let _ = std::fs::remove_dir_all(&p);
-                }
-            }
-        }
+        self.prune_superseded_generations(&def.id, &active_root);
         Ok(promoted_fresh)
+    }
+
+    fn prune_superseded_generations(&self, label: &str, keep_root: &Path) {
+        let base = self.verified_runtime_base();
+        let Ok(base_canon) = base.canonicalize() else { return; };
+        let keep_canon = keep_root.canonicalize().ok();
+        let prefix = format!("{label}-");
+        let Ok(rd) = std::fs::read_dir(&base) else { return; };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p == keep_root { continue; }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(suffix) = name.strip_prefix(&prefix) else { continue; };
+            if suffix.len() != 32 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if !std::fs::symlink_metadata(&p).ok().is_some_and(|m| m.is_dir() && !unsafe_link(&m)) {
+                continue;
+            }
+            let Ok(target) = p.canonicalize() else { continue; };
+            if target.parent() != Some(base_canon.as_path())
+                || keep_canon.as_deref() == Some(target.as_path())
+            {
+                continue;
+            }
+            clear_readonly_recursive(&target);
+            let _ = std::fs::remove_dir_all(&target);
+        }
     }
 
     fn revoke_runtime(&self,id:&str){
@@ -909,9 +929,12 @@ impl PackManager {
         }
         if self.verified_tree("__bundled_shaders","shaders").is_some(){return;}
         let Ok(dir)=self.clean_generation("bundled-shaders")else{return;};
+        let stage_guard = OwnedRestoreStage { path: dir.clone(), parent: self.verified_runtime_base() };
         let Ok(pins)=Self::write_compiled_shaders(&dir)else{return;};
         let Ok(seal)=RuntimeSeal::from_clean_verified_install(&dir,NATIVE_DERIVED_SHADER_REVISION.into(),&pins)else{return;};
         if let Ok(mut map)=self.verified_runtime.write(){map.insert("__bundled_shaders".into(),seal);}
+        std::mem::forget(stage_guard);
+        self.prune_superseded_generations("bundled-shaders", &dir);
     }
 
     pub fn has_pro_shaders_installed(&self)->bool{
@@ -1720,7 +1743,7 @@ impl PackManager {
             }
         };
 
-        let _restore_stage=restore_from.as_ref().map(|_|OwnedRestoreStage{path:dir.clone(),parent:self.verified_runtime_base()});
+        let stage_guard = OwnedRestoreStage { path: dir.clone(), parent: self.verified_runtime_base() };
         let protected_paths = self.protected_asset_paths_for_other_packs(&dir, &def);
         let mut newly_written_files: Vec<PathBuf> = Vec::new();
         let mut manifest_lines: Vec<(String, String)> = Vec::new();
@@ -2173,14 +2196,14 @@ impl PackManager {
             // If cancel arrived immediately after register_verified_install committed, keep the
             // sealed directory intact if promoted_fresh (never delete an active generation).
             if promoted_fresh {
-                std::mem::forget(_restore_stage);
+                std::mem::forget(stage_guard);
             }
             return;
         }
         // If `fresh` was promoted as the new active generation (e.g. bundled .vpy scripts upgraded),
         // disarm the staging cleanup guard so the newly sealed directory is kept on disk!
         if promoted_fresh {
-            std::mem::forget(_restore_stage);
+            std::mem::forget(stage_guard);
         }
         self.set_progress_if_not_cancelled(PackInstallProgress {
             pack_id: def.id.clone(),
@@ -4562,5 +4585,51 @@ mod trust_gate_tests {
     fn compiled_r73_derived_payloads_verify_ok() {
         let payloads = compiled_r73_derived_payloads().expect("compiled_r73_derived_payloads must match pins");
         assert_eq!(payloads.len(), 5);
+    }
+
+    #[test]
+    fn prune_superseded_generations_clears_readonly_old_and_keeps_active_and_siblings() {
+        let root = std::env::temp_dir().join(format!("biro-prune-gen-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mgr = PackManager::new(root.clone(), None);
+        let base = mgr.verified_runtime_base();
+
+        let old_gen = mgr.clean_generation("nvidia-tensorrt-pro").unwrap();
+        let old_nested = old_gen.join("vapoursynth");
+        std::fs::create_dir_all(&old_nested).unwrap();
+        let old_file = old_nested.join("vstrt.dll");
+        std::fs::write(&old_file, b"old-sealed-binary").unwrap();
+        let mut perms = std::fs::metadata(&old_file).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&old_file, perms).unwrap();
+
+        let active_gen = mgr.clean_generation("nvidia-tensorrt-pro").unwrap();
+        std::fs::write(active_gen.join("marker.txt"), b"active").unwrap();
+        let other_pack_gen = mgr.clean_generation("ffmpeg-core").unwrap();
+        let active_json = mgr.restore_intent_path("nvidia-tensorrt-pro");
+        std::fs::write(&active_json, b"{}").unwrap();
+        let unrelated_dir = base.join("nvidia-tensorrt-pro-not-a-uuid");
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+
+        mgr.prune_superseded_generations("nvidia-tensorrt-pro", &active_gen);
+
+        assert!(!old_gen.exists(), "superseded read-only generation must be pruned");
+        assert!(active_gen.is_dir(), "active generation must be preserved");
+        assert!(other_pack_gen.is_dir(), "other pack generation must be untouched");
+        assert!(active_json.is_file(), "active intent json must be untouched");
+        assert!(unrelated_dir.is_dir(), "non-UUID directory must be untouched");
+
+        // Simulate restart: ensure_bundled_shaders should prune superseded bundled-shaders-* generations.
+        let stale_shaders = mgr.clean_generation("bundled-shaders").unwrap();
+        mgr.clear_runtime_trust();
+        mgr.ensure_bundled_shaders();
+        assert!(!stale_shaders.exists(), "stale bundled-shaders generation must be pruned");
+        let shader_dirs = std::fs::read_dir(&base).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("bundled-shaders-"))
+            .count();
+        assert_eq!(shader_dirs, 1, "only the active bundled-shaders generation should remain");
+
+        clear_readonly_recursive(&root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

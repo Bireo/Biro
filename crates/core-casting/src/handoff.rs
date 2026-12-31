@@ -128,8 +128,6 @@ pub struct LanHandoffServer {
 fn bind_handoff_beacon_udp(port: u16) -> Option<UdpSocket> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
     let _ = sock.set_reuse_address(true);
-    #[cfg(unix)]
-    let _ = sock.set_reuse_port(true);
     sock.set_nonblocking(true).ok()?;
     sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())
         .ok()?;

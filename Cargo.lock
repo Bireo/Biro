@@ -162,7 +162,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "biro-mobile-ffi"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "cinema-server",
  "jni",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "cinema-desktop"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "cinema-server",
  "image",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "cinema-server"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "core-bridge"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "chrono",
  "core-casting",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "core-casting"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "async-trait",
  "axum",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "core-domain"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "chrono",
  "serde",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "core-hw"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "core-domain",
  "serde",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "core-metadata"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "core-player"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "async-trait",
  "core-domain",
@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "core-sources"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "async-trait",
  "axum",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "core-storage"
-version = "1.0.17"
+version = "1.0.18"
 dependencies = [
  "async-trait",
  "blurhash",

@@ -171,7 +171,14 @@ def _pick_backend():
     if pref in ('tensorrt', 'trt', 'auto') and hasattr(core, 'trt'):
         try:
             _trt_id = int(_TRT_ID_TEXT or '0')
-            return vsmlrt.Backend.TRT(fp16=_RIFE_FP16, device_id=_trt_id, num_streams=1)
+            _trt_kw = {'fp16': _RIFE_FP16, 'device_id': _trt_id, 'num_streams': 1}
+            _trt_cache = os.environ.get('BIRO_TRT_CACHE_DIR', '').strip()
+            if _trt_cache:
+                os.makedirs(_trt_cache, exist_ok=True)
+                import inspect
+                if 'engine_folder' in inspect.signature(vsmlrt.Backend.TRT).parameters:
+                    _trt_kw['engine_folder'] = _trt_cache
+            return vsmlrt.Backend.TRT(**_trt_kw)
         except Exception:
             pass
     return vsmlrt.Backend.ORT_DML(fp16=_RIFE_FP16, device_id=_DML_ID, num_streams=1)

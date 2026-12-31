@@ -1441,8 +1441,45 @@ export class NativeMpvRemoteController {
       }
     }
 
+    this._openSseStream();
     this._schedulePoll(this.embedded ? 180 : 200);
     this._emitState();
+  }
+
+  _closeSseStream() {
+    if (this._sse) {
+      try { this._sse.close(); } catch {}
+      this._sse = null;
+    }
+    this._sseConnected = false;
+  }
+
+  _openSseStream() {
+    this._closeSseStream();
+    if (!this.embedded || this.apiGet !== defaultApiGet || typeof EventSource !== 'function') return;
+    try {
+      const es = new EventSource('/api/native-player/events');
+      this._sse = es;
+      es.addEventListener('open', () => {
+        if (this._sse !== es || !this.active) return;
+        this._sseConnected = true;
+      });
+      es.addEventListener('live', (evt) => {
+        if (this._sse !== es || !this.active || !evt?.data) return;
+        this._sseConnected = true;
+        try {
+          const parsed = JSON.parse(evt.data);
+          this._applyLiveResponse(parsed);
+        } catch {}
+      });
+      es.addEventListener('error', () => {
+        if (this._sse !== es) return;
+        this._closeSseStream();
+        if (this.active) this._schedulePoll(this.embeddedPollIntervalMs);
+      });
+    } catch {
+      this._closeSseStream();
+    }
   }
 
   stop() {
@@ -1468,6 +1505,7 @@ export class NativeMpvRemoteController {
     this.session = null;
     this.eof = false;
     this._eofFired = false;
+    this._closeSseStream();
     if (this._pollTimer) {
       clearTimeout(this._pollTimer);
       this._pollTimer = null;
@@ -1801,7 +1839,10 @@ export class NativeMpvRemoteController {
 
   _schedulePoll(delayMs = null) {
     if (!this.active) return;
-    const ms = delayMs != null ? delayMs : (this.embedded ? this.embeddedPollIntervalMs : this.pollIntervalMs);
+    const baseMs = this.embedded
+      ? (this._sseConnected ? this.pollIntervalMs : this.embeddedPollIntervalMs)
+      : this.pollIntervalMs;
+    const ms = delayMs != null ? delayMs : baseMs;
     if (this._pollTimer) clearTimeout(this._pollTimer);
     this._pollTimer = setTimeout(() => {
       this._pollOnce();
@@ -1818,26 +1859,58 @@ export class NativeMpvRemoteController {
     const expectedR73Host=this.session?.wid;
     try {
       const res = await this.apiGet('/api/native-player/live', { timeoutMs: 2500, retries: 0 });
-      if (!this.active || generation !== this._runtimeGeneration) return;
-      if (res?.ok === false) {
+      this._applyLiveResponse(res, {
+        generation,
+        aspectEpoch,
+        brightnessEpoch,
+        expectedBrightnessSession,
+        expectedR73Host,
+      });
+    } catch {
+      if (generation === this._runtimeGeneration) {
         this.runtime = null;
         this._clearNativeEvidence();
         if (aspectEpoch === this._aspectEvidenceEpoch) this._observeAspectMode(null);
-        if(brightnessEpoch===this._nativeBrightnessEpoch)this._observeNativeBrightness(null);
+        if (brightnessEpoch === this._nativeBrightnessEpoch) this._observeNativeBrightness(null);
         this._emitState();
-        return;
       }
+    } finally {
+      this._polling = false;
+      if (this.active) this._schedulePoll();
+    }
+  }
 
-      const data = res?.live || res?.status || res || {};
-      if (data.busy === true || data.render_reconfig_pending === true) {
-        this.decoderObservation=null;this.hwdecCurrent='';
-        if (data.render_reconfig_pending === true && data.session?.session_id === this.session?.session_id) {
-          this.renderReconfigPending = true;
-          this._emitState();
-        }
-        return;
+  _applyLiveResponse(
+    res,
+    {
+      generation = this._runtimeGeneration,
+      aspectEpoch = this._aspectEvidenceEpoch,
+      brightnessEpoch = this._nativeBrightnessEpoch,
+      expectedBrightnessSession = this.session?.session_id,
+      expectedR73Host = this.session?.wid,
+    } = {},
+  ) {
+    if (!this.active || generation !== this._runtimeGeneration) return;
+    if (res?.ok === false) {
+      this.runtime = null;
+      this._clearNativeEvidence();
+      if (aspectEpoch === this._aspectEvidenceEpoch) this._observeAspectMode(null);
+      if (brightnessEpoch === this._nativeBrightnessEpoch) this._observeNativeBrightness(null);
+      this._emitState();
+      return;
+    }
+
+    const data = res?.live || res?.status || res || {};
+    if (data.busy === true || data.render_reconfig_pending === true) {
+      this.decoderObservation = null;
+      this.hwdecCurrent = '';
+      if (data.render_reconfig_pending === true && data.session?.session_id === this.session?.session_id) {
+        this.renderReconfigPending = true;
+        this._emitState();
       }
-      this.renderReconfigPending = false;
+      return;
+    }
+    this.renderReconfigPending = false;
       if (data.running === true && (!this.session?.session_id || data.session?.session_id !== this.session.session_id)) {
         // Never adopt a replacement session or its clock/track evidence.
         this.runtime = null;
@@ -2016,19 +2089,6 @@ export class NativeMpvRemoteController {
       }
 
       this._emitState();
-    } catch {
-      // IPC loss invalidates evidence; retain last reported position, do not extrapolate it.
-      if (generation === this._runtimeGeneration) {
-        this.runtime = null;
-        this._clearNativeEvidence();
-        if (aspectEpoch === this._aspectEvidenceEpoch) this._observeAspectMode(null);
-        if(brightnessEpoch===this._nativeBrightnessEpoch)this._observeNativeBrightness(null);
-        this._emitState();
-      }
-    } finally {
-      this._polling = false;
-      if (this.active) this._schedulePoll();
-    }
   }
 
   _ensureBarUi(bar) {

@@ -35,7 +35,7 @@ use tao::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Fullscreen, Icon, Window, WindowBuilder};
-use wry::{Theme as WryTheme, WebContext, WebViewBuilder};
+use wry::{NewWindowResponse, Theme as WryTheme, WebContext, WebViewBuilder};
 
 #[cfg(target_os = "windows")]
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
@@ -57,6 +57,85 @@ struct IpcMessage {
     enabled: Option<bool>,
     #[serde(default)]
     payload: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+fn is_allowed_external_url(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 2048 || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let rest = if let Some(r) = s.strip_prefix("https://").or_else(|| {
+        s.get(..8)
+            .filter(|p| p.eq_ignore_ascii_case("https://"))
+            .map(|_| &s[8..])
+    }) {
+        r
+    } else if let Some(r) = s.strip_prefix("http://").or_else(|| {
+        s.get(..7)
+            .filter(|p| p.eq_ignore_ascii_case("http://"))
+            .map(|_| &s[7..])
+    }) {
+        r
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.contains('@')
+}
+
+fn is_local_app_navigation(raw: &str, app_origin: &str) -> bool {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("about:blank") || s.starts_with("blob:") {
+        return true;
+    }
+    let origin = app_origin.trim_end_matches('/');
+    if let Some(tail) = s.strip_prefix(origin) {
+        return tail.is_empty()
+            || tail.starts_with('/')
+            || tail.starts_with('?')
+            || tail.starts_with('#');
+    }
+    false
+}
+
+fn open_external_url_os(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !is_allowed_external_url(trimmed) {
+        tracing::warn!("blocked disallowed external URL: {}", trimmed);
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide: Vec<u16> = OsStr::new(trimmed).encode_wide().chain(Some(0)).collect();
+        let hinst = unsafe {
+            ShellExecuteW(
+                None,
+                windows::core::w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let ok = (hinst.0 as isize) > 32;
+        if !ok {
+            tracing::warn!("ShellExecuteW failed ({}) for URL: {}", hinst.0 as isize, trimmed);
+        }
+        return ok;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = trimmed;
+        false
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -527,6 +606,7 @@ fn build_player_window(
         std::env::consts::OS,
     );
     let player_url = format!("{app_url}?mode=player");
+    let player_origin = app_url.trim_end_matches('/').to_string();
     let mut builder = WebViewBuilder::new_with_web_context(web_context)
         .with_url(&player_url)
         .with_transparent(true)
@@ -534,6 +614,17 @@ fn build_player_window(
         .with_clipboard(true)
         .with_devtools(cfg!(debug_assertions))
         .with_initialization_script(&init_script)
+        .with_new_window_req_handler(|url, _features| {
+            open_external_url_os(&url);
+            NewWindowResponse::Deny
+        })
+        .with_navigation_handler(move |url| {
+            if is_local_app_navigation(&url, &player_origin) {
+                return true;
+            }
+            open_external_url_os(&url);
+            false
+        })
         .with_ipc_handler(move |req| {
             let _ = proxy.send_event(UserEvent::Ipc {
                 is_player: true,
@@ -668,6 +759,7 @@ fn main() {
 
     let mut web_context = WebContext::new(Some(webview_dir));
     let ipc_proxy = proxy.clone();
+    let main_origin = app_url.trim_end_matches('/').to_string();
 
     let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&app_url)
@@ -676,6 +768,17 @@ fn main() {
         .with_clipboard(true)
         .with_devtools(cfg!(debug_assertions))
         .with_initialization_script(&init_script)
+        .with_new_window_req_handler(|url, _features| {
+            open_external_url_os(&url);
+            NewWindowResponse::Deny
+        })
+        .with_navigation_handler(move |url| {
+            if is_local_app_navigation(&url, &main_origin) {
+                return true;
+            }
+            open_external_url_os(&url);
+            false
+        })
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc {
                 is_player: false,
@@ -892,6 +995,12 @@ fn main() {
                         let _ = pw.set_focus();
                         let _ = pwv.focus();
                         ph.sync_geometry();
+                    }
+                    return;
+                }
+                if msg.cmd == "open_external_url" {
+                    if let Some(target) = msg.url.as_deref().or(msg.payload.as_deref()) {
+                        open_external_url_os(target);
                     }
                     return;
                 }
@@ -1115,4 +1224,33 @@ fn main() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_allowed_external_url, is_local_app_navigation};
+
+    #[test]
+    fn external_url_whitelist_allows_http_https_only() {
+        assert!(is_allowed_external_url("https://pan.quark.cn/"));
+        assert!(is_allowed_external_url("http://127.0.0.1:5244/dav"));
+        assert!(is_allowed_external_url("HTTPS://github.com/Bireo/Biro/releases"));
+        assert!(!is_allowed_external_url(""));
+        assert!(!is_allowed_external_url("file:///C:/Windows/System32/calc.exe"));
+        assert!(!is_allowed_external_url("javascript:alert(1)"));
+        assert!(!is_allowed_external_url("ms-msdt:/id"));
+        assert!(!is_allowed_external_url("https://user:pass@evil.example/"));
+        assert!(!is_allowed_external_url("https://pan.quark.cn/\r\nX-Inject: 1"));
+    }
+
+    #[test]
+    fn local_app_navigation_matches_exact_origin_only() {
+        let origin = "http://127.0.0.1:18789";
+        assert!(is_local_app_navigation("http://127.0.0.1:18789/", origin));
+        assert!(is_local_app_navigation("http://127.0.0.1:18789/?mode=player", origin));
+        assert!(is_local_app_navigation("about:blank", origin));
+        assert!(is_local_app_navigation("blob:http://127.0.0.1:18789/abc", origin));
+        assert!(!is_local_app_navigation("http://127.0.0.1:187890/", origin));
+        assert!(!is_local_app_navigation("https://pan.quark.cn/", origin));
+    }
 }

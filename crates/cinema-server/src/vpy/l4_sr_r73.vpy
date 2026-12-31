@@ -233,7 +233,14 @@ if clip is not None:
     if pref in ('tensorrt', 'trt', 'auto') and hasattr(core, 'trt'):
         try:
             _trt_id = int(_TRT_ID_TEXT or '0')
-            _backend = vsmlrt.Backend.TRT(fp16=True, device_id=_trt_id, num_streams=1)
+            _trt_kw = {'fp16': True, 'device_id': _trt_id, 'num_streams': 1}
+            _trt_cache = os.environ.get('BIRO_TRT_CACHE_DIR', '').strip()
+            if _trt_cache:
+                os.makedirs(_trt_cache, exist_ok=True)
+                import inspect
+                if 'engine_folder' in inspect.signature(vsmlrt.Backend.TRT).parameters:
+                    _trt_kw['engine_folder'] = _trt_cache
+            _backend = vsmlrt.Backend.TRT(**_trt_kw)
         except Exception:
             _backend = None
     if _backend is None:

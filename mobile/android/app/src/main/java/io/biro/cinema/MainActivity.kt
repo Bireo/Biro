@@ -114,7 +114,7 @@ class MainActivity : AppCompatActivity() {
     private var multicastLock: WifiManager.MulticastLock? = null
 
     companion object {
-        private const val ASSET_VERSION = "1.0.17-migration-r1"
+        private const val ASSET_VERSION = "1.0.18-migration-r1"
         private const val MIGRATION_BACKEND_PORT = 18790
         private val ALLOWED_DOCK_TABS = setOf("home", "all", "ai_short_drama", "library", "profile")
         // Normal Web OCR frames are <=1280x720. Bound native inputs before

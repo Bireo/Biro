@@ -1,3 +1,5 @@
+import { openExternalUrl } from './host-bridge.js';
+
 // Biro Cross-Platform Auto-Updater UI Controller (PC / Android / iPad / iOS / Web)
 // Handles official release checks, digest-verified downloads and separate manual confirmation,
 // and the subtle non-intrusive floating update pill.
@@ -75,7 +77,7 @@ function writeStorage(key, val) {
 }
 
 let state = {
-  current_version: '1.0.17',
+  current_version: '1.0.18',
   latest_version: '',
   has_update:false,
   trusted_release:false,
@@ -327,15 +329,7 @@ function renderFloatingBanner() {
 }
 
 export function openExternalLink(url) {
-  const target = String(url || '').trim();
-  if (!target) return;
-  if (typeof window.__BIRO_NATIVE__?.openExternalUrl === 'function') {
-    try {
-      window.__BIRO_NATIVE__.openExternalUrl(target);
-      return;
-    } catch {}
-  }
-  window.open(target, '_blank', 'noopener');
+  return openExternalUrl(url);
 }
 
 export async function checkForUpdates({ force = false, silent = true } = {}) {

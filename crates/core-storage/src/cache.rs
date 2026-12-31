@@ -201,27 +201,21 @@ impl LruCacheManager {
         })
     }
 
-    /// Fetches a cached entry and refreshes its LRU timestamp.
+    /// Fetches a cached entry via the WAL read-only pool and throttles LRU timestamp writes
+    /// (at most once per 60s per entry) so hot poster reads never contend on the single writer lock.
     pub fn get(&self, cache_key: &str) -> Result<Option<CachedAsset>, StorageError> {
         let now_ms = Utc::now().timestamp_millis().max(0);
-        let row = self.db.with_conn(|conn| {
-            let found: Option<(String, i64, Option<String>, Option<String>)> = conn
-                .query_row(
-                    "SELECT rel_path, size_bytes, blurhash, accent_hex FROM cache_entries WHERE cache_key = ?1",
-                    params![cache_key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            if found.is_some() {
-                conn.execute(
-                    "UPDATE cache_entries SET last_accessed_ms = ?2 WHERE cache_key = ?1",
-                    params![cache_key, now_ms],
-                )?;
-            }
-            Ok(found)
+        let row = self.db.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT rel_path, size_bytes, blurhash, accent_hex, last_accessed_ms FROM cache_entries WHERE cache_key = ?1",
+                params![cache_key],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, i64>(4)?)),
+            )
+            .optional()
+            .map_err(StorageError::from)
         })?;
 
-        let Some((rel_path, size_bytes, blurhash, accent_hex)) = row else {
+        let Some((rel_path, size_bytes, blurhash, accent_hex, last_accessed_ms)) = row else {
             return Ok(None);
         };
         let abs_path = self.root_dir.join(&rel_path);
@@ -231,6 +225,15 @@ impl LruCacheManager {
                 Ok(())
             });
             return Ok(None);
+        }
+        if now_ms.saturating_sub(last_accessed_ms) >= 60_000 {
+            let _ = self.db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE cache_entries SET last_accessed_ms = ?2 WHERE cache_key = ?1",
+                    params![cache_key, now_ms],
+                )?;
+                Ok(())
+            });
         }
 
         Ok(Some(CachedAsset {
@@ -363,7 +366,7 @@ impl LruCacheManager {
     }
 
     pub fn usage_report(&self) -> Result<CacheUsageReport, StorageError> {
-        self.db.with_conn(|conn| {
+        self.db.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT cat, COUNT(*), COALESCE(SUM(sz), 0) FROM (\
                     SELECT rel_path, MIN(category) AS cat, MAX(size_bytes) AS sz \

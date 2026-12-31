@@ -4,14 +4,18 @@
 use crate::StorageError;
 use chrono::{DateTime, Utc};
 use core_domain::{HlcTimestamp, MediaItem, MediaKind, OplogEntry, WatchProgress};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SCHEMA_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -32768;
+PRAGMA mmap_size = 134217728;
 
 CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
@@ -108,28 +112,56 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 );
 "#;
 
-/// Thread-safe SQLite repository handle.
+/// Thread-safe SQLite repository handle with WAL read/write connection separation:
+/// concurrent readers scale across a lock-striped read-only pool while writes serialize
+/// cleanly on the single WAL writer connection.
 #[derive(Clone)]
 pub struct LocalDatabase {
     conn: Arc<Mutex<Connection>>,
+    readers: Arc<Vec<Mutex<Connection>>>,
+    reader_cursor: Arc<AtomicUsize>,
 }
+
+const READ_POOL_SIZE: usize = 4;
+const READER_PRAGMAS_SQL: &str = r#"
+PRAGMA query_only = ON;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16384;
+PRAGMA mmap_size = 134217728;
+"#;
 
 impl LocalDatabase {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        if let Some(parent) = path.as_ref().parent() {
+        let path_ref = path.as_ref();
+        if let Some(parent) = path_ref.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(path)?;
+        let conn = Connection::open(path_ref)?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         conn.execute_batch(SCHEMA_SQL)?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_meta(key, value) VALUES('version', '1')",
             [],
         )?;
+
+        let mut readers = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            if let Ok(rc) = Connection::open_with_flags(
+                path_ref,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = rc.busy_timeout(std::time::Duration::from_secs(5));
+                let _ = rc.execute_batch(READER_PRAGMAS_SQL);
+                readers.push(Mutex::new(rc));
+            }
+        }
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(readers),
+            reader_cursor: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -138,6 +170,8 @@ impl LocalDatabase {
         conn.execute_batch(SCHEMA_SQL)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(Vec::new()),
+            reader_cursor: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -150,6 +184,28 @@ impl LocalDatabase {
             .lock()
             .map_err(|_| StorageError::LockPoisoned)?;
         f(&mut guard)
+    }
+
+    pub(crate) fn with_read_conn<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let count = self.readers.len();
+        if count == 0 {
+            let guard = self.conn.lock().map_err(|_| StorageError::LockPoisoned)?;
+            return f(&guard);
+        }
+        let start = self.reader_cursor.fetch_add(1, Ordering::Relaxed) % count;
+        for offset in 0..count {
+            let idx = (start + offset) % count;
+            if let Ok(guard) = self.readers[idx].try_lock() {
+                return f(&guard);
+            }
+        }
+        let guard = self.readers[start]
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned)?;
+        f(&guard)
     }
 
     pub fn upsert_media_item(&self, item: &MediaItem) -> Result<(), StorageError> {
@@ -185,7 +241,7 @@ impl LocalDatabase {
     }
 
     pub fn get_media_item(&self, id: &str) -> Result<Option<MediaItem>, StorageError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let raw: Option<String> = conn.query_row("SELECT payload_json FROM media_items WHERE id=?1",params![id],|row|row.get(0)).optional()?;
             raw.map(|v|serde_json::from_str(&v).map_err(StorageError::from)).transpose()
         })
@@ -196,7 +252,7 @@ impl LocalDatabase {
         kind: Option<MediaKind>,
         limit: usize,
     ) -> Result<Vec<MediaItem>, StorageError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut items = Vec::new();
             if let Some(k) = kind {
                 let kind_str = serde_json::to_string(&k)?;
@@ -275,7 +331,7 @@ impl LocalDatabase {
     }
 
     pub fn get_watch_progress(&self, media_id: &str) -> Result<Option<WatchProgress>, StorageError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             conn.query_row(
                 r#"
                 SELECT media_id, position_ms, duration_ms, completed,
@@ -395,7 +451,7 @@ impl LocalDatabase {
     }
 
     pub fn pending_oplog_entries(&self) -> Result<Vec<OplogEntry>, StorageError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 r#"
                 SELECT op_id, entity_type, entity_id, field, value_json,
@@ -458,7 +514,7 @@ impl LocalDatabase {
         entity_id: &str,
         field: &str,
     ) -> Result<Option<serde_json::Value>, StorageError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let row: Option<(String, i64)> = conn
                 .query_row(
                     "SELECT value_json, deleted FROM lww_state WHERE entity_type = ?1 AND entity_id = ?2 AND field = ?3",
@@ -484,7 +540,7 @@ impl LocalDatabase {
     }
 
     pub fn list_dismissed_hints(&self) -> Result<Vec<String>, StorageError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let mut stmt = conn.prepare("SELECT hint_key FROM dismissed_hints")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             let mut out = Vec::new();
@@ -507,7 +563,7 @@ impl LocalDatabase {
     }
 
     pub fn get_setting(&self, key: &str) -> Result<Option<serde_json::Value>, StorageError> {
-        self.with_conn(|conn| {
+        self.with_read_conn(|conn| {
             let raw: Option<String> = conn
                 .query_row(
                     "SELECT value_json FROM kv_settings WHERE key = ?1",

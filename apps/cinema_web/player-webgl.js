@@ -2438,14 +2438,34 @@ export class WebGLCinemaPipeline {
     }
   }
 
-  _createFboTarget(w, h) {
+  _createFboTarget(w, h, highPrecision = false) {
     const gl = this.gl;
     const tex = this._createTex();
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const useHalfFloat =
+      highPrecision &&
+      this._supportsHalfFloatFbo == null
+        ? (this._supportsHalfFloatFbo = Boolean(
+            gl.getExtension('EXT_color_buffer_half_float') &&
+              (gl.getExtension('OES_texture_half_float_linear') || true)
+          ))
+        : Boolean(highPrecision && this._supportsHalfFloatFbo);
+    let allocatedHalf = false;
+    if (useHalfFloat && gl.RGBA16F && gl.HALF_FLOAT) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      allocatedHalf = true;
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
     const fbo = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE && allocatedHalf) {
+      this._supportsHalfFloatFbo = false;
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    }
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.deleteFramebuffer(fbo);
@@ -2477,7 +2497,7 @@ export class WebGLCinemaPipeline {
       this._destroyFboTarget(this.fboPurifyTemp);
       this._destroyFboTarget(this.fboPurifyCurr);
       this._destroyFboTarget(this.fboPurifyPrev);
-      this.fboClean = this._createFboTarget(videoW, videoH);
+      this.fboClean = this._createFboTarget(videoW, videoH, true);
       this.fboPurifyMask = null;
       this.fboPurifyTemp = null;
       this.fboPurifyCurr = null;
@@ -3659,6 +3679,14 @@ export class WebGLCinemaPipeline {
     const wmDue = wantWm && now - this._mqLastProbeTs >= 220;
     const presDue = wantPresence && now - this._presenceLastProbeTs >= 140;
     if (!lbDue && !wmDue && !presDue) return;
+
+    // Skip redundant 240x135 drawImage + getImageData readback if the video frame timestamp
+    // has not advanced since our last probe (avoids duplicate CPU/GPU stalls on 60/120/144Hz monitors).
+    const curVideoTime = Number(v.currentTime);
+    if (Number.isFinite(curVideoTime) && this._lastPurifyProbeVideoTime === curVideoTime && !wantPresence) {
+      return;
+    }
+    this._lastPurifyProbeVideoTime = curVideoTime;
 
     const W = PROBE_W;
     const H = PROBE_H;

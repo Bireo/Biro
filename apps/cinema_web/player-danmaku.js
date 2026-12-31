@@ -24,6 +24,9 @@ export class DanmakuOverlay {
     this.cursor = 0;
     this.lastMediaTime = null;
     this.widthCache = new Map();
+    this.spriteCache = new Map();
+    this._spriteBucket = '';
+    this._dirty = false;
     this.rafId = null;
     this.lastTs = 0;
     this._timeProvider = null;
@@ -42,6 +45,7 @@ export class DanmakuOverlay {
     this.cursor = 0;
     this.lastMediaTime = null;
     this.widthCache.clear();
+    this.spriteCache.clear();
   }
 
   _lowerBound(sec) {
@@ -242,6 +246,48 @@ export class DanmakuOverlay {
     this.cursor = 0;
     this.lastMediaTime = null;
     this.lastTs = 0;
+    this.spriteCache.clear();
+    this._dirty = false;
+  }
+
+  _getSprite(text, color, font, effSize, dpr, textWidth) {
+    if (typeof this.ctx?.drawImage !== 'function') return null;
+    const bucket = `${effSize}|${dpr}`;
+    if (this._spriteBucket !== bucket) {
+      this._spriteBucket = bucket;
+      this.spriteCache.clear();
+    }
+    const key = `${color}|${text}`;
+    const cached = this.spriteCache.get(key);
+    if (cached) return cached;
+    const pad = Math.ceil(Math.max(3, effSize * 0.22));
+    const cssW = Math.ceil(textWidth + pad * 2);
+    const cssH = Math.ceil(effSize * 1.35 + pad * 2);
+    let off = null;
+    if (typeof OffscreenCanvas === 'function') {
+      off = new OffscreenCanvas(Math.max(1, Math.round(cssW * dpr)), Math.max(1, Math.round(cssH * dpr)));
+    } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      off = document.createElement('canvas');
+      off.width = Math.max(1, Math.round(cssW * dpr));
+      off.height = Math.max(1, Math.round(cssH * dpr));
+    }
+    const octx = off?.getContext?.('2d');
+    if (!octx) return null;
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    octx.font = font;
+    octx.textBaseline = 'top';
+    octx.lineJoin = 'round';
+    octx.lineWidth = Math.max(2, effSize * 0.14);
+    octx.strokeStyle = 'rgba(0, 0, 0, 0.82)';
+    octx.strokeText(text, pad, pad);
+    octx.fillStyle = color;
+    octx.fillText(text, pad, pad);
+    const sprite = { canvas: off, pad, cssW, cssH };
+    if (this.spriteCache.size >= 512) {
+      this.spriteCache.delete(this.spriteCache.keys().next().value);
+    }
+    this.spriteCache.set(key, sprite);
+    return sprite;
   }
 
   _render(dt) {
@@ -253,12 +299,8 @@ export class DanmakuOverlay {
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
+      this._dirty = true;
     }
-
-    const ctx = this.ctx;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, rect.width, rect.height);
-    if (!this.enabled || this.suspended) return;
 
     const effSize =
       rect.height < 420
@@ -274,9 +316,9 @@ export class DanmakuOverlay {
     const mediaDt = isPaused || jumped ? 0 : Math.min(0.25, Math.max(0, curT - previousTime));
     this.lastMediaTime = curT;
 
-    ctx.font = `600 ${effSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif`;
-    ctx.textBaseline = 'top';
-    ctx.globalAlpha = this.opacity;
+    const ctx = this.ctx;
+    const font = `600 ${effSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif`;
+    ctx.font = font;
 
     if (!isPaused) {
       while (this.cursor < this.pool.length && this.pool[this.cursor].time_sec <= curT) {
@@ -285,35 +327,43 @@ export class DanmakuOverlay {
       }
     }
 
+    if (this.active.length === 0 && !this._dirty) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+    if (this.active.length === 0) {
+      this._dirty = false;
+      return;
+    }
+
+    ctx.textBaseline = 'top';
+    ctx.globalAlpha = this.opacity;
+
     const remaining = [];
     for (const d of this.active) {
       const tw = this._measureText(d.text);
+      let drawX;
       if (d.kind === 'top' || d.kind === 'bottom') {
         if (!isPaused) d.ttl -= mediaDt;
         if (d.ttl <= 0) continue;
-        const drawX = Math.max(12, (rect.width - tw) * 0.5);
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
-        ctx.shadowBlur = 4;
-        ctx.shadowOffsetX = 0;
-        ctx.shadowOffsetY = 1;
-        ctx.fillStyle = d.color;
-        ctx.fillText(d.text, drawX, d.y);
-        remaining.push(d);
-        continue;
+        drawX = Math.max(12, (rect.width - tw) * 0.5);
+      } else {
+        if (!isPaused) d.x -= d.speed * this.speedScale * mediaDt;
+        if (d.x + tw < -40) continue;
+        drawX = d.x;
       }
 
-      if (!isPaused) d.x -= d.speed * this.speedScale * mediaDt;
-      if (d.x + tw < -40) continue;
-
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.82)';
-      ctx.shadowBlur = 4;
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 1;
-      ctx.fillStyle = d.color;
-      ctx.fillText(d.text, d.x, d.y);
+      const sprite = this._getSprite(d.text, d.color, font, effSize, dpr, tw);
+      if (sprite) {
+        ctx.drawImage(sprite.canvas, drawX - sprite.pad, d.y - sprite.pad, sprite.cssW, sprite.cssH);
+      } else {
+        ctx.fillStyle = d.color;
+        ctx.fillText(d.text, drawX, d.y);
+      }
       remaining.push(d);
     }
     this.active = remaining;
+    this._dirty = remaining.length > 0;
     ctx.globalAlpha = 1;
   }
 }

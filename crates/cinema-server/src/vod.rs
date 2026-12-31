@@ -1878,26 +1878,38 @@ pub async fn sync_ziyuanzhan_clean_sources(
         "https://gh-proxy.com/https://mylazily.github.io/ziyuanzhan/data/online.json",
         "https://cdn.jsdelivr.net/gh/mylazily/ziyuanzhan@main/data/online.json",
     ];
+    let mut set = tokio::task::JoinSet::new();
+    for url in mirrors {
+        let client = http.clone();
+        set.spawn(async move {
+            match client
+                .get(url)
+                .header(reqwest::header::USER_AGENT, UA)
+                .timeout(Duration::from_secs(7))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                    Ok(v) if v.get("data").and_then(|x| x.as_array()).is_some() => Ok(v),
+                    Ok(_) => Err("ziyuanzhan 返回格式异常".to_string()),
+                    Err(e) => Err(format!("解析 ziyuanzhan 数据失败: {e}")),
+                },
+                Ok(resp) => Err(format!("ziyuanzhan 镜像返回 HTTP {}", resp.status().as_u16())),
+                Err(e) => Err(format!("无法连接 ziyuanzhan 监测源: {e}")),
+            }
+        });
+    }
     let mut val_opt: Option<Value> = None;
     let mut last_err = String::from("无法连接 ziyuanzhan 监测源");
-    for url in mirrors {
-        match http
-            .get(url)
-            .header(reqwest::header::USER_AGENT, UA)
-            .timeout(Duration::from_secs(7))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-                Ok(v) if v.get("data").and_then(|x| x.as_array()).is_some() => {
-                    val_opt = Some(v);
-                    break;
-                }
-                Ok(_) => last_err = "ziyuanzhan 返回格式异常".into(),
-                Err(e) => last_err = format!("解析 ziyuanzhan 数据失败: {e}"),
-            },
-            Ok(resp) => last_err = format!("ziyuanzhan 镜像返回 HTTP {}", resp.status().as_u16()),
-            Err(e) => last_err = format!("无法连接 ziyuanzhan 监测源: {e}"),
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(v)) => {
+                val_opt = Some(v);
+                set.abort_all();
+                break;
+            }
+            Ok(Err(e)) => last_err = e,
+            Err(e) => last_err = format!("ziyuanzhan 并发任务异常: {e}"),
         }
     }
     let val = val_opt.ok_or(last_err)?;

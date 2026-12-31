@@ -16,6 +16,10 @@ static SESSION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 const PIPE_PATH: &str = r"\\.\pipe\biro-mpv-ipc";
 #[path = "native_mpv_ipc.rs"]
 mod ipc;
+
+pub(crate) fn subscribe_live_events() -> tokio::sync::broadcast::Receiver<u64> {
+    ipc::subscribe_live_events()
+}
 #[path = "native_vs_evidence.rs"]
 mod vs_output;
 /// Real-time zero-copy `alpha_deblend_purify.glsl` uniform payload (`glsl-shader-opts`).

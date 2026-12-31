@@ -28,7 +28,13 @@ pub mod storage_config;
 mod subtitles;
 mod track_probe_jobs;
 pub mod updater;
+mod routes_hub;
+mod routes_updater;
+mod routes_vod;
 mod vod;
+use routes_hub::*;
+use routes_updater::*;
+use routes_vod::*;
 mod whisper_sub;
 
 use axum::body::Body;
@@ -96,6 +102,67 @@ impl Default for CachePolicyConfig {
             auto_clear_interval_days: default_auto_clear_days(),
             last_auto_clear_ms: 0,
         }
+    }
+}
+
+fn insert_hls_manifest_cache(
+    cache: &mut HashMap<(String, bool), CachedManifest>,
+    key: (String, bool),
+    entry: CachedManifest,
+) {
+    const MAX_ENTRIES: usize = 64;
+    if !cache.contains_key(&key) && cache.len() >= MAX_ENTRIES {
+        cache.retain(|_, v| v.inserted_at.elapsed() < v.ttl);
+        if cache.len() >= MAX_ENTRIES {
+            if let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.inserted_at)
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+        }
+    }
+    cache.insert(key, entry);
+}
+
+#[cfg(test)]
+mod hls_manifest_cache_tests {
+    use super::{insert_hls_manifest_cache, CachedManifest};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn evicts_only_oldest_entry_instead_of_clearing_entire_cache() {
+        let mut cache = HashMap::new();
+        let base = Instant::now() - Duration::from_secs(120);
+        for i in 0..64u64 {
+            insert_hls_manifest_cache(
+                &mut cache,
+                (format!("https://example.invalid/{i}.m3u8"), true),
+                CachedManifest {
+                    rewritten: format!("#EXTM3U\n{i}"),
+                    stats: Default::default(),
+                    inserted_at: base + Duration::from_millis(i * 10),
+                    ttl: Duration::from_secs(600),
+                },
+            );
+        }
+        assert_eq!(cache.len(), 64);
+        insert_hls_manifest_cache(
+            &mut cache,
+            ("https://example.invalid/64.m3u8".into(), true),
+            CachedManifest {
+                rewritten: "#EXTM3U\n64".into(),
+                stats: Default::default(),
+                inserted_at: Instant::now(),
+                ttl: Duration::from_secs(600),
+            },
+        );
+        assert_eq!(cache.len(), 64);
+        assert!(!cache.contains_key(&("https://example.invalid/0.m3u8".into(), true)));
+        assert!(cache.contains_key(&("https://example.invalid/1.m3u8".into(), true)));
+        assert!(cache.contains_key(&("https://example.invalid/64.m3u8".into(), true)));
     }
 }
 
@@ -376,9 +443,16 @@ async fn start_embedded_server_inner(
                 .map_err(|e| format!("failed to open lru cache: {e}"))?
         }
     };
-    let _ = cache_mgr.reconcile_disk_entries();
-    let _ = cache_mgr.enforce_quota();
     let img_cache = Arc::new(Mutex::new(cache_mgr));
+    {
+        let bg_cache = img_cache.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(mgr) = bg_cache.lock() {
+                let _ = mgr.reconcile_disk_entries();
+                let _ = mgr.enforce_quota();
+            }
+        });
+    }
     let cache_policy = Arc::new(RwLock::new(saved_cache_policy));
 
     let http = Client::builder()
@@ -679,6 +753,7 @@ async fn start_embedded_server_inner(
         .route("/", get(serve_index))
         .route("/assets/{*path}", get(serve_static))
         .route("/api/health", get(api_health))
+        .route("/api/bootstrap", get(api_bootstrap))
         // Live Catalog, Faceted Full-Library Browse, Personalized Reco, Search, Calendar & Detail
         .route("/api/discover", get(api_discover))
         .route("/api/catalog", get(api_catalog))
@@ -817,6 +892,7 @@ async fn start_embedded_server_inner(
         )
         .route("/api/native-player/status", get(api_native_player_status))
         .route("/api/native-player/live", get(api_native_player_live))
+        .route("/api/native-player/events", get(api_native_player_events))
         .route("/api/purify/local-compat/verify", post(api_purify_local_compat_verify))
         .route(
             "/api/native-player/osd-dimensions",
@@ -1313,6 +1389,31 @@ struct PlayHealthReq {
     failure_kind:Option<String>,
 }
 
+async fn api_bootstrap(State(state): State<AppState>) -> Json<Value> {
+    let settings = state
+        .core
+        .get_setting("web_ui_settings_v1")
+        .ok()
+        .flatten();
+    let user_state = state
+        .core
+        .get_setting("web_user_state_v1")
+        .ok()
+        .flatten();
+    let hw = state.core.hardware_profile().ok();
+    let caps = state.core.hardware_capabilities().ok();
+    let hub = state.hub.ui_summary_json();
+    Json(json!({
+        "ok": true,
+        "has_persisted_settings": settings.is_some(),
+        "settings": settings,
+        "user_state": user_state,
+        "hub": hub,
+        "hardware": hw,
+        "capabilities": caps,
+    }))
+}
+
 async fn api_health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
@@ -1424,806 +1525,6 @@ async fn api_detail(
         )
             .into_response(),
     }
-}
-
-// ======================== Multi-Source MacCMS VOD Manager ========================
-
-// One provider registry for all ordinary and AI sections. The historical sidecar
-// stores only explicit opt-outs / category hints (no second source authorization).
-// No network or media lookup occurs when reading this settings response.
-async fn unified_vod_sources(state: &AppState) -> Vec<Value> {
-    let grants = state.catalog.get_ai_short_grants().await;
-    let capabilities=state.catalog.ai_short_provider_capabilities().await;
-    let runtime_health=state.catalog.vod_source_runtime_health().await;
-    let sources=state.catalog.list_vod_sources().await;
-    sources.into_iter().filter_map(|source| {
-        let related: Vec<_> = grants.iter().filter(|g|g.source_id==source.id).collect();
-        let mode = if related.iter().any(|g| !g.enabled) { "off" } else { "auto" };
-        let hints: Vec<Value> = related.iter().filter_map(|g| Some(json!({
-            "category_id": g.category_id.as_ref()?, "category_name": g.category_name.as_ref()?
-        }))).collect();
-        let capability = capabilities.iter().find(|c|c.get("source_id").and_then(Value::as_str)==Some(source.id.as_str()));
-        let mut value = serde_json::to_value(&source).ok()?;
-        let obj=value.as_object_mut()?;
-        if let Some(health)=runtime_health.iter().find(|v|v.get("source_id").and_then(Value::as_str)==Some(source.id.as_str())){
-            obj.insert("runtime_health".into(),health.clone());
-        }
-        obj.insert("ai_short".into(),json!({
-            "mode": mode,
-            "state": capability.and_then(|c|c.get("state")).cloned().unwrap_or(json!("unknown")),
-            "categories": capability.and_then(|c|c.get("categories")).cloned().unwrap_or(json!([])),
-            "category_hints": hints,
-            "provider_kind": capability.and_then(|c|c.get("provider_kind")).cloned().unwrap_or(json!(vod::provider_kind(&source))),
-            "metadata_only": capability.and_then(|c|c.get("metadata_only")).and_then(Value::as_bool).unwrap_or(false),
-            "official_watch": capability.and_then(|c|c.get("official_watch")).and_then(Value::as_bool).unwrap_or(false),
-        }));
-        Some(value)
-    }).collect()
-}
-
-async fn api_list_vod_sources(State(state): State<AppState>) -> Json<Value> {
-    let _guard=state.ai_short_grant_write.lock().await;
-    Json(json!({ "ok": true, "sources": unified_vod_sources(&state).await }))
-}
-
-#[derive(Deserialize)]
-struct AiSourceCategoryHint {
-    category_id: String,
-    category_name: String,
-}
-
-#[derive(Deserialize)]
-struct ToggleVodReq {
-    id: String,
-    #[serde(default)]
-    enabled: Option<bool>,
-    #[serde(default)]
-    ai_short_mode: Option<String>,
-    #[serde(default)]
-    ai_category_hints: Option<Vec<AiSourceCategoryHint>>,
-}
-
-async fn api_toggle_vod_source(
-    State(state): State<AppState>,
-    Json(req): Json<ToggleVodReq>,
-) -> Json<Value> {
-    let _guard=state.ai_short_grant_write.lock().await;
-    let previous_sources=state.catalog.list_vod_sources().await;
-    let mut sources=previous_sources.clone();
-    let Some(source)=sources.iter_mut().find(|s|s.id==req.id) else {
-        return Json(json!({"ok":false,"error":"片源不存在"}));
-    };
-    if let Some(enabled)=req.enabled {source.enabled=enabled;}
-    let changed_global=req.enabled.is_some() && previous_sources.iter().find(|s|s.id==req.id).is_some_and(|s|s.enabled!=source.enabled);
-    let prior_grants=state.catalog.get_ai_short_grants().await;
-    let mut next_grants=prior_grants.clone();
-    let changing_ai=req.ai_short_mode.is_some() || req.ai_category_hints.is_some();
-    if changing_ai {
-        let old_related:Vec<_>=prior_grants.iter().filter(|g|g.source_id==req.id).cloned().collect();
-        let was_off=old_related.iter().any(|g|!g.enabled);
-        let mode=match req.ai_short_mode.as_deref() {
-            None => if was_off { "off" } else { "auto" },
-            Some("auto") => "auto",
-            Some("off") => "off",
-            Some(_) => return Json(json!({"ok":false,"error":"无效AI短剧收录模式"})),
-        };
-        // Keep existing category mappings unless the user explicitly edits them.
-        let mut related:Vec<ai_short_catalog::AiShortGrant>=if let Some(hints)=req.ai_category_hints {
-            if hints.len()>16 {return Json(json!({"ok":false,"error":"分类映射数量过多"}));}
-            hints.into_iter().map(|hint|ai_short_catalog::AiShortGrant{
-                source_id:req.id.clone(),enabled:mode=="auto",
-                category_id:Some(hint.category_id),category_name:Some(hint.category_name)
-            }).collect()
-        } else {
-            old_related.into_iter().filter(|g|g.category_id.is_some()&&g.category_name.is_some())
-                .map(|mut g|{g.enabled=mode=="auto";g}).collect()
-        };
-        if mode=="off" && related.is_empty(){
-            related.push(ai_short_catalog::AiShortGrant{source_id:req.id.clone(),enabled:false,category_id:None,category_name:None});
-        }
-        next_grants.retain(|g|g.source_id!=req.id);
-        next_grants.extend(related);
-        // Same persisted sidecar format, now edited only in provider settings.
-        if let Err(err)=state.catalog.set_ai_short_grants(next_grants.clone()).await{
-            return Json(json!({"ok":false,"error":err}));
-        }
-        if state.core.set_setting("ai_short_sources_v1",&json!(next_grants)).is_err(){
-            let _=state.catalog.set_ai_short_grants(prior_grants.clone()).await;
-            return Json(json!({"ok":false,"error":"未能保存片源能力配置"}));
-        }
-    }
-    if changed_global {
-        if state.core.set_setting("vod_sources_v2",&json!(sources)).is_err(){
-            if changing_ai {
-                let _=state.catalog.set_ai_short_grants(prior_grants.clone()).await;
-                let _=state.core.set_setting("ai_short_sources_v1",&json!(prior_grants));
-            }
-            return Json(json!({"ok":false,"error":"未能保存片源配置"}));
-        }
-        state.catalog.set_vod_sources(sources).await;
-    }
-    Json(json!({ "ok": true, "sources": unified_vod_sources(&state).await }))
-}
-
-#[derive(Deserialize)]
-struct AddVodReq {
-    name: String,
-    api_url: String,
-    #[serde(default)]
-    ad_free: bool,
-}
-
-async fn api_add_vod_source(
-    State(state): State<AppState>,
-    Json(req): Json<AddVodReq>,
-) -> Json<Value> {
-    let url = req.api_url.trim().to_string();
-    let name = req.name.trim().to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://")) || name.is_empty() {
-        return Json(json!({ "ok": false, "error": "请填写有效的片源名称与 HTTP(S) 接口地址" }));
-    }
-    let _guard=state.ai_short_grant_write.lock().await;
-    let mut sources = state.catalog.list_vod_sources().await;
-    let id = format!("vod:custom:{}", uuid::Uuid::new_v4().simple());
-    sources.push(vod::VodSourceConfig {
-        id,
-        name,
-        api_url: url,
-        enabled: true,
-        ad_free: req.ad_free,
-        priority: (sources.len() as u8).saturating_add(1),
-        last_latency_ms: None,
-        status: "自定义 · 在线".into(),
-    });
-    state.catalog.set_vod_sources(sources.clone()).await;
-    let _ = state.core.set_setting("vod_sources_v2", &json!(sources));
-    Json(json!({ "ok": true, "sources": unified_vod_sources(&state).await }))
-}
-
-async fn api_sync_ziyuanzhan(State(state): State<AppState>) -> Json<Value> {
-    let _guard=state.ai_short_grant_write.lock().await;
-    match state.catalog.sync_ziyuanzhan().await {
-        Ok(added) => {
-            let sources = state.catalog.list_vod_sources().await;
-            let _ = state.core.set_setting("vod_sources_v2", &json!(sources));
-            Json(json!({
-                "ok": true,
-                "added_count": added.len(),
-                "sources": unified_vod_sources(&state).await,
-            }))
-        }
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-// ======================== Unified 4K Multi-Channel Hub (A + B + C + JSON Subs) ========================
-
-async fn api_hub_state(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() }))
-}
-
-#[derive(Deserialize)]
-struct HubPolicyReq {
-    priority_policy: String,
-}
-
-async fn api_hub_policy(
-    State(state): State<AppState>,
-    Json(req): Json<HubPolicyReq>,
-) -> Json<Value> {
-    match state.hub.update_policy(&req.priority_policy) {
-        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-#[derive(Deserialize)]
-struct HubPanSouConfigReq {
-    enabled: bool,
-    api_url: String,
-    #[serde(default = "hub_default_true")]
-    auto_clean_temp: bool,
-    #[serde(default)]
-    temp_folder_name: Option<String>,
-}
-
-fn hub_default_true() -> bool {
-    true
-}
-
-async fn api_hub_pansou_config(
-    State(state): State<AppState>,
-    Json(req): Json<HubPanSouConfigReq>,
-) -> Json<Value> {
-    match state.hub.save_pansou_settings(
-        req.enabled,
-        req.api_url,
-        req.auto_clean_temp,
-        req.temp_folder_name,
-    ) {
-        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-#[derive(Deserialize)]
-struct HubDriveUpsertReq {
-    #[serde(default)]
-    id: String,
-    provider: String,
-    label: String,
-    #[serde(default = "hub_default_true")]
-    enabled: bool,
-    #[serde(default)]
-    credential: String,
-    #[serde(default)]
-    endpoint_url: String,
-}
-
-async fn api_hub_pansou_drive(
-    State(state): State<AppState>,
-    Json(req): Json<HubDriveUpsertReq>,
-) -> Json<Value> {
-    let id = if req.id.trim().is_empty() {
-        format!(
-            "drive:{}:{}",
-            req.provider.trim().to_ascii_lowercase(),
-            uuid::Uuid::new_v4().simple()
-        )
-    } else {
-        req.id.trim().to_string()
-    };
-    let existing_cred = state
-        .hub
-        .snapshot()
-        .pansou
-        .drives
-        .into_iter()
-        .find(|d| d.id == id)
-        .map(|d| d.credential)
-        .unwrap_or_default();
-    let final_cred = if req.credential.trim().is_empty() {
-        existing_cred
-    } else {
-        req.credential.trim().to_string()
-    };
-    let status = if final_cred.is_empty() && req.provider.trim().to_ascii_lowercase() != "openlist" {
-        "待填写 Cookie / Token".to_string()
-    } else {
-        "已授权 · 支持临时转存直连".to_string()
-    };
-    let account = premium_sources::CloudDriveAccount {
-        id,
-        provider: req.provider.trim().to_ascii_lowercase(),
-        label: if req.label.trim().is_empty() {
-            format!("{} 空盘账号", req.provider.to_uppercase())
-        } else {
-            req.label.trim().to_string()
-        },
-        enabled: req.enabled,
-        credential: final_cred,
-        endpoint_url: req.endpoint_url.trim().to_string(),
-        status,
-        last_checked_ms: Some(chrono::Utc::now().timestamp_millis() as u64),
-    };
-    match state.hub.upsert_cloud_drive(account) {
-        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-#[derive(Deserialize)]
-struct HubIdReq {
-    id: String,
-}
-
-async fn api_hub_pansou_drive_remove(
-    State(state): State<AppState>,
-    Json(req): Json<HubIdReq>,
-) -> Json<Value> {
-    match state.hub.remove_cloud_drive(&req.id) {
-        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-#[derive(Deserialize)]
-struct HubSearchQuery {
-    q: String,
-    #[serde(default)]
-    filter_dead: Option<bool>,
-}
-
-async fn api_hub_pansou_search(
-    State(state): State<AppState>,
-    Query(q): Query<HubSearchQuery>,
-) -> Json<Value> {
-    let auto_filter = q.filter_dead.unwrap_or(true);
-    match state.hub.search_pansou_with_stats(&q.q, auto_filter).await {
-        Ok(res) => Json(json!({
-            "ok": true,
-            "hits": res.hits,
-            "total_before_filter": res.total_before_filter,
-            "filtered_dead_count": res.filtered_dead_count,
-            "auto_filtered": res.auto_filtered,
-        })),
-        Err(e) => Json(json!({ "ok": false, "error": e, "hits": [] })),
-    }
-}
-
-#[derive(Deserialize)]
-struct HubPanSouFilesReq {
-    provider: String,
-    share_url: String,
-    #[serde(default)]
-    passcode: String,
-}
-
-async fn api_hub_pansou_files(
-    State(state): State<AppState>,
-    Json(req): Json<HubPanSouFilesReq>,
-) -> Json<Value> {
-    match state
-        .hub
-        .list_cloud_share_files(&req.provider, &req.share_url, &req.passcode)
-        .await
-    {
-        Ok(res) => Json(res),
-        Err(e) => Json(json!({ "ok": false, "error": e, "files": [] })),
-    }
-}
-
-#[derive(Deserialize)]
-struct HubPanSouResolveReq {
-    provider: String,
-    share_url: String,
-    #[serde(default)]
-    passcode: String,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    episode: Option<u32>,
-    #[serde(default)]
-    file_id: Option<String>,
-    #[serde(default)]
-    file_token: Option<String>,
-    #[serde(default)]
-    parent_dir_fid: Option<String>,
-    #[serde(default)]
-    file_name: Option<String>,
-    #[serde(default)]
-    client_mode: Option<String>,
-}
-
-async fn api_hub_pansou_resolve(
-    State(state): State<AppState>,
-    Json(req): Json<HubPanSouResolveReq>,
-) -> Json<Value> {
-    let file_override = premium_sources::CloudFileOverride {
-        file_id: req.file_id.clone(),
-        file_token: req.file_token.clone(),
-        parent_dir_fid: req.parent_dir_fid.clone(),
-        file_name: req.file_name.clone(),
-        client_mode: req.client_mode.clone(),
-    };
-    match state
-        .hub
-        .resolve_cloud_share_direct(
-            &req.provider,
-            &req.share_url,
-            &req.passcode,
-            &req.title,
-            req.episode,
-            Some(file_override),
-        )
-        .await
-    {
-        Ok(mut res) => {
-            // Auto-register stream URL + raw_download_url + hls_url into same-origin /api/media/{token} proxy!
-            if let Some(stream_url) = res.get("stream_url").and_then(|v| v.as_str()).map(ToString::to_string) {
-                let mut hdrs = HashMap::new();
-                if let Some(obj) = res.get("headers").and_then(|v| v.as_object()) {
-                    for (k, v) in obj {
-                        if let Some(s) = v.as_str() {
-                            hdrs.insert(k.clone(), s.to_string());
-                        }
-                    }
-                }
-                let stream_url_is_hls = stream_url.to_ascii_lowercase().contains(".m3u8");
-                let token = register_media_token(&state, stream_url, hdrs.clone());
-                if let Some(obj) = res.as_object_mut() {
-                    obj.insert("proxy_url".into(), json!(format!("/api/media/{token}")));
-                    if !obj.contains_key("is_hls") {
-                        obj.insert("is_hls".into(), json!(stream_url_is_hls));
-                    }
-                }
-                if let Some(raw_url) = res
-                    .get("raw_download_url")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string)
-                {
-                    let raw_tok = register_media_token(&state, raw_url, hdrs.clone());
-                    if let Some(obj) = res.as_object_mut() {
-                        obj.insert("raw_proxy_url".into(), json!(format!("/api/media/{raw_tok}")));
-                    }
-                }
-                if let Some(hls_u) = res
-                    .get("hls_url")
-                    .and_then(|v| v.as_str())
-                    .map(ToString::to_string)
-                {
-                    let hls_tok = register_media_token(&state, hls_u, hdrs);
-                    if let Some(obj) = res.as_object_mut() {
-                        obj.insert("hls_proxy_url".into(), json!(format!("/api/media/{hls_tok}")));
-                    }
-                }
-            }
-            // Auto-scrape canonical title, poster/backdrop, episode & preserved source/spec badges
-            let file_name = res
-                .get("file_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let q_hint = res
-                .get("hls_resolution")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let resolved = resolve_universal_with_catalog(
-                &state,
-                premium_sources::ResolveMediaInput {
-                    id: format!("pansou:{}", req.share_url),
-                    raw_title: req.title.clone(),
-                    file_name,
-                    share_title: req.title.clone(),
-                    source_kind: "pansou".into(),
-                    provider: req.provider.clone(),
-                    quality_hint: q_hint,
-                    url: req.share_url.clone(),
-                },
-            )
-            .await;
-            if let Some(obj) = res.as_object_mut() {
-                obj.insert("resolved_meta".into(), json!(resolved));
-            }
-            Json(res)
-        }
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-async fn api_hub_pansou_cleanup(State(state): State<AppState>) -> Json<Value> {
-    let mut res = state.hub.cleanup_temp_transfers().await;
-    if let Some(obj) = res.as_object_mut() {
-        obj.insert("hub".into(), state.hub.ui_summary_json());
-    }
-    Json(res)
-}
-
-#[derive(Deserialize)]
-struct HubEmbySaveReq {
-    #[serde(default)]
-    id: String,
-    name: String,
-    #[serde(default = "default_emby_flavor")]
-    flavor: String,
-    #[serde(alias = "base_url")]
-    url: String,
-    #[serde(default)]
-    user_id: String,
-    #[serde(default, alias = "api_token")]
-    api_key: String,
-    #[serde(default = "hub_default_true")]
-    enabled: bool,
-}
-
-fn default_emby_flavor() -> String {
-    "emby".to_string()
-}
-
-async fn api_hub_emby_save(
-    State(state): State<AppState>,
-    Json(req): Json<HubEmbySaveReq>,
-) -> Json<Value> {
-    let profile = premium_sources::EmbyServerProfile {
-        id: req.id.trim().to_string(),
-        name: req.name.trim().to_string(),
-        flavor: req.flavor.trim().to_ascii_lowercase(),
-        base_url: req.url.trim().trim_end_matches('/').to_string(),
-        user_id: req.user_id.trim().to_string(),
-        api_token: req.api_key.trim().to_string(),
-        enabled: req.enabled,
-        status: String::new(),
-        server_version: String::new(),
-        last_latency_ms: None,
-    };
-    match state.hub.upsert_emby_server(profile).await {
-        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-async fn api_hub_emby_remove(
-    State(state): State<AppState>,
-    Json(req): Json<HubIdReq>,
-) -> Json<Value> {
-    match state.hub.remove_emby_server(&req.id) {
-        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-#[derive(Deserialize)]
-struct HubProbeUrlReq {
-    url: String,
-}
-
-async fn api_hub_emby_probe(
-    State(state): State<AppState>,
-    Json(req): Json<HubProbeUrlReq>,
-) -> Json<Value> {
-    match state.hub.probe_emby_endpoint(&req.url).await {
-        Ok((version, latency_ms)) => Json(json!({
-            "ok": true,
-            "latency_ms": latency_ms,
-            "version": version,
-        })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-#[derive(Deserialize)]
-struct HubStremioInstallReq {
-    manifest_url: String,
-}
-
-async fn api_hub_stremio_install(
-    State(state): State<AppState>,
-    Json(req): Json<HubStremioInstallReq>,
-) -> Json<Value> {
-    match state.hub.install_stremio_addon(&req.manifest_url).await {
-        Ok(addon) => Json(json!({
-            "ok": true,
-            "addon": addon,
-            "hub": state.hub.ui_summary_json(),
-        })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-async fn api_hub_stremio_remove(
-    State(state): State<AppState>,
-    Json(req): Json<HubIdReq>,
-) -> Json<Value> {
-    match state.hub.remove_stremio_addon(&req.id) {
-        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-#[derive(Deserialize)]
-struct HubRqbitConfigReq {
-    rqbit_url: String,
-    rqbit_enabled: bool,
-    #[serde(default)]
-    allow_mobile_p2p: bool,
-    #[serde(default = "hub_default_true")]
-    auto_delete_on_stop: bool,
-    #[serde(default)]
-    mediaflow_proxy_url: Option<String>,
-    #[serde(default)]
-    mediaflow_api_password: Option<String>,
-}
-
-async fn api_hub_rqbit_config(
-    State(state): State<AppState>,
-    Json(req): Json<HubRqbitConfigReq>,
-) -> Json<Value> {
-    match state.hub.save_rqbit_settings(
-        req.rqbit_enabled,
-        req.rqbit_url,
-        req.allow_mobile_p2p,
-        req.auto_delete_on_stop,
-        req.mediaflow_proxy_url,
-        req.mediaflow_api_password,
-    ) {
-        Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-#[derive(Deserialize)]
-struct HubRqbitProbeQuery {
-    #[serde(default)]
-    url: Option<String>,
-}
-
-async fn api_hub_rqbit_probe(
-    State(state): State<AppState>,
-    Query(q): Query<HubRqbitProbeQuery>,
-) -> Json<Value> {
-    Json(state.hub.probe_rqbit(q.url.as_deref()).await)
-}
-
-#[derive(Deserialize)]
-struct HubRqbitStreamReq {
-    magnet: String,
-    #[serde(default)]
-    episode: Option<u32>,
-}
-
-async fn api_hub_rqbit_stream(
-    State(state): State<AppState>,
-    Json(req): Json<HubRqbitStreamReq>,
-) -> Json<Value> {
-    match state
-        .hub
-        .start_rqbit_magnet_stream(&req.magnet, req.episode)
-        .await
-    {
-        Ok(mut res) => {
-            if let Some(stream_url) = res.get("stream_url").and_then(|v| v.as_str()) {
-                let token = register_media_token(&state, stream_url.to_string(), HashMap::new());
-                if let Some(obj) = res.as_object_mut() {
-                    obj.insert("proxy_url".into(), json!(format!("/api/media/{token}")));
-                }
-            }
-            let file_name = res
-                .get("file_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let dn_hint = url::Url::parse(&req.magnet)
-                .ok()
-                .and_then(|u| {
-                    u.query_pairs()
-                        .find(|(k, _)| k == "dn")
-                        .map(|(_, v)| v.into_owned())
-                })
-                .unwrap_or_default();
-            let resolved = resolve_universal_with_catalog(
-                &state,
-                premium_sources::ResolveMediaInput {
-                    id: format!("magnet:{}", req.magnet),
-                    raw_title: dn_hint.clone(),
-                    file_name,
-                    share_title: dn_hint,
-                    source_kind: "magnet".into(),
-                    provider: "magnet".into(),
-                    quality_hint: String::new(),
-                    url: req.magnet.clone(),
-                },
-            )
-            .await;
-            if let Some(obj) = res.as_object_mut() {
-                obj.insert("resolved_meta".into(), json!(resolved));
-            }
-            Json(res)
-        }
-        Err(e) => Json(json!({ "ok": false, "error": e })),
-    }
-}
-
-async fn api_hub_rqbit_cleanup(State(state): State<AppState>) -> Json<Value> {
-    let mut res = state.hub.cleanup_rqbit_torrents().await;
-    if let Some(obj) = res.as_object_mut() {
-        obj.insert("hub".into(), state.hub.ui_summary_json());
-    }
-    Json(res)
-}
-
-#[derive(Deserialize)]
-struct HubImportVodSubReq {
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    raw_json: String,
-}
-
-async fn api_hub_vod_import_sub(
-    State(state): State<AppState>,
-    Json(req): Json<HubImportVodSubReq>,
-) -> Json<Value> {
-    let payload = if !req.raw_json.trim().is_empty() {
-        req.raw_json
-    } else if req.url.trim().starts_with("http://") || req.url.trim().starts_with("https://") {
-        match state.http.get(req.url.trim()).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.text().await {
-                Ok(t) => t,
-                Err(e) => return Json(json!({ "ok": false, "error": format!("读取订阅失败: {e}") })),
-            },
-            Ok(resp) => {
-                return Json(json!({ "ok": false, "error": format!("订阅链接返回 HTTP {}", resp.status()) }))
-            }
-            Err(e) => return Json(json!({ "ok": false, "error": format!("拉取订阅失败: {e}") })),
-        }
-    } else {
-        return Json(json!({ "ok": false, "error": "请输入订阅 JSON 链接或直接粘贴 MoonTV / TVBox JSON 内容" }));
-    };
-
-    let parsed = match premium_sources::parse_vod_subscription_json(&payload) {
-        Ok(list) => list,
-        Err(e) => return Json(json!({ "ok": false, "error": e })),
-    };
-
-    let _guard=state.ai_short_grant_write.lock().await;
-    let mut sources = state.catalog.list_vod_sources().await;
-    let existing_urls: std::collections::HashSet<String> = sources
-        .iter()
-        .map(|s| s.api_url.trim().to_ascii_lowercase())
-        .collect();
-    let mut added = 0usize;
-    for mut item in parsed {
-        if !existing_urls.contains(&item.api_url.trim().to_ascii_lowercase()) {
-            item.priority = (sources.len() as u8).saturating_add(1);
-            sources.push(item);
-            added += 1;
-        }
-    }
-    state.catalog.set_vod_sources(sources.clone()).await;
-    let _ = state.core.set_setting("vod_sources_v2", &json!(sources));
-    Json(json!({
-        "ok": true,
-        "added_count": added,
-        "total_count": sources.len(),
-        "sources": unified_vod_sources(&state).await,
-    }))
-}
-
-#[derive(Deserialize)]
-struct HubVodDemoteReq {
-    #[serde(default)]
-    vod_id: Option<String>,
-    demote_watermarked_vod: bool,
-}
-
-async fn api_hub_vod_demote(
-    State(state): State<AppState>,
-    Json(req): Json<HubVodDemoteReq>,
-) -> Json<Value> {
-    let _guard=state.ai_short_grant_write.lock().await;
-    let mut sources = state.catalog.list_vod_sources().await;
-    if let Some(target_id) = req.vod_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        if let Err(e) = state
-            .hub
-            .toggle_watermark_demote(target_id, req.demote_watermarked_vod)
-        {
-            return Json(json!({ "ok": false, "error": e }));
-        }
-        for s in sources.iter_mut() {
-            if s.id == target_id {
-                s.priority = if req.demote_watermarked_vod { 28 } else { 5 };
-            }
-        }
-    } else {
-        for s in sources.iter_mut() {
-            let lower = format!("{} {}", s.name, s.api_url).to_ascii_lowercase();
-            let noisy = !s.ad_free
-                || lower.contains("ffzy")
-                || lower.contains("lzi")
-                || lower.contains("lzzy")
-                || lower.contains("非凡")
-                || lower.contains("量子");
-            if noisy {
-                let _ = state
-                    .hub
-                    .toggle_watermark_demote(&s.id, req.demote_watermarked_vod);
-                if req.demote_watermarked_vod {
-                    s.priority = s.priority.max(25);
-                } else if s.priority >= 25 {
-                    s.priority = 6;
-                }
-            }
-        }
-    }
-    sources.sort_by_key(|s| s.priority);
-    state.catalog.set_vod_sources(sources.clone()).await;
-    let _ = state.core.set_setting("vod_sources_v2", &json!(sources));
-    Json(json!({
-        "ok": true,
-        "hub": state.hub.ui_summary_json(),
-        "sources": unified_vod_sources(&state).await,
-    }))
 }
 
 // ======================== Image Proxy + WebP 500MB LRU Cache ========================
@@ -4121,16 +3422,16 @@ async fn api_media_proxy(
             if target.mount_grant.is_none() && !allow_edit {
                 let ttl = hls_manifest_ttl(&report.cleaned_playlist);
                 if let Ok(mut cache) = state.hls_manifest_cache.write() {
-                    if cache.len() >= 64 {
-                        cache.retain(|_, v| v.inserted_at.elapsed() < v.ttl);
-                        if cache.len() >= 64 { cache.clear(); }
-                    }
-                    cache.insert(manifest_cache_key, CachedManifest {
-                        rewritten: rewritten.clone(),
-                        stats: report.stats.clone(),
-                        inserted_at: Instant::now(),
-                        ttl,
-                    });
+                    insert_hls_manifest_cache(
+                        &mut cache,
+                        manifest_cache_key,
+                        CachedManifest {
+                            rewritten: rewritten.clone(),
+                            stats: report.stats.clone(),
+                            inserted_at: Instant::now(),
+                            ttl,
+                        },
+                    );
                 }
                 // Warm first 2 opening VOD segments in background using this token's scoped client
                 // so HLS.js / mpv hit RAM in <0.2ms on first frame!
@@ -4630,10 +3931,8 @@ fn spawn_hls_prefetch(
                                 )
                                 .await;
                                 if let Ok(mut cache) = state.hls_manifest_cache.write() {
-                                    if cache.len() > 64 {
-                                        cache.clear();
-                                    }
-                                    cache.insert(
+                                    insert_hls_manifest_cache(
+                                        &mut cache,
                                         (var_str, clean_enabled),
                                         CachedManifest {
                                             ttl: hls_manifest_ttl(&rw),
@@ -6664,6 +5963,29 @@ async fn api_native_player_status(State(state): State<AppState>) -> Json<Value> 
     }))
 }
 
+async fn api_native_player_events(
+    State(state): State<AppState>,
+) -> axum::response::sse::Sse<
+    impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    let rx = native_mpv::subscribe_live_events();
+    let stream = futures_util::stream::unfold((state, rx, true), |(st, mut rx, first)| async move {
+        if !first {
+            // Coalesce bursty mpv property-change notifications at ~120ms min cadence
+            // while waking immediately when idle, with a 1500ms safety heartbeat.
+            let _ = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            while rx.try_recv().is_ok() {}
+        }
+        let live = st.native_mpv.live_state();
+        let payload = serde_json::to_string(&json!({ "ok": true, "live": live }))
+            .unwrap_or_else(|_| "{\"ok\":false}".to_string());
+        Some((Ok(Event::default().event("live").data(payload)), (st, rx, false)))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+}
+
 async fn api_native_player_live(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
@@ -7816,72 +7138,6 @@ async fn api_purify_export_status(State(state): State<AppState>) -> Json<Value> 
 
 async fn api_purify_export_cancel(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "ok": true, "status": state.purify_export.cancel() }))
-}
-
-// ======================== Auto-Updater API ========================
-
-#[derive(Deserialize, Default)]
-struct UpdaterCheckQuery {
-    force: Option<String>,
-    platform: Option<String>,
-}
-
-#[derive(Deserialize, Default)]
-struct UpdaterDownloadReq {
-    platform: Option<String>,
-    mirror: Option<String>,
-}
-
-// An explicitly launched isolated developer demo must not contact the release provider.
-// Exact opt-in only; ordinary products retain the existing updater behavior.
-fn local_preview_updater_offline() -> bool {
-    std::env::var("CINEMA_LOCAL_PREVIEW_OFFLINE").ok().as_deref() == Some("1")
-}
-fn local_preview_updater_refusal(state: &AppState) -> Json<Value> {
-    Json(json!({"ok":false,"code":"local_preview_offline","message":"Updates are disabled in this isolated local developer preview.","state":state.updater.get_state()}))
-}
-
-async fn api_updater_check(
-    State(state): State<AppState>,
-    Query(q): Query<UpdaterCheckQuery>,
-) -> Json<Value> {
-    if local_preview_updater_offline() { return local_preview_updater_refusal(&state); }
-    let force = parse_bool_flag(q.force.as_deref());
-    let snap = state.updater.check_for_updates(force, q.platform).await;
-    Json(json!({ "ok": snap.error.is_none(), "state": snap }))
-}
-
-async fn api_updater_status(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({ "ok": true, "state": state.updater.get_state() }))
-}
-
-async fn api_updater_download(
-    State(state): State<AppState>,
-    req: Option<Json<UpdaterDownloadReq>>,
-) -> Json<Value> {
-    if local_preview_updater_offline() { return local_preview_updater_refusal(&state); }
-    let body = req.map(|Json(v)| v).unwrap_or_default();
-    let custom_mirror = body.mirror.or_else(|| {
-        let cfg = state.packs.get_config();
-        (!cfg.custom_github_mirror.trim().is_empty()).then_some(cfg.custom_github_mirror)
-    });
-    Json(state.updater.start_download(body.platform, custom_mirror).await)
-}
-
-async fn api_updater_cancel(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({ "ok": true, "state": state.updater.cancel_download() }))
-}
-
-#[derive(Deserialize,Default)]
-struct UpdaterInstallReq{
-    #[serde(default)] confirmed:bool,
-    version:Option<String>,
-    sha256:Option<String>,
-}
-async fn api_updater_install(State(state):State<AppState>,req:Option<Json<UpdaterInstallReq>>)->Json<Value>{
-    if local_preview_updater_offline() { return local_preview_updater_refusal(&state); }
-    let body=req.map(|Json(v)|v).unwrap_or_default();
-    Json(state.updater.trigger_install(body.confirmed,body.version,body.sha256).await)
 }
 
 fn media_item_to_card(m: core_domain::MediaItem) -> WebMediaCard {

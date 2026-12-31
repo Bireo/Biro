@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 const MAX_COMMANDS: usize = 64;
 const MAX_LINE: usize = 1_048_576;
@@ -15,15 +15,40 @@ const IPC_TIMEOUT: Duration = Duration::from_millis(1500);
 const RECONFIG_TIMEOUT: Duration = Duration::from_secs(8);
 const OBSERVED: &[&str] = &[
     "time-pos", "pause", "speed", "volume", "mute", "eof-reached",
-    "core-idle", "paused-for-cache", "vo-configured", "fullscreen", "video-params/w", "video-params/h", "video-out-params/w",
-    "video-out-params/h", "estimated-vf-fps", "hwdec-current", "vf",
-    "glsl-shaders", "aid", "sid", "track-list", "duration", "osd-dimensions",
+    "core-idle", "paused-for-cache", "cache-buffering-state", "vo-configured", "fullscreen",
+    "video-params/w", "video-params/h", "video-params/primaries", "video-params/gamma",
+    "video-params/pixelformat", "video-params/colormatrix",
+    "video-out-params/w", "video-out-params/h", "video-out-params/dw", "video-out-params/dh",
+    "video-out-params/primaries", "video-out-params/gamma", "video-out-params/colormatrix",
+    "video-out-params/pixelformat", "video-out-params/sig-peak",
+    "estimated-vf-fps", "container-fps", "frame-drop-count", "decoder-frame-drop-count",
+    "hwdec-current", "current-vo", "vf", "glsl-shaders", "aid", "sid", "track-list",
+    "duration", "osd-dimensions",
 ];
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+static LIVE_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+static LIVE_EVENTS: OnceLock<broadcast::Sender<u64>> = OnceLock::new();
+
+fn live_event_sender() -> &'static broadcast::Sender<u64> {
+    LIVE_EVENTS.get_or_init(|| {
+        let (tx, _) = broadcast::channel(64);
+        tx
+    })
+}
+
+pub(crate) fn subscribe_live_events() -> broadcast::Receiver<u64> {
+    live_event_sender().subscribe()
+}
+
+fn notify_live_event() {
+    let seq = LIVE_EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let _ = live_event_sender().send(seq);
+}
 
 pub(super) fn invalidate() {
     EPOCH.fetch_add(1, Ordering::SeqCst);
+    notify_live_event();
 }
 
 fn response_result(value: Value) -> Result<Value, String> {
@@ -45,9 +70,62 @@ impl Observations {
         if value.get("event").and_then(Value::as_str) == Some("property-change") {
             if let Some(name) = value.get("name").and_then(Value::as_str) {
                 self.values.insert(name.to_string(), value.get("data").cloned().unwrap_or(Value::Null));
+                notify_live_event();
             }
         } else if matches!(value.get("event").and_then(Value::as_str), Some("start-file" | "end-file" | "shutdown")) {
             self.values.clear();
+            notify_live_event();
+        }
+    }
+
+    fn invalidate_for_commands(&mut self, commands: &[Value]) {
+        for cmd in commands {
+            let Some(arr) = cmd.as_array() else {
+                self.values.clear();
+                return;
+            };
+            let op = arr.first().and_then(Value::as_str).unwrap_or("");
+            match op {
+                "set_property" | "cycle" | "add" | "multiply" => {
+                    if let Some(prop) = arr.get(1).and_then(Value::as_str) {
+                        self.values.remove(prop);
+                        if matches!(prop, "vf" | "glsl-shaders" | "hwdec" | "video-aspect-override" | "panscan" | "keepaspect") {
+                            for derived in ["vf", "glsl-shaders", "hwdec-current", "video-out-params/w", "video-out-params/h", "video-out-params/dw", "video-out-params/dh"] {
+                                self.values.remove(derived);
+                            }
+                        }
+                    } else {
+                        self.values.clear();
+                        return;
+                    }
+                }
+                "seek" => {
+                    self.values.remove("time-pos");
+                    self.values.remove("eof-reached");
+                    self.values.remove("paused-for-cache");
+                }
+                "vf" => {
+                    self.values.remove("vf");
+                    self.values.remove("hwdec-current");
+                }
+                "change-list" => {
+                    if let Some(prop) = arr.get(1).and_then(Value::as_str) {
+                        self.values.remove(prop);
+                    } else {
+                        self.values.clear();
+                        return;
+                    }
+                }
+                "sub-add" | "sub-remove" | "audio-add" | "audio-remove" => {
+                    self.values.remove("track-list");
+                    self.values.remove("aid");
+                    self.values.remove("sid");
+                }
+                _ => {
+                    self.values.clear();
+                    return;
+                }
+            }
         }
     }
 }
@@ -177,9 +255,10 @@ async fn run_worker(mut queue: mpsc::Receiver<Job>) {
             match job.kind {
                 Request::Commands(commands) => {
                     let results = transact(conn, &commands, &mut next_id, &mut line, &mut observations).await?;
-                    // A state-changing command invalidates cached data until property-change
-                    // arrives or the next snapshot obtains a fresh property response.
-                    observations.values.clear();
+                    // Selectively invalidate only properties mutated by these commands instead
+                    // of purging all observed property snapshots on every control action.
+                    observations.invalidate_for_commands(&commands);
+                    notify_live_event();
                     results.into_iter().map(response_result).collect()
                 }
                 Request::Properties(props) => {

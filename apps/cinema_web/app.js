@@ -1,3 +1,4 @@
+import { isDesktopHost, desktopIpc as bridgeDesktopIpc, ensureHlsLoaded } from './host-bridge.js';
 import { exactLocalCompatToken, nativeCompatReason, compatibilityLeaseCurrent, rawBrowserFrameReady, preflightRawBrowserFrame } from './player-purify-compat-route.js';
 import { renderPlaybackEvidence, whisperPresentation, purifyExportPresentation, resetSingleOperationConsent, packDeploymentPresentation } from './player-runtime-ui.js';
 import { parallelMigrationMarkup, mountParallelMigration, isImportedMigrationHistory, legacyMigrationWorkMatches, resolveLegacyMigrationResume, keepMigrationHistory } from './migration-ui.js';
@@ -36,245 +37,71 @@ import {
   isMobilePopoverOpen,
   revealMobileLockOverlay,
 } from './mobile-ui.js';
-import {
-  fetchHubState,
-  getCachedHubState,
-  renderProfilePage,
-  renderRevampedSettingsPage,
-  renderDetailHubPanel,
-  cleanupHubOnPlayerClose,
-  closeHubSheet,
-  isHubSubpageOpen,
-} from './hub-ui.js';
 import { initAutoUpdater, openExternalLink } from './updater-ui.js';
+import { bindCustomContextMenu as mountCustomContextMenu } from './context-menu-ui.js';
 import {
-  initOnboardingGuide,
-  openOnboardingGuide,
-  closeOnboardingGuide,
-  isOnboardingGuideOpen,
-  maybeAutoStartOnboardingGuide,
-} from './onboarding-guide-ui.js';
-import {
-  createStaticWebApi,
-  rewriteStaticImageUrl,
-  mountStaticWebClientDownloadButton,
-} from './web-static-api.js';
+  DEFAULT_SETTINGS,
+  getDefaultDeviceName,
+  normalizeDeviceNameForPlatform,
+  SR_LABELS,
+  SR_SETTINGS_OPTIONS,
+  normalizeSuperResMode,
+  normalizeFlagshipModel,
+  normalizeWatermarkMode,
+  INTERP_LABELS,
+  LUT_LABELS,
+  HDR_LABELS,
+  AUDIO_LABELS,
+  HOT_SEARCH_TAGS,
+  KIND_LABELS,
+  CATALOG_CONFIGS,
+  AI_SHORT_CATEGORY_KEYS,
+  CATALOG_REGIONS,
+  CATALOG_YEARS,
+  CATALOG_SORTS,
+  CATALOG_SOURCE_FILTERS,
+  HOME_HOT_TABS,
+  SVG_PLAY,
+  SVG_PAUSE,
+  SVG_PLAY_LG,
+  SVG_INFO,
+  SVG_CHEVRON_L,
+  SVG_CHEVRON_R,
+} from './app-constants.js';
 
-// ==================== Constants & Labels ====================
+// Lazy-loaded heavy modules: skip synchronous startup parse for non-first-paint features.
+let _hubUiMod = null;
+const loadHubUi = () => (_hubUiMod ? Promise.resolve(_hubUiMod) : import('./hub-ui.js').then((m) => (_hubUiMod = m)));
+const fetchHubState = (...args) => loadHubUi().then((m) => m.fetchHubState(...args));
+const getCachedHubState = () => _hubUiMod?.getCachedHubState?.() ?? null;
+const renderProfilePage = (...args) => (_hubUiMod ? _hubUiMod.renderProfilePage(...args) : loadHubUi().then((m) => (state.view === 'profile' ? m.renderProfilePage(...args) : undefined)));
+const renderRevampedSettingsPage = (...args) => (_hubUiMod ? _hubUiMod.renderRevampedSettingsPage(...args) : loadHubUi().then((m) => (state.view === 'settings' ? m.renderRevampedSettingsPage(...args) : undefined)));
+const renderDetailHubPanel = (...args) => (_hubUiMod ? _hubUiMod.renderDetailHubPanel(...args) : loadHubUi().then((m) => (state.view === 'detail' ? m.renderDetailHubPanel(...args) : undefined)));
+const cleanupHubOnPlayerClose = (...args) => (_hubUiMod ? _hubUiMod.cleanupHubOnPlayerClose(...args) : Promise.resolve());
+const closeHubSheet = (...args) => { _hubUiMod?.closeHubSheet?.(...args); };
+const isHubSubpageOpen = () => Boolean(_hubUiMod?.isHubSubpageOpen?.());
 
-const DEFAULT_SETTINGS = {
-  theme: 'dark',
-  reducedMotion: false,
-  hoverSheen: true,
-  filterLowQuality: true,
-  scrubM3u8Ads: false,
-  cleanLetterboxAds: true,
-  defaultSuperRes: 'off',
-  defaultInterp: 'off',
-  defaultLut: 'none',
-  defaultHdr: 'auto_passthrough',
-  defaultAudioDsp: 'native',
-  defaultDeband: false,
-  autoSkipIntro: false,
-  autoPlayNext: true,
-  rememberProgress: true,
-  showOneShotHints: true,
-  danmakuEnabled: true,
-  danmakuOpacity: 0.8,
-  danmakuFontSize: 18,
-  danmakuArea: 0.4,
-  showGeekOsd: false,
-  stage2Libplacebo: false,
-  aiPackDir: '',
-  flagshipModel: 'auto',
-  vsBackend: 'auto',
-  deviceName: '',
-  onboardingGuideSeen: false,
+let _onboardingMod = null;
+let _onboardingInitOpts = null;
+const loadOnboardingUi = () => (_onboardingMod ? Promise.resolve(_onboardingMod) : import('./onboarding-guide-ui.js').then((m) => {
+  _onboardingMod = m;
+  if (_onboardingInitOpts) m.initOnboardingGuide(_onboardingInitOpts);
+  return m;
+}));
+const initOnboardingGuide = (opts) => { _onboardingInitOpts = opts; };
+const openOnboardingGuide = (...args) => loadOnboardingUi().then((m) => m.openOnboardingGuide(...args));
+const closeOnboardingGuide = (...args) => { _onboardingMod?.closeOnboardingGuide?.(...args); };
+const isOnboardingGuideOpen = () => Boolean(_onboardingMod?.isOnboardingGuideOpen?.());
+const maybeAutoStartOnboardingGuide = () => {
+  if (_onboardingInitOpts?.isAlreadySeen?.()) return;
+  loadOnboardingUi().then((m) => m.maybeAutoStartOnboardingGuide());
 };
 
-function getDefaultDeviceName() {
-  const nat = window.__BIRO_NATIVE__;
-  if (nat?.platform === 'ipados' || nat?.isIpad) return 'Biro iPad';
-  if (nat?.platform === 'ios') return 'Biro iPhone';
-  if (nat?.platform === 'android') return nat?.isTablet ? 'Biro Android 平板' : 'Biro Android';
-  if (document.body?.classList?.contains('biro-ipad')) return 'Biro iPad';
-  if (document.body?.classList?.contains('biro-mobile')) {
-    const ua = navigator.userAgent || '';
-    if (/iPhone|iPod/i.test(ua)) return 'Biro iPhone';
-    if (/Android/i.test(ua)) return 'Biro Android';
-    return 'Biro 移动端';
-  }
-  return 'Biro 桌面端';
-}
-
-function normalizeDeviceNameForPlatform(name) {
-  const trimmed = String(name || '').trim();
-  const isTouch =
-    Boolean(window.__BIRO_NATIVE__?.platform) ||
-    document.body?.classList?.contains('biro-mobile') ||
-    document.body?.classList?.contains('biro-ipad');
-  if (!trimmed || (isTouch && (trimmed === 'Biro 桌面端' || trimmed === 'Biro 影院'))) {
-    return getDefaultDeviceName();
-  }
-  return trimmed;
-}
-
-const SR_LABELS = {
-  off: '关闭',
-  fsr_easu: '轻量通用 (FSR EASU)',
-  cas_light: 'CAS 原生锐化',
-  rtx_vsr: 'RTX VSR 驱动路径',
-  art_cnn_c4_f32: 'ArtCNN C4F32',
-  artcnn_dml_c4f16:'ArtCNN C4F16 DirectML ×2',artcnn_dml_c4f32:'ArtCNN C4F32 DirectML ×2',
-  art_cnn_c4_f16: 'ArtCNN C4F16',
-  anime4k_large: 'Anime4K L',
-  anime4k_medium: 'Anime4K M',
-  anime4k_small: 'Anime4K S',
-  span_onnx: '旗舰 AI (SPAN ×2)',
-  animejanai_onnx: '旗舰 AI (AnimeJaNai)',
-  real_esrgan_onnx: '旗舰 AI (APISR ×2)',
-};
-
-const SR_SETTINGS_OPTIONS = [
-  ['off', '关闭'],
-  ['fsr_easu', '轻量通用'],
-  ['art_cnn_c4_f32', '实拍影院'],
-  ['anime4k_large', '动漫专线'],
-  ['span_onnx', '旗舰 AI · SPAN'],
-  ['real_esrgan_onnx', '旗舰 AI · APISR ×2'],
-  ['animejanai_onnx', '旗舰 AI · AnimeJaNai'],
-];
-
-function normalizeSuperResMode(mode) { return exactSuperResMode(mode); }
-
-function normalizeFlagshipModel(model) {
-  // Existing real_esrgan_onnx was the APISR asset key. Never silently map it to SPAN.
-  if (model === 'span_onnx' || model === 'real_esrgan_onnx') return model;
-  if (model === 'apisr_onnx') return 'real_esrgan_onnx';
-  if (model === 'animejanai_onnx' || model === 'anime_janai_onnx') return 'animejanai_onnx';
-  return 'auto';
-}
-
-function normalizeWatermarkMode(mode) {
-  if (!mode || mode === 'off') return 'off';
-  if (mode === 'alpha_deblend') return 'alpha_deblend';
-  if (mode === 'auto_temporal' || mode === 'auto_ai_inpaint') return 'auto_temporal';
-  return 'off';
-}
-
-const INTERP_LABELS = {
-  off: '原帧率',
-  temporal_smooth: '影院平滑',
-  rife_lite_half_scale: '旧 RIFE 请求（未确认）',
-  rife_v4_25_lite: 'RIFE 4.25 Lite',
-  rife_v4_26_heavy: 'RIFE 4.26 Heavy',
-};
-
-const LUT_LABELS = {
-  none: '原色',
-  cinema_vivid: '臻彩影院',
-  anime_clear: '通透动漫',
-  film_dark: '胶片暗调',
-  night_warm: '护眼暖光',
-};
-
-const HDR_LABELS = {
-  auto_passthrough: '关闭',
-  placebo_tone_map: '电影映射',
-  placebo_inverse_hdr: '臻彩 HDR',
-  rtx_video_hdr: 'RTX HDR',
-};
-
-const AUDIO_LABELS = {
-  native: '原声',
-  spatial_hrtf: '空间环绕',
-  night_dialogue_boost: '人声增强',
-  spatial_night_combo: '环绕+人声',
-};
-
-const HOT_SEARCH_TAGS = [
-  '仙逆',
-  '庆余年',
-  '哪吒之魔童闹海',
-  '凡人修仙传',
-  '沙丘2',
-  '斗破苍穹',
-  '鬼灭之刃',
-  '花儿与少年',
-];
-
-const KIND_LABELS = {
-  all: '全部',
-  movie: '电影',
-  series: '剧集',
-  anime: '动漫',
-  variety: '综艺',
-  documentary: '纪录片',
-};
-
-const CATALOG_CONFIGS = {
-  all: {
-    title: '全部片库',
-    sub: '聚合全网多源高清片库 · 自由组合大类、细分题材、地区与年份',
-    subs: ['全部', '国漫', '日漫', '国产剧', '韩剧', '日剧', '欧美剧', '动作片', '科幻片', '喜剧片', '悬疑片', '大陆综艺', '日韩综艺'],
-  },
-  movie: {
-    title: '电影',
-    sub: '华语大片与全球高分院线 · 自动拦截枪版低清与重复源',
-    subs: ['全部', '华语电影', '动作片', '科幻片', '喜剧片', '爱情片', '悬疑片', '剧情片', '恐怖片', '战争片', '动画片', '纪录片'],
-  },
-  series: {
-    title: '剧集',
-    sub: '国产热剧、韩剧、日剧、美剧与港台泰剧全集直连',
-    subs: ['全部', '国产剧', '韩剧', '日剧', '欧美剧', '港台剧', '泰剧'],
-  },
-  anime: {
-    title: '动漫',
-    sub: '热播国漫、当季日漫、欧美动画与剧场版全库同步更新',
-    subs: ['全部', '国漫', '日漫', '欧美动漫', '动漫电影'],
-  },
-  variety: {
-    title: '综艺',
-    sub: '大陆热门真人秀、港台综艺与日韩口碑脱口秀',
-    subs: ['全部', '大陆综艺', '港台综艺', '日韩综艺', '欧美综艺'],
-  },
-  ai_short_drama: {
-    title: 'AI短剧',
-    sub: 'AI短剧',
-    subs: ['全部', 'AI真人剧', 'AI漫剧', 'AI动画短剧', '其他'],
-  },
-};
-const AI_SHORT_CATEGORY_KEYS = Object.freeze({全部:'all', AI真人剧:'live_action', AI漫剧:'comic', AI动画短剧:'animation', 其他:'unknown'});
-
-const CATALOG_REGIONS = ['全部', '中国大陆', '中国港台', '日本', '韩国', '欧美', '其他'];
-const CATALOG_YEARS = ['全部', '2026', '2025', '2024', '2023', '2020-2022', '更早'];
-const CATALOG_SORTS = [
-  ['hot', '综合热度'],
-  ['newest', '最新上线'],
-  ['rating', '高分口碑'],
-];
-const CATALOG_SOURCE_FILTERS = [
-  ['all', '全部片源'],
-  ['hd_clean', '标称高清'],
-  ['high_score', '高分佳作'],
-  ['completed', '完结'],
-];
-
-const HOME_HOT_TABS = [
-  { id: 'hot_all', label: '综合热播', navKind: 'all', navSub: '全部' },
-  { id: 'series', label: '华语热剧', navKind: 'series', navSub: '国产剧' },
-  { id: 'cn_anime', label: '热门国漫', navKind: 'anime', navSub: '国漫' },
-  { id: 'jp_anime', label: '当季日漫', navKind: 'anime', navSub: '日漫' },
-  { id: 'movies', label: '华语大片', navKind: 'movie', navSub: '华语电影' },
-  { id: 'variety', label: '口碑综艺', navKind: 'variety', navSub: '大陆综艺' },
-];
-
-const SVG_PLAY = `<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M7 5.2a1 1 0 0 1 1.52-.85l10.6 6.8a1 1 0 0 1 0 1.7l-10.6 6.8A1 1 0 0 1 7 18.8V5.2z"></path></svg>`;
-const SVG_PAUSE = `<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><rect x="6" y="4.5" width="4.2" height="15" rx="1.4"></rect><rect x="13.8" y="4.5" width="4.2" height="15" rx="1.4"></rect></svg>`;
-const SVG_PLAY_LG = `<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M6.5 4.8a1 1 0 0 1 1.52-.85l11.2 7.2a1 1 0 0 1 0 1.7l-11.2 7.2A1 1 0 0 1 6.5 19.2V4.8z"></path></svg>`;
-const SVG_INFO = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 16v-4M12 8h.01"></path></svg>`;
-const SVG_CHEVRON_L = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"></path></svg>`;
-const SVG_CHEVRON_R = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"></path></svg>`;
+let _staticWebMod = null;
+const loadStaticWebUi = () => (_staticWebMod ? Promise.resolve(_staticWebMod) : import('./web-static-api.js').then((m) => (_staticWebMod = m)));
+const createStaticWebApi = (...args) => _staticWebMod?.createStaticWebApi?.(...args);
+const rewriteStaticImageUrl = (u) => (_staticWebMod ? _staticWebMod.rewriteStaticImageUrl(u) : u);
+const mountStaticWebClientDownloadButton = (...args) => loadStaticWebUi().then((m) => m.mountStaticWebClientDownloadButton(...args));
 
 // ==================== Persistent UI Preferences (Remembers Every Toggle/Filter/Player Choice) ====================
 
@@ -1049,7 +876,7 @@ function bindHorizontalWheelSupport() {
 // ==================== Native Windows Desktop Bridge (PersonalCinema.exe via WebView2 IPC) ====================
 
 function isWindowsDesktop() {
-  return Boolean(window.__CINEMA_DESKTOP__ && window.ipc && typeof window.ipc.postMessage === 'function');
+  return isDesktopHost();
 }
 
 function isPlayerWindow() {
@@ -1060,13 +887,7 @@ function isPlayerWindow() {
 }
 
 function desktopIpc(cmd, data = {}) {
-  if (!isWindowsDesktop()) return false;
-  try {
-    window.ipc.postMessage(JSON.stringify({ cmd, ...data }));
-    return true;
-  } catch {
-    return false;
-  }
+  return bridgeDesktopIpc(cmd, data);
 }
 
 function initWindowsDesktopBridge() {
@@ -15650,6 +15471,11 @@ async function loadActiveStream(
   }
   syncDecodeRouteUi();
 
+  if (isHls && !forceNativeVideoEl && !window.Hls) {
+    await ensureHlsLoaded();
+    if (!currentPlayback(myLoadId)) return;
+  }
+
   const rawPreviewProxy = proxyUrl;
   let authorizedClean = null;
   if (!forceRaw && hlsCleanScope && hlsCleanScope === ownedHlsConsentScope(stream) && isHls && !forceNativeVideoEl
@@ -17291,285 +17117,6 @@ function resolveCastStreamContext(item) {
   };
 }
 
-// Pure-JS Offline ISO/IEC 18004 Byte-Mode QR Code SVG Encoder (Versions 1-10, ECC Level L, up to 271 UTF-8 bytes)
-const QR_V_SPEC = [
-  null,
-  { total: 19, ec: 7, g1: [1, 19], g2: [0, 0], align: [] },
-  { total: 34, ec: 10, g1: [1, 34], g2: [0, 0], align: [6, 18] },
-  { total: 55, ec: 15, g1: [1, 55], g2: [0, 0], align: [6, 22] },
-  { total: 80, ec: 20, g1: [1, 80], g2: [0, 0], align: [6, 26] },
-  { total: 108, ec: 26, g1: [1, 108], g2: [0, 0], align: [6, 30] },
-  { total: 136, ec: 18, g1: [2, 68], g2: [0, 0], align: [6, 34] },
-  { total: 156, ec: 20, g1: [2, 78], g2: [0, 0], align: [6, 22, 38] },
-  { total: 194, ec: 24, g1: [2, 97], g2: [0, 0], align: [6, 24, 42] },
-  { total: 232, ec: 30, g1: [2, 116], g2: [0, 0], align: [6, 26, 46] },
-  { total: 274, ec: 18, g1: [2, 68], g2: [2, 69], align: [6, 28, 50] },
-];
-
-function buildQrMatrix(text) {
-  const bytes = new TextEncoder().encode(String(text || ''));
-  let ver = 0;
-  for (let v = 1; v < QR_V_SPEC.length; v++) {
-    const ccBits = v >= 10 ? 16 : 8;
-    const capBytes = Math.floor((QR_V_SPEC[v].total * 8 - 4 - ccBits) / 8);
-    if (bytes.length <= capBytes) { ver = v; break; }
-  }
-  if (!ver) return null;
-  const spec = QR_V_SPEC[ver];
-
-  // GF(256) tables with primitive polynomial 0x11d
-  const exp = new Uint8Array(512);
-  const log = new Uint8Array(256);
-  for (let x = 1, i = 0; i < 255; i++) {
-    exp[i] = x;
-    log[x] = i;
-    x <<= 1;
-    if (x & 0x100) x ^= 0x11d;
-  }
-  for (let i = 255; i < 512; i++) exp[i] = exp[i - 255];
-  const gfMul = (a, b) => (a === 0 || b === 0 ? 0 : exp[log[a] + log[b]]);
-
-  // Build Reed-Solomon generator polynomial of degree spec.ec
-  let gen = [1];
-  for (let i = 0; i < spec.ec; i++) {
-    const next = new Array(gen.length + 1).fill(0);
-    const root = exp[i];
-    for (let j = 0; j < gen.length; j++) {
-      next[j] ^= gen[j];
-      next[j + 1] ^= gfMul(gen[j], root);
-    }
-    gen = next;
-  }
-  const rsRemainder = (data) => {
-    const rem = new Uint8Array(spec.ec);
-    for (let i = 0; i < data.length; i++) {
-      const factor = data[i] ^ rem[0];
-      rem.copyWithin(0, 1);
-      rem[spec.ec - 1] = 0;
-      if (factor !== 0) {
-        for (let j = 0; j < spec.ec; j++) rem[j] ^= gfMul(gen[j + 1], factor);
-      }
-    }
-    return rem;
-  };
-
-  // Encode byte-mode bitstream
-  const bits = [];
-  const pushBits = (val, len) => {
-    for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1);
-  };
-  pushBits(0b0100, 4); // Byte mode
-  pushBits(bytes.length, ver >= 10 ? 16 : 8);
-  for (let i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
-  const maxBits = spec.total * 8;
-  pushBits(0, Math.min(4, maxBits - bits.length));
-  while (bits.length % 8 !== 0) bits.push(0);
-  const codewords = [];
-  for (let i = 0; i < bits.length; i += 8) {
-    let b = 0;
-    for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
-    codewords.push(b);
-  }
-  for (let pad = 0; codewords.length < spec.total; pad++) {
-    codewords.push(pad % 2 === 0 ? 0xec : 0x11);
-  }
-
-  // Split into RS blocks & interleave
-  const dataBlocks = [];
-  const ecBlocks = [];
-  let offset = 0;
-  for (const [count, len] of [spec.g1, spec.g2]) {
-    for (let i = 0; i < count; i++) {
-      const blk = codewords.slice(offset, offset + len);
-      offset += len;
-      dataBlocks.push(blk);
-      ecBlocks.push(rsRemainder(blk));
-    }
-  }
-  const finalBytes = [];
-  const maxDataLen = Math.max(...dataBlocks.map((b) => b.length));
-  for (let i = 0; i < maxDataLen; i++) {
-    for (const blk of dataBlocks) if (i < blk.length) finalBytes.push(blk[i]);
-  }
-  for (let i = 0; i < spec.ec; i++) {
-    for (const ec of ecBlocks) finalBytes.push(ec[i]);
-  }
-
-  const size = ver * 4 + 17;
-  const mod = Array.from({ length: size }, () => new Uint8Array(size));
-  const isFunc = Array.from({ length: size }, () => new Uint8Array(size));
-  const setFunc = (r, c, dark) => {
-    if (r < 0 || c < 0 || r >= size || c >= size) return;
-    mod[r][c] = dark ? 1 : 0;
-    isFunc[r][c] = 1;
-  };
-
-  // Finder patterns + separators
-  const drawFinder = (r0, c0) => {
-    for (let dr = -1; dr <= 7; dr++) {
-      for (let dc = -1; dc <= 7; dc++) {
-        const dark =
-          dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6 &&
-          (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
-        setFunc(r0 + dr, c0 + dc, dark);
-      }
-    }
-  };
-  drawFinder(0, 0);
-  drawFinder(0, size - 7);
-  drawFinder(size - 7, 0);
-
-  // Alignment patterns
-  const align = spec.align;
-  for (let i = 0; i < align.length; i++) {
-    for (let j = 0; j < align.length; j++) {
-      if ((i === 0 && j === 0) || (i === 0 && j === align.length - 1) || (i === align.length - 1 && j === 0)) continue;
-      const cr = align[i], cc = align[j];
-      for (let dr = -2; dr <= 2; dr++) {
-        for (let dc = -2; dc <= 2; dc++) {
-          setFunc(cr + dr, cc + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
-        }
-      }
-    }
-  }
-
-  // Timing patterns
-  for (let i = 8; i < size - 8; i++) {
-    if (!isFunc[6][i]) setFunc(6, i, i % 2 === 0);
-    if (!isFunc[i][6]) setFunc(i, 6, i % 2 === 0);
-  }
-
-  // Reserve format info + dark module
-  for (let i = 0; i <= 8; i++) {
-    if (!isFunc[8][i]) setFunc(8, i, false);
-    if (!isFunc[i][8]) setFunc(i, 8, false);
-  }
-  for (let i = size - 8; i < size; i++) {
-    setFunc(8, i, false);
-    setFunc(i, 8, false);
-  }
-  setFunc(size - 8, 8, true);
-
-  // Version info for V7..V10
-  if (ver >= 7) {
-    let rem = ver;
-    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
-    const vBits = (ver << 12) | rem;
-    for (let i = 0; i < 18; i++) {
-      const dark = ((vBits >>> i) & 1) === 1;
-      const a = size - 11 + (i % 3);
-      const b = Math.floor(i / 3);
-      setFunc(a, b, dark);
-      setFunc(b, a, dark);
-    }
-  }
-
-  // Place data & EC bits in zigzag order
-  let bitIdx = 0;
-  const totalBits = finalBytes.length * 8;
-  for (let right = size - 1; right >= 1; right -= 2) {
-    if (right === 6) right = 5;
-    const upward = ((right + 1) & 2) === 0;
-    for (let vert = 0; vert < size; vert++) {
-      const r = upward ? size - 1 - vert : vert;
-      for (let j = 0; j < 2; j++) {
-        const c = right - j;
-        if (!isFunc[r][c]) {
-          let dark = false;
-          if (bitIdx < totalBits) {
-            dark = ((finalBytes[bitIdx >>> 3] >>> (7 - (bitIdx & 7))) & 1) === 1;
-            bitIdx++;
-          }
-          mod[r][c] = dark ? 1 : 0;
-        }
-      }
-    }
-  }
-
-  const maskFn = [
-    (r, c) => (r + c) % 2 === 0,
-    (r) => r % 2 === 0,
-    (_, c) => c % 3 === 0,
-    (r, c) => (r + c) % 3 === 0,
-    (r, c) => (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0,
-    (r, c) => ((r * c) % 2) + ((r * c) % 3) === 0,
-    (r, c) => (((r * c) % 2) + ((r * c) % 3)) % 2 === 0,
-    (r, c) => (((r + c) % 2) + ((r * c) % 3)) % 2 === 0,
-  ];
-  const applyFormat = (grid, maskId) => {
-    const data5 = (0b01 << 3) | maskId; // ECC Level L = 01
-    let rem = data5;
-    for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
-    const fmt = ((data5 << 10) | rem) ^ 0x5412;
-    const bit = (k) => (fmt >>> k) & 1;
-    for (let i = 0; i <= 5; i++) grid[i][8] = bit(i);
-    grid[7][8] = bit(6);
-    grid[8][8] = bit(7);
-    grid[8][7] = bit(8);
-    for (let i = 9; i < 15; i++) grid[8][14 - i] = bit(i);
-    for (let i = 0; i < 8; i++) grid[8][size - 1 - i] = bit(i);
-    for (let i = 8; i < 15; i++) grid[size - 15 + i][8] = bit(i);
-  };
-  const penaltyOf = (grid) => {
-    let score = 0;
-    for (let r = 0; r < size; r++) {
-      let run = 1;
-      for (let c = 1; c < size; c++) {
-        if (grid[r][c] === grid[r][c - 1]) { run++; if (run === 5) score += 3; else if (run > 5) score += 1; }
-        else run = 1;
-      }
-    }
-    for (let c = 0; c < size; c++) {
-      let run = 1;
-      for (let r = 1; r < size; r++) {
-        if (grid[r][c] === grid[r - 1][c]) { run++; if (run === 5) score += 3; else if (run > 5) score += 1; }
-        else run = 1;
-      }
-    }
-    for (let r = 0; r < size - 1; r++) {
-      for (let c = 0; c < size - 1; c++) {
-        const v = grid[r][c];
-        if (v === grid[r][c + 1] && v === grid[r + 1][c] && v === grid[r + 1][c + 1]) score += 3;
-      }
-    }
-    let dark = 0;
-    for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) dark += grid[r][c];
-    score += Math.floor(Math.abs(dark * 20 - size * size * 10) / (size * size)) * 10;
-    return score;
-  };
-
-  let bestGrid = null;
-  let bestScore = Infinity;
-  for (let m = 0; m < 8; m++) {
-    const g = mod.map((row) => Uint8Array.from(row));
-    const fn = maskFn[m];
-    for (let r = 0; r < size; r++) {
-      for (let c = 0; c < size; c++) {
-        if (!isFunc[r][c] && fn(r, c)) g[r][c] ^= 1;
-      }
-    }
-    applyFormat(g, m);
-    const s = penaltyOf(g);
-    if (s < bestScore) { bestScore = s; bestGrid = g; }
-  }
-  return bestGrid;
-}
-
-function renderQrCodeSvg(text) {
-  const matrix = buildQrMatrix(text);
-  if (!matrix) return '';
-  const n = matrix.length;
-  const quiet = 4;
-  const vb = n + quiet * 2;
-  let d = '';
-  for (let r = 0; r < n; r++) {
-    for (let c = 0; c < n; c++) {
-      if (matrix[r][c]) d += `M${c + quiet},${r + quiet}h1v1h-1z`;
-    }
-  }
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${vb} ${vb}" shape-rendering="crispEdges" role="img" aria-label="扫码观看二维码"><rect width="${vb}" height="${vb}" fill="#ffffff"/><path d="${d}" fill="#0a0a0a"/></svg>`;
-}
-
 let _castLastItem = null;
 let _castSelectedLanIp = '';
 let _castScanSeq = 0;
@@ -17879,6 +17426,7 @@ async function openCastModal(item) {
           const urlEl = $('#castLanUrlText', body);
           if (urlEl) urlEl.textContent = url;
           if (qrBox) {
+            const { renderQrCodeSvg } = await import('./qr-code-svg.js');
             const svg = renderQrCodeSvg(url);
             qrBox.innerHTML = svg || '<span style="font-size:11px;color:#333">链接过长</span>';
           }
@@ -19477,6 +19025,7 @@ function bindPlayerControls() {
     // Strict custom-owner timeline path when explicitly opted-in; otherwise standard VOD HLS ad-segment filter (with 12% fuse).
     const scope = ownedHlsConsentScope();
     const consent = $('#purifyHlsAuthorizedCurrent');
+    if (scope && consent?.checked && !window.Hls) await ensureHlsLoaded();
     if (scope && consent?.checked && canUseAuthorizedHlsTimeline() && (state.player.enhancement.purify?.watermark_mode || 'off') === 'off') {
       consent.checked = false;
       e.target.checked = false;
@@ -21019,204 +20568,8 @@ function bindGlobalEvents() {
   });
 }
 
-// ==================== App-Wide Native Right-Click Block + Custom Apple Input Context Menu ====================
-
-let activeCtxInput = null;
-
-function isEditableInputTarget(el) {
-  if (!el || el.disabled || el.readOnly) return false;
-  if (el.isContentEditable) return true;
-  if (el.tagName === 'TEXTAREA') return true;
-  if (el.tagName === 'INPUT') {
-    const t = (el.type || 'text').toLowerCase();
-    return ['text', 'search', 'url', 'email', 'password', 'tel', 'number'].includes(t);
-  }
-  return false;
-}
-
-function closeCustomContextMenu() {
-  const menu = $('#cinemaContextMenu');
-  if (!menu) return;
-  menu.classList.remove('is-open');
-  activeCtxInput = null;
-}
-
-function openCustomContextMenu(inputEl, clientX, clientY) {
-  const menu = $('#cinemaContextMenu');
-  if (!menu || !inputEl) return;
-  activeCtxInput = inputEl;
-
-  const isPwd = inputEl.tagName === 'INPUT' && (inputEl.type || '').toLowerCase() === 'password';
-  const start = typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : 0;
-  const end = typeof inputEl.selectionEnd === 'number' ? inputEl.selectionEnd : 0;
-  const hasSelection = !isPwd && end > start;
-  const hasValue = String(inputEl.value ?? '').length > 0;
-  const isSearchInput = inputEl.id === 'searchInput';
-
-  const setDisabled = (action, disabled) => {
-    const btn = menu.querySelector(`[data-ctx-action="${action}"]`);
-    if (btn) btn.disabled = Boolean(disabled);
-  };
-  setDisabled('cut', !hasSelection);
-  setDisabled('copy', !hasSelection);
-  setDisabled('paste', false);
-  setDisabled('select-all', !hasValue);
-  setDisabled('clear', !hasValue);
-
-  $$('.ctx-search-only', menu).forEach((el) => {
-    el.classList.toggle('hidden', !isSearchInput || !hasValue);
-  });
-
-  // Measure and clamp strictly within viewport bounds
-  menu.style.left = '0px';
-  menu.style.top = '0px';
-  menu.classList.add('is-open');
-  const rect = menu.getBoundingClientRect();
-  const pad = 10;
-  const x = Math.max(pad, Math.min(window.innerWidth - rect.width - pad, clientX));
-  const y = Math.max(pad, Math.min(window.innerHeight - rect.height - pad, clientY));
-  menu.style.left = `${Math.round(x)}px`;
-  menu.style.top = `${Math.round(y)}px`;
-}
-
-function dispatchInputChange(el) {
-  el.dispatchEvent(new Event('input', { bubbles: true }));
-  el.dispatchEvent(new Event('change', { bubbles: true }));
-}
-
-async function runCustomContextAction(action) {
-  const el = activeCtxInput;
-  closeCustomContextMenu();
-  if (!el) return;
-  el.focus();
-
-  const val = String(el.value ?? '');
-  const start = typeof el.selectionStart === 'number' ? el.selectionStart : val.length;
-  const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : val.length;
-  const selected = val.slice(start, end);
-
-  if (action === 'copy') {
-    if (!selected) return;
-    try {
-      await navigator.clipboard.writeText(selected);
-    } catch {
-      document.execCommand?.('copy');
-    }
-    showToast('已复制到剪贴板', 1200);
-    return;
-  }
-
-  if (action === 'cut') {
-    if (!selected) return;
-    try {
-      await navigator.clipboard.writeText(selected);
-    } catch {
-      document.execCommand?.('copy');
-    }
-    if (typeof el.setRangeText === 'function') {
-      el.setRangeText('', start, end, 'end');
-    } else {
-      el.value = val.slice(0, start) + val.slice(end);
-    }
-    dispatchInputChange(el);
-    showToast('已剪切', 1100);
-    return;
-  }
-
-  if (action === 'paste') {
-    let text = '';
-    try {
-      text = await navigator.clipboard.readText();
-    } catch {
-      const ok = document.execCommand?.('paste');
-      if (!ok) showToast('浏览器限制读取剪贴板，请直接按 Ctrl+V 粘贴', 1800);
-      return;
-    }
-    if (typeof text === 'string') {
-      if (typeof el.setRangeText === 'function') {
-        el.setRangeText(text, start, end, 'end');
-      } else {
-        el.value = val.slice(0, start) + text + val.slice(end);
-      }
-      dispatchInputChange(el);
-    }
-    return;
-  }
-
-  if (action === 'select-all') {
-    el.select?.();
-    return;
-  }
-
-  if (action === 'clear') {
-    el.value = '';
-    dispatchInputChange(el);
-    return;
-  }
-
-  if (action === 'search-now') {
-    const q = String(el.value ?? '').trim();
-    if (q) expandSearchIsland(q,true);
-  }
-}
-
 function bindCustomContextMenu() {
-  const menu = $('#cinemaContextMenu');
-
-  // Capture-phase app-wide block: native browser context menu NEVER opens anywhere (Home, Detail, Settings, Player!)
-  document.addEventListener(
-    'contextmenu',
-    (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-
-      const editable = e.target?.closest?.('input, textarea, [contenteditable="true"]');
-      if (editable && isEditableInputTarget(editable)) {
-        editable.focus();
-        openCustomContextMenu(editable, e.clientX, e.clientY);
-      } else {
-        closeCustomContextMenu();
-      }
-    },
-    true
-  );
-
-  // Prevent menu button mousedown from stealing focus/selection from the text input!
-  menu?.addEventListener('mousedown', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-  });
-
-  menu?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    const btn = e.target.closest('[data-ctx-action]');
-    if (!btn || btn.disabled) return;
-    runCustomContextAction(btn.dataset.ctxAction);
-  });
-
-  document.addEventListener(
-    'pointerdown',
-    (e) => {
-      if (menu?.classList.contains('is-open') && !e.target.closest('#cinemaContextMenu')) {
-        closeCustomContextMenu();
-      }
-    },
-    true
-  );
-  window.addEventListener('blur', closeCustomContextMenu);
-  window.addEventListener('resize', closeCustomContextMenu, { passive: true });
-  window.addEventListener('scroll', closeCustomContextMenu, { passive: true, capture: true });
-  document.addEventListener(
-    'keydown',
-    (e) => {
-      if (e.key === 'Escape' && menu?.classList.contains('is-open')) {
-        e.preventDefault();
-        e.stopPropagation();
-        closeCustomContextMenu();
-      }
-    },
-    true
-  );
+  mountCustomContextMenu({ $, $$, showToast, expandSearchIsland });
 }
 
 // ==================== Data Fetching & Bootstrap ====================
@@ -22003,6 +21356,7 @@ function initAccordionDetails() {
 async function init() {
   initWindowsDesktopBridge();
   initPlatformBridge();
+  if (isStaticWebRuntime()) await loadStaticWebUi();
   initMagneticCapsuleTooltips();
   initAccordionDetails();
   const earlyAiStatusPromise = fetchAiStatus();
@@ -22093,7 +21447,9 @@ async function init() {
 
   const settingsP = loadPersistedSettings();
   const userStateP = loadPersistedUserState();
-  const hubP = fetchHubState(apiGet);
+  const hubP = Promise.resolve();
+  const warmHub = () => fetchHubState(apiGet).catch(() => {});
+  if (typeof requestIdleCallback === 'function') requestIdleCallback(warmHub, { timeout: 2500 }); else setTimeout(warmHub, 400);
   const vodsP = fetchVodSources();
   const libraryP = fetchLibraryData();
   Promise.allSettled([settingsP, userStateP, hubP, vodsP, libraryP]).then(() => maybeAutoStartOnboardingGuide());

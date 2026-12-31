@@ -9,11 +9,11 @@
   "esign_source_cn_url": "https://bireo.github.io/Biro/esign-source-cn.json",
   "altstore_source_url": "https://bireo.github.io/Biro/altstore-source.json",
   "notes": [
-    "全网源重排与极速起播",
-    "AI 短剧解码与去重修复",
-    "HDR / 音效 / TensorRT 修复",
-    "Android 原生液态玻璃 Dock",
-    "国内加速下载与全能签源"
+    "修复 Windows 桌面端外部跳转链接失效（网盘/更新/官方源）",
+    "统一三端 Host Bridge v2 桥接与前端冷启动懒加载（hls.js / hub-ui）",
+    "SQLite WAL 4 路读写分离连接池 + 96MB 自适应流式预读",
+    "mpv IPC SSE 增量推送替代轮询、WebGL2 RGBA16F 与弹幕离屏位图缓存",
+    "打通 TensorRT 引擎缓存并拆解后端巨石模块与并发镜像探测"
   ],
   "mirrors": [
     {

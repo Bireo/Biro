@@ -131,9 +131,14 @@ if clip is not None:
     sr = None
     if pref in ('tensorrt', 'trt') and _TRT_ID_TEXT.isdigit() and has_trt and hasattr(vsmlrt.Backend, 'TRT'):
         try:
-            os.makedirs(_PACK_DIR + '/trt_cache', exist_ok=True)
+            _trt_cache = os.environ.get('BIRO_TRT_CACHE_DIR', '').strip() or (_PACK_DIR + '/trt_cache')
+            os.makedirs(_trt_cache, exist_ok=True)
+            _trt_kw = {'fp16': fp16, 'device_id': int(_TRT_ID_TEXT), 'num_streams': 1, 'use_cuda_graph': True}
+            import inspect
+            if 'engine_folder' in inspect.signature(vsmlrt.Backend.TRT).parameters:
+                _trt_kw['engine_folder'] = _trt_cache
             sr = vsmlrt.inference(rgb, network_path=MODEL_PATH, overlap=ov, tilesize=tiles,
-                backend=vsmlrt.Backend.TRT(fp16=fp16, device_id=int(_TRT_ID_TEXT), num_streams=1, use_cuda_graph=True))
+                backend=vsmlrt.Backend.TRT(**_trt_kw))
         except Exception:
             sr = None
     if sr is None:

@@ -947,10 +947,15 @@ export class WebCodecsPlayer {
     const v = info.videoTrack;
     if (!v?.codec) { this._fail(new Error('fMP4 stream contains no supported video track'), gen); return false; }
     let vc = { codec: v.codec, codedWidth: v.width || undefined, codedHeight: v.height || undefined,
-      hardwareAcceleration: 'prefer-hardware' };
+      hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true };
     if (v.description?.byteLength) vc.description = v.description;
     let support = await VideoDecoder.isConfigSupported(vc);
     if (!this._isCurrent(gen)) return false;
+    if (!support?.supported) {
+      delete vc.optimizeForLatency;
+      support = await VideoDecoder.isConfigSupported(vc);
+      if (!this._isCurrent(gen)) return false;
+    }
     if (!support?.supported) {
       // Preserve compatibility when the preferred configuration is unavailable;
       // no-preference is still a real supported configuration, never a proof of CPU/GPU.

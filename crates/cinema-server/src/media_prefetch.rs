@@ -25,8 +25,12 @@ const CLOUD_CDN_LOOKAHEAD_CHUNKS: u64 = 1;
 pub const MAX_CONCURRENT_FETCHES: usize = 4;
 /// Reduced per-session concurrency for rate-limited cloud CDNs.
 const CLOUD_CDN_MAX_CONCURRENT_FETCHES: usize = 2;
-/// Global cached chunk cap across all sessions (24 × 2 MiB = 48 MiB).
-pub const MAX_CACHED_CHUNKS: usize = 24;
+/// Global cached chunk cap across all sessions (48 × 2 MiB = 96 MiB).
+pub const MAX_CACHED_CHUNKS: usize = 48;
+/// Peak adaptive lookahead depth on sustained sequential strong-ETag playback (12 MiB).
+const MAX_ADAPTIVE_LOOKAHEAD_CHUNKS: u64 = 6;
+/// Minimum interval between full-map idle sweeps (individual entries still expire in O(1) on access).
+const EVICT_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Only engage multi-thread chunked prefetch for Range-capable files >= 16 MiB.
 const MIN_PREFETCH_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -61,6 +65,7 @@ struct CachedChunk {
 struct ChunkLruCache {
     entries: HashMap<(String, u64), CachedChunk>,
     seq: u64,
+    last_evict: Instant,
 }
 
 impl ChunkLruCache {
@@ -68,6 +73,7 @@ impl ChunkLruCache {
         Self {
             entries: HashMap::new(),
             seq: 0,
+            last_evict: Instant::now(),
         }
     }
 
@@ -77,6 +83,10 @@ impl ChunkLruCache {
     }
 
     fn evict_idle(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_evict) < EVICT_SWEEP_INTERVAL {
+            return;
+        }
+        self.last_evict = now;
         self.entries
             .retain(|_, v| now.saturating_duration_since(v.last_access) <= CHUNK_IDLE_TTL);
     }
@@ -85,13 +95,19 @@ impl ChunkLruCache {
         let now = Instant::now();
         self.evict_idle(now);
         let key = (token.to_string(), chunk_idx);
-        if self.entries.contains_key(&key) {
+        let is_fresh = self
+            .entries
+            .get(&key)
+            .is_some_and(|e| now.saturating_duration_since(e.last_access) <= CHUNK_IDLE_TTL);
+        if is_fresh {
             let seq = self.next_seq();
             if let Some(entry) = self.entries.get_mut(&key) {
                 entry.last_access = now;
                 entry.access_seq = seq;
                 return Some(entry.data.clone());
             }
+        } else {
+            self.entries.remove(&key);
         }
         None
     }
@@ -99,7 +115,32 @@ impl ChunkLruCache {
     fn contains_fresh(&mut self, token: &str, chunk_idx: u64) -> bool {
         let now = Instant::now();
         self.evict_idle(now);
-        self.entries.contains_key(&(token.to_string(), chunk_idx))
+        let key = (token.to_string(), chunk_idx);
+        match self.entries.get(&key) {
+            Some(entry) if now.saturating_duration_since(entry.last_access) <= CHUNK_IDLE_TTL => true,
+            Some(_) => {
+                self.entries.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn missing_in_range(&mut self, token: &str, start_idx: u64, end_idx: u64) -> Vec<u64> {
+        let now = Instant::now();
+        self.evict_idle(now);
+        let mut missing = Vec::with_capacity((end_idx.saturating_sub(start_idx) + 1) as usize);
+        for idx in start_idx..=end_idx {
+            let key = (token.to_string(), idx);
+            let fresh = self
+                .entries
+                .get(&key)
+                .is_some_and(|e| now.saturating_duration_since(e.last_access) <= CHUNK_IDLE_TTL);
+            if !fresh {
+                missing.push(idx);
+            }
+        }
+        missing
     }
 
     fn insert(&mut self, token: String, chunk_idx: u64, data: Bytes) {
@@ -921,7 +962,19 @@ impl PrefetchInner {
         let lookahead = if is_rate_limited_cloud_cdn(url) {
             CLOUD_CDN_LOOKAHEAD_CHUNKS
         } else {
-            LOOKAHEAD_CHUNKS
+            // Adaptive Rclone-VFS-style lookahead ramp: start lean for fast TTFF,
+            // expand up to 6 chunks (12 MiB) once sequential hits prove sustained playback.
+            let seq_hits = self
+                .stats
+                .lock()
+                .ok()
+                .and_then(|map| map.get(token).map(|s| s.cache_hits))
+                .unwrap_or(0);
+            if seq_hits >= 4 {
+                MAX_ADAPTIVE_LOOKAHEAD_CHUNKS
+            } else {
+                LOOKAHEAD_CHUNKS
+            }
         };
         let start_idx = current_chunk_idx.saturating_add(1);
         let end_idx = current_chunk_idx
@@ -930,15 +983,12 @@ impl PrefetchInner {
         if start_idx > end_idx {
             return;
         }
-        for next_idx in start_idx..=end_idx {
-            let already_cached = self
-                .chunk_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_fresh(token, next_idx);
-            if already_cached {
-                continue;
-            }
+        let missing = self
+            .chunk_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .missing_in_range(token, start_idx, end_idx);
+        for next_idx in missing {
             if let ClaimOutcome::Leader(tx, _rx) = self.claim_or_join_inflight(token, next_idx) {
                 self.spawn_chunk_fetch_task(
                     token.to_string(),

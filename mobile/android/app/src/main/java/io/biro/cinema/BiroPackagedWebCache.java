@@ -26,19 +26,19 @@ final class BiroPackagedWebCache {
     // the bundled HLS script). Keep in sync with the source dependency test;
     // excluding one hard import can leave an apparently valid but black UI.
     private static final String[] REQUIRED = {
-        "index.html", "app.js", "styles.css",
+        "index.html", "app.js", "app-constants.js", "styles.css",
         "mobile.css", "mobile-ui.js", "platform-runtime.js",
         "search-suggest-ui.js", "search-suggest-ui.css", "migration-ui.js",
         "onboarding-guide-ui.js", "onboarding-guide-ui.css",
         "updater-ui.js", "player-webgl.js", "ai-short-drama-ui.js",
-        "authorized-hls-time-map.js", "decode-arbiter.js", "gpu-frame-scheduler.js",
-        "hub-ui.css", "hub-ui.js", "migration-controller.js",
+        "authorized-hls-time-map.js", "context-menu-ui.js", "decode-arbiter.js", "gpu-frame-scheduler.js",
+        "host-bridge.js", "hub-ui.css", "hub-ui.js", "migration-controller.js",
         "playback-session.js", "player-advanced-mode-contract.js", "player-aspect.js",
         "player-audio.js", "player-danmaku.js", "player-episode-groups.js",
         "player-extras.js", "player-loading-ui.js", "player-neural-sr.js",
         "player-purify-compat-route.js",
         "player-runtime-ui.css", "player-runtime-ui.js", "player-webcodecs.js",
-        "search-suggest-index.js", "source-evidence-ui.js", "vendor/hls.min.js",
+        "qr-code-svg.js", "search-suggest-index.js", "source-evidence-ui.js", "vendor/hls.min.js",
         "web-static-api.js"
     };
 

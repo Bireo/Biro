@@ -1146,8 +1146,14 @@ function renderHubSheetBody(kind, ctx) {
         return;
       }
       if (event.type !== 'click' || event.button !== 0 ||
-          event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
-          window.__CINEMA_DESKTOP__ === true) return;
+          event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      if (window.__CINEMA_DESKTOP__ === true && typeof window.ipc?.postMessage === 'function') {
+        event.preventDefault();
+        event.stopPropagation();
+        showToast(`正在默认浏览器打开 ${driveName} 登录页…`);
+        openExternalLink(url.href);
+        return;
+      }
       const native = window.__BIRO_NATIVE__;
       const hasNativeOpen = typeof native?.openExternalUrl === 'function';
       const mobile = hasNativeOpen || navigator.userAgentData?.mobile === true ||

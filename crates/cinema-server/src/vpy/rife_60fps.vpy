@@ -40,8 +40,13 @@ def _pick_backend():
     pref = os.environ.get('BIRO_VS_BACKEND', 'auto').strip().lower()
     has_trt = os.path.isfile(_PACK_DIR + '/vapoursynth/vs-plugins/vstrt.dll')
     if pref in ('tensorrt', 'trt') and _TRT_ID_TEXT.isdigit() and has_trt and hasattr(vsmlrt.Backend, 'TRT'):
-        os.makedirs(_PACK_DIR + '/trt_cache', exist_ok=True)
-        return vsmlrt.Backend.TRT(fp16=True, device_id=int(_TRT_ID_TEXT), num_streams=1, use_cuda_graph=True, output_format=0)
+        _trt_cache = os.environ.get('BIRO_TRT_CACHE_DIR', '').strip() or (_PACK_DIR + '/trt_cache')
+        os.makedirs(_trt_cache, exist_ok=True)
+        _trt_kw = {'fp16': True, 'device_id': int(_TRT_ID_TEXT), 'num_streams': 1, 'use_cuda_graph': True, 'output_format': 0}
+        import inspect
+        if 'engine_folder' in inspect.signature(vsmlrt.Backend.TRT).parameters:
+            _trt_kw['engine_folder'] = _trt_cache
+        return vsmlrt.Backend.TRT(**_trt_kw)
     return vsmlrt.Backend.ORT_DML(fp16=True, device_id=_DML_ID, num_streams=1)
 clip = globals().get('video_in')
 if clip is not None:

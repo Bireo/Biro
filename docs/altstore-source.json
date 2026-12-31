@@ -15,11 +15,11 @@
       "tintColor": "#0A84FF",
       "versions": [
         {
-          "version": "1.0.18",
+          "version": "1.0.19",
           "date": "2026-12-31",
-          "localizedDescription": "• 修复 Windows 桌面端外部跳转链接失效（网盘/更新/官方源）\n• 统一三端 Host Bridge v2 桥接与前端冷启动懒加载（hls.js / hub-ui）\n• SQLite WAL 4 路读写分离连接池 + 96MB 自适应流式预读\n• mpv IPC SSE 增量推送替代轮询、WebGL2 RGBA16F 与弹幕离屏位图缓存\n• 打通 TensorRT 引擎缓存并拆解后端巨石模块与并发镜像探测",
-          "downloadURL": "https://github.com/Bireo/Biro/releases/download/v1.0.18/Biro-iOS-1.0.18.ipa",
-          "size": 6989920
+          "localizedDescription": "• 全链路修复 4K 网盘源接入：支持 PanSou Bearer Token 鉴权、多格式解析、受控验活防误杀与独立 /api/detail/hub 异步补全\n• 修复夸克/UC/百度/阿里云盘/OpenList 跨子域 302 鉴权与 Clash TUN Fake-IP DoH 回退，消除 4K 线路不显示或 502/403\n• 重构 AirPlay / DLNA / 局域网接力投屏内核：支持 HLS 绝对 URL 重写、伪装图片分片剥离、公网直连与代理自动分流及无线投屏防断流保护\n• 新增 iOS 原生 Bonjour AirPlay 扫描与 AVRoutePickerView 视频路由拉起，补齐 UDP 45888 接力发现应答与投屏诊断\n• 打通 4K 网盘/OpenList 授权令牌与局域网投屏代理链路，确保开启系统代理或投屏 4K 网盘流时稳定播放",
+          "downloadURL": "https://github.com/Bireo/Biro/releases/download/v1.0.19/Biro-iOS-1.0.19.ipa",
+          "size": 7046023
         }
       ]
     }

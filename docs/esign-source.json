@@ -8,31 +8,31 @@
       "name": "Biro",
       "bundleIdentifier": "io.biro.cinema",
       "developerName": "Biro Team",
-      "version": "1.0.17",
-      "versionDate": "2026-12-30",
-      "versionDescription": "• 全网源重排与极速起播\n• AI 短剧解码与去重修复\n• HDR / 音效 / TensorRT 修复\n• Android 原生液态玻璃 Dock\n• 国内加速下载与全能签源",
+      "version": "1.0.18",
+      "versionDate": "2026-12-31",
+      "versionDescription": "• 修复 Windows 桌面端外部跳转链接失效（网盘/更新/官方源）\n• 统一三端 Host Bridge v2 桥接与前端冷启动懒加载（hls.js / hub-ui）\n• SQLite WAL 4 路读写分离连接池 + 96MB 自适应流式预读\n• mpv IPC SSE 增量推送替代轮询、WebGL2 RGBA16F 与弹幕离屏位图缓存\n• 打通 TensorRT 引擎缓存并拆解后端巨石模块与并发镜像探测",
       "iconURL": "https://bireo.github.io/Biro/assets/biro-app-icon.png",
       "localizedDescription": "Biro 是多源聚合与 4K 网盘直连影院客户端，支持在线高清多源、AI 短剧、PanSou 4K 网盘免囤片直连与 Emby / Jellyfin 私人片库。",
       "tintColor": "#0A84FF",
       "isLanZouCloud": 0,
-      "size": 6963035,
+      "size": 6989920,
       "type": 1,
-      "downloadURL": "https://github.com/Bireo/Biro/releases/download/v1.0.17/Biro-iOS-1.0.17.ipa"
+      "downloadURL": "https://github.com/Bireo/Biro/releases/download/v1.0.18/Biro-iOS-1.0.18.ipa"
     },
     {
       "name": "Biro (国内加速)",
       "bundleIdentifier": "io.biro.cinema",
       "developerName": "Biro Team",
-      "version": "1.0.17",
-      "versionDate": "2026-12-30",
-      "versionDescription": "• 全网源重排与极速起播\n• AI 短剧解码与去重修复\n• HDR / 音效 / TensorRT 修复\n• Android 原生液态玻璃 Dock\n• 国内加速下载与全能签源",
+      "version": "1.0.18",
+      "versionDate": "2026-12-31",
+      "versionDescription": "• 修复 Windows 桌面端外部跳转链接失效（网盘/更新/官方源）\n• 统一三端 Host Bridge v2 桥接与前端冷启动懒加载（hls.js / hub-ui）\n• SQLite WAL 4 路读写分离连接池 + 96MB 自适应流式预读\n• mpv IPC SSE 增量推送替代轮询、WebGL2 RGBA16F 与弹幕离屏位图缓存\n• 打通 TensorRT 引擎缓存并拆解后端巨石模块与并发镜像探测",
       "iconURL": "https://bireo.github.io/Biro/assets/biro-app-icon.png",
       "localizedDescription": "Biro 是多源聚合与 4K 网盘直连影院客户端，支持在线高清多源、AI 短剧、PanSou 4K 网盘免囤片直连与 Emby / Jellyfin 私人片库。",
       "tintColor": "#0A84FF",
       "isLanZouCloud": 0,
-      "size": 6963035,
+      "size": 6989920,
       "type": 1,
-      "downloadURL": "https://gh-proxy.com/https://github.com/Bireo/Biro/releases/download/v1.0.17/Biro-iOS-1.0.17.ipa"
+      "downloadURL": "https://gh-proxy.com/https://github.com/Bireo/Biro/releases/download/v1.0.18/Biro-iOS-1.0.18.ipa"
     }
   ]
 }

@@ -1,9 +1,9 @@
 {
-  "version": "1.0.19",
-  "tag": "v1.0.19",
-  "released_at": "2026-12-31T10:49:13.000Z",
+  "version": "1.0.20",
+  "tag": "v1.0.20",
+  "released_at": "2026-12-31T20:32:53.000Z",
   "repo": "Bireo/Biro",
-  "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.19",
+  "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.20",
   "web_url": "https://bireo.github.io/Biro/",
   "esign_source_url": "https://bireo.github.io/Biro/esign-source.json",
   "esign_source_cn_url": "https://bireo.github.io/Biro/esign-source-cn.json",
@@ -44,22 +44,22 @@
   ],
   "platforms": {
     "windows": {
-      "filename": "Biro_1.0.19_x64-setup.exe",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.19/Biro_1.0.19_x64-setup.exe",
-      "size": 26823174,
-      "sha256": "9e34ca39dc840b2a0ad42e25fb8af8eadb8209e1310d91d8901aa091c1aabdf9"
+      "filename": "Biro_1.0.20_x64-setup.exe",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.20/Biro_1.0.20_x64-setup.exe",
+      "size": 26842434,
+      "sha256": "230050eed0fee8f1adb5c806930e726166595f9f69e8d06b706b497a9c7c6c21"
     },
     "android": {
-      "filename": "Biro-Android-1.0.19.apk",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.19/Biro-Android-1.0.19.apk",
-      "size": 33469955,
-      "sha256": "394f5009a70b6941beb63b21c8716ce122d8a75de1261327f9113eff428b7e2d"
+      "filename": "Biro-Android-1.0.20.apk",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.20/Biro-Android-1.0.20.apk",
+      "size": 33506819,
+      "sha256": "876c12d2c8a10e78233643f6d7ab300722c907339ea20ca8391e0ad3a38640d2"
     },
     "ios": {
-      "filename": "Biro-iOS-1.0.19.ipa",
-      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.19/Biro-iOS-1.0.19.ipa",
-      "size": 7046023,
-      "sha256": "94c443ce4b90832a67a9082f2a9a339a6d704812e4c6315c97a45e13478212ea"
+      "filename": "Biro-iOS-1.0.20.ipa",
+      "url": "https://github.com/Bireo/Biro/releases/download/v1.0.20/Biro-iOS-1.0.20.ipa",
+      "size": 7074565,
+      "sha256": "02bfb22047ed47710b5271eda2e9c5b90ae5a9db471693c028419881c8ea5b8e"
     }
   }
 }

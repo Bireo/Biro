@@ -510,6 +510,7 @@ async fn start_embedded_server_inner(
         .connect_timeout(Duration::from_secs(6))
         .read_timeout(Duration::from_secs(30))
         .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .pool_max_idle_per_host(64);
     let media_http=media_security::authorized_origin_client(media_builder())
         .build().expect("authorized-origin media streaming client");
@@ -723,10 +724,26 @@ async fn start_embedded_server_inner(
     }
     native_mpv::register_global_controller(state.native_mpv.clone());
 
-    // Start LAN Handoff HTTP receiver automatically.
+    // Start LAN Handoff HTTP receiver + UDP beacon with a friendly platform display name.
+    let handoff_display_name = {
+        let low = effective_device_id.to_ascii_lowercase();
+        if low.contains("ios") || low.contains("iphone") {
+            "Biro iPhone"
+        } else if low.contains("ipad") {
+            "Biro iPad"
+        } else if low.contains("android") {
+            "Biro Android"
+        } else if cfg!(target_os = "windows") {
+            "Biro Windows"
+        } else if cfg!(target_os = "macos") {
+            "Biro Mac"
+        } else {
+            "Biro 影院"
+        }
+    };
     let _ = state
         .core
-        .start_lan_handoff_receiver(SocketAddr::from(([0, 0, 0, 0], 0)), "Personal Cinema Web Host")
+        .start_lan_handoff_receiver(SocketAddr::from(([0, 0, 0, 0], 0)), handoff_display_name)
         .await;
 
     // Background cache janitor: enforces oldest-to-newest quota AND optional scheduled full-cache clearing.
@@ -970,6 +987,10 @@ async fn start_embedded_server_inner(
         .route("/api/updater/download", post(api_updater_download))
         .route("/api/updater/cancel", post(api_updater_cancel))
         .route("/api/updater/install", post(api_updater_install))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            enforce_local_request_boundary,
+        ))
         .with_state(state);
 
     let handle = tokio::spawn(async move {
@@ -978,17 +999,174 @@ async fn start_embedded_server_inner(
     Ok((bound_addr, handle))
 }
 
-// ======================== Static Files ========================
+// ======================== Local Boundary Middleware & Static Files ========================
+
+fn is_allowed_local_host(raw_host: &str, bound_port: u16) -> bool {
+    let trimmed = raw_host.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('@') || trimmed.contains(' ') {
+        return false;
+    }
+    let (host, port_opt) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            let Ok(parsed) = p.parse::<u16>() else { return false; };
+            Some(parsed)
+        } else {
+            return false;
+        };
+        (ipv6, port)
+    } else if let Some((h, p)) = trimmed.rsplit_once(':') {
+        let Ok(parsed) = p.parse::<u16>() else { return false; };
+        (h, Some(parsed))
+    } else {
+        (trimmed.as_str(), None)
+    };
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return false;
+    }
+    if bound_port == 0 {
+        return true;
+    }
+    match port_opt {
+        Some(p) => p == bound_port,
+        None => bound_port == 80,
+    }
+}
+
+fn is_allowed_local_origin(raw_origin: &str, bound_port: u16) -> bool {
+    let Ok(url) = Url::parse(raw_origin.trim()) else {
+        return false;
+    };
+    if url.scheme() != "http"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let host_ok = match url.host() {
+        Some(url::Host::Ipv4(v)) => v.is_loopback(),
+        Some(url::Host::Ipv6(v)) => v.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    if !host_ok {
+        return false;
+    }
+    bound_port == 0 || url.port_or_known_default() == Some(bound_port)
+}
+
+fn local_request_headers_allowed(headers: &HeaderMap, bound_port: u16) -> bool {
+    // 1. Strict Host validation blocks DNS Rebinding against loopback ports.
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if !is_allowed_local_host(host, bound_port) {
+        return false;
+    }
+    // 2. Reject any foreign Origin (cross-site XHR/fetch/form POST/sandboxed null).
+    if let Some(origin_val) = headers.get(header::ORIGIN) {
+        let Ok(origin_str) = origin_val.to_str() else {
+            return false;
+        };
+        if !is_allowed_local_origin(origin_str, bound_port) {
+            return false;
+        }
+    }
+    // 3. Reject cross-site browser requests advertised via Fetch Metadata.
+    if let Some(sfs_val) = headers.get("sec-fetch-site") {
+        let Ok(sfs_str) = sfs_val.to_str() else {
+            return false;
+        };
+        if sfs_str.trim().eq_ignore_ascii_case("cross-site") {
+            return false;
+        }
+    }
+    true
+}
+
+async fn enforce_local_request_boundary(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !local_request_headers_allowed(req.headers(), state.server_port) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut resp = next.run(req).await;
+    // Strip wildcard CORS on loopback server responses so external browser tabs
+    // cannot read local API or proxied media responses cross-origin.
+    if resp
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        == Some("*")
+    {
+        resp.headers_mut().remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+    }
+    resp
+}
 
 async fn serve_index(State(state): State<AppState>) -> Response {
     serve_file(state.web_root.join("index.html")).await
 }
 
-async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -> Response {
-    if path.contains("..") {
-        return StatusCode::FORBIDDEN.into_response();
+fn validate_static_rel_path(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.contains(':') {
+        return None;
     }
-    serve_file(state.web_root.join(path)).await
+    let mut clean = PathBuf::new();
+    for comp in std::path::Path::new(raw).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_str()?;
+                if s.is_empty() || s == "." || s == ".." {
+                    return None;
+                }
+                clean.push(seg);
+            }
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+async fn resolve_safe_static_path(web_root: &std::path::Path, raw_path: &str) -> Result<PathBuf, StatusCode> {
+    let rel = validate_static_rel_path(raw_path).ok_or(StatusCode::FORBIDDEN)?;
+    let canonical_root = tokio::fs::canonicalize(web_root)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let candidate = canonical_root.join(rel);
+    let canonical_target = tokio::fs::canonicalize(&candidate)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let meta = tokio::fs::metadata(&canonical_target)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if !meta.is_file() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(canonical_target)
+}
+
+async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -> Response {
+    match resolve_safe_static_path(&state.web_root, &path).await {
+        Ok(safe_path) => serve_file(safe_path).await,
+        Err(status) => status.into_response(),
+    }
 }
 
 async fn serve_file(path: PathBuf) -> Response {
@@ -2012,7 +2190,7 @@ async fn media_token_authority_current(state:&AppState,target:&ProxiedTarget)->b
 fn media_client_for<'a>(state:&'a AppState,target:&'a ProxiedTarget,raw:&str,trusted:bool,has_headers:bool)->&'a Client{
     if target.mount_grant.is_some()&&!target.allow_public_mount_redirect{return &state.mount_media_http;}
     if trusted{return &state.media_http;}
-    if let Some(scope)=target.public_scope.as_ref().filter(|scope|scope.admitted(raw)){return &scope.client;}
+    if target.public_scope.as_ref().is_some_and(|scope|scope.admitted(raw)){return &state.public_auth_media_http;}
     if has_headers{&state.public_auth_media_http}else{&state.public_media_http}
 }
 
@@ -2149,7 +2327,7 @@ async fn probe_registered_hls(state:&AppState,target:&ProxiedTarget)->Option<boo
         let attach=|mut r:reqwest::RequestBuilder|{for(k,v)in &target.headers{r=r.header(k,v);}r};
         let empty=HeaderMap::new();
         if let Ok(resp)=attach(client.head(raw)).timeout(Duration::from_secs(3)).send().await{
-            let resp=follow_public_media_redirect(resp,&state.public_media_http,&Method::HEAD,&empty,target.public_scope.as_deref(),Some(target),probe_deadline).await;
+            let resp=follow_public_media_redirect(resp,&state.public_auth_media_http,&Method::HEAD,&empty,target.public_scope.as_deref(),Some(target),probe_deadline).await;
             if resp.status().is_success(){
                 if response_is_hls(&resp){return Some(true);}
                 if resp.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|m|m.starts_with("video/")||m.starts_with("audio/")){return Some(false);}
@@ -2157,7 +2335,7 @@ async fn probe_registered_hls(state:&AppState,target:&ProxiedTarget)->Option<boo
         }
         let mut range=HeaderMap::new();range.insert(header::RANGE,HeaderValue::from_static("bytes=0-63"));
         let resp=attach(client.get(raw)).header(header::RANGE,"bytes=0-63").header(header::ACCEPT_ENCODING,"identity").send().await.ok()?;
-        let mut resp=follow_public_media_redirect(resp,&state.public_media_http,&Method::GET,&range,target.public_scope.as_deref(),Some(target),probe_deadline).await;
+        let mut resp=follow_public_media_redirect(resp,&state.public_auth_media_http,&Method::GET,&range,target.public_scope.as_deref(),Some(target),probe_deadline).await;
         if !resp.status().is_success(){return None;}
         if response_is_hls(&resp){return Some(true);}
         let mut prefix=Vec::with_capacity(64);
@@ -3384,17 +3562,12 @@ async fn follow_public_media_redirect(
         if resp.url().scheme() == "https" && next.scheme() != "https" && !(is_cloud_token && (is_cloud_cdn_host || is_public_ip)) {
             return resp;
         }
-        let client = if is_public_ip || next.scheme() == "http" {
-            public_client
-        } else if let Some(scope) = scope {
-            if scope.admit(next_str) {
-                &scope.client
-            } else {
-                public_client
+        if let Some(scope) = scope {
+            if !is_public_ip && next.scheme() == "https" {
+                let _ = scope.admit(next_str);
             }
-        } else {
-            public_client
-        };
+        }
+        let client = public_client;
         let mut req = if *method == Method::HEAD {
             client.head(next.clone())
         } else {
@@ -3512,7 +3685,7 @@ async fn api_media_proxy(
                 if remaining.is_zero(){break;}
                 match tokio::time::timeout(remaining,req.send()).await {
                     Ok(Ok(r)) => {
-                        let r = if target.mount_grant.is_some()&&!target.allow_public_mount_redirect{r}else{follow_public_media_redirect(r,&state.public_media_http,&method,&req_headers,target.public_scope.as_deref(),Some(&target),manifest_deadline).await};
+                        let r = if target.mount_grant.is_some()&&!target.allow_public_mount_redirect{r}else{follow_public_media_redirect(r,&state.public_auth_media_http,&method,&req_headers,target.public_scope.as_deref(),Some(&target),manifest_deadline).await};
                         let code = r.status().as_u16();
                         if r.status().is_success() {
                             resp_opt = Some(r);
@@ -3648,7 +3821,7 @@ async fn api_media_proxy(
             &extra,
             &req_headers,
             Some((&token,&target)),
-            (target.mount_grant.is_none()||target.allow_public_mount_redirect).then_some(&state.public_media_http),
+            (target.mount_grant.is_none()||target.allow_public_mount_redirect).then_some(&state.public_auth_media_http),
             (target.mount_grant.is_none()&&q.sub.is_none()).then_some(state.media_prefetch.as_ref()),
             first_response_deadline,
             q.sub.is_some(),
@@ -3884,6 +4057,7 @@ async fn api_fastest_stream(
 ) -> Json<Value> {
     let want_vod_clean = !req.raw;
     let mut races=tokio::task::JoinSet::new();
+    let mut registered_tokens: Vec<String> = Vec::new();
     for (idx,raw) in req.candidates.into_iter().take(8).enumerate(){
         let source=req.candidate_ids.get(idx).filter(|s|!s.is_empty()).cloned();
         if !is_safe_public_http_url(&raw,false)||!raw.to_ascii_lowercase().contains(".m3u8"){continue;}
@@ -3898,6 +4072,7 @@ async fn api_fastest_stream(
                 }
             }
         }
+        registered_tokens.push(token.clone());
         let run_state=state.clone();
         races.spawn(async move{
             let started=Instant::now();
@@ -3930,38 +4105,49 @@ async fn api_fastest_stream(
                     let mut stream = seg_resp.into_body().into_data_stream();
                     let first_chunk = stream.next().await?.ok()?;
                     if first_chunk.is_empty() { return None; }
-                    // Cache opening segment in background if small enough, or just confirm live first chunk!
-                    let seg_cache_state = run_state.clone();
                     let seg_cache_key = format!("{token}|{sub}");
-                    tokio::spawn(async move {
-                        let mut full = Vec::with_capacity(first_chunk.len() * 4);
-                        full.extend_from_slice(&first_chunk);
-                        while let Some(item) = stream.next().await {
-                            let Ok(chunk) = item else { return; };
-                            if full.len().saturating_add(chunk.len()) > 6 * 1024 * 1024 { return; }
-                            full.extend_from_slice(&chunk);
-                        }
-                        if !full.is_empty() {
-                            if let Ok(mut cache) = seg_cache_state.hls_seg_cache.write() {
-                                if cache.len() >= 24 {
-                                    cache.retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(45));
-                                    if cache.len() >= 24 { cache.clear(); }
-                                }
-                                cache.insert(seg_cache_key, (ct, full, Instant::now()));
-                            }
-                        }
-                    });
-                    return Some((idx,token.clone(),started.elapsed().as_millis().min(u32::MAX as u128) as u32));
+                    return Some((idx,token.clone(),started.elapsed().as_millis().min(u32::MAX as u128) as u32,seg_cache_key,ct,first_chunk,stream));
                 }
                 None
             }).await.ok().flatten();
             (outcome, sources)
         });
     }
+    let cleanup_losing_tokens = |winner: Option<&str>| {
+        if let Ok(mut map) = state.media_tokens.write() {
+            for tok in &registered_tokens {
+                if winner != Some(tok.as_str()) {
+                    map.remove(tok);
+                }
+            }
+        }
+    };
     while let Some(completed)=races.join_next().await{
         if let Ok((outcome, sources)) = completed {
-            if let Some((idx,token,latency)) = outcome {
+            if let Some((idx,token,latency,seg_cache_key,ct,first_chunk,mut stream)) = outcome {
                 races.abort_all();
+                cleanup_losing_tokens(Some(&token));
+                // Only cache the single winning candidate's opening segment so losing tasks never leak downloads.
+                let seg_cache_state = state.clone();
+                tokio::spawn(async move {
+                    use futures_util::StreamExt;
+                    let mut full = Vec::with_capacity(first_chunk.len() * 4);
+                    full.extend_from_slice(&first_chunk);
+                    while let Some(item) = stream.next().await {
+                        let Ok(chunk) = item else { return; };
+                        if full.len().saturating_add(chunk.len()) > 6 * 1024 * 1024 { return; }
+                        full.extend_from_slice(&chunk);
+                    }
+                    if !full.is_empty() {
+                        if let Ok(mut cache) = seg_cache_state.hls_seg_cache.write() {
+                            if cache.len() >= 24 {
+                                cache.retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(45));
+                                if cache.len() >= 24 { cache.clear(); }
+                            }
+                            cache.insert(seg_cache_key, (ct, full, Instant::now()));
+                        }
+                    }
+                });
                 for src_id in &sources {
                     state.catalog.record_playback_health(src_id, true, Some(latency), None).await;
                 }
@@ -3974,6 +4160,7 @@ async fn api_fastest_stream(
             }
         }
     }
+    cleanup_losing_tokens(None);
     Json(json!({"ok":false}))
 }
 
@@ -5644,16 +5831,34 @@ fn parse_dlna_device_xml(location: &str, xml: &str) -> (String, Option<String>) 
     core_casting::dlna::parse_device_description_xml(location, xml)
 }
 
-async fn api_discover_dlna(State(state): State<AppState>) -> Json<Value> {
+#[derive(Deserialize, Default)]
+struct DiscoverDlnaQuery {
+    #[serde(default)]
+    hint_ips: Option<String>,
+}
+
+async fn api_discover_dlna(
+    State(state): State<AppState>,
+    Query(q): Query<DiscoverDlnaQuery>,
+) -> Json<Value> {
     let lan_ips = core_casting::list_physical_lan_ipv4s();
     let lan_ip = lan_ips
         .first()
         .map(|i| i.ip.clone())
         .unwrap_or_else(detect_lan_ipv4);
-    // Use 2800ms (>= UPnP MX:2 + 300ms round-2 stagger + LAN jitter) so compliant TVs aren't cut off.
+    let hint_ips: Vec<std::net::Ipv4Addr> = q
+        .hint_ips
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter_map(|s| s.trim().parse::<std::net::Ipv4Addr>().ok())
+        .filter(|ip| core_casting::is_rfc1918_lan_v4(*ip))
+        .take(16)
+        .collect();
+    // Use 2800ms (>= UPnP MX:2 + 300ms round-2 stagger + LAN jitter) + optional Unicast SSDP probes for Bonjour-discovered TVs.
     let ssdp_report = state
         .core
-        .discover_dlna_with_diagnostics(2800)
+        .discover_dlna_with_diagnostics(2800, &hint_ips)
         .await
         .unwrap_or_default();
     let lan_http = reqwest::Client::builder()
@@ -7827,6 +8032,196 @@ Wireless LAN adapter WLAN:
         let mut openlist = base;
         openlist.allow_public_mount_redirect = true;
         assert!(should_cast_via_local_media_hop(&openlist));
+    }
+
+    #[test]
+    fn sec01_local_request_boundary_blocks_dns_rebinding_and_cross_site() {
+        let mut ok = HeaderMap::new();
+        ok.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18789"));
+        assert!(local_request_headers_allowed(&ok, 18789));
+
+        ok.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:18789"));
+        ok.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(local_request_headers_allowed(&ok, 18789));
+
+        // DNS Rebinding via foreign Host must be rejected.
+        let mut rebind = HeaderMap::new();
+        rebind.insert(header::HOST, HeaderValue::from_static("evil.example:18789"));
+        assert!(!local_request_headers_allowed(&rebind, 18789));
+
+        // Wrong loopback port in Host must be rejected.
+        let mut wrong_port = HeaderMap::new();
+        wrong_port.insert(header::HOST, HeaderValue::from_static("127.0.0.1:9999"));
+        assert!(!local_request_headers_allowed(&wrong_port, 18789));
+
+        // Foreign Origin or null Origin must be rejected.
+        let mut cross_origin = HeaderMap::new();
+        cross_origin.insert(header::HOST, HeaderValue::from_static("127.0.0.1:18789"));
+        cross_origin.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert!(!local_request_headers_allowed(&cross_origin, 18789));
+
+        cross_origin.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!local_request_headers_allowed(&cross_origin, 18789));
+
+        // Browser cross-site GET/POST via Sec-Fetch-Site must be rejected.
+        let mut cross_site = HeaderMap::new();
+        cross_site.insert(header::HOST, HeaderValue::from_static("localhost:18789"));
+        cross_site.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!local_request_headers_allowed(&cross_site, 18789));
+    }
+
+    struct AuditTempDir(PathBuf);
+    impl AuditTempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "biro-audit-{tag}-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+    impl Drop for AuditTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn sec02_serve_static_rejects_traversal_drive_prefix_and_unc() {
+        let dir = AuditTempDir::new("static");
+        let nested = dir.path().join("vendor");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("ok.js"), "console.log(1);").unwrap();
+
+        assert!(resolve_safe_static_path(dir.path(), "vendor/ok.js").await.is_ok());
+        assert_eq!(
+            resolve_safe_static_path(dir.path(), "vendor/missing.js").await,
+            Err(StatusCode::NOT_FOUND)
+        );
+        for bad in [
+            "../Cargo.toml",
+            "vendor/../../Cargo.toml",
+            "C:/Windows/win.ini",
+            r"C:\Windows\win.ini",
+            r"\Windows\win.ini",
+            r"\\127.0.0.1\c$\Windows\win.ini",
+            "ok.js:stream",
+            "/etc/passwd",
+        ] {
+            assert_eq!(
+                resolve_safe_static_path(dir.path(), bad).await,
+                Err(StatusCode::FORBIDDEN),
+                "expected FORBIDDEN for static path {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sec01_sec02_live_embedded_server_enforces_host_origin_static_and_cors() {
+        let data_dir = AuditTempDir::new("data");
+        let web_dir = AuditTempDir::new("web");
+        std::fs::write(web_dir.path().join("index.html"), "<!doctype html><title>ok</title>").unwrap();
+        std::fs::write(web_dir.path().join("app.js"), "console.log('ok');").unwrap();
+
+        let (addr, handle) = start_embedded_server(
+            data_dir.path().to_path_buf(),
+            web_dir.path().to_path_buf(),
+            0,
+            "audit-test-device",
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}");
+
+        // Valid loopback request succeeds and does not emit wildcard CORS.
+        let health = client.get(format!("{base}/api/health")).send().await.unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert!(health.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        // Valid static asset succeeds.
+        let asset = client.get(format!("{base}/assets/app.js")).send().await.unwrap();
+        assert_eq!(asset.status(), StatusCode::OK);
+
+        // DNS Rebinding Host spoof is rejected with 403.
+        let rebind = client
+            .get(format!("{base}/api/health"))
+            .header(header::HOST, format!("evil.example:{}", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebind.status(), StatusCode::FORBIDDEN);
+
+        // Foreign Origin is rejected with 403.
+        let foreign_origin = client
+            .post(format!("{base}/api/play/fastest"))
+            .header(header::ORIGIN, "https://evil.example")
+            .json(&json!({"candidates": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign_origin.status(), StatusCode::FORBIDDEN);
+
+        // Cross-site Sec-Fetch-Site is rejected with 403.
+        let cross_site = client
+            .get(format!("{base}/api/user-state/export"))
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+
+        // Windows drive-prefix path traversal on /assets/{*path} is rejected with 403.
+        let trav = client
+            .get(format!("{base}/assets/C:/Windows/win.ini"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trav.status(), StatusCode::FORBIDDEN);
+
+        handle.abort();
+    }
+
+    #[test]
+    fn perf02_and_perf04_benchmark_img_ram_cache_and_dlna_ctor() {
+        let ram = RwLock::new(HashMap::new());
+        let payload = vec![0xABu8; 512 * 1024]; // 512 KiB HD poster
+        for i in 0..200usize {
+            insert_img_ram_cache(&ram, format!("img:1920:true:https://cdn.example/{i}.jpg"), "image/jpeg".into(), payload.clone());
+        }
+        let (entries, resident_bytes) = {
+            let g = ram.read().unwrap();
+            let bytes: usize = g.values().map(|(_, b, _)| b.len()).sum();
+            (g.len(), bytes)
+        };
+        let t0 = Instant::now();
+        let mut checksum = 0usize;
+        for i in 0..1000usize {
+            let k = format!("img:1920:true:https://cdn.example/{}.jpg", i % entries.max(1));
+            if let Ok(g) = ram.read() {
+                if let Some((_ct, bytes, _ts)) = g.get(&k) {
+                    let cloned = bytes.clone();
+                    checksum = checksum.wrapping_add(cloned.len());
+                }
+            }
+        }
+        let hit_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "PERF02_BEFORE: 200x512KiB inserts -> entries={entries}, resident={:.2} MiB; 1000 RAM hits = {hit_ms:.2} ms (checksum={checksum})",
+            resident_bytes as f64 / (1024.0 * 1024.0)
+        );
+
+        let t1 = Instant::now();
+        for _ in 0..100 {
+            let _ = core_casting::dlna::DlnaController::new().unwrap();
+        }
+        let dlna_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!("PERF04_DLNA_CTOR_BEFORE: 100x DlnaController::new() = {dlna_ms:.2} ms ({:.2} ms/call)", dlna_ms / 100.0);
     }
 
 }

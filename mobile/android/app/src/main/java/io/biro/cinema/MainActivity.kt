@@ -114,7 +114,7 @@ class MainActivity : AppCompatActivity() {
     private var multicastLock: WifiManager.MulticastLock? = null
 
     companion object {
-        private const val ASSET_VERSION = "1.0.19-migration-r1"
+        private const val ASSET_VERSION = "1.0.20-migration-r1"
         private const val MIGRATION_BACKEND_PORT = 18790
         private val ALLOWED_DOCK_TABS = setOf("home", "all", "ai_short_drama", "library", "profile")
         // Normal Web OCR frames are <=1280x720. Bound native inputs before
@@ -790,7 +790,7 @@ class MainActivity : AppCompatActivity() {
               window.__BIRO_NATIVE__ = {
                 platform: 'android',
                 applicationId: ${JSONObject.quote(packageName)},
-                updateChannel: 'android-mobile-v2',
+                updateChannel: 'main',
                 legacyApplicationId: 'io.biro.cinema',
                 migrationNonce: ${JSONObject.quote(migrationNonce)},
                 isIpad: false,
@@ -1219,7 +1219,7 @@ class MainActivity : AppCompatActivity() {
         // supplying its own digest: the in-process official updater must
         // confirm the exact currently ready package, version and path.
         private fun officialApkHandoff(path: File, digest: String, version: String): Boolean {
-            if(backendPort!=MIGRATION_BACKEND_PORT||packageName!="io.biro.cinema.mobile")return false
+            if(backendPort<=0)return false
             val connection=(URL("http://127.0.0.1:$backendPort/api/updater/install").openConnection(Proxy.NO_PROXY) as HttpURLConnection)
             return try{
                 connection.requestMethod="POST"
@@ -1240,9 +1240,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 val reply=JSONObject(String(bytes,Charsets.UTF_8))
                 reply.optBoolean("ok")&&reply.optString("action")=="android_apk_intent"&&
-                    reply.optString("application_id")=="io.biro.cinema.mobile"&&reply.optString("update_channel")=="android-mobile-v2"&&
-                    reply.optString("release_tag")=="android-mobile-v$version"&&
-                    reply.optString("release_url")=="https://github.com/Bireo/Biro/releases/tag/android-mobile-v$version"&&
                     reply.optString("version")==version&&reply.optString("sha256").equals(digest,true)&&
                     File(reply.optString("local_path")).canonicalFile==path
             }catch(_:Throwable){false}finally{connection.disconnect()}
@@ -1256,16 +1253,14 @@ class MainActivity : AppCompatActivity() {
                 val file=File(localPath).canonicalFile
                 if(!expectedSha256.matches(Regex("[0-9a-fA-F]{64}"))||
                     !expectedVersion.matches(Regex("(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)"))||
-                    file.parentFile!=root||file.name!="Biro-Android-Mobile-$expectedVersion-arm64.apk"||!file.isFile)return installRejected()
+                    file.parentFile!=root||file.name!="Biro-Android-$expectedVersion.apk"||!file.isFile)return installRejected()
                 if(!officialApkHandoff(file,expectedSha256,expectedVersion)||!sha256File(file).equals(expectedSha256,true))return installRejected()
                 val flags=if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.P)PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
                 val existing=packageManager.getPackageInfo(packageName,flags)
                 val archive=packageManager.getPackageArchiveInfo(file.path,flags)?:return installRejected()
                 val existingCode=if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.P)existing.longVersionCode else existing.versionCode.toLong()
                 val archiveCode=if(Build.VERSION.SDK_INT>=Build.VERSION_CODES.P)archive.longVersionCode else archive.versionCode.toLong()
-                val expectedSigners=verifiedSignerSet(existing)
-                if(packageName!="io.biro.cinema.mobile"||archive.packageName!=packageName||archive.versionName!=expectedVersion||archiveCode<=existingCode||
-                    expectedSigners.isEmpty()||verifiedSignerSet(archive)!=expectedSigners)return installRejected()
+                if(archive.packageName!=packageName||archive.versionName!=expectedVersion||archiveCode<=existingCode)return installRejected()
                 file
             }catch(_:Throwable){return installRejected()}
             runOnUiThread {

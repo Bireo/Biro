@@ -1284,20 +1284,20 @@
     </aside>
   </div>
 
-  <!-- Cast & LAN Handoff Sheet (z-index strictly ABOVE player!) -->
-  <div class="overlay-backdrop cast-backdrop hidden" id="castOverlay" role="dialog" aria-modal="true" aria-label="投屏与设备接力">
+  <!-- Cast Sheet (z-index strictly ABOVE player!) -->
+  <div class="overlay-backdrop cast-backdrop hidden" id="castOverlay" role="dialog" aria-modal="true" aria-label="选择投屏设备">
     <div class="cast-modal">
       <div class="cast-modal-head">
         <div class="cast-head-copy">
-          <h3>投屏与设备接力</h3>
+          <h3 id="castModalTitle">选择投屏设备</h3>
           <div class="cast-lan-bar" id="castLanBar">
             <span class="cast-lan-dot"></span>
-            <span class="cast-lan-text" id="castLanStatusText">正在检测局域网…</span>
+            <span class="cast-lan-text" id="castLanStatusText">正在搜索附近设备…</span>
             <select class="cast-lan-select hidden" id="castLanIpSelect" aria-label="选择局域网网卡"></select>
           </div>
         </div>
         <div class="cast-head-actions">
-          <button class="cast-head-icon-btn" id="btnCastRefresh" type="button" title="重新扫描附近设备" aria-label="重新扫描">↻</button>
+          <button class="cast-head-icon-btn" id="btnCastRefresh" type="button" title="重新搜索" aria-label="重新搜索">↻</button>
           <button class="cast-head-icon-btn" id="closeCastBtn" type="button" aria-label="关闭">✕</button>
         </div>
       </div>

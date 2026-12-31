@@ -2,49 +2,111 @@ import SwiftUI
 import UIKit
 import WebKit
 import AVKit
-import Network
 
-/// Lightweight Bonjour `_airplay._tcp` scanner using `Network.framework`.
-/// Unlike raw SSDP multicast (`239.255.255.250:1900`), Bonjour browsing declared in
-/// `NSBonjourServices` does NOT require the restricted `com.apple.developer.networking.multicast`
-/// entitlement, so it works even on sideloaded IPAs.
-private final class BiroBonjourAirPlayScanner {
-    static func scan(duration: TimeInterval = 1.2, completion: @escaping ([[String: String]]) -> Void) {
-        let queue = DispatchQueue(label: "io.biro.bonjour.airplay", qos: .userInitiated)
-        let params = NWParameters()
-        params.includePeerToPeer = true
-        let browser = NWBrowser(for: .bonjour(type: "_airplay._tcp", domain: nil), using: params)
-        var discovered: [String] = []
-        var finished = false
-        let finish: () -> Void = {
-            guard !finished else { return }
-            finished = true
-            browser.cancel()
-            let unique = Array(Set(discovered)).sorted()
-            let payload = unique.map { ["name": $0, "protocol": "airplay"] }
-            DispatchQueue.main.async {
-                completion(payload)
+/// Bonjour `_airplay._tcp.` & `_googlecast._tcp.` scanner + IPv4 resolver.
+/// Uses standard Foundation `NetServiceBrowser` + `NetService.resolve` (requires only
+/// `NSBonjourServices` in Info.plist, NOT the restricted multicast entitlement) so we
+/// obtain both the TV's friendly name AND its LAN IPv4 address for direct Unicast SSDP/DLNA probing.
+private final class BiroBonjourAirPlayScanner: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+    private static var activeScanners: [ObjectIdentifier: BiroBonjourAirPlayScanner] = [:]
+
+    private let browsers: [NetServiceBrowser] = [NetServiceBrowser(), NetServiceBrowser()]
+    private var resolving: [NetService] = []
+    private var resolvedMap: [String: [String: Any]] = [:]
+    private var completion: (([[String: Any]]) -> Void)?
+    private var finished = false
+
+    static func scan(duration: TimeInterval = 1.4, completion: @escaping ([[String: Any]]) -> Void) {
+        DispatchQueue.main.async {
+            let scanner = BiroBonjourAirPlayScanner()
+            let key = ObjectIdentifier(scanner)
+            activeScanners[key] = scanner
+            scanner.completion = { results in
+                activeScanners.removeValue(forKey: key)
+                completion(results)
             }
+            scanner.start(duration: duration)
         }
-        browser.browseResultsChangedHandler = { results, _ in
-            for result in results {
-                if case let .service(name: name, type: _, domain: _, interface: _) = result.endpoint {
-                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        discovered.append(trimmed)
+    }
+
+    private func start(duration: TimeInterval) {
+        let types = ["_airplay._tcp.", "_googlecast._tcp."]
+        for (idx, type) in types.enumerated() {
+            let b = browsers[idx]
+            b.delegate = self
+            b.includesPeerToPeer = true
+            b.searchForServices(ofType: type, inDomain: "local.")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
+            self?.finish()
+        }
+    }
+
+    private func finish() {
+        guard !finished else { return }
+        finished = true
+        for b in browsers {
+            b.stop()
+            b.delegate = nil
+        }
+        for s in resolving {
+            s.stop()
+            s.delegate = nil
+        }
+        resolving.removeAll()
+        let sorted = resolvedMap.values.sorted {
+            (($0["name"] as? String) ?? "") < (($1["name"] as? String) ?? "")
+        }
+        let cb = completion
+        completion = nil
+        cb?(sorted)
+    }
+
+    private static func firstIpv4(from addresses: [Data]?) -> String {
+        guard let addresses = addresses else { return "" }
+        for data in addresses {
+            var ipStr = ""
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress, raw.count >= MemoryLayout<sockaddr_in>.size else { return }
+                let sa = base.assumingMemoryBound(to: sockaddr.self).pointee
+                if sa.sa_family == sa_family_t(AF_INET) {
+                    var addr = base.assumingMemoryBound(to: sockaddr_in.self).pointee.sin_addr
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                        ipStr = String(cString: buf)
                     }
                 }
             }
-        }
-        browser.stateUpdateHandler = { state in
-            if case .failed(_) = state {
-                finish()
+            if !ipStr.isEmpty && !ipStr.hasPrefix("127.") && !ipStr.hasPrefix("169.254.") {
+                return ipStr
             }
         }
-        browser.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + duration) {
-            finish()
+        return ""
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        guard !finished else { return }
+        let name = service.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let proto = service.type.contains("googlecast") ? "chromecast" : "airplay"
+        let key = "\(proto)::\(name.lowercased())"
+        if resolvedMap[key] == nil {
+            resolvedMap[key] = ["name": name, "ip": "", "port": 0, "protocol": proto]
         }
+        service.delegate = self
+        resolving.append(service)
+        service.resolve(withTimeout: 1.2)
+    }
+
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        guard !finished else { return }
+        let name = sender.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let proto = sender.type.contains("googlecast") ? "chromecast" : "airplay"
+        let key = "\(proto)::\(name.lowercased())"
+        let ip = Self.firstIpv4(from: sender.addresses)
+        let port = sender.port > 0 ? sender.port : 0
+        resolvedMap[key] = ["name": name, "ip": ip, "port": port, "protocol": proto]
     }
 }
 
@@ -309,6 +371,23 @@ enum BiroWebViewFactory {
                 return false;
               }
             },
+            shareUpdateIpa: function(localPath) {
+              if (!localPath) return false;
+              try {
+                post({ type: 'shareUpdateIpa', path: String(localPath) });
+                return true;
+              } catch (e) {
+                return false;
+              }
+            },
+            openSignerStore: function(scheme, sourceUrl) {
+              try {
+                post({ type: 'openSignerStore', scheme: String(scheme || ''), sourceUrl: String(sourceUrl || '') });
+                return true;
+              } catch (e) {
+                return false;
+              }
+            },
             scanBonjourAirPlay: function() {
               return new Promise(function(resolve) {
                 const id = airplayScanSeq++;
@@ -318,7 +397,7 @@ enum BiroWebViewFactory {
                     pendingAirPlayScans.delete(id);
                     resolve([]);
                   }
-                }, 2200);
+                }, 3200);
                 try {
                   post({ type: 'scanBonjourAirPlay', id: id });
                 } catch (e) {
@@ -916,9 +995,12 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                       self.isCurrent(attached, generation: messageGeneration),
                       self.activePageToken == token,
                       let hostView = attached.window else { return }
-                let picker = AVRoutePickerView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
+                let cx = max(16, hostView.bounds.midX - 1)
+                let cy = max(16, hostView.bounds.midY - 1)
+                let picker = AVRoutePickerView(frame: CGRect(x: cx, y: cy, width: 2, height: 2))
                 picker.prioritizesVideoDevices = true
-                picker.isHidden = true
+                picker.alpha = 0.01
+                picker.isUserInteractionEnabled = false
                 hostView.addSubview(picker)
                 for sub in picker.subviews {
                     if let btn = sub as? UIButton {
@@ -926,13 +1008,60 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                         break
                     }
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                     picker.removeFromSuperview()
+                }
+            }
+        case "shareUpdateIpa":
+            guard let rawPath = dict["path"] as? String else { return }
+            DispatchQueue.main.async { [weak self, weak attached] in
+                guard let self = self, let attached = attached,
+                      self.isCurrent(attached, generation: messageGeneration),
+                      self.activePageToken == token,
+                      let rootVC = attached.window?.rootViewController else { return }
+                let fm = FileManager.default
+                let baseDir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                    ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+                guard let allowedRoot = baseDir?.appendingPathComponent("Biro/updates", isDirectory: true).standardizedFileURL else { return }
+                let fileURL = URL(fileURLWithPath: rawPath).standardizedFileURL
+                guard fileURL.path.hasPrefix(allowedRoot.path + "/"),
+                      fileURL.pathExtension.lowercased() == "ipa",
+                      fm.fileExists(atPath: fileURL.path) else { return }
+                let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+                var presenter = rootVC
+                while let presented = presenter.presentedViewController { presenter = presented }
+                if let pop = activity.popoverPresentationController {
+                    pop.sourceView = presenter.view
+                    pop.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 2, height: 2)
+                    pop.permittedArrowDirections = []
+                }
+                presenter.present(activity, animated: true)
+            }
+        case "openSignerStore":
+            guard let scheme = dict["scheme"] as? String,
+                  ["altstore", "sidestore"].contains(scheme.lowercased()),
+                  let sourceUrl = dict["sourceUrl"] as? String,
+                  sourceUrl.hasPrefix("https://") else { return }
+            DispatchQueue.main.async { [weak self, weak attached] in
+                guard let self = self, let attached = attached,
+                      self.isCurrent(attached, generation: messageGeneration),
+                      self.activePageToken == token else { return }
+                let encoded = sourceUrl.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sourceUrl
+                if let deepLink = URL(string: "\(scheme.lowercased())://source?url=\(encoded)"),
+                   UIApplication.shared.canOpenURL(deepLink) {
+                    UIApplication.shared.open(deepLink, options: [:], completionHandler: nil)
+                } else {
+                    UIPasteboard.general.string = sourceUrl
+                    let label = scheme.lowercased() == "sidestore" ? "SideStore" : "AltStore"
+                    attached.evaluateJavaScript(
+                        "window.dispatchEvent(new CustomEvent('biro-toast',{detail:'未检测到 \(label)，已复制更新源地址，可直接粘贴到自签工具'}));",
+                        completionHandler: nil
+                    )
                 }
             }
         case "scanBonjourAirPlay":
             guard let reqId = dict["id"] as? Int, reqId > 0 else { return }
-            BiroBonjourAirPlayScanner.scan(duration: 1.2) { [weak self, weak attached] devices in
+            BiroBonjourAirPlayScanner.scan(duration: 1.5) { [weak self, weak attached] devices in
                 let result: String
                 if let json = try? JSONSerialization.data(withJSONObject: devices),
                    let text = String(data: json, encoding: .utf8) {

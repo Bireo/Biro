@@ -8,6 +8,7 @@ import {
   startAppUpdateDownload,
   cancelAppUpdateDownload,
   installDownloadedUpdate,
+  openUpdateModal,
   openExternalLink,
 } from './updater-ui.js';
 import { sourceHealthPresentation } from './source-evidence-ui.js';
@@ -212,12 +213,11 @@ async function copyTextToClipboard(text) {
   }
 }
 
-function resolveUpdaterUrls(u){
-  const page=String(u.release_url||'');
-  const android=u.platform==='android'&&u.android_mobile_channel===true&&u.release_channel==='android-mobile-v2';
-  const valid=android?/^https:\/\/github\.com\/Bireo\/Biro\/releases\/tag\/android-mobile-v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/:/^https:\/\/github\.com\/Bireo\/Biro\/releases\/tag\/v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
-  const release=valid.test(page)?page:'https://github.com/Bireo/Biro/releases';
-  return {release,windows:release,android:release,ios:release,primary:release};
+function resolveUpdaterUrls(u) {
+  const page = String(u.release_url || '');
+  const valid = /^https:\/\/github\.com\/Bireo\/Biro\/releases\/tag\/v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/;
+  const release = valid.test(page) ? page : 'https://github.com/Bireo/Biro/releases';
+  return { release, windows: release, android: release, ios: release, primary: release };
 }
 
 function getUpdaterCardSig(u) {
@@ -229,14 +229,13 @@ function getUpdaterCardSig(u) {
     u.error || '',
     (u.notes || []).length,
     u.platform || '',
-    u.android_mobile_channel ? '1' : '0',
     u.release_channel || '',
     u.download_allowed ? '1' : '0',
   ].join('|');
 }
 
 function renderAboutVersionHtml(u) {
-  const cur = u.current_version || '1.0.17';
+  const cur = u.current_version || '1.0.20';
   const badge =
     u.has_update && u.latest_version
       ? `<span class="meta-pill gold">发现新版本 v${esc(u.latest_version)}</span>`
@@ -261,22 +260,24 @@ function renderUpdaterMirrorLabel(u) {
     downloading: '正在高速下载',
     verifying: '正在校验安装包',
     ready: '安装包已就绪',
-    installing: '等待系统确认',
+    installing: u.platform === 'windows' ? '正在静默升级并重启' : '等待系统确认',
   };
   const base = stageLabels[u.stage] || '国内加速节点';
   return u.active_mirror ? `${base} · ${u.active_mirror}` : base;
 }
 
 function renderUpdaterCardInnerHtml(u) {
-  const cur = u.current_version || '1.0.17';
+  const cur = u.current_version || '1.0.20';
   const stage = u.stage || 'idle';
   const checking = stage === 'checking';
   const isDownloading = stage === 'downloading' || stage === 'verifying';
   const showProgress = isDownloading || stage === 'ready' || stage === 'installing';
-  const showDetails = Boolean(u.has_update) || showProgress || Boolean(u.error) || u.platform==='android';
+  const showDetails = Boolean(u.has_update) || showProgress || Boolean(u.error);
   const autoCheck = isAutoCheckUpdateEnabled();
   const urls = resolveUpdaterUrls(u);
   const plat = u.platform || 'web';
+  const isIos = plat === 'ios' || plat === 'ipad';
+  const isNative = plat === 'windows' || plat === 'android' || isIos;
   const esignDefaultUrl = 'https://bireo.github.io/Biro/esign-source.json';
   const esignCnUrl = 'https://bireo.github.io/Biro/esign-source-cn.json';
   const selectedMirror = (() => {
@@ -290,7 +291,7 @@ function renderUpdaterCardInnerHtml(u) {
     { id: 'official', label: '直连' },
   ];
 
-  let statusPill = u.trusted_release ? `<span class="meta-pill ok">已是最新</span>` : `<span class="meta-pill">未验证</span>`;
+  let statusPill = u.trusted_release ? `<span class="meta-pill ok">已是最新</span>` : `<span class="meta-pill">未检查</span>`;
   if (checking) {
     statusPill = `<span class="meta-pill">检查中…</span>`;
   } else if (u.has_update && u.latest_version) {
@@ -298,41 +299,30 @@ function renderUpdaterCardInnerHtml(u) {
   }
 
   let actionsHtml = '';
-  if (plat === 'windows') {
+  if (isNative) {
     if (isDownloading) {
       actionsHtml = `<button class="action-btn outline" id="btnCancelAppUpdate" type="button">取消下载</button>`;
     } else if (stage === 'ready') {
-      actionsHtml = `<button class="action-btn" id="btnInstallAppUpdate" type="button">打开安装包</button>`;
+      actionsHtml = `<button class="action-btn" id="btnInstallAppUpdate" type="button">${isIos ? '发送到签名工具' : plat === 'windows' ? '立即安装并重启' : '立即安装更新'}</button>`;
     } else if (stage === 'installing') {
-      actionsHtml = `<button class="action-btn" type="button" disabled>等待确认…</button>`;
+      actionsHtml = `<button class="action-btn" type="button" disabled>${plat === 'windows' ? '正在升级并重启…' : '等待系统确认…'}</button>`;
     } else if (u.has_update && u.download_allowed) {
       actionsHtml = `
-        <button class="action-btn" id="btnStartAppUpdate" type="button">国内加速下载</button>
-        ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">发布页 ↗</button>` : ''}
+        <button class="action-btn" id="btnStartAppUpdate" type="button">${isIos ? '下载新版 IPA' : '立即更新'}</button>
+        <button class="action-btn outline" id="btnOpenUpdateModal" type="button">更新详情</button>
       `;
+    } else if (u.has_update) {
+      actionsHtml = `<button class="action-btn" data-updater-open="${esc(urls.release)}" type="button">前往发布页 ↗</button>`;
     }
-  } else if (plat === 'android' && u.android_mobile_channel) {
-    if (isDownloading) {
-      actionsHtml = `<button class="action-btn outline" id="btnCancelAppUpdate" type="button">取消下载</button>`;
-    } else if (stage === 'ready') {
-      actionsHtml = `<button class="action-btn" id="btnInstallAppUpdate" type="button">安装更新</button>`;
-    } else if (u.has_update && u.download_allowed) {
-      actionsHtml = `
-        <button class="action-btn" id="btnStartAppUpdate" type="button">国内加速下载 APK</button>
-        ${urls.release ? `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">发布页 ↗</button>` : ''}
-      `;
-    }
-  } else if (plat === 'web') {
+  } else {
     const platMap = u.platforms || {};
     const cnPrefix = 'https://gh-proxy.com/';
     const quickLinks = [
-      platMap.windows?.url ? `<button class="action-btn" type="button" data-updater-open="${esc(cnPrefix + platMap.windows.url)}">Windows 加速下载</button>` : '',
+      platMap.windows?.url ? `<button class="action-btn" type="button" data-updater-open="${esc(cnPrefix + platMap.windows.url)}">Windows 安装包</button>` : '',
       platMap.android?.url ? `<button class="action-btn outline" type="button" data-updater-open="${esc(cnPrefix + platMap.android.url)}">Android APK</button>` : '',
       platMap.ios?.url ? `<button class="action-btn outline" type="button" data-updater-open="${esc(cnPrefix + platMap.ios.url)}">iOS IPA</button>` : '',
     ].filter(Boolean).join('');
     actionsHtml = quickLinks || `<button class="action-btn" data-updater-open="${esc(urls.release)}" type="button">官方发布页 ↗</button>`;
-  } else {
-    actionsHtml = `<button class="action-btn" data-updater-open="${esc(urls.release)}" type="button">官方发布页 ↗</button>`;
   }
   if (!actionsHtml) { actionsHtml = `<button class="action-btn outline" data-updater-open="${esc(urls.release)}" type="button">发布页 ↗</button>`; }
 
@@ -346,30 +336,23 @@ function renderUpdaterCardInnerHtml(u) {
       </div>
       <button class="action-btn outline" id="btnCheckAppUpdate" type="button" ${checking || isDownloading ? 'disabled' : ''}>${checking ? '检查中…' : '检查更新'}</button>
     </div>
-    ${plat==='android'?`<div class="setting-row">
-      <div>
-        <div class="setting-row-label">${u.android_mobile_channel?'独立更新频道':'旧版独立保留'}</div>
-        <div class="setting-row-desc">${u.android_mobile_channel?'仅更新 android-mobile-v 频道':'旧版数据请通过备份迁移'}</div>
-      </div>
-      ${u.android_mobile_channel?'<button class="action-btn outline" id="btnOpenAndroidMigration" type="button">迁移数据</button>':''}
-    </div>`:''}
     <div class="setting-row">
-      <div class="setting-row-label">启动时自动检测更新</div>
+      <div class="setting-row-label">自动检测更新</div>
       <label class="ios-switch sm"><input type="checkbox" id="chkAutoCheckUpdate" ${autoCheck ? 'checked' : ''} /><i></i></label>
     </div>
-    ${(plat === 'windows' || (plat === 'android' && u.android_mobile_channel)) ? `<div class="setting-row">
+    ${isNative ? `<div class="setting-row">
       <div class="setting-row-label">下载线路</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
         ${mirrorChoices.map((m) => `<button class="action-btn ${selectedMirror === m.id ? '' : 'outline'}" style="padding:4px 10px;font-size:12px" type="button" data-updater-mirror-pick="${esc(m.id)}">${esc(m.label)}</button>`).join('')}
       </div>
     </div>` : ''}
-    <div class="setting-row" id="biroEsignSourceCard">
+    ${(isIos || plat === 'web') ? `<div class="setting-row" id="biroEsignSourceCard">
       <div class="setting-row-label">iOS 全能签源</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
         <button class="action-btn outline" type="button" data-updater-copy="${esc(esignDefaultUrl)}" data-updater-copy-label="全能签双线路源">双线路源</button>
         <button class="action-btn outline" type="button" data-updater-copy="${esc(esignCnUrl)}" data-updater-copy-label="全能签国内加速源">国内加速源</button>
       </div>
-    </div>
+    </div>` : ''}
     ${
       showDetails
         ? `<div class="setting-row col update-detail-row">
@@ -397,7 +380,7 @@ function renderUpdaterCardInnerHtml(u) {
             ${
               actionsHtml
                 ? plat === 'web'
-                  ? actionsHtml
+                  ? `<div class="update-actions-row">${actionsHtml}</div>`
                   : `<div class="update-actions-row">${actionsHtml}</div>`
                 : ''
             }
@@ -2846,6 +2829,9 @@ export function renderRevampedSettingsPage(ctx) {
       });
       $('#btnInstallAppUpdate', cardEl)?.addEventListener('click', () => {
         installDownloadedUpdate();
+      });
+      $('#btnOpenUpdateModal', cardEl)?.addEventListener('click', () => {
+        openUpdateModal();
       });
       $('#btnOpenAndroidMigration', cardEl)?.addEventListener('click', async () => {
         await ctx.openSettingsPage?.('system');

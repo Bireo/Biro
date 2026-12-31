@@ -385,29 +385,36 @@ impl CatalogImageDns{
     }
 }
 // Each registered, provenance-checked media token receives its own HTTPS
-// hostname admission set. The validated public DNS cache/bootstrap may be
-// reused, but image or other token admissions can never grant access.
+// hostname admission set while sharing a single process-wide HTTP connection
+// pool (via `reqwest::Client::clone`, which is an Arc clone). This eliminates
+// per-token TLS context & socket-pool allocation while keeping per-token
+// hostname admissions strictly isolated.
 #[derive(Clone)]
 pub(crate) struct RegisteredMediaHttp{
     policy:CatalogImageDns,
     pub(crate) client:reqwest::Client,
 }
 impl RegisteredMediaHttp{
+    fn shared_client()->Option<reqwest::Client>{
+        static SHARED:std::sync::OnceLock<Option<reqwest::Client>>=std::sync::OnceLock::new();
+        SHARED.get_or_init(||{
+            reqwest::Client::builder().no_proxy().dns_resolver(Arc::new(PublicDnsResolver))
+                .redirect(Policy::custom(|attempt|{
+                    if attempt.previous().len()>=8||catalog_image_host(attempt.url().as_str()).is_none()
+                        ||!attempt.previous().last().is_some_and(|p|p.origin()==attempt.url().origin()){
+                        attempt.stop()
+                    }else{attempt.follow()}
+                }))
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+                .connect_timeout(Duration::from_secs(5)).read_timeout(Duration::from_secs(20))
+                .tcp_nodelay(true).tcp_keepalive(Some(Duration::from_secs(30))).pool_max_idle_per_host(32)
+                .build().ok()
+        }).clone()
+    }
     pub(crate) fn new(shared:&CatalogImageDns,root:&str)->Option<Self>{
         let policy=CatalogImageDns{admitted:Arc::default(),cache:shared.cache.clone(),locks:shared.locks.clone(),slots:shared.slots.clone(),doh:shared.doh.clone(),doh_fallback:shared.doh_fallback.clone()};
         policy.admit_catalog_url(root);
-        // Cross-origin redirects are handled by the media route, which
-        // strips all source credentials before admitting the actual Location.
-        let client=reqwest::Client::builder().no_proxy().dns_resolver(Arc::new(policy.clone()))
-            .redirect(Policy::custom(|attempt|{
-                if attempt.previous().len()>=8||catalog_image_host(attempt.url().as_str()).is_none()
-                    ||!attempt.previous().last().is_some_and(|p|p.origin()==attempt.url().origin()){
-                    attempt.stop()
-                }else{attempt.follow()}
-            }))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
-            .connect_timeout(Duration::from_secs(5)).read_timeout(Duration::from_secs(20)).tcp_nodelay(true).tcp_keepalive(Some(Duration::from_secs(30))).pool_max_idle_per_host(16)
-            .build().ok()?;
+        let client=Self::shared_client()?;
         Some(Self{policy,client})
     }
     pub(crate) fn admit(&self,raw:&str)->bool{

@@ -20,8 +20,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: "Biro"
-        CFBundleShortVersionString: "1.0.19"
-        CFBundleVersion: "11900"
+        CFBundleShortVersionString: "1.0.20"
+        CFBundleVersion: "12000"
         LSRequiresIPhoneOS: true
         UIViewControllerBasedStatusBarAppearance: true
         NSAppTransportSecurity:
@@ -33,6 +33,9 @@ targets:
           - _raop._tcp
           - _googlecast._tcp
           - _ssdp._udp
+        LSApplicationQueriesSchemes:
+          - altstore
+          - sidestore
         UIBackgroundModes:
           - audio
         UIApplicationSceneManifest:
@@ -52,8 +55,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.biro.cinema
         PRODUCT_NAME: Biro
-        MARKETING_VERSION: "1.0.19"
-        CURRENT_PROJECT_VERSION: "11900"
+        MARKETING_VERSION: "1.0.20"
+        CURRENT_PROJECT_VERSION: "12000"
         TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.9"

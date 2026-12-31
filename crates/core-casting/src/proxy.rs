@@ -8,7 +8,7 @@
 use crate::CastError;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -17,7 +17,7 @@ use core_player::hls_cleaner::preserve_hls_manifest;
 use futures_util::{stream, StreamExt};
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -25,9 +25,12 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use url::Url;
+use url::{Host, Url};
 
 const MAX_PROXY_SESSIONS: usize = 64;
+const MAX_ALLOWED_HLS_URLS: usize = 8192;
+const MAX_CAST_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CAST_SUBTITLE_BYTES: usize = 6 * 1024 * 1024;
 const PROXY_SESSION_TTL: Duration = Duration::from_secs(2 * 3600);
 const PREFERRED_CAST_PORT_START: u16 = 18890;
 const PREFERRED_CAST_PORT_END: u16 = 18899;
@@ -36,7 +39,224 @@ const PREFERRED_CAST_PORT_END: u16 = 18899;
 struct ProxySession {
     candidate: StreamCandidate,
     advertise_host: String,
+    allowed_hls_urls: Arc<RwLock<HashSet<String>>>,
     last_accessed: Instant,
+}
+
+impl ProxySession {
+    fn new(candidate: StreamCandidate, advertise_host: String) -> Self {
+        let mut allowed = HashSet::new();
+        if let Ok(parsed) = Url::parse(&candidate.url) {
+            if matches!(parsed.scheme(), "http" | "https") {
+                allowed.insert(parsed.to_string());
+            }
+        }
+        Self {
+            candidate,
+            advertise_host,
+            allowed_hls_urls: Arc::new(RwLock::new(allowed)),
+            last_accessed: Instant::now(),
+        }
+    }
+
+    fn admit_hls_url(&self, abs: &Url) -> bool {
+        if !is_allowed_cast_child_url(&self.candidate.url, abs) {
+            return false;
+        }
+        let Ok(mut set) = self.allowed_hls_urls.write() else {
+            return false;
+        };
+        if set.len() >= MAX_ALLOWED_HLS_URLS && !set.contains(abs.as_str()) {
+            return false;
+        }
+        set.insert(abs.to_string());
+        true
+    }
+
+    fn is_hls_url_allowed(&self, raw: &str) -> bool {
+        let Ok(parsed) = Url::parse(raw) else {
+            return false;
+        };
+        self.allowed_hls_urls
+            .read()
+            .ok()
+            .is_some_and(|set| set.contains(parsed.as_str()))
+    }
+}
+
+fn same_http_origin(a: &str, b: &str) -> bool {
+    match (Url::parse(a), Url::parse(b)) {
+        (Ok(x), Ok(y)) => matches!(x.scheme(), "http" | "https") && x.origin() == y.origin(),
+        _ => false,
+    }
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            !(a == 0
+                || a == 10
+                || a == 127
+                || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || (a == 192 && b == 0 && (c == 0 || c == 2))
+                || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                || (a == 203 && b == 0 && c == 113))
+        }
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return is_public_ip(v4.into());
+            }
+            let s = v.segments();
+            (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8)
+        }
+    }
+}
+
+fn is_forbidden_special_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, _, _] = v.octets();
+            v.is_unspecified()
+                || v.is_multicast()
+                || v.is_broadcast()
+                || v.is_link_local()
+                || (a == 198 && (18..=19).contains(&b))
+                || v.octets() == [100, 100, 100, 200]
+        }
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                is_forbidden_special_ip(v4.into())
+            } else {
+                v.is_unspecified() || v.is_multicast() || v.is_unicast_link_local()
+            }
+        }
+    }
+}
+
+/// Validates that an HLS child URL or redirect target cannot pivot a cast session
+/// into loopback, link-local/cloud metadata, or unowned LAN hosts.
+fn is_allowed_cast_child_url(root_url: &str, url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let same_origin = same_http_origin(root_url, url.as_str());
+    match url.host() {
+        Some(Host::Ipv4(v)) => {
+            let ip: IpAddr = v.into();
+            if is_forbidden_special_ip(ip) {
+                return false;
+            }
+            same_origin || is_public_ip(ip)
+        }
+        Some(Host::Ipv6(v)) => {
+            let ip: IpAddr = v.into();
+            if is_forbidden_special_ip(ip) {
+                return false;
+            }
+            same_origin || is_public_ip(ip)
+        }
+        Some(Host::Domain(h)) => {
+            let low = h.trim_end_matches('.').to_ascii_lowercase();
+            if low == "metadata.google.internal" || low == "metadata" {
+                return false;
+            }
+            if same_origin {
+                return true;
+            }
+            low.contains('.')
+                && low != "localhost"
+                && !low.ends_with(".localhost")
+                && !low.ends_with(".local")
+                && !low.ends_with(".internal")
+                && !low.ends_with(".lan")
+        }
+        None => false,
+    }
+}
+
+fn safe_cast_content_type(raw: &str, fallback_url: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("video/")
+        || lower.starts_with("audio/")
+        || lower.starts_with("application/vnd.apple.mpegurl")
+        || lower.starts_with("application/x-mpegurl")
+        || lower.starts_with("application/octet-stream")
+    {
+        raw.trim().to_string()
+    } else if lower.is_empty() {
+        guess_mime(fallback_url).to_string()
+    } else {
+        "application/octet-stream".to_string()
+    }
+}
+
+async fn read_bounded_bytes(mut resp: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    if resp.content_length().is_some_and(|l| l > limit as u64) {
+        return None;
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if out.len().saturating_add(chunk.len()) > limit {
+            return None;
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Some(out)
+}
+
+async fn send_cast_http_with_safe_redirects(
+    client: &Client,
+    method: Method,
+    root_url: &str,
+    initial_url: &str,
+    candidate_headers: &std::collections::BTreeMap<String, String>,
+    range_hdr: Option<&str>,
+) -> Result<reqwest::Response, StatusCode> {
+    let Ok(mut current) = Url::parse(initial_url) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if !is_allowed_cast_child_url(root_url, &current) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    for _ in 0..=6 {
+        let mut req = client.request(method.clone(), current.clone());
+        // Never leak registered upstream credentials (Cookie/Authorization/Referer) cross-origin.
+        if same_http_origin(root_url, current.as_str()) {
+            for (k, v) in candidate_headers {
+                req = req.header(k, v);
+            }
+        }
+        if let Some(range) = range_hdr {
+            req = req.header(header::RANGE, range);
+        }
+        let resp = req.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if !resp.status().is_redirection() {
+            return Ok(resp);
+        }
+        let Some(loc) = resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return Ok(resp);
+        };
+        let Ok(next) = current.join(loc) else {
+            return Err(StatusCode::BAD_GATEWAY);
+        };
+        if !is_allowed_cast_child_url(root_url, &next) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        current = next;
+    }
+    Err(StatusCode::BAD_GATEWAY)
 }
 
 #[derive(Clone)]
@@ -139,6 +359,7 @@ impl LocalCastProxy {
         let addr = listener.local_addr()?;
         let client = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()?;
 
@@ -186,11 +407,7 @@ impl LocalCastProxy {
             prune_sessions(&mut map);
             map.insert(
                 token.clone(),
-                ProxySession {
-                    candidate,
-                    advertise_host: advertise_host.to_string(),
-                    last_accessed: Instant::now(),
-                },
+                ProxySession::new(candidate, advertise_host.to_string()),
             );
         }
         let url = format!(
@@ -216,11 +433,7 @@ impl LocalCastProxy {
             prune_sessions(&mut map);
             map.insert(
                 token.clone(),
-                ProxySession {
-                    candidate,
-                    advertise_host: advertise_host.to_string(),
-                    last_accessed: Instant::now(),
-                },
+                ProxySession::new(candidate, advertise_host.to_string()),
             );
         }
         let suffix = if raw_bypass { "?raw=1" } else { "" };
@@ -272,12 +485,18 @@ fn is_http_url(url: &str) -> bool {
 fn resolve_cast_origin_base(state: &ProxyState, session: &ProxySession, req_headers: &HeaderMap) -> String {
     if let Some(host_hdr) = req_headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
         let host_trimmed = host_hdr.trim();
-        if !host_trimmed.is_empty()
-            && !host_trimmed.contains('/')
-            && !host_trimmed.contains('@')
-            && !host_trimmed.contains(' ')
-        {
-            return format!("http://{host_trimmed}");
+        let expected = format!("{}:{}", session.advertise_host, state.port);
+        if host_trimmed.eq_ignore_ascii_case(&expected) {
+            return format!("http://{expected}");
+        }
+        if let Some((h, p)) = host_trimmed.rsplit_once(':') {
+            if p.parse::<u16>().ok() == Some(state.port) {
+                if let Ok(ip) = h.parse::<Ipv4Addr>() {
+                    if crate::is_rfc1918_lan_v4(ip) || (ip.is_loopback() && session.advertise_host == "127.0.0.1") {
+                        return format!("http://{ip}:{}", state.port);
+                    }
+                }
+            }
         }
     }
     format!("http://{}:{}", session.advertise_host, state.port)
@@ -288,28 +507,38 @@ async fn handle_head(State(state): State<ProxyState>, Path(token): Path<String>)
         return StatusCode::NOT_FOUND.into_response();
     };
     if is_http_url(&session.candidate.url) {
-        let mut req = state.client.head(&session.candidate.url);
-        for (k, v) in &session.candidate.headers {
-            req = req.header(k, v);
-        }
-        match req.send().await {
+        match send_cast_http_with_safe_redirects(
+            &state.client,
+            Method::HEAD,
+            &session.candidate.url,
+            &session.candidate.url,
+            &session.candidate.headers,
+            None,
+        )
+        .await
+        {
             Ok(resp) => {
                 let mut builder = Response::builder()
                     .status(StatusCode::OK)
                     .header(header::ACCEPT_RANGES, "bytes")
                     .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header("X-Content-Type-Options", "nosniff")
                     .header("transferMode.dlna.org", "Streaming");
-                if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
-                    builder = builder.header(header::CONTENT_TYPE, ct);
-                } else {
-                    builder = builder.header(header::CONTENT_TYPE, guess_mime(&session.candidate.url));
-                }
+                let ct_raw = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                builder = builder.header(
+                    header::CONTENT_TYPE,
+                    safe_cast_content_type(ct_raw, &session.candidate.url),
+                );
                 if let Some(cl) = resp.headers().get(header::CONTENT_LENGTH) {
                     builder = builder.header(header::CONTENT_LENGTH, cl);
                 }
                 builder.body(Body::empty()).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
             }
-            Err(_) => StatusCode::BAD_GATEWAY.into_response(),
+            Err(status) => status.into_response(),
         }
     } else {
         let path = PathBuf::from(&session.candidate.url);
@@ -338,7 +567,15 @@ async fn handle_stream(
     };
 
     if is_http_url(&session.candidate.url) {
-        stream_upstream_http(&state.client, &session.candidate, &req_headers, false).await
+        stream_upstream_http(
+            &state.client,
+            &session.candidate.url,
+            &session.candidate.url,
+            &session.candidate.headers,
+            &req_headers,
+            false,
+        )
+        .await
     } else {
         stream_local_or_smb_file(&session.candidate.url, &req_headers).await
     }
@@ -360,7 +597,15 @@ async fn handle_hls_head(
     let Some((_, session)) = lookup_session(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let target_url = q.url.as_deref().unwrap_or(&session.candidate.url);
+    let target_url = match q.url.as_deref() {
+        Some(u) => {
+            if !session.is_hls_url_allowed(u) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            u
+        }
+        None => session.candidate.url.as_str(),
+    };
     if !is_http_url(target_url) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -374,6 +619,7 @@ async fn handle_hls_head(
         .header(header::CONTENT_TYPE, ct)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header("X-Content-Type-Options", "nosniff")
         .header("transferMode.dlna.org", "Streaming")
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -388,7 +634,15 @@ async fn handle_hls(
     let Some((clean_token, session)) = lookup_session(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let target_url = q.url.as_deref().unwrap_or(&session.candidate.url);
+    let target_url = match q.url.as_deref() {
+        Some(u) => {
+            if !session.is_hls_url_allowed(u) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            u
+        }
+        None => session.candidate.url.as_str(),
+    };
     if !is_http_url(target_url) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -397,23 +651,41 @@ async fn handle_hls(
         q.url.is_none() || target_url.to_ascii_lowercase().contains(".m3u8");
 
     if !is_manifest_request {
-        let mut sub_cand = session.candidate.clone();
-        sub_cand.url = target_url.to_string();
-        return stream_upstream_http(&state.client, &sub_cand, &req_headers, true).await;
+        return stream_upstream_http(
+            &state.client,
+            &session.candidate.url,
+            target_url,
+            &session.candidate.headers,
+            &req_headers,
+            true,
+        )
+        .await;
     }
 
-    let mut req = state.client.get(target_url);
-    for (k, v) in &session.candidate.headers {
-        req = req.header(k, v);
-    }
-    let resp = match req.send().await {
+    let resp = match send_cast_http_with_safe_redirects(
+        &state.client,
+        Method::GET,
+        &session.candidate.url,
+        target_url,
+        &session.candidate.headers,
+        None,
+    )
+    .await
+    {
         Ok(r) if r.status().is_success() => r,
-        _ => return StatusCode::BAD_GATEWAY.into_response(),
+        Ok(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        Err(status) => return status.into_response(),
     };
     let final_url = resp.url().clone();
-    let Ok(text) = resp.text().await else {
+    let Some(bytes) = read_bounded_bytes(resp, MAX_CAST_MANIFEST_BYTES).await else {
         return StatusCode::BAD_GATEWAY.into_response();
     };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    if !text.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
 
     // Remote renderer must use the original content timeline. No independent
     // filtering or edit authorization is inferred from a cast token.
@@ -421,11 +693,19 @@ async fn handle_hls(
     let (cleaned, stats) = (rep.cleaned_playlist, rep.stats);
 
     let origin_base = resolve_cast_origin_base(&state, &session, &req_headers);
-    let rewritten = rewrite_cast_m3u8(&origin_base, &clean_token, &final_url, &cleaned, raw_bypass);
+    let rewritten = rewrite_cast_m3u8(
+        &session,
+        &origin_base,
+        &clean_token,
+        &final_url,
+        &cleaned,
+        raw_bypass,
+    );
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header("X-Content-Type-Options", "nosniff")
         .header(header::CACHE_CONTROL, "no-cache")
         .header("transferMode.dlna.org", "Streaming")
         .header("X-Cinema-Ads-Removed", stats.removed_segments.to_string())
@@ -442,6 +722,7 @@ async fn handle_hls(
 }
 
 fn rewrite_cast_m3u8(
+    session: &ProxySession,
     origin_base: &str,
     token: &str,
     base: &Url,
@@ -462,25 +743,33 @@ fn rewrite_cast_m3u8(
                 let start = pos + 5;
                 if let Some(end_rel) = trimmed[start..].find('"') {
                     let raw_uri = &trimmed[start..start + end_rel];
-                    if let Ok(abs) = base.join(raw_uri) {
-                        let enc: String =
-                            url::form_urlencoded::byte_serialize(abs.as_str().as_bytes()).collect();
-                        let child_suffix = if abs.as_str().to_ascii_lowercase().contains(".m3u8") {
-                            raw_suffix
-                        } else {
-                            ""
-                        };
-                        out.push_str(&trimmed[..start]);
-                        out.push_str(&format!("{origin}/hls/{token}?url={enc}{child_suffix}"));
-                        out.push_str(&trimmed[start + end_rel..]);
-                        out.push('\n');
-                        continue;
-                    }
+                    let proxied = base
+                        .join(raw_uri)
+                        .ok()
+                        .filter(|abs| session.admit_hls_url(abs))
+                        .map(|abs| {
+                            let enc: String =
+                                url::form_urlencoded::byte_serialize(abs.as_str().as_bytes())
+                                    .collect();
+                            let child_suffix =
+                                if abs.as_str().to_ascii_lowercase().contains(".m3u8") {
+                                    raw_suffix
+                                } else {
+                                    ""
+                                };
+                            format!("{origin}/hls/{token}?url={enc}{child_suffix}")
+                        })
+                        .unwrap_or_else(|| format!("{origin}/hls/{token}?url=blocked"));
+                    out.push_str(&trimmed[..start]);
+                    out.push_str(&proxied);
+                    out.push_str(&trimmed[start + end_rel..]);
+                    out.push('\n');
+                    continue;
                 }
             }
             out.push_str(line);
             out.push('\n');
-        } else if let Ok(abs) = base.join(trimmed) {
+        } else if let Some(abs) = base.join(trimmed).ok().filter(|u| session.admit_hls_url(u)) {
             let enc: String =
                 url::form_urlencoded::byte_serialize(abs.as_str().as_bytes()).collect();
             let child_suffix = if abs.as_str().to_ascii_lowercase().contains(".m3u8") {
@@ -490,8 +779,7 @@ fn rewrite_cast_m3u8(
             };
             out.push_str(&format!("{origin}/hls/{token}?url={enc}{child_suffix}\n"));
         } else {
-            out.push_str(line);
-            out.push('\n');
+            out.push_str(&format!("{origin}/hls/{token}?url=blocked\n"));
         }
     }
     out
@@ -509,22 +797,36 @@ async fn handle_subtitle(
     };
 
     if is_http_url(&sub.url) {
-        match state.client.get(&sub.url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) => Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(Body::from(bytes))
-                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-                Err(_) => StatusCode::BAD_GATEWAY.into_response(),
-            },
-            _ => StatusCode::BAD_GATEWAY.into_response(),
+        match send_cast_http_with_safe_redirects(
+            &state.client,
+            Method::GET,
+            &session.candidate.url,
+            &sub.url,
+            &session.candidate.headers,
+            None,
+        )
+        .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                match read_bounded_bytes(resp, MAX_CAST_SUBTITLE_BYTES).await {
+                    Some(bytes) => Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                        .header("X-Content-Type-Options", "nosniff")
+                        .body(Body::from(bytes))
+                        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+                    None => StatusCode::BAD_GATEWAY.into_response(),
+                }
+            }
+            Ok(_) => StatusCode::BAD_GATEWAY.into_response(),
+            Err(status) => status.into_response(),
         }
     } else {
         match tokio::fs::read(&sub.url).await {
             Ok(bytes) => Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header("X-Content-Type-Options", "nosniff")
                 .body(Body::from(bytes))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
             Err(_) => StatusCode::NOT_FOUND.into_response(),
@@ -534,25 +836,29 @@ async fn handle_subtitle(
 
 async fn stream_upstream_http(
     client: &Client,
-    candidate: &StreamCandidate,
+    root_url: &str,
+    target_url: &str,
+    candidate_headers: &std::collections::BTreeMap<String, String>,
     req_headers: &HeaderMap,
     strip_disguised_ts: bool,
 ) -> Response {
-    let mut req = client.get(&candidate.url);
-    for (k, v) in &candidate.headers {
-        req = req.header(k, v);
-    }
-    let has_range = req_headers.get(header::RANGE).is_some();
-    // Forward TV/player Range seeking header transparently to WebDAV/Alist/CDN.
-    if let Some(range) = req_headers.get(header::RANGE) {
-        if let Ok(r_str) = range.to_str() {
-            req = req.header(header::RANGE, r_str);
-        }
-    }
+    let range_str = req_headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
+    let has_range = range_str.is_some();
 
-    let resp = match req.send().await {
+    let resp = match send_cast_http_with_safe_redirects(
+        client,
+        Method::GET,
+        root_url,
+        target_url,
+        candidate_headers,
+        range_str,
+    )
+    .await
+    {
         Ok(r) => r,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        Err(status) => return status.into_response(),
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
@@ -578,6 +884,7 @@ async fn stream_upstream_http(
             .status(status)
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(header::ACCEPT_RANGES, "bytes")
+            .header("X-Content-Type-Options", "nosniff")
             .header("transferMode.dlna.org", "Streaming");
         if strip_off > 0 {
             builder = builder.header(header::CONTENT_TYPE, "video/mp2t");
@@ -590,11 +897,17 @@ async fn stream_upstream_http(
                 builder = builder.header(header::CONTENT_LENGTH, adjusted.to_string());
             }
         } else {
-            for name in [header::CONTENT_TYPE, header::CONTENT_LENGTH] {
-                if let Some(val) = upstream_headers.get(&name) {
-                    if let Ok(hv) = HeaderValue::from_bytes(val.as_bytes()) {
-                        builder = builder.header(HeaderName::from(name), hv);
-                    }
+            let ct_raw = upstream_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            builder = builder.header(
+                header::CONTENT_TYPE,
+                safe_cast_content_type(ct_raw, target_url),
+            );
+            if let Some(val) = upstream_headers.get(header::CONTENT_LENGTH) {
+                if let Ok(hv) = HeaderValue::from_bytes(val.as_bytes()) {
+                    builder = builder.header(header::CONTENT_LENGTH, hv);
                 }
             }
         }
@@ -608,13 +921,21 @@ async fn stream_upstream_http(
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
+    let ct_raw = upstream_headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     let mut builder = Response::builder()
         .status(status)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header("transferMode.dlna.org", "Streaming");
+        .header("X-Content-Type-Options", "nosniff")
+        .header("transferMode.dlna.org", "Streaming")
+        .header(
+            header::CONTENT_TYPE,
+            safe_cast_content_type(ct_raw, target_url),
+        );
 
     for name in [
-        header::CONTENT_TYPE,
         header::CONTENT_LENGTH,
         header::CONTENT_RANGE,
         header::ACCEPT_RANGES,
@@ -624,9 +945,6 @@ async fn stream_upstream_http(
                 builder = builder.header(HeaderName::from(name), hv);
             }
         }
-    }
-    if upstream_headers.get(header::CONTENT_TYPE).is_none() {
-        builder = builder.header(header::CONTENT_TYPE, guess_mime(&candidate.url));
     }
     if upstream_headers.get(header::ACCEPT_RANGES).is_none() {
         builder = builder.header(header::ACCEPT_RANGES, "bytes");
@@ -762,5 +1080,64 @@ fn guess_mime(path_or_url: &str) -> &'static str {
         "video/mp2t"
     } else {
         "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod perf_baseline_tests {
+    use super::*;
+    use core_domain::{MediaSpecs, SourceKind};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn perf04_benchmark_lookup_session_contention() {
+        let state = ProxyState {
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            client: Client::new(),
+            port: 18890,
+        };
+        let cand = StreamCandidate {
+            id: "bench".into(),
+            source_id: "local".into(),
+            source_kind: SourceKind::Local,
+            label: "Bench".into(),
+            url: "http://127.0.0.1:8080/video.mp4".into(),
+            headers: BTreeMap::new(),
+            specs: MediaSpecs::default(),
+            subtitles: vec![],
+            danmaku: None,
+            skip_segments: vec![],
+            measured_ttfb_ms: None,
+        };
+        let tok = "a".repeat(64);
+        state
+            .sessions
+            .write()
+            .unwrap()
+            .insert(tok.clone(), ProxySession::new(cand, "127.0.0.1".into()));
+
+        let t0 = Instant::now();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let st = state.clone();
+                let t = tok.clone();
+                std::thread::spawn(move || {
+                    let mut ok = 0usize;
+                    for _ in 0..25_000 {
+                        if lookup_session(&st, &t).is_some() {
+                            ok += 1;
+                        }
+                    }
+                    ok
+                })
+            })
+            .collect();
+        let total: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total, 200_000);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "PERF04_LOOKUP_BEFORE: 8 threads x 25k lookup_session (200k ops) = {elapsed_ms:.2} ms ({:.0} ops/s)",
+            200_000.0 / (elapsed_ms / 1000.0)
+        );
     }
 }

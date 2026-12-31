@@ -5060,6 +5060,78 @@ body.theme-light .empty-state-box { box-shadow: 0 4px 18px rgba(17, 19, 24, 0.05
 #castOverlay .cast-dev-list {
   display: flex;
   flex-direction: column;
+  gap: 6px;
+}
+#castOverlay .cast-device-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 13px;
+  border-radius: 13px;
+  border: 0.5px solid rgba(255, 255, 255, 0.06);
+  background: #1b1b1c;
+  color: #f5f5f5;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+#castOverlay .cast-device-item:hover:not(:disabled) {
+  background: #242426;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+#castOverlay .cast-device-item:active:not(:disabled) {
+  transform: scale(0.99);
+}
+#castOverlay .cast-device-item.is-active {
+  background: rgba(52, 211, 153, 0.12);
+  border-color: rgba(52, 211, 153, 0.42);
+}
+#castOverlay .cast-device-item:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+#castOverlay .cast-device-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(255, 255, 255, 0.90);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+#castOverlay .cast-device-item.is-active .cast-device-icon {
+  background: rgba(52, 211, 153, 0.22);
+  color: #34d399;
+}
+#castOverlay .cast-device-state {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.52);
+}
+#castOverlay .cast-device-item.is-active .cast-device-state {
+  color: #34d399;
+}
+#castOverlay .cast-section-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.48);
+  padding: 2px 2px 0;
+}
+#castOverlay .cast-more-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+}
+#castOverlay .cast-more-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
 }
 #castOverlay .cast-dev-row {
   display: flex;

@@ -794,5 +794,131 @@ mod tests {
         assert!(dlna_protocol_info("http://192.168.1.5:18890/stream/abc.mkv").contains("video/x-matroska"));
         assert!(build_ssdp_msearch_packet_with_mx("ssdp:all", 1).contains("MX: 1\r\n"));
         assert!(build_ssdp_msearch_packet_with_mx("ssdp:all", 9).contains("MX: 5\r\n"));
+        assert!(build_ssdp_msearch_packet_with_mx("upnp:rootdevice", 2).contains("USER-AGENT: Biro/1.0 UPnP/1.1\r\n"));
+        let unicast = super::dlna::build_ssdp_unicast_msearch_packet(
+            Ipv4Addr::new(192, 168, 43, 88),
+            "upnp:rootdevice",
+        );
+        assert!(unicast.contains("HOST: 192.168.43.88:1900\r\n"));
+        assert!(unicast.contains("ST: upnp:rootdevice\r\n"));
+        let plain = super::dlna::build_set_uri_soap_plain("http://192.168.1.5:18890/stream/abc.mp4");
+        assert!(plain.contains("<CurrentURIMetaData></CurrentURIMetaData>"));
+    }
+
+    #[tokio::test]
+    async fn sec03_cast_hls_proxy_blocks_ssrf_arbitrary_url_header_leak_and_host_injection() {
+        // Secret internal server that must NEVER be reached via cast proxy ?url= or M3U8 injection.
+        let secret_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secret_addr = secret_listener.local_addr().unwrap();
+        let secret_app = Router::new().route(
+            "/secret",
+            get(|headers: HeaderMap| async move {
+                let leaked = headers.get(header::AUTHORIZATION).is_some()
+                    || headers.get(header::COOKIE).is_some();
+                (
+                    StatusCode::OK,
+                    if leaked { "LEAKED_CRED" } else { "INTERNAL_SECRET" },
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(secret_listener, secret_app).await;
+        });
+
+        // Upstream HLS server serving a playlist that tries to pivot into secret_addr and metadata IP.
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let playlist = format!(
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nhttp://{secret_addr}/secret\n#EXTINF:4.0,\nhttp://169.254.169.254/latest/meta-data/\n#EXT-X-ENDLIST\n"
+        );
+        let upstream_app = Router::new()
+            .route(
+                "/vod/index.m3u8",
+                get(move || {
+                    let body = playlist.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                            body,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/redirect-to-secret",
+                get(move || async move {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, format!("http://{secret_addr}/secret"))],
+                    )
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream_app).await;
+        });
+
+        let proxy = LocalCastProxy::start(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".into(), "Bearer super-secret".into());
+        headers.insert("Cookie".into(), "sid=topsecret".into());
+        let candidate = StreamCandidate {
+            id: "hls-sec".into(),
+            source_id: "vod".into(),
+            source_kind: SourceKind::StremioAddon,
+            label: "HLS Sec Test".into(),
+            url: format!("http://{upstream_addr}/vod/index.m3u8"),
+            headers: headers.clone(),
+            specs: MediaSpecs::default(),
+            subtitles: vec![],
+            danmaku: None,
+            skip_segments: vec![],
+            measured_ttfb_ms: None,
+        };
+        let (token, hls_url) = proxy.register_hls_session("127.0.0.1", candidate, true);
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. Direct arbitrary ?url= SSRF must return 403 Forbidden.
+        let ssrf_url = format!(
+            "http://127.0.0.1:{}/hls/{token}?url=http%3A%2F%2F{secret_addr}%2Fsecret",
+            proxy.local_addr().port()
+        );
+        let ssrf_resp = client.get(&ssrf_url).send().await.unwrap();
+        assert_eq!(ssrf_resp.status().as_u16(), 403);
+
+        // 2. Spoofed Host header must NOT be reflected into rewritten M3U8, and cross-origin loopback/metadata URIs must be blocked.
+        let manifest_resp = client
+            .get(&hls_url)
+            .header(header::HOST, "evil.attacker.invalid:18890")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(manifest_resp.status().as_u16(), 200);
+        let manifest = manifest_resp.text().await.unwrap();
+        assert!(!manifest.contains("evil.attacker.invalid"));
+        assert!(!manifest.contains(&secret_addr.to_string()));
+        assert!(!manifest.contains("169.254.169.254"));
+        assert!(manifest.contains("?url=blocked"));
+
+        // 3. Upstream 302 redirect into a different loopback service must be blocked with 403.
+        let redir_cand = StreamCandidate {
+            id: "redir-sec".into(),
+            source_id: "vod".into(),
+            source_kind: SourceKind::StremioAddon,
+            label: "Redirect Sec Test".into(),
+            url: format!("http://{upstream_addr}/redirect-to-secret"),
+            headers,
+            specs: MediaSpecs::default(),
+            subtitles: vec![],
+            danmaku: None,
+            skip_segments: vec![],
+            measured_ttfb_ms: None,
+        };
+        let (_tok2, redir_proxy_url) = proxy.register_session("127.0.0.1", redir_cand);
+        let redir_resp = client.get(&redir_proxy_url).send().await.unwrap();
+        assert_eq!(redir_resp.status().as_u16(), 403);
     }
 }

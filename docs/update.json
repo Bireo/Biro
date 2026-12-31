@@ -9,11 +9,11 @@
   "esign_source_cn_url": "https://bireo.github.io/Biro/esign-source-cn.json",
   "altstore_source_url": "https://bireo.github.io/Biro/altstore-source.json",
   "notes": [
-    "全链路修复 4K 网盘源接入：支持 PanSou Bearer Token 鉴权、多格式解析、受控验活防误杀与独立 /api/detail/hub 异步补全",
-    "修复夸克/UC/百度/阿里云盘/OpenList 跨子域 302 鉴权与 Clash TUN Fake-IP DoH 回退，消除 4K 线路不显示或 502/403",
-    "重构 AirPlay / DLNA / 局域网接力投屏内核：支持 HLS 绝对 URL 重写、伪装图片分片剥离、公网直连与代理自动分流及无线投屏防断流保护",
-    "新增 iOS 原生 Bonjour AirPlay 扫描与 AVRoutePickerView 视频路由拉起，补齐 UDP 45888 接力发现应答与投屏诊断",
-    "打通 4K 网盘/OpenList 授权令牌与局域网投屏代理链路，确保开启系统代理或投屏 4K 网盘流时稳定播放"
+    "全新 Qlink 风格跨端自动更新系统：支持居中更新弹窗、4 小时定时静默检测、忽略此版本、多线路自动优选测速与 SHA-256 完整性校验",
+    "Windows 支持下载校验后静默升级并自动重启，Android 支持应用内下载直唤系统安装，iOS/iPadOS 支持应用内下载 IPA 并自动拉起分享至轻松签/全能签/TrollStore/SideStore 及一键打开 AltStore/SideStore 源",
+    "重构投屏交互为腾讯视频风格极简设备直连列表：点击设备直接发起投屏，移除冗杂开发者面板，修复 iOS Bonjour IPv4 解析、单播 SSDP 探测、AVTransport 701/402 自动重试及 iPad 弹窗定位",
+    "修复详情页 4K 网盘播放线路重复分区问题：将 PanSou/磁力/媒体库 4K 线路统一并入详情页原生线路栏自动模块",
+    "修复全端投屏与播放兼容细节：补齐 Windows mpv/WebCodecs 投屏地址回退、DLNA 投屏自动静音防双音轨、停止投屏状态同步及详情页网盘流投屏保护"
   ],
   "mirrors": [
     {

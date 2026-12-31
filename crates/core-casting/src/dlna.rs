@@ -15,7 +15,13 @@ const SSDP_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const SSDP_PORT: u16 = 1900;
 const AV_TRANSPORT_URN: &str = "urn:schemas-upnp-org:service:AVTransport:1";
 const MEDIA_RENDERER_URN: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
-const SSDP_SEARCH_TARGETS: [&str; 3] = [AV_TRANSPORT_URN, MEDIA_RENDERER_URN, "ssdp:all"];
+const UPNP_ROOT_DEVICE: &str = "upnp:rootdevice";
+const SSDP_SEARCH_TARGETS: [&str; 4] = [
+    AV_TRANSPORT_URN,
+    MEDIA_RENDERER_URN,
+    UPNP_ROOT_DEVICE,
+    "ssdp:all",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DlnaDevice {
@@ -47,7 +53,20 @@ pub fn build_ssdp_msearch_packet_with_mx(st: &str, mx: u8) -> String {
          HOST: 239.255.255.250:1900\r\n\
          MAN: \"ssdp:discover\"\r\n\
          MX: {clamped_mx}\r\n\
-         ST: {st}\r\n\r\n"
+         ST: {st}\r\n\
+         USER-AGENT: Biro/1.0 UPnP/1.1\r\n\r\n"
+    )
+}
+
+/// Builds a UPnP 1.1 Unicast M-SEARCH packet targeting a specific LAN TV IP (`<ip>:1900`).
+/// Unicast SSDP works on iOS without the restricted multicast entitlement and bypasses multicast-filtered routers.
+pub fn build_ssdp_unicast_msearch_packet(target_ip: Ipv4Addr, st: &str) -> String {
+    format!(
+        "M-SEARCH * HTTP/1.1\r\n\
+         HOST: {target_ip}:1900\r\n\
+         MAN: \"ssdp:discover\"\r\n\
+         ST: {st}\r\n\
+         USER-AGENT: Biro/1.0 UPnP/1.1\r\n\r\n"
     )
 }
 
@@ -246,27 +265,81 @@ async fn discover_ssdp_on_interface(local_ip: Ipv4Addr, timeout: Duration) -> In
     }
 }
 
+/// Probes specific LAN IPv4 addresses via UPnP Unicast SSDP (`<ip>:1900`).
+/// Works even when multicast is blocked by hotel Wi-Fi or iOS sideloading entitlements.
+pub async fn probe_ssdp_unicast(
+    targets: &[Ipv4Addr],
+    timeout: Duration,
+) -> Vec<(String, String)> {
+    let local_targets: Vec<Ipv4Addr> = targets
+        .iter()
+        .copied()
+        .filter(|ip| crate::is_rfc1918_lan_v4(*ip))
+        .collect();
+    if local_targets.is_empty() {
+        return Vec::new();
+    }
+    let Ok(socket) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await else {
+        return Vec::new();
+    };
+    const UNICAST_TARGETS: [&str; 3] = [AV_TRANSPORT_URN, MEDIA_RENDERER_URN, UPNP_ROOT_DEVICE];
+    for &ip in &local_targets {
+        let dest = SocketAddrV4::new(ip, SSDP_PORT);
+        for st in UNICAST_TARGETS {
+            let pkt = build_ssdp_unicast_msearch_packet(ip, st);
+            let _ = socket.send_to(pkt.as_bytes(), dest).await;
+        }
+    }
+
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut buf = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + timeout;
+    while let Ok(Ok((n, _))) = tokio::time::timeout_at(deadline, socket.recv_from(&mut buf)).await {
+        let text = String::from_utf8_lossy(&buf[..n]);
+        if let Some((usn, loc)) = parse_ssdp_response(&text) {
+            let key = loc.to_ascii_lowercase();
+            if seen.insert(key) {
+                found.push((usn, loc));
+            }
+        }
+    }
+    found
+}
+
 /// Sends SSDP multicast discovery packets concurrently across all physical LAN IPv4 NICs
-/// and returns both discovered devices and diagnostic signals (such as iOS multicast EPERM).
-pub async fn discover_ssdp_with_diagnostics(timeout: Duration) -> Result<SsdpDiscoveryReport, CastError> {
+/// (plus wildcard `0.0.0.0` fallback) and optionally probes known LAN TV IPs via Unicast SSDP.
+pub async fn discover_ssdp_with_hints(
+    timeout: Duration,
+    hint_ips: &[Ipv4Addr],
+) -> Result<SsdpDiscoveryReport, CastError> {
     let mut bind_ips: Vec<Ipv4Addr> = crate::list_physical_lan_ipv4s()
         .into_iter()
         .filter_map(|iface| iface.ip.parse::<Ipv4Addr>().ok())
         .collect();
-    if bind_ips.is_empty() {
+    if !bind_ips.contains(&Ipv4Addr::UNSPECIFIED) {
         bind_ips.push(Ipv4Addr::UNSPECIFIED);
     }
     let interfaces_probed = bind_ips.len();
 
-    let futs = bind_ips
-        .into_iter()
-        .map(|ip| discover_ssdp_on_interface(ip, timeout));
-    let batches = futures_util::future::join_all(futs).await;
+    let multicast_fut = futures_util::future::join_all(
+        bind_ips
+            .into_iter()
+            .map(|ip| discover_ssdp_on_interface(ip, timeout)),
+    );
+    let unicast_fut = probe_ssdp_unicast(hint_ips, timeout.min(Duration::from_millis(1200)));
+    let (batches, unicast_found) = tokio::join!(multicast_fut, unicast_fut);
 
     let mut merged: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut any_blocked = false;
     let mut send_errors: Vec<String> = Vec::new();
+    for (usn, loc) in unicast_found {
+        let key = loc.to_ascii_lowercase();
+        if seen.insert(key) {
+            merged.push((usn, loc));
+        }
+    }
     for batch in batches {
         if batch.multicast_blocked {
             any_blocked = true;
@@ -287,6 +360,12 @@ pub async fn discover_ssdp_with_diagnostics(timeout: Duration) -> Result<SsdpDis
         send_errors,
         locations: merged,
     })
+}
+
+/// Sends SSDP multicast discovery packets concurrently across all physical LAN IPv4 NICs
+/// and returns both discovered devices and diagnostic signals (such as iOS multicast EPERM).
+pub async fn discover_ssdp_with_diagnostics(timeout: Duration) -> Result<SsdpDiscoveryReport, CastError> {
+    discover_ssdp_with_hints(timeout, &[]).await
 }
 
 /// Sends SSDP multicast discovery packets concurrently across all physical LAN IPv4 NICs
@@ -420,6 +499,23 @@ pub fn dlna_protocol_info(media_url: &str) -> &'static str {
     } else {
         "http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000"
     }
+}
+
+/// Builds a UPnP `SetAVTransportURI` SOAP envelope with empty metadata (fallback for strict TVs rejecting DIDL-Lite).
+pub fn build_set_uri_soap_plain(media_url: &str) -> String {
+    let esc_url = escape_xml(media_url);
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+  <s:Body>
+    <u:SetAVTransportURI xmlns:u="{AV_TRANSPORT_URN}">
+      <InstanceID>0</InstanceID>
+      <CurrentURI>{esc_url}</CurrentURI>
+      <CurrentURIMetaData></CurrentURIMetaData>
+    </u:SetAVTransportURI>
+  </s:Body>
+</s:Envelope>"#
+    )
 }
 
 /// Builds a UPnP `SetAVTransportURI` SOAP envelope carrying the proxied media URL and title.
@@ -590,10 +686,22 @@ impl DlnaController {
     }
 
     pub async fn cast_media(&self, control_url: &str, media_url: &str, title: &str) -> Result<(), CastError> {
+        // Clear any stale renderer state first (prevents UPnP Error 701 Transition Not Allowed on Xiaomi/Konka/Lebo).
+        let _ = self.stop(control_url).await;
         let set_body = build_set_uri_soap(media_url, title);
-        self.send_soap(control_url, "SetAVTransportURI", set_body).await?;
+        if let Err(first_err) = self.send_soap(control_url, "SetAVTransportURI", set_body).await {
+            // Some lightweight smart TV DMRs reject DIDL-Lite XML with SOAP 402/714; retry once with empty metadata.
+            let plain_body = build_set_uri_soap_plain(media_url);
+            if self.send_soap(control_url, "SetAVTransportURI", plain_body).await.is_err() {
+                return Err(first_err);
+            }
+        }
         let play_body = build_simple_av_soap("Play", "<Speed>1</Speed>");
-        self.send_soap(control_url, "Play", play_body).await?;
+        if let Err(_) = self.send_soap(control_url, "Play", play_body.clone()).await {
+            // Renderer may still be TRANSITIONING right after SetAVTransportURI; retry Play once after 350ms.
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            self.send_soap(control_url, "Play", play_body).await?;
+        }
         Ok(())
     }
 

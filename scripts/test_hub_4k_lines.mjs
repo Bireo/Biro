@@ -79,11 +79,11 @@ test('getUnifiedEpisodeStreams allows manual 4K hub selection on both movies and
 });
 
 test('detail page, player line menu, and progressive cloud search wire all 4K Hub channels and adequate timeouts', () => {
-  // Detail page accepts pansou + magnet biro-hub:// URLs and triggers /api/detail/hub
+  // Detail page merges pansou + magnet biro-hub:// URLs into the single unified line bar (no duplicate hub panel)
   assert.match(appJs, /biro-hub:\\\/\\\/\(pansou\|magnet\)/);
   assert.match(appJs, /\/api\/detail\/hub\?/);
-  assert.match(appJs, /detailHubCandidatesPanel/);
-  assert.match(appJs, /data-related-hub-copy/);
+  assert.doesNotMatch(appJs, /detailHubCandidatesPanel/);
+  assert.match(appJs, /id="detailCopyLineBtn"/);
 
   // Player quality menu exposes candidate 4K hub lines for 1-click switching
   assert.match(appJs, /data-pick-hub-stream/);

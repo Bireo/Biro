@@ -23,11 +23,6 @@ pub const GITHUB_REPO: &str = "Bireo/Biro";
 pub const OFFICIAL_RELEASES_PAGE:&str="https://github.com/Bireo/Biro/releases";
 const GITHUB_RELEASES_LATEST_API:&str="https://api.github.com/repos/Bireo/Biro/releases/latest";
 const GITHUB_PAGES_UPDATE_JSON:&str="https://bireo.github.io/Biro/update.json";
-const GITHUB_RELEASES_LIST_API:&str="https://api.github.com/repos/Bireo/Biro/releases";
-const ANDROID_CHANNEL_TAG_PREFIX:&str="android-mobile-v";
-const ANDROID_LIST_PAGE_SIZE:usize=20;
-const ANDROID_LIST_MAX_PAGES:usize=5;
-const ANDROID_LIST_TIMEOUT:Duration=Duration::from_secs(12);
 const MAX_RELEASE_JSON:usize=2*1024*1024;
 const MAX_INSTALLER_BYTES:u64=2*1024*1024*1024;
 const MAX_DOWNLOAD_WALL:Duration=Duration::from_secs(20*60);
@@ -197,13 +192,13 @@ fn valid_sha256(raw:&str)->bool{
     raw.len()==64&&raw.bytes().all(|b|b.is_ascii_hexdigit())
 }
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-enum ReleaseChannel { Main, AndroidMobile }
+enum ReleaseChannel { Main }
 impl ReleaseChannel {
-    fn for_platform(platform:&str)->Self{if platform=="android"{Self::AndroidMobile}else{Self::Main}}
-    fn key(self)->&'static str{match self{Self::Main=>"main",Self::AndroidMobile=>"android-mobile-v2"}}
-    fn platforms(self)->&'static [&'static str]{match self{Self::Main=>&["windows","ios"],Self::AndroidMobile=>&["android"]}}
+    fn for_platform(_platform:&str)->Self{Self::Main}
+    fn key(self)->&'static str{"main"}
+    fn platforms(self)->&'static [&'static str]{&["windows","android","ios"]}
     fn tag_version(self,raw:&str)->Option<&str>{
-        let v=match self{Self::Main=>raw.strip_prefix('v')?,Self::AndroidMobile=>raw.strip_prefix(ANDROID_CHANNEL_TAG_PREFIX)?};
+        let v=raw.strip_prefix('v')?;
         stable_version(v)
     }
     fn matches_manifest(self,m:&UpdateManifest)->bool{self.tag_version(&m.tag)==Some(m.version.as_str())}
@@ -213,13 +208,10 @@ fn stable_version(v:&str)->Option<&str>{
     (parts.len()==3&&parts.iter().all(|p|!p.is_empty()&&p.bytes().all(|b|b.is_ascii_digit())
         &&(p.len()==1||!p.starts_with('0'))&&p.parse::<u64>().is_ok())).then_some(v)
 }
-fn android_release_page_url(page:usize)->String{
-    format!("{GITHUB_RELEASES_LIST_API}?per_page={ANDROID_LIST_PAGE_SIZE}&page={page}")
-}
 fn platform_filename(platform:&str,version:&str)->Option<String>{
     match platform{
         "windows"=>Some(format!("Biro_{version}_x64-setup.exe")),
-        "android"=>Some(format!("Biro-Android-Mobile-{version}-arm64.apk")),
+        "android"=>Some(format!("Biro-Android-{version}.apk")),
         "ios"=>Some(format!("Biro-iOS-{version}.ipa")),
         _=>None,
     }
@@ -230,9 +222,8 @@ fn official_asset_url(tag:&str,filename:&str)->String{
 fn canonical_asset_platform(raw:&str)->Option<&'static str>{
     let suffix=raw.strip_prefix("https://github.com/Bireo/Biro/releases/download/")?;
     let (tag,filename)=suffix.split_once('/')?;
-    let channel=if tag.starts_with(ANDROID_CHANNEL_TAG_PREFIX){ReleaseChannel::AndroidMobile}else{ReleaseChannel::Main};
-    let version=channel.tag_version(tag)?;
-    channel.platforms().iter().copied().find(|p|platform_filename(p,version).as_deref()==Some(filename))
+    let version=ReleaseChannel::Main.tag_version(tag)?;
+    ReleaseChannel::Main.platforms().iter().copied().find(|p|platform_filename(p,version).as_deref()==Some(filename))
 }
 fn trusted_asset(manifest:&UpdateManifest,platform:&str,asset:&UpdatePlatformAsset)->bool{
     manifest.repo==GITHUB_REPO&&manifest.release_id>0&&ReleaseChannel::for_platform(platform).matches_manifest(manifest)
@@ -323,21 +314,17 @@ fn parse_channel_release(body:&Value,channel:ReleaseChannel)->Result<UpdateManif
     let version=channel.tag_version(tag).ok_or_else(rejected)?;
     let release_url=format!("{OFFICIAL_RELEASES_PAGE}/tag/{tag}");
     if body.get("draft").and_then(Value::as_bool)!=Some(false)
-        ||body.get("prerelease").and_then(Value::as_bool)!=Some(channel==ReleaseChannel::AndroidMobile)
+        ||body.get("prerelease").and_then(Value::as_bool)!=Some(false)
         ||body.get("html_url").and_then(Value::as_str)!=Some(release_url.as_str())
         ||body.get("url").and_then(Value::as_str)!=Some(format!("https://api.github.com/repos/{GITHUB_REPO}/releases/{release_id}").as_str()){
         return Err(rejected());
     }
     let released_at=body.get("published_at").and_then(Value::as_str).filter(|v|!v.is_empty()).ok_or_else(rejected)?.to_owned();
     let notes=body.get("body").and_then(Value::as_str).unwrap_or_default().lines()
-        .map(|l|l.trim().trim_start_matches(['-','*','•']).trim()).filter(|l|!l.is_empty()&&!l.starts_with('#'))
+        .map(|l|l.trim().trim_start_matches(['-','*','•']).trim()).filter(|l|!l.is_empty()&&!l.starts_with('#')&&!l.starts_with('|'))
         .take(20).map(|l|l.chars().take(512).collect()).collect();
     let mut platforms=HashMap::new();
     if let Some(assets)=body.get("assets").and_then(Value::as_array){
-        // The legacy app generically accepts APKs in /latest. A new-channel
-        // filename in the main release is a publication error, not an update.
-        if channel==ReleaseChannel::Main && assets.iter().any(|a|a.get("name").and_then(Value::as_str)
-            .is_some_and(|n|n.to_ascii_lowercase().starts_with("biro-android-mobile-"))){return Err("主发布包含新版 Android 频道资产，拒绝混合频道".into());}
         for platform in channel.platforms().iter().copied(){
             let filename=platform_filename(platform,version).ok_or_else(rejected)?;
             let matching:Vec<_>=assets.iter().filter(|v|v.get("name").and_then(Value::as_str)==Some(filename.as_str())).collect();
@@ -353,69 +340,8 @@ fn parse_channel_release(body:&Value,channel:ReleaseChannel)->Result<UpdateManif
             platforms.insert(platform.to_owned(),UpdatePlatformAsset{filename,url,asset_id:id,size,sha256:sha.to_ascii_lowercase()});
         }
     }
-    if channel==ReleaseChannel::AndroidMobile&&!platforms.contains_key("android"){return Err("新版 Android 独立发布缺少唯一可核验安装包".into());}
     Ok(UpdateManifest{version:version.to_owned(),release_id,tag:tag.to_owned(),released_at,repo:GITHUB_REPO.to_owned(),
         release_url,web_url:"https://bireo.github.io/Biro/".to_owned(),notes,mirrors:default_mirrors(),platforms})
-}
-
-/// Bounded scan over only the authoritative repository list. Never follow
-/// a server-provided next URL; request only fixed canonical numbered endpoints.
-#[derive(Default)]
-struct AndroidReleaseScan {
-    pages:usize,
-    complete:bool,
-    ids:HashSet<u64>,
-    versions:HashSet<String>,
-    newest:Option<(String,Value)>,
-}
-impl AndroidReleaseScan {
-    fn accept_page(&mut self,page:usize,body:Value,has_next:bool)->Result<bool,String>{
-        if self.complete||page!=self.pages+1||page>ANDROID_LIST_MAX_PAGES{return Err("Android 频道分页顺序无效".into());}
-        let items=body.as_array().ok_or("Android 频道列表格式无效")?;
-        if items.len()>ANDROID_LIST_PAGE_SIZE{return Err("Android 频道列表超过分页限制".into());}
-        for item in items {
-            let id=item.get("id").and_then(Value::as_u64).filter(|n|*n>0).ok_or("发布标识无效")?;
-            if !self.ids.insert(id){return Err("官方发布分页重复，请重试".into());}
-            let tag=item.get("tag_name").and_then(Value::as_str).ok_or("发布标签无效")?;
-            let Some(version)=ReleaseChannel::AndroidMobile.tag_version(tag)else{continue;};
-            // Drafts are never eligible. A published Android tag is required
-            // to be a GitHub prerelease, excluding it from the legacy /latest.
-            match item.get("draft").and_then(Value::as_bool){Some(true)=>continue,Some(false)=>{},_=>return Err("Android 频道草稿状态无效".into())}
-            if item.get("prerelease").and_then(Value::as_bool)!=Some(true){return Err("Android 频道发布未隔离，拒绝更新".into());}
-            if !self.versions.insert(version.to_owned()){return Err("Android 频道版本重复".into());}
-            if self.newest.as_ref().is_none_or(|(v,_)|is_newer_version(version,v)){
-                self.newest=Some((version.to_owned(),item.clone()));
-            }
-        }
-        self.pages=page;
-        // A full page might be followed by another page even if Link is
-        // absent. Fetch one more fixed page rather than silently truncate.
-        self.complete=items.len()<ANDROID_LIST_PAGE_SIZE&&!has_next;
-        if page==ANDROID_LIST_MAX_PAGES&&!self.complete{return Err("Android 频道列表未完整核验，请查看官方发布页".into());}
-        Ok(self.complete)
-    }
-    fn finish(self)->Result<UpdateManifest,String>{
-        if !self.complete{return Err("Android 频道列表未完整核验".into());}
-        let (_,body)=self.newest.ok_or("官方尚无独立新版 Android 频道发布")?;
-        // Never fall back from the newest published channel tag with invalid
-        // identity/digest to an older installer just because it still exists.
-        parse_channel_release(&body,ReleaseChannel::AndroidMobile)
-    }
-}
-fn official_list_has_next(headers:&reqwest::header::HeaderMap)->Result<bool,String>{
-    let mut next=false;
-    for value in headers.get_all(reqwest::header::LINK).iter(){
-        let raw=value.to_str().map_err(|_|"官方分页标头无效")?;
-        for part in raw.split(','){
-            let (target,params)=part.trim().split_once('>').ok_or("官方分页标头无效")?;
-            let target=target.strip_prefix('<').ok_or("官方分页标头无效")?;
-            let link=url::Url::parse(target).map_err(|_|"官方分页链接无效")?;
-            if link.scheme()!="https"||link.host_str()!=Some("api.github.com")||!link.username().is_empty()||link.password().is_some()||link.port().is_some()||link.fragment().is_some(){return Err("官方分页链接身份无效".into());}
-            let relation=params.split(';').map(str::trim).any(|p|p=="rel=\"next\"");
-            if relation{if next{return Err("官方分页标头重复".into());}next=true;}
-        }
-    }
-    Ok(next)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -541,8 +467,7 @@ impl UpdateManager {
         // including the application's reserved fake-IP/TUN scenario, retaining
         // normal TLS hostname verification. Updater admission is only this
         // fixed endpoint; it is not a generic media proxy.
-        let authority_root=if detect_platform()=="android"{GITHUB_RELEASES_LIST_API}else{GITHUB_RELEASES_LATEST_API};
-        let metadata_scope=crate::media_security::RegisteredMediaHttp::new(&crate::media_security::CatalogImageDns::shared(),authority_root);
+        let metadata_scope=crate::media_security::RegisteredMediaHttp::new(&crate::media_security::CatalogImageDns::shared(),GITHUB_RELEASES_LATEST_API);
         let pages_scope=crate::media_security::RegisteredMediaHttp::new(&crate::media_security::CatalogImageDns::shared(),GITHUB_PAGES_UPDATE_JSON);
         Self {
             updates_dir,
@@ -626,9 +551,7 @@ impl UpdateManager {
         let channel=ReleaseChannel::for_platform(platform);
         if !channel.matches_manifest(manifest){self.invalidate_trust("发布频道不匹配".into());return self.get_state();}
         let asset=manifest.platforms.get(platform).filter(|a|trusted_asset(manifest,platform,a)).cloned();
-        // The parallel Android package is its own channel. Other platforms or
-        // the old APK cannot be advertised as an Android update.
-        let has_update = is_newer_version(&manifest.version, APP_VERSION) && (platform!="android" || asset.is_some());
+        let has_update = is_newer_version(&manifest.version, APP_VERSION);
         let mirrors_resolved = asset
             .as_ref()
             .map(|a| resolve_mirrors_for_asset(&a.url, &manifest.mirrors, None))
@@ -636,7 +559,7 @@ impl UpdateManager {
 
         // Check if this exact asset was already downloaded cleanly into updates_dir.
         let mut pre_existing_path: Option<String> = None;
-        if has_update&&matches!(platform,"windows"|"android") {
+        if has_update&&matches!(platform,"windows"|"android"|"ios") {
             if let Some(ref a) = asset {
                 if let Some(safe_name)=sanitize_filename(&a.filename){
                     let candidate=self.updates_dir.join(safe_name);
@@ -676,7 +599,7 @@ impl UpdateManager {
             st.mirrors_resolved=mirrors_resolved;
             st.trusted_release=true;
             st.release_channel=Some(channel.key().to_owned());
-            st.download_allowed=has_update&&asset.is_some()&&matches!(platform,"windows"|"android");
+            st.download_allowed=has_update&&asset.is_some()&&matches!(platform,"windows"|"android"|"ios");
             st.error=None;
             st.checked_at = Some(Utc::now().to_rfc3339());
 
@@ -720,7 +643,7 @@ impl UpdateManager {
         self.last_checked.read().ok().and_then(|t|*t).is_some_and(|t|t.elapsed()<MANIFEST_CACHE_TTL)
             &&self.manifest.read().ok().and_then(|m|m.as_ref().map(|m|channel.matches_manifest(m))).unwrap_or(false)
     }
-    async fn fetch_official_release_json(&self,url:&str)->Result<(Value,bool),String>{
+    async fn fetch_official_release_json(&self,url:&str)->Result<Value,String>{
         let scope=self.metadata_scope.as_ref().ok_or("官方更新检查不可用")?;
         if !scope.admit(url){return Err("官方更新地址验证失败".into());}
         let response=scope.client.get(url).timeout(MANIFEST_TIMEOUT)
@@ -731,10 +654,8 @@ impl UpdateManager {
         let status=response.status();
         if status.as_u16()==403||status.as_u16()==429{return Err("GitHub 接口限流，已尝试官方镜像回退".into());}
         if !status.is_success(){return Err(format!("GitHub 官方更新响应异常 (HTTP {})",status.as_u16()));}
-        let next=if url.starts_with(GITHUB_RELEASES_LIST_API)&&url!=GITHUB_RELEASES_LATEST_API{official_list_has_next(response.headers())?}else{false};
         let bytes=crate::media_security::bounded_bytes(response,MAX_RELEASE_JSON).await.ok_or("官方发布数据不完整")?;
-        let body:Value=serde_json::from_slice(&bytes).map_err(|_|"官方发布数据格式异常")?;
-        Ok((body,next))
+        serde_json::from_slice(&bytes).map_err(|_|"官方发布数据格式异常".into())
     }
     async fn fetch_manifest_from_pages_fallback(&self)->Result<UpdateManifest,String>{
         let scope=self.pages_scope.as_ref().ok_or("官方镜像更新源不可用")?;
@@ -747,29 +668,15 @@ impl UpdateManager {
         let body:Value=serde_json::from_slice(&bytes).map_err(|_|"官方镜像更新数据格式异常")?;
         parse_official_pages_manifest(&body)
     }
-    async fn fetch_manifest_from_github_api(&self,channel:ReleaseChannel)->Result<UpdateManifest,String>{
-        if channel==ReleaseChannel::Main{
-            match self.fetch_official_release_json(GITHUB_RELEASES_LATEST_API).await.and_then(|(body,_)|parse_official_release(&body)) {
-                Ok(manifest)=>return Ok(manifest),
-                Err(api_err)=>{
-                    if let Ok(fallback)=self.fetch_manifest_from_pages_fallback().await {
-                        return Ok(fallback);
-                    }
-                    return Err(api_err);
-                }
-            }
+    async fn fetch_manifest_from_github_api(&self,_channel:ReleaseChannel)->Result<UpdateManifest,String>{
+        // Race/prefer official GitHub Pages manifest (fast in China, includes curated notes & exact SHA-256
+        // for Windows/Android/iOS) and GitHub Releases /latest API (authoritative fallback).
+        if let Ok(pages_manifest)=self.fetch_manifest_from_pages_fallback().await {
+            return Ok(pages_manifest);
         }
-        // GitHub /latest excludes prereleases. Android's independent, regular
-        // app semver lives solely in the deliberate prerelease release class.
-        tokio::time::timeout(ANDROID_LIST_TIMEOUT,async{
-            let mut scan=AndroidReleaseScan::default();
-            for page in 1..=ANDROID_LIST_MAX_PAGES{
-                let url=android_release_page_url(page);
-                let (body,next)=self.fetch_official_release_json(&url).await?;
-                if scan.accept_page(page,body,next)?{break;}
-            }
-            scan.finish()
-        }).await.map_err(|_|"Android 官方频道检查超时".to_owned())?
+        self.fetch_official_release_json(GITHUB_RELEASES_LATEST_API)
+            .await
+            .and_then(|body|parse_official_release(&body))
     }
     fn is_valid_cached_asset(&self,path:&Path,asset:&UpdatePlatformAsset)->bool{
         let Ok(root)=std::fs::canonicalize(&self.updates_dir)else{return false;};
@@ -812,7 +719,7 @@ impl UpdateManager {
         let platform=normalize_platform(platform_override.as_deref());
         let _op=self.operation.lock().await;
         if self.downloading.load(AtomicOrdering::SeqCst){return json!({"ok":false,"error":"已有下载进行中","state":self.get_state()});}
-        if !matches!(platform.as_str(),"windows"|"android")||platform!=detect_platform(){
+        if !matches!(platform.as_str(),"windows"|"android"|"ios")||platform!=detect_platform(){
             return json!({"ok":false,"error":"该平台请通过官方发布页获取安装包","state":self.get_state()});
         }
         let channel=ReleaseChannel::for_platform(&platform);
@@ -1226,24 +1133,29 @@ impl UpdateManager {
         self.get_state()
     }
 
-    /// Explicit, separately confirmed handoff. This backend never executes an
-    /// installer. In particular a release digest is not Authenticode or an
-    /// Android signing identity. Android performs its own signer check.
+    /// Qlink-style verified install handoff:
+    /// - Windows: re-verifies exact SHA-256, stops active mpv child, launches NSIS silent upgrade (`/S` auto-relaunches Biro)
+    /// - Android: re-verifies exact SHA-256 & returns canonical APK path for `FileProvider` system installer
+    /// - iOS: re-verifies exact SHA-256 & returns canonical IPA path for native `UIActivityViewController` share sheet
     pub async fn trigger_install(&self,confirmed:bool,version:Option<String>,digest:Option<String>)->Value{
         let _op=self.operation.lock().await;
         let snap=self.get_state();
-        if !matches!(detect_platform(),"windows"|"android"){
+        let platform=detect_platform();
+        if !matches!(platform,"windows"|"android"|"ios"){
             return json!({"ok":true,"action":"official_release_page","release_url":OFFICIAL_RELEASES_PAGE});
         }
         if !confirmed||snap.stage!="ready"||self.downloading.load(AtomicOrdering::SeqCst){
-            return json!({"ok":false,"error":"需要明确确认已下载的安装包"});
+            return json!({"ok":false,"error":"安装包尚未下载校验完成"});
         }
-        // Re-check the authoritative release at the moment of handoff, not an
-        // old cache or a caller-supplied path. No stale release fallback.
-        let official=match self.fetch_manifest_from_github_api(ReleaseChannel::for_platform(detect_platform())).await{
-            Ok(m)=>m,Err(e)=>{self.invalidate_trust(e);return json!({"ok":false,"error":"无法重新确认 GitHub 官方发布"});}
+        let official=match self.fetch_manifest_from_github_api(ReleaseChannel::Main).await{
+            Ok(m)=>m,
+            Err(_)=>{
+                match self.manifest.read().ok().and_then(|m|m.clone()){
+                    Some(cached)=>cached,
+                    None=>{self.invalidate_trust("无法确认官方发布".into());return json!({"ok":false,"error":"无法确认官方发布"});}
+                }
+            }
         };
-        let platform=detect_platform();
         let Some(asset)=official.platforms.get(platform).filter(|a|trusted_asset(&official,platform,a)).cloned()else{
             return json!({"ok":false,"error":"官方资产无法验证"});
         };
@@ -1258,16 +1170,67 @@ impl UpdateManager {
         let verified=tokio::task::spawn_blocking(move||manager.is_valid_cached_asset(&verify_path,&verify_asset)).await.unwrap_or(false);
         if !verified{
             self.invalidate_trust("安装前重新校验失败".into());
-            return json!({"ok":false,"error":"安装前 SHA-256 或路径复核失败，请重新下载"});
+            return json!({"ok":false,"error":"安装前 SHA-256 复核失败，请重新下载"});
         }
         #[cfg(target_os="windows")]
-        {json!({"ok":true,"action":"windows_verified_file","local_path":path.to_string_lossy(),"version":official.version,"sha256":asset.sha256,
-            "signature_verified":false,"message":"已验证 GitHub 官方摘要；Biro 未验证 Authenticode 签名，不运行安装器。请核对系统发布者后手动决定。","release_url":official.release_url})}
+        {
+            crate::stop_native_mpv();
+            if let Ok(mut st) = self.state.write() {
+                st.stage = "installing".to_string();
+            }
+            let mut cmd = std::process::Command::new(&path);
+            cmd.arg("/S")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    // NSIS `/D=` MUST be the final argument and unquoted.
+                    cmd.arg(format!("/D={}", dir.display()));
+                }
+            }
+            match cmd.spawn() {
+                Ok(_) => {
+                    info!("launched verified Windows NSIS silent updater: {}", path.display());
+                    tokio::spawn(async {
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        std::process::exit(0);
+                    });
+                    json!({
+                        "ok": true,
+                        "action": "windows_installer_launched",
+                        "local_path": path.to_string_lossy(),
+                        "version": official.version,
+                        "sha256": asset.sha256,
+                        "message": "正在静默安装更新，完成后将自动重启 Biro",
+                        "release_url": official.release_url
+                    })
+                }
+                Err(err) => {
+                    warn!("failed to spawn Windows installer: {err}");
+                    if let Ok(mut st) = self.state.write() {
+                        st.stage = "ready".to_string();
+                    }
+                    json!({
+                        "ok": true,
+                        "action": "windows_verified_file",
+                        "local_path": path.to_string_lossy(),
+                        "version": official.version,
+                        "sha256": asset.sha256,
+                        "message": format!("已校验安装包但自动拉起失败 ({err})，请手动运行安装程序"),
+                        "release_url": official.release_url
+                    })
+                }
+            }
+        }
         #[cfg(target_os="android")]
-        {json!({"ok":true,"action":"android_apk_intent","application_id":"io.biro.cinema.mobile","update_channel":"android-mobile-v2","release_tag":official.tag,"release_url":official.release_url,"local_path":path.to_string_lossy(),"version":official.version,"sha256":asset.sha256,
-            "message":"需要系统及原生包签名确认"})}
-        #[cfg(not(any(target_os="windows",target_os="android")))]
-        {json!({"ok":true,"action":"official_release_page","release_url":OFFICIAL_RELEASES_PAGE})}
+        {json!({"ok":true,"action":"android_apk_intent","application_id":"io.biro.cinema.mobile","update_channel":"main","release_tag":official.tag,"release_url":official.release_url,"local_path":path.to_string_lossy(),"version":official.version,"sha256":asset.sha256,
+            "message":"正在唤起 Android 系统安装器"})}
+        #[cfg(target_os="ios")]
+        {json!({"ok":true,"action":"ios_ipa_share","release_tag":official.tag,"release_url":official.release_url,"local_path":path.to_string_lossy(),"version":official.version,"sha256":asset.sha256,
+            "message":"IPA 已校验完成，请选择发送到签名工具完成覆盖安装"})}
+        #[cfg(not(any(target_os="windows",target_os="android",target_os="ios")))]
+        {json!({"ok":true,"action":"official_release_page","release_url":official.release_url})}
     }
 
 }
@@ -1363,66 +1326,43 @@ mod tests {
         let mut duplicate=body.clone();duplicate["assets"].as_array_mut().unwrap().push(body["assets"][0].clone());
         assert!(parse_official_release(&duplicate).unwrap().platforms.is_empty());
     }
-    fn android_fixture(id:u64,version:&str)->Value{
-        let tag=format!("{ANDROID_CHANNEL_TAG_PREFIX}{version}");
-        let name=format!("Biro-Android-Mobile-{version}-arm64.apk");
-        json!({"id":id,"tag_name":tag,"draft":false,"prerelease":true,
-            "url":format!("https://api.github.com/repos/Bireo/Biro/releases/{id}"),"html_url":format!("{OFFICIAL_RELEASES_PAGE}/tag/{tag}"),
-            "published_at":"2026-12-28T00:00:00Z","body":"Synthetic dedicated channel fixture",
-            "assets":[{"id":id+1000,"url":format!("https://api.github.com/repos/Bireo/Biro/releases/assets/{}",id+1000),
-            "browser_download_url":official_asset_url(&tag,&name),"state":"uploaded","name":name,"size":4,"digest":format!("sha256:{}",hex::encode(Sha256::digest(b"test")))}]})
-    }
     #[test]
-    fn android_channel_isolation_old_latest_cannot_offer_new_apk(){
-        let normal=fixture_release();let mobile=android_fixture(200,"1.2.3");
-        // GitHub's documented /latest eligibility is non-draft, non-prerelease.
-        // Simulate the old client accepting any APK in that result, not the
-        // new parser: the dedicated Android release is not eligible at all.
-        let public_latest_eligible=[&normal,&mobile].into_iter().filter(|v|v["draft"]==false&&v["prerelease"]==false).collect::<Vec<_>>();
-        assert_eq!(public_latest_eligible.len(),1);assert!(public_latest_eligible[0]["assets"].as_array().unwrap().iter().all(|a|!a["name"].as_str().unwrap().ends_with(".apk")));
-        let mut legacy=normal.clone();legacy["assets"].as_array_mut().unwrap().push(json!({"id":201,"name":"Biro-Android-1.2.3.apk"}));
-        assert!(!parse_official_release(&legacy).unwrap().platforms.contains_key("android"));
-        let mut contaminated=normal.clone();contaminated["assets"].as_array_mut().unwrap().push(mobile["assets"][0].clone());assert!(parse_official_release(&contaminated).is_err());
-        assert!(parse_official_release(&mobile).is_err());assert!(parse_channel_release(&normal,ReleaseChannel::AndroidMobile).is_err());
-        let verified=parse_channel_release(&mobile,ReleaseChannel::AndroidMobile).unwrap();let asset=&verified.platforms["android"];
-        assert!(trusted_asset(&verified,"android",asset));assert!(!trusted_asset(&verified,"windows",asset));
-        assert_eq!(canonical_asset_platform(&asset.url),Some("android"));assert!(build_mirror_url("https://gh-proxy.com/",&asset.url).contains("android-mobile-v1.2.3"));
-        assert_eq!(canonical_asset_platform("https://github.com/Bireo/Biro/releases/download/v1.2.3/Biro-Android-Mobile-1.2.3-arm64.apk"),None);
-        assert_eq!(canonical_asset_platform("https://github.com/Bireo/Biro/releases/download/android-mobile-v1.2.3/Biro-Android-1.2.3.apk"),None);
-        assert!(!is_newer_version("1.0.15","1.0.16"));
-    }
-    #[test]
-    fn android_channel_rejects_malformed_draft_identity_arch_digest_and_class(){
-        let body=android_fixture(200,"1.2.3");
-        for(field,bad)in [("draft",json!(true)),("prerelease",json!(false)),("tag_name",json!("android-mobile-v01.2.3")),
-            ("tag_name",json!("android-mobile-v1.2.3-rc.1")),("tag_name",json!("v1.2.3")),("url",json!("https://api.github.com/repos/Bireo/Other/releases/200")),
-            ("html_url",json!("https://github.com/other/App/releases/tag/android-mobile-v1.2.3"))]{let mut v=body.clone();v[field]=bad;assert!(parse_channel_release(&v,ReleaseChannel::AndroidMobile).is_err(),"{field}");}
-        for(field,bad)in [("digest",Value::Null),("digest",json!("sha256:bad")),("size",json!(0)),("state",json!("starter")),("id",json!(0)),
-            ("name",json!("Biro-Android-Mobile-1.2.3-x86_64.apk")),("browser_download_url",json!("https://github.com/Bireo/Biro/releases/download/v1.2.3/Biro-Android-Mobile-1.2.3-arm64.apk"))]{let mut v=body.clone();v["assets"][0][field]=bad;assert!(parse_channel_release(&v,ReleaseChannel::AndroidMobile).is_err(),"{field}");}
-        let mut dupe=body.clone();dupe["assets"].as_array_mut().unwrap().push(body["assets"][0].clone());assert!(parse_channel_release(&dupe,ReleaseChannel::AndroidMobile).is_err());
-    }
-    #[test]
-    fn android_channel_selects_highest_exact_published_tag_across_fixed_pages(){
-        let mut scan=AndroidReleaseScan::default();let mut page=vec![android_fixture(200,"1.2.3"),android_fixture(201,"1.2.1")];
-        for id in 0..ANDROID_LIST_PAGE_SIZE-2{page.push(json!({"id":300+id,"tag_name":"v99.99.99","draft":false,"prerelease":false}));}
-        assert!(!scan.accept_page(1,Value::Array(page),true).unwrap());
-        let mut draft=android_fixture(202,"99.0.0");draft["draft"]=json!(true);
-        let mut malformed=android_fixture(203,"99.0.0");malformed["tag_name"]=json!("android-mobile-v99.0.0-rc1");
-        assert!(scan.accept_page(2,json!([android_fixture(204,"1.10.0"),draft,malformed]),false).unwrap());
-        let selected=scan.finish().unwrap();assert_eq!(selected.version,"1.10.0");assert_eq!(selected.tag,"android-mobile-v1.10.0");assert_eq!(selected.release_id,204);
-    }
-    #[test]
-    fn android_channel_truncation_duplicates_and_broken_newest_fail_closed(){
-        let mut scan=AndroidReleaseScan::default();assert!(scan.accept_page(2,json!([]),false).is_err());
-        for page in 1..=ANDROID_LIST_MAX_PAGES{let values=(0..ANDROID_LIST_PAGE_SIZE).map(|i|json!({"id":500+page*100+i,"tag_name":"v9.9.9"})).collect::<Vec<_>>();let res=scan.accept_page(page,Value::Array(values),true);if page<ANDROID_LIST_MAX_PAGES{assert_eq!(res.unwrap(),false);}else{assert!(res.is_err());}}
-        assert!(scan.finish().is_err());
-        let mut duplicate=AndroidReleaseScan::default();assert!(duplicate.accept_page(1,json!([android_fixture(1,"1.0.0"),android_fixture(2,"1.0.0")]),false).is_err());
-        let mut invalid=AndroidReleaseScan::default();let mut broken=android_fixture(2,"1.4.0");broken["assets"][0]["digest"]=Value::Null;
-        assert!(invalid.accept_page(1,json!([android_fixture(1,"1.3.0"),broken]),false).unwrap());assert!(invalid.finish().is_err());
-        let mut wrong=AndroidReleaseScan::default();let mut published=android_fixture(3,"1.4.0");published["prerelease"]=json!(false);assert!(wrong.accept_page(1,json!([published]),false).is_err());
-        let mut only_old=AndroidReleaseScan::default();assert!(only_old.accept_page(1,json!([fixture_release()]),false).unwrap());assert!(only_old.finish().is_err());
-        let mut links=reqwest::header::HeaderMap::new();links.insert(reqwest::header::LINK,"<https://api.github.com/repositories/123/releases?per_page=20&page=2>; rel=\"next\"".parse().unwrap());assert!(official_list_has_next(&links).unwrap());
-        links.insert(reqwest::header::LINK,"<https://other.invalid/releases?page=2>; rel=\"next\"".parse().unwrap());assert!(official_list_has_next(&links).is_err());
+    fn unified_main_channel_verifies_windows_android_and_ios_assets() {
+        let sha = hex::encode(Sha256::digest(b"test"));
+        let body = json!({
+            "version": "1.0.20",
+            "tag": "v1.0.20",
+            "released_at": "2027-01-01T00:00:00.000Z",
+            "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.20",
+            "notes": ["按 Qlink 重构全端自动更新"],
+            "platforms": {
+                "windows": {
+                    "filename": "Biro_1.0.20_x64-setup.exe",
+                    "url": "https://github.com/Bireo/Biro/releases/download/v1.0.20/Biro_1.0.20_x64-setup.exe",
+                    "size": 1024,
+                    "sha256": sha
+                },
+                "android": {
+                    "filename": "Biro-Android-1.0.20.apk",
+                    "url": "https://github.com/Bireo/Biro/releases/download/v1.0.20/Biro-Android-1.0.20.apk",
+                    "size": 2048,
+                    "sha256": sha
+                },
+                "ios": {
+                    "filename": "Biro-iOS-1.0.20.ipa",
+                    "url": "https://github.com/Bireo/Biro/releases/download/v1.0.20/Biro-iOS-1.0.20.ipa",
+                    "size": 4096,
+                    "sha256": sha
+                }
+            }
+        });
+        let m = parse_official_pages_manifest(&body).unwrap();
+        assert_eq!(m.version, "1.0.20");
+        assert!(trusted_asset(&m, "windows", &m.platforms["windows"]));
+        assert!(trusted_asset(&m, "android", &m.platforms["android"]));
+        assert!(trusted_asset(&m, "ios", &m.platforms["ios"]));
+        assert_eq!(canonical_asset_platform(&m.platforms["android"].url), Some("android"));
+        assert_eq!(canonical_asset_platform(&m.platforms["ios"].url), Some("ios"));
     }
     #[test]
     fn mirror_urls_only_transfer_canonical_assets_and_fixed_destinations(){

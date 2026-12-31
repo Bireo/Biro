@@ -11,7 +11,7 @@ pub mod ffi;
 
 use chrono::Utc;
 use core_casting::dlna::{
-    discover_ssdp_locations, discover_ssdp_with_diagnostics, DlnaController, SsdpDiscoveryReport,
+    discover_ssdp_locations, discover_ssdp_with_hints, DlnaController, SsdpDiscoveryReport,
 };
 use core_casting::handoff::{
     discover_lan_peers, send_lan_handoff, CastTarget, HandoffPayload, LanHandoffServer,
@@ -602,8 +602,9 @@ impl CinemaCore {
     pub async fn discover_dlna_with_diagnostics(
         &self,
         timeout_ms: u64,
+        hint_ips: &[std::net::Ipv4Addr],
     ) -> Result<SsdpDiscoveryReport, BridgeError> {
-        Ok(discover_ssdp_with_diagnostics(Duration::from_millis(timeout_ms.clamp(300, 6000))).await?)
+        Ok(discover_ssdp_with_hints(Duration::from_millis(timeout_ms.clamp(300, 6000)), hint_ips).await?)
     }
 
     pub async fn cast_to_dlna(

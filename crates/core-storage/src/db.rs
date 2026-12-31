@@ -578,3 +578,55 @@ impl LocalDatabase {
         })
     }
 }
+
+#[cfg(test)]
+mod perf_baseline_tests {
+    use super::*;
+    use core_domain::{MediaItem, MediaKind};
+    use std::time::Instant;
+
+    #[test]
+    fn perf03_benchmark_source_path_lookup() {
+        let db = LocalDatabase::open_in_memory().unwrap();
+        let target_path = r"D:\Media\Movies\item_1999.mkv";
+        for i in 0..2000usize {
+            let item = MediaItem {
+                id: format!("local:item:{i}"),
+                kind: MediaKind::Movie,
+                title: format!("Movie Title {i}"),
+                original_title: None,
+                year: Some(2025),
+                overview: "benchmark overview text".into(),
+                genres: vec!["Action".into(), "Sci-Fi".into()],
+                rating: Some(8.5),
+                poster_url: None,
+                backdrop_url: None,
+                clear_logo_url: None,
+                source_id: "local:main".into(),
+                source_path: format!(r"D:\Media\Movies\item_{i}.mkv"),
+                external_ids: Default::default(),
+                candidates: vec![],
+                updated_at: Utc::now(),
+            };
+            db.upsert_media_item(&item).unwrap();
+        }
+        let t0 = Instant::now();
+        let mut hits = 0usize;
+        for _ in 0..30 {
+            let found = db
+                .list_media_items(None, 10_000)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.source_path == target_path);
+            if found.is_some() {
+                hits += 1;
+            }
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits, 30);
+        println!(
+            "PERF03_BEFORE: 30 lookups over 2000 rows via list_media_items(10000) = {elapsed_ms:.2} ms ({:.2} ms/lookup, 60000 rows deserialized)",
+            elapsed_ms / 30.0
+        );
+    }
+}

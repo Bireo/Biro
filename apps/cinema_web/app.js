@@ -5575,7 +5575,7 @@ function renderDetailPage() {
   const lastWatched=eps.length?visibleAiShortLastWatched(data):getLastWatchedEpisode(item.id);
   const lastEpIdx = lastWatched && eps.length ? Math.max(0, Math.min(lastWatched.epIdx, eps.length - 1)) : 0;
   const lastEpNum=eps.length?episodeDisplayLabel(eps[lastEpIdx]):'';
-  const streams=getUnifiedEpisodeStreams(data,eps.length?lastEpIdx:0);
+  const baseStreams=getUnifiedEpisodeStreams(data,eps.length?lastEpIdx:0);
   const rawHubCandidates = exactAiShort ? [] : mergeHubStreamsList(
     data._hubStreams || [],
     [
@@ -5603,10 +5603,12 @@ function renderDetailPage() {
   const relatedHub = exactAiShort
     ? []
     : rawHubCandidates
-        .filter((line) => isAllowedHubCandidate(line) && !streams.some((st) => getCanonicalStreamKey(st) === getCanonicalStreamKey(line)))
+        .filter((line) => isAllowedHubCandidate(line) && !baseStreams.some((st) => getCanonicalStreamKey(st) === getCanonicalStreamKey(line)))
         .slice(0, 16);
+  // Merge all 4K PanSou / Magnet / Media-Server candidates directly into the ONE unified line bar (zero duplicate panels!).
+  const streams = relatedHub.length ? [...baseStreams, ...relatedHub] : baseStreams;
   if (state.detailSelectedLine >= streams.length) state.detailSelectedLine = 0;
-  const hasStreams=streams.length>0||relatedHub.length>0||eps.some((_,i)=>getUnifiedEpisodeStreams(data,i).length>0);
+  const hasStreams=streams.length>0||eps.some((_,i)=>getUnifiedEpisodeStreams(data,i).length>0);
   const playText = officialWatchUrl ? '前往官网观看' : !hasStreams
     ? '暂无线路'
     : lastWatched && lastWatched.pos > 3
@@ -5734,7 +5736,7 @@ function renderDetailPage() {
           return `
           <div class="detail-line-head">
             <div class="detail-line-head-left">
-              <span class="search-section-title">可用线路候选 (${streams.length})</span>
+              <span class="search-section-title">可用线路候选 (${streams.length})${state.detailHubLoading ? ' · 检索中…' : ''}</span>
               ${
                 showFilterBar
                   ? `<div class="detail-line-filters" id="detailLineFilterBar">
@@ -5765,39 +5767,6 @@ function renderDetailPage() {
               .join('')}
           </div>`;
         })()}
-
-        ${
-          relatedHub.length || state.detailHubLoading
-            ? `<section class="ep-panel" id="detailHubCandidatesPanel">
-                <div class="ep-panel-head">
-                  <div class="ep-panel-title">
-                    <span>4K 网盘 / 磁力 / 媒体服线路 (${relatedHub.length})</span>
-                    <span class="ep-panel-sub">${state.detailHubLoading ? '正在后台补充检索 4K 网盘与磁力直链…' : '点选即刻直连播放（按当前选集匹配）'}</span>
-                  </div>
-                  <button class="hub-chip-btn" id="detailHubManageBtn2" type="button">配置 4K 通道</button>
-                </div>
-                ${
-                  relatedHub.length
-                    ? `<div class="line-pill-bar">
-                        ${relatedHub
-                          .map((line, i) => {
-                            const isShare = /^biro-hub:\/\/(pansou|magnet)\b/i.test(line.url || '');
-                            const qualTxt = line.quality ? String(line.quality).split(' · ')[0] : (line.source_kind === 'pansou' ? '4K 网盘' : line.source_kind === 'magnet' ? '4K 磁力' : '4K 原画');
-                            return `<div style="display:inline-flex;align-items:center;gap:4px;max-width:100%">
-                              <button class="line-pill" data-related-hub-index="${i}" title="${esc(line.note || line.label || '')}">
-                                <span class="line-pill-label">${esc(line.label || '4K 直连线路')}</span>
-                                <span class="line-pill-qual">${esc(qualTxt)}</span>
-                              </button>
-                              ${isShare ? `<button class="hub-chip-btn" data-related-hub-copy="${i}" type="button" title="复制网盘/磁力链接" style="padding:4px 8px;font-size:11px">复制</button>` : ''}
-                            </div>`;
-                          })
-                          .join('')}
-                      </div>`
-                    : ''
-                }
-              </section>`
-            : ''
-        }
         <!-- Tencent Video-Style Grouped Paginated Episode Panel (ZERO-FLASH Surgical Updates!) -->
         ${
           eps.length
@@ -5876,34 +5845,23 @@ function renderDetailPage() {
     showToast('已复制该线路分享/磁力链接');
   };
 
-  $('#detailBackBtn')?.addEventListener('click', () => navigateBack());
-  $('#detailHubManageBtn2')?.addEventListener('click', () => openProfilePage('pansou', { pushNav: true }));
-  $$('[data-related-hub-copy]', main).forEach((btn) =>
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const line = relatedHub[Number(btn.dataset.relatedHubCopy)];
-      if (!line?.url) return;
-      let text = line.url;
-      if (String(line.url).startsWith('biro-hub://')) {
-        try {
-          const u = new URL(line.url);
-          if (u.hostname === 'pansou') {
-            const share = u.searchParams.get('share_url') || '';
-            const code = u.searchParams.get('passcode') || '';
-            text = code ? `${share} 提取码: ${code}` : share;
-          } else if (u.hostname === 'magnet') {
-            text = u.searchParams.get('magnet') || line.url;
-          }
-        } catch {}
-      }
-      navigator.clipboard?.writeText(text).catch(() => {});
-      showToast('已复制 4K 分享/磁力链接');
-    })
-  );
-  $$('[data-related-hub-index]',main).forEach(btn=>btn.addEventListener('click',()=>{
-    const idx = Number(btn.dataset.relatedHubIndex);
-    const line=relatedHub[idx];if(!line)return;
-    const targetEpIdx = lastWatched && eps.length ? lastEpIdx : 0;
+  const launchSelectedDetailLine = (lineIdx, targetEpIdx) => {
+    const line = streams[lineIdx] || streams[0];
+    if (!line) {
+      launchPlayer(data, 0, targetEpIdx, { manualLine: true });
+      return;
+    }
+    const targetKey = getCanonicalStreamKey(line);
+    const isHubLine =
+      isAllowedHubCandidate(line) &&
+      relatedHub.some((h) => getCanonicalStreamKey(h) === targetKey);
+    if (!isHubLine) {
+      launchPlayer(data, lineIdx, targetEpIdx, {
+        manualLine: true,
+        preferredStreamKey: targetKey,
+      });
+      return;
+    }
     let hubReplay = { kind: 'direct', source_kind: line.source_kind, url: line.url, label: line.label };
     if (String(line.url || '').startsWith('biro-hub://pansou')) {
       try {
@@ -5922,7 +5880,7 @@ function renderDetailPage() {
         hubReplay = { kind: 'magnet', magnet: u.searchParams.get('magnet') || '', label: line.label || '', quality: line.quality || '4K' };
       } catch {}
     }
-    const orderedHub = [line, ...relatedHub.filter((_, i) => i !== idx)];
+    const orderedHub = [line, ...relatedHub.filter((h) => getCanonicalStreamKey(h) !== targetKey)];
     const hubDetail = {
       ...data,
       item: { ...item, hubReplay },
@@ -5931,10 +5889,11 @@ function renderDetailPage() {
       streams: mergeHubStreamsList(orderedHub, data.streams || []),
     };
     const mergedForEp = getUnifiedEpisodeStreams(hubDetail, targetEpIdx);
-    const targetKey = getCanonicalStreamKey(line);
     const pickedIdx = Math.max(0, mergedForEp.findIndex((st) => getCanonicalStreamKey(st) === targetKey));
     launchPlayer(hubDetail, pickedIdx, targetEpIdx, { manualLine: true, preferredStreamKey: targetKey });
-  }));
+  };
+
+  $('#detailBackBtn')?.addEventListener('click', () => navigateBack());
   $('#detailGoSourcesBtn')?.addEventListener('click', () => openProfilePage('vod', { pushNav: true }));
   $('#detailManageHubBtn')?.addEventListener('click', () => openProfilePage(null, { pushNav: true }));
   $('#detailCopyLineBtn')?.addEventListener('click', copySelectedHubLine);
@@ -5956,15 +5915,7 @@ function renderDetailPage() {
     if(officialWatchUrl){openExternalLink(officialWatchUrl);return;}
     if (exactAiShort && !hasStreams) return;
     const targetEp = lastWatched && eps.length ? lastEpIdx : 0;
-    const selStream = streams[state.detailSelectedLine] || streams[0];
-    if (!selStream && relatedHub.length) {
-      main.querySelector('[data-related-hub-index="0"]')?.click();
-      return;
-    }
-    launchPlayer(data, state.detailSelectedLine, targetEp, {
-      manualLine: true,
-      preferredStreamKey: selStream ? getCanonicalStreamKey(selStream) : '',
-    });
+    launchSelectedDetailLine(state.detailSelectedLine, targetEp);
   });
   $('#detailFavBtn')?.addEventListener('click', (e) => {
     const added = toggleFavorite(item);
@@ -5991,10 +5942,7 @@ function renderDetailPage() {
     const isShare = Boolean(sel && String(sel.url || '').startsWith('biro-hub://'));
     $('#detailCopyLineBtn')?.classList.toggle('hidden', !isShare);
     if (!eps.length) {
-      launchPlayer(data, state.detailSelectedLine, 0, {
-        manualLine: true,
-        preferredStreamKey: sel ? getCanonicalStreamKey(sel) : '',
-      });
+      launchSelectedDetailLine(state.detailSelectedLine, 0);
     }
   });
 
@@ -6033,11 +5981,7 @@ function renderDetailPage() {
     if (!btn||btn.disabled) return;
     const targetIndex=Number(btn.dataset.playEp);
     if(officialWatchUrl){const url=officialEpisodeUrl(eps[targetIndex]);if(url)openExternalLink(url);return;}
-    const selStream = streams[state.detailSelectedLine] || streams[0];
-    launchPlayer(data, state.detailSelectedLine, Number(btn.dataset.playEp), {
-      manualLine: true,
-      preferredStreamKey: selStream ? getCanonicalStreamKey(selStream) : '',
-    });
+    launchSelectedDetailLine(state.detailSelectedLine, targetIndex);
   });
 }
 
@@ -8908,6 +8852,17 @@ const dlnaRemote = new DlnaRemoteController({
     if (timeEl) timeEl.textContent = `${formatTime(st?.positionSec || 0)} / ${formatTime(st?.durationSec || 0)}`;
     const tog = $('#dlnaRemoteToggleBtn');
     if (tog) tog.textContent = st?.paused ? '继续' : '暂停';
+    if (!st?.active) {
+      $$('#castBody .cast-device-item.is-active[data-cast-unified]').forEach((el) => {
+        if (!isAirPlayWirelessActive()) {
+          el.classList.remove('is-active');
+          const stEl = el.querySelector('.cast-device-state');
+          if (stEl) stEl.textContent = '连接 ›';
+        }
+      });
+      const titleEl = $('#castModalTitle');
+      if (titleEl && !isAirPlayWirelessActive()) titleEl.textContent = '选择投屏设备';
+    }
   },
 });
 
@@ -15729,6 +15684,7 @@ async function loadActiveStream(
       });
       if (!currentPlayback(myLoadId)) return;
       if (ok) {
+        state.player.activeStreamUrl = stream._resolvedRawProxyUrl || proxyUrl;
         state.player.activeDecodeBackend = effectiveRoute;
         state.player.activeDecodeReason = ladderRes.reason || DECODE_ROUTE_LABELS[effectiveRoute];
         syncDecodeRouteUi();
@@ -15768,7 +15724,10 @@ async function loadActiveStream(
         userRoute === 'auto' ? `智能分配 · ${ladderRes.reason}` : '手动 · WebCodecs 4K GPU 硬件解码'
       );
       if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
-      if (ok) return;
+      if (ok) {
+        state.player.activeStreamUrl = stream._resolvedRawProxyUrl || proxyUrl;
+        return;
+      }
       // Initialization failed before a usable frame; continue the compatibility ladder.
       effectiveRoute = ai.ffmpeg_ready && activeStreamProxyTokenPrefix ? 'remux_aac' : 'browser_native';
     }
@@ -17551,13 +17510,16 @@ function resolveCastStreamContext(item) {
   }
   const detail = state.activeDetail;
   if (detail) {
-    const ep = detail.episodes?.[0];
-    const list = ep?.streams?.length ? ep.streams : detail.streams || [];
+    const list = getUnifiedEpisodeStreams(detail, 0);
     const chosen = list[state.detailSelectedLine] || list[0];
+    const rawUrl = chosen?.url || '';
+    const isUnresolvedHub = String(rawUrl).startsWith('biro-hub://');
+    const directFallback = isUnresolvedHub ? list.find((s) => s?.url && !String(s.url).startsWith('biro-hub://')) : null;
     return {
       title: detail.item?.title || item?.title || 'Biro 影院投屏',
       media_id: detail.item?.id || item?.id || '',
-      stream_url: chosen?.url || '',
+      stream_url: directFallback ? directFallback.url : rawUrl,
+      needs_player_resolve: Boolean(isUnresolvedHub && !directFallback),
       position_sec: 0,
     };
   }
@@ -17610,21 +17572,36 @@ async function openCastModal(item) {
   );
   const canRemote = !isWindowsDesktop() && Boolean(videoEl && videoEl.remote && typeof videoEl.remote.prompt === 'function');
   const canAndroidCast = Boolean(typeof window.__BIRO_NATIVE__?.openSystemCast === 'function');
-  const isIosShell = Boolean(state.platform?.isIos || ['ios', 'ipados'].includes(window.__BIRO_NATIVE__?.platform));
+
+  const TV_ICON_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="14" rx="2.5"></rect><path d="M8 21h8"></path><path d="M12 18v3"></path></svg>`;
+  const AIRPLAY_ICON_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-1"></path><polygon points="12 15 17 21 7 21 12 15"></polygon></svg>`;
+  const DEVICE_ICON_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"></rect><path d="M2 20h20"></path></svg>`;
 
   try {
-    const bonjourPromise =
+    // 1. On iOS, scan Bonjour (_airplay._tcp / _googlecast._tcp) first to resolve TV IPv4 addresses,
+    //    then pass hint_ips to Rust so Unicast SSDP can discover DLNA even without multicast entitlement!
+    const bonjourDevs =
       typeof window.__BIRO_NATIVE__?.scanBonjourAirPlay === 'function'
-        ? Promise.resolve(window.__BIRO_NATIVE__.scanBonjourAirPlay()).catch(() => [])
-        : Promise.resolve([]);
-    const [res, bonjourAirPlay] = await Promise.all([apiGet('/api/cast/dlna'), bonjourPromise]);
+        ? await Promise.resolve(window.__BIRO_NATIVE__.scanBonjourAirPlay()).catch(() => [])
+        : [];
     if (scanSeq !== _castScanSeq || overlay.classList.contains('hidden')) return;
+    const airplayDevs = Array.isArray(bonjourDevs) ? bonjourDevs.filter((d) => d && d.name) : [];
+    const hintIps = Array.from(
+      new Set(
+        airplayDevs
+          .map((d) => String(d.ip || '').trim())
+          .filter((ip) => /^\d{1,3}(\.\d{1,3}){3}$/.test(ip))
+      )
+    );
+    const dlnaQuery = hintIps.length ? `/api/cast/dlna?hint_ips=${encodeURIComponent(hintIps.join(','))}` : '/api/cast/dlna';
+    const res = await apiGet(dlnaQuery);
+    if (scanSeq !== _castScanSeq || overlay.classList.contains('hidden')) return;
+
+    const isStaticWeb = Boolean(res.static_web || isStaticWebRuntime());
     const dlna = Array.isArray(res.dlna) ? res.dlna : [];
     const peers = Array.isArray(res.lan_peers) ? res.lan_peers : [];
-    const airplayDevs = Array.isArray(bonjourAirPlay) ? bonjourAirPlay.filter((d) => d && d.name) : [];
-    const diag = res.diagnostics || {};
-    const multicastBlocked = Boolean(diag.multicast_blocked);
     const wirelessNow = isAirPlayWirelessActive();
+    const activeDlnaCtrl = dlnaRemote.getState()?.active ? dlnaRemote.getState()?.controlUrl : '';
     const rawNics = Array.isArray(res.lan_ips)
       ? res.lan_ips
           .map((x) => (typeof x === 'string' ? { ip: x, name: '局域网', kind: 'lan' } : { ip: String(x?.ip || '').trim(), name: String(x?.name || '').trim(), kind: String(x?.kind || '').trim() }))
@@ -17636,6 +17613,10 @@ async function openCastModal(item) {
     _castSelectedLanIp = activeNic?.ip || fallbackIp;
 
     const syncLanHeader = () => {
+      if (isStaticWeb) {
+        if (lanTextEl) lanTextEl.textContent = '网页直连模式';
+        return;
+      }
       const cur = lanIps.find((n) => n.ip === _castSelectedLanIp) || activeNic;
       if (lanTextEl) lanTextEl.textContent = formatCastNicLabel(cur) || _castSelectedLanIp;
     };
@@ -17657,200 +17638,197 @@ async function openCastModal(item) {
     }
 
     const getLanIp = () => _castSelectedLanIp || fallbackIp;
-    const hasDevices = dlna.length > 0 || peers.length > 0;
-    const airplaySubtitle = wirelessNow
-      ? `已连接无线投屏（${state.player._airplayProxied ? '局域网代理流' : '公网直连原流'}）· 点击切换设备`
-      : airplayDevs.length
-        ? `已发现 ${airplayDevs.length} 台隔空播放设备：${airplayDevs.slice(0, 2).map((d) => d.name).join('、')}`
-        : '自动切原生直连 / 局域网代理，避免蓝屏纯音频';
-    const emptyDesc =
-      multicastBlocked || (isIosShell && !hasDevices)
-        ? '当前 iOS 签名受限于系统组播权限（无法自动扫描 DLNA），推荐使用上方 AirPlay、下方扫码/手动输入，或系统控制中心「屏幕镜像」'
-        : `确认电视与本机（${getLanIp()}）在同一 Wi-Fi，且路由器未开启 AP 隔离`;
+    const extractHostIp = (rawUrl) => {
+      try {
+        return new URL(String(rawUrl || '')).hostname || '';
+      } catch {
+        return '';
+      }
+    };
+
+    // Build ONE unified, deduplicated Tencent-Video-style clickable device list!
+    // If a TV supports DLNA (including discovered via Bonjour IP -> Unicast SSDP), prefer 1-tap direct DLNA.
+    const unifiedDevices = [];
+    const dlnaIps = new Set();
+    const dlnaNames = new Set();
+
+    dlna.forEach((d) => {
+      if (!d.control_url) return;
+      const ip = extractHostIp(d.control_url || d.location);
+      const name = String(d.friendly_name || '智能电视').trim();
+      if (ip) dlnaIps.add(ip);
+      dlnaNames.add(name.toLowerCase());
+      unifiedDevices.push({
+        kind: 'dlna',
+        name,
+        sub: activeDlnaCtrl && activeDlnaCtrl === d.control_url ? '正在投屏' : '点击直接投屏',
+        controlUrl: d.control_url,
+        active: Boolean(activeDlnaCtrl && activeDlnaCtrl === d.control_url),
+      });
+    });
+
+    airplayDevs.forEach((d) => {
+      const name = String(d.name || '').trim();
+      const ip = String(d.ip || '').trim();
+      if (!name) return;
+      if ((ip && dlnaIps.has(ip)) || dlnaNames.has(name.toLowerCase())) return;
+      unifiedDevices.push({
+        kind: 'airplay',
+        name,
+        sub: wirelessNow ? '正在投屏' : '点击直接投屏',
+        ip,
+        active: wirelessNow,
+      });
+    });
+
+    peers.forEach((p) => {
+      const rawName = String(p.name || p.device_name || '').trim();
+      const friendly = !rawName || rawName === 'Personal Cinema Web Host' ? '局域网 Biro 设备' : rawName;
+      unifiedDevices.push({
+        kind: 'peer',
+        name: friendly,
+        sub: 'Biro 设备接力',
+        endpoint: p.endpoint || '',
+        active: false,
+      });
+    });
+
+    const titleEl = $('#castModalTitle');
+    if (titleEl) {
+      titleEl.textContent = wirelessNow || activeDlnaCtrl ? '正在投屏' : '选择投屏设备';
+    }
+
+    const triggerAirPlayPicker = async () => {
+      const useProxy = Boolean(state.player._castPreferProxy);
+      const hasNativePicker = typeof window.__BIRO_NATIVE__?.openAirPlayPicker === 'function';
+      if (hasNativePicker) {
+        if (state.player.open && castCtx.stream_url) {
+          const sw = await switchVideoToAirPlaySource({
+            useProxy,
+            fromUserAction: true,
+            lanIp: getLanIp(),
+          });
+          if (!sw.ok && sw.error) showToast(sw.error, 3200);
+        }
+        window.__BIRO_NATIVE__.openAirPlayPicker();
+      } else if (videoEl && typeof videoEl.webkitShowPlaybackTargetPicker === 'function') {
+        videoEl.setAttribute('x-webkit-airplay', 'allow');
+        videoEl.disableRemotePlayback = false;
+        if (state.player.open && castCtx.stream_url) {
+          switchVideoToAirPlaySource({
+            useProxy,
+            fromUserAction: true,
+            lanIp: getLanIp(),
+          }).catch(() => {});
+        }
+        videoEl.webkitShowPlaybackTargetPicker();
+      }
+    };
 
     body.innerHTML = `
+      <div class="cast-section-label">${unifiedDevices.length ? '附近可投屏设备（点击直接连接）' : '附近设备'}</div>
+      ${
+        unifiedDevices.length
+          ? `<div class="cast-dev-list">
+              ${unifiedDevices
+                .map(
+                  (dev, idx) => `
+                <button class="cast-device-item ${dev.active ? 'is-active' : ''}" data-cast-unified="${idx}" type="button">
+                  <span class="cast-device-icon">${dev.kind === 'peer' ? DEVICE_ICON_SVG : TV_ICON_SVG}</span>
+                  <span class="cast-dev-info">
+                    <span class="cast-dev-title"><span class="cast-dev-name">${esc(dev.name)}</span></span>
+                    <span class="cast-dev-sub">${esc(dev.sub)}</span>
+                  </span>
+                  <span class="cast-device-state">${dev.active ? '投屏中 ✓' : '连接 ›'}</span>
+                </button>`
+                )
+                .join('')}
+            </div>`
+          : `<div class="cast-card">
+              <div class="cast-empty-inline">
+                <div class="cast-empty-copy">
+                  <div class="cast-empty-title">暂未搜索到电视设备</div>
+                  <div class="cast-empty-desc">请确认电视与手机在同一 Wi-Fi，或使用下方系统投屏</div>
+                </div>
+                <button class="cast-btn-ghost" id="btnCastRescan" type="button">重试</button>
+              </div>
+            </div>`
+      }
+
       ${
         canAirPlay || canRemote || canAndroidCast
-          ? `
-        <div class="cast-card">
-          <div class="cast-dev-row">
-            <div class="cast-dev-info">
-              <div class="cast-dev-title">
-                <span class="cast-dev-name">${canAirPlay ? 'AirPlay 隔空播放' : canAndroidCast ? '系统无线投屏' : '系统原生投屏'}</span>
-                <span class="cast-proto-pill">${wirelessNow ? '投屏中' : canAirPlay ? 'AirPlay' : '系统'}</span>
-              </div>
-              <div class="cast-dev-sub">${esc(canAirPlay ? airplaySubtitle : canAndroidCast ? '打开手机无线投屏 / 屏幕镜像' : '调用浏览器系统投屏选择器')}</div>
-            </div>
-            <button class="cast-btn-primary" id="btnCastNativeSystem" type="button">${wirelessNow ? '切换设备' : '选择设备'}</button>
-          </div>
-          ${
-            canAirPlay && airplayDevs.length
-              ? `<div class="cast-dev-sub" style="margin-top:8px;opacity:.85">Bonjour 发现：${airplayDevs.map((d) => esc(d.name)).join(' · ')}</div>`
-              : ''
-          }
-          ${
-            canAirPlay && wirelessNow
-              ? `<div class="cast-manual-actions" style="margin-top:10px">
-                  <button class="cast-btn-ghost" id="btnCastAirPlayDirect" type="button">切换公网直连</button>
-                  <button class="cast-btn-ghost" id="btnCastAirPlayProxy" type="button">切换代理中转</button>
-                </div>`
-              : ''
-          }
-        </div>`
+          ? `<button class="cast-device-item ${canAirPlay && wirelessNow ? 'is-active' : ''}" id="btnCastNativeSystem" type="button">
+              <span class="cast-device-icon">${AIRPLAY_ICON_SVG}</span>
+              <span class="cast-dev-info">
+                <span class="cast-dev-title"><span class="cast-dev-name">${canAirPlay ? 'AirPlay 隔空播放' : canAndroidCast ? '系统无线投屏' : '浏览器系统投屏'}</span></span>
+                <span class="cast-dev-sub">${canAirPlay ? (wirelessNow ? '已连接 · 点击切换或断开设备' : '唤起系统隔空播放列表') : canAndroidCast ? '打开手机无线投屏 / 屏幕镜像' : '选择系统投屏设备'}</span>
+              </span>
+              <span class="cast-device-state">${canAirPlay && wirelessNow ? '切换 ›' : '打开 ›'}</span>
+            </button>`
           : ''
       }
 
-      <div class="cast-card">
-        <div class="cast-card-head">
-          <span>附近设备 · DLNA / Biro 接力</span>
-          <label class="cast-proxy-toggle" title="电视无法直连片源时，通过本机局域网代理转发视频流">
-            <span>代理中转</span>
-            <span class="ios-switch sm"><input type="checkbox" id="castUseProxyChk" ${state.player._castPreferProxy ? 'checked' : ''} /><i></i></span>
-          </label>
-        </div>
-
-        ${
-          hasDevices
-            ? `
-          <div class="cast-dev-list">
-            ${dlna
-              .map(
-                (d, idx) => `
-              <div class="cast-dev-row">
-                <div class="cast-dev-info">
-                  <div class="cast-dev-title">
-                    <span class="cast-dev-name">${esc(d.friendly_name || 'DLNA 智能电视')}</span>
-                    <span class="cast-proto-pill">DLNA</span>
-                  </div>
-                  <div class="cast-dev-sub">${esc(d.control_url ? 'AVTransport 已就绪' : d.location || '未获取控制地址')}</div>
-                </div>
-                <button class="cast-btn-primary" data-cast-dlna="${idx}" ${d.control_url ? '' : 'disabled'} type="button">投屏</button>
-              </div>`
-              )
-              .join('')}
-            ${peers
-              .map(
-                (p, idx) => `
-              <div class="cast-dev-row">
-                <div class="cast-dev-info">
-                  <div class="cast-dev-title">
-                    <span class="cast-dev-name">${esc(p.name || p.device_name || 'Biro 设备')}</span>
-                    <span class="cast-proto-pill">Biro</span>
-                  </div>
-                  <div class="cast-dev-sub">${esc(p.endpoint || '')}</div>
-                </div>
-                <button class="cast-btn-ghost" data-cast-peer="${idx}" type="button">接力</button>
-              </div>`
-              )
-              .join('')}
-          </div>`
-            : `
-          <div class="cast-empty-inline">
-            <div class="cast-empty-copy">
-              <div class="cast-empty-title">${multicastBlocked ? 'DLNA 组播受系统权限限制' : '暂未发现同网络电视'}</div>
-              <div class="cast-empty-desc">${esc(emptyDesc)}</div>
-            </div>
-            <button class="cast-btn-ghost" id="btnCastRescan" type="button">重新扫描</button>
-          </div>`
-        }
-
+      ${
+        isStaticWeb
+          ? ''
+          : `<div class="cast-card">
         <details class="cast-manual-fold">
-          <summary>手动输入设备地址（路由器隔离兜底）</summary>
-          <div class="cast-manual-body">
-            <input class="cast-manual-input" id="castManualEndpoint" type="text" placeholder="电视 DLNA 控制 URL 或 Biro 设备 IP:端口" autocomplete="off" />
-            <div class="cast-manual-actions">
-              <button class="cast-btn-ghost" id="btnCastManualDlna" type="button">DLNA 投屏</button>
-              <button class="cast-btn-ghost" id="btnCastManualPeer" type="button">Biro 接力</button>
+          <summary>更多方式（扫码观看 · 手动输入 · 代理中转）</summary>
+          <div class="cast-more-body">
+            <div class="cast-more-row">
+              <div class="cast-dev-info">
+                <div class="cast-dev-title"><span class="cast-dev-name">局域网代理中转</span></div>
+                <div class="cast-dev-sub">仅电视无法直连片源时开启</div>
+              </div>
+              <label class="cast-proxy-toggle">
+                <span class="ios-switch sm"><input type="checkbox" id="castUseProxyChk" ${state.player._castPreferProxy ? 'checked' : ''} /><i></i></span>
+              </label>
+            </div>
+            <div class="cast-more-row">
+              <div class="cast-dev-info">
+                <div class="cast-dev-title"><span class="cast-dev-name">扫码 / 链接观看</span></div>
+                <div class="cast-dev-sub">手机、iPad 或电视浏览器扫码即看</div>
+              </div>
+              <button class="cast-btn-ghost" id="btnCastLanUrl" type="button">生成二维码</button>
+            </div>
+            <div class="cast-qr-panel hidden" id="castLanUrlResult">
+              <div class="cast-qr-box" id="castLanQrBox"></div>
+              <div class="cast-qr-meta">
+                <div class="cast-qr-label">同 Wi-Fi 扫码观看</div>
+                <div class="cast-qr-url" id="castLanUrlText"></div>
+                <button class="cast-btn-ghost" id="btnCastCopyUrlAgain" type="button">复制链接</button>
+              </div>
+            </div>
+            <div class="cast-manual-body" style="margin-top:2px">
+              <input class="cast-manual-input" id="castManualEndpoint" type="text" placeholder="手动输入电视 DLNA 地址或 Biro 设备 IP:端口" autocomplete="off" />
+              <div class="cast-manual-actions">
+                <button class="cast-btn-ghost" id="btnCastManualDlna" type="button">DLNA 投屏</button>
+                <button class="cast-btn-ghost" id="btnCastManualPeer" type="button">设备接力</button>
+              </div>
             </div>
           </div>
         </details>
-
-        <details class="cast-manual-fold" style="margin-top:6px">
-          <summary>投屏诊断信息</summary>
-          <div class="cast-manual-body" style="font-size:12px;line-height:1.55;opacity:.85">
-            <div>本机局域网：${esc(getLanIp())}（探测网卡 ${Number(diag.interfaces_probed || lanIps.length)}）</div>
-            <div>当前路线：${esc(state.player.hls ? 'Hls.js MSE（AirPlay 时自动切原生）' : state.player.activeDecodeReason || '原生直解')}</div>
-            <div>AirPlay 状态：${wirelessNow ? `已连接 · ${state.player._airplayProxied ? '局域网代理' : '公网直连'}` : '未连接'}${airplayDevs.length ? ` · Bonjour 发现 ${airplayDevs.length} 台` : ''}</div>
-            <div>SSDP 诊断：${multicastBlocked ? '组播被系统/签名拦截 (EPERM)' : Array.isArray(diag.send_errors) && diag.send_errors.length ? esc(diag.send_errors[0]) : '正常（窗口 2800ms）'}</div>
-            <div>酒店电视兜底：若目标电视仅允许镜像，请下拉控制中心 → 屏幕镜像选择对应房间号。</div>
-          </div>
-        </details>
-      </div>
-
-      <div class="cast-card">
-        <div class="cast-dev-row">
-          <div class="cast-dev-info">
-            <div class="cast-dev-title"><span class="cast-dev-name">局域网直连 & 扫码观看</span></div>
-            <div class="cast-dev-sub">手机 / iPad / 电视浏览器扫码或打开链接即看</div>
-          </div>
-          <button class="cast-btn-primary" id="btnCastLanUrl" type="button">生成并复制</button>
-        </div>
-        <div class="cast-qr-panel hidden" id="castLanUrlResult">
-          <div class="cast-qr-box" id="castLanQrBox"></div>
-          <div class="cast-qr-meta">
-            <div class="cast-qr-label">扫码在同 Wi-Fi 设备打开</div>
-            <div class="cast-qr-url" id="castLanUrlText"></div>
-            <button class="cast-btn-ghost" id="btnCastCopyUrlAgain" type="button">复制链接</button>
-          </div>
-        </div>
-      </div>
+      </div>`
+      }
     `;
 
     $('#castUseProxyChk', body)?.addEventListener('change', (e) => {
       state.player._castPreferProxy = Boolean(e.currentTarget?.checked);
+      if (isAirPlayWirelessActive() && state.player.open) {
+        switchVideoToAirPlaySource({
+          useProxy: state.player._castPreferProxy,
+          fromUserAction: true,
+          lanIp: getLanIp(),
+        }).catch(() => {});
+      }
     });
 
     $('#btnCastRescan', body)?.addEventListener('click', () => openCastModal(item));
 
-    $('#btnCastAirPlayDirect', body)?.addEventListener('click', async () => {
-      state.player._castPreferProxy = false;
-      const chk = $('#castUseProxyChk', body);
-      if (chk) chk.checked = false;
-      await switchVideoToAirPlaySource({ useProxy: false, fromUserAction: true, lanIp: getLanIp() });
-      closeCastModal();
-    });
-
-    $('#btnCastAirPlayProxy', body)?.addEventListener('click', async () => {
-      state.player._castPreferProxy = true;
-      const chk = $('#castUseProxyChk', body);
-      if (chk) chk.checked = true;
-      await switchVideoToAirPlaySource({ useProxy: true, fromUserAction: true, lanIp: getLanIp() });
-      closeCastModal();
-    });
-
     $('#btnCastNativeSystem', body)?.addEventListener('click', async () => {
       try {
         if (canAirPlay) {
-          const useProxy = Boolean($('#castUseProxyChk', body)?.checked);
-          state.player._castPreferProxy = useProxy;
-          const hasNativePicker = typeof window.__BIRO_NATIVE__?.openAirPlayPicker === 'function';
-          if (hasNativePicker) {
-            if (state.player.open && castCtx.stream_url) {
-              const sw = await switchVideoToAirPlaySource({
-                useProxy,
-                fromUserAction: true,
-                lanIp: getLanIp(),
-              });
-              if (!sw.ok && sw.error) {
-                showToast(sw.error, 3200);
-              }
-            }
-            window.__BIRO_NATIVE__.openAirPlayPicker();
-          } else if (videoEl && typeof videoEl.webkitShowPlaybackTargetPicker === 'function') {
-            // Safari Web requires synchronous user activation for webkitShowPlaybackTargetPicker().
-            // Open the picker synchronously first, while switching the stream to a TV-reachable URL concurrently;
-            // handleAirPlayWirelessChange also enforces the switch once target routing completes.
-            videoEl.setAttribute('x-webkit-airplay', 'allow');
-            videoEl.disableRemotePlayback = false;
-            if (state.player.open && castCtx.stream_url) {
-              switchVideoToAirPlaySource({
-                useProxy,
-                fromUserAction: true,
-                lanIp: getLanIp(),
-              }).catch(() => {});
-            }
-            videoEl.webkitShowPlaybackTargetPicker();
-          }
+          await triggerAirPlayPicker();
         } else if (canAndroidCast) {
           window.__BIRO_NATIVE__.openSystemCast();
         } else if (canRemote) {
@@ -17858,15 +17836,18 @@ async function openCastModal(item) {
         }
         closeCastModal();
       } catch (e) {
-        showToast(e?.message || '当前页面需先开始播放视频后再调用系统投屏');
+        showToast(e?.message || '请先开始播放视频后再投屏');
       }
     });
 
     const pushDlnaTarget = async (controlUrl, deviceName, btn) => {
+      if (castCtx.needs_player_resolve) return showToast('网盘/磁力线路需先点击播放解析后再投屏', 3200);
       if (!castCtx.stream_url) return showToast('请先进入影片详情或开始播放后再投屏');
-      if (btn) { btn.disabled = true; btn.textContent = '推送中…'; }
+      const stateEl = btn?.querySelector('.cast-device-state');
+      if (btn) btn.disabled = true;
+      if (stateEl) stateEl.textContent = '连接中…';
       try {
-        const use_proxy = Boolean($('#castUseProxyChk', body)?.checked);
+        const use_proxy = Boolean(state.player._castPreferProxy);
         const pushRes = await apiPost('/api/cast/push', {
           kind: 'dlna',
           control_url: controlUrl,
@@ -17878,20 +17859,36 @@ async function openCastModal(item) {
           lan_ip: getLanIp(),
         });
         if (pushRes.ok) {
-          showToast(`已投屏到「${deviceName}」${pushRes.proxied ? '（局域网代理）' : ''}`, 3000);
+          // Pause local playback once the TV accepts the DLNA stream to prevent dual audio output.
+          if (state.player.open) {
+            if (isEmbeddedNativeActive()) {
+              if (!mpvRemote.paused) mpvRemote.togglePause?.().catch(() => {});
+            } else if (isWebCodecsActive()) {
+              webcodecsPlayer?.pause?.();
+            } else if (videoEl && !videoEl.paused) {
+              videoEl.pause();
+            }
+          }
+          showToast(`已投屏到「${deviceName}」`, 2600);
           dlnaRemote.setActiveDevice({
             controlUrl,
             deviceName,
             title: castCtx.title || '',
           });
-          if (btn) { btn.disabled = false; btn.textContent = '重新推送'; }
+          if (btn) {
+            btn.disabled = false;
+            btn.classList.add('is-active');
+          }
+          if (stateEl) stateEl.textContent = '投屏中 ✓';
         } else {
-          showToast(pushRes.error || 'DLNA 投屏失败', 3600);
-          if (btn) { btn.disabled = false; btn.textContent = '投屏'; }
+          showToast(pushRes.error || '投屏失败，请重试', 3400);
+          if (btn) btn.disabled = false;
+          if (stateEl) stateEl.textContent = '重试 ›';
         }
       } catch (e) {
         showToast(`投屏失败：${e.message}`);
-        if (btn) { btn.disabled = false; btn.textContent = '投屏'; }
+        if (btn) btn.disabled = false;
+        if (stateEl) stateEl.textContent = '重试 ›';
       }
     };
 
@@ -17912,7 +17909,7 @@ async function openCastModal(item) {
           lan_ip: getLanIp(),
         });
         if (pushRes.ok) {
-          showToast(`接力请求已送达「${deviceName}」`);
+          showToast(`已发送至「${deviceName}」`);
           closeCastModal();
         } else {
           showToast(pushRes.error || '接力失败');
@@ -17922,17 +17919,18 @@ async function openCastModal(item) {
       }
     };
 
-    $$('[data-cast-dlna]', body).forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const dev = dlna[Number(btn.dataset.castDlna)];
-        if (dev) pushDlnaTarget(dev.control_url || '', dev.friendly_name || 'DLNA 电视', btn);
-      });
-    });
-
-    $$('[data-cast-peer]', body).forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const peer = peers[Number(btn.dataset.castPeer)];
-        if (peer) pushPeerTarget(peer.endpoint || '', peer.name || peer.device_name || '局域网设备');
+    $$('[data-cast-unified]', body).forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const dev = unifiedDevices[Number(btn.dataset.castUnified)];
+        if (!dev) return;
+        if (dev.kind === 'dlna') {
+          await pushDlnaTarget(dev.controlUrl, dev.name, btn);
+        } else if (dev.kind === 'airplay') {
+          await triggerAirPlayPicker();
+          closeCastModal();
+        } else if (dev.kind === 'peer') {
+          await pushPeerTarget(dev.endpoint, dev.name);
+        }
       });
     });
 

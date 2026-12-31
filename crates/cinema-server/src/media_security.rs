@@ -44,10 +44,38 @@ impl Resolve for PublicDnsResolver{
     let host=name.as_str().to_owned();
     Box::pin(async move{
         let addresses:Vec<SocketAddr>=tokio::net::lookup_host((host.as_str(),0)).await?.collect();
-        if addresses.is_empty()||addresses.iter().any(|a|!public_ip(a.ip())){return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"public media DNS resolved no uniformly public addresses").into());}
-        Ok(Box::new(addresses.into_iter()) as Addrs)
+        if !addresses.is_empty()&&addresses.iter().all(|a|public_ip(a.ip())){
+            return Ok(Box::new(addresses.into_iter()) as Addrs);
+        }
+        // Under Clash/Mihomo TUN Fake-IP (198.18.0.0/15), resolve verified public IPs via DoH
+        // for both HTTP and HTTPS public media hosts so cloud-drive/VOD streams never fail with 502.
+        if only_fake_tun_addrs(&addresses){
+            if let Some(verified)=CatalogImageDns::shared().resolve_public_tun_fallback(&host).await{
+                return Ok(Box::new(verified.into_iter()) as Addrs);
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"public media DNS resolved no uniformly public addresses").into())
     })
  }
+}
+pub(crate) fn is_public_ip_literal(raw:&str)->bool{
+    let Ok(url)=Url::parse(raw) else{return false;};
+    if !matches!(url.scheme(),"http"|"https")||!url.username().is_empty()||url.password().is_some(){return false;}
+    match url.host(){
+        Some(Host::Ipv4(v))=>public_ip(v.into()),
+        Some(Host::Ipv6(v))=>public_ip(v.into()),
+        _=>false,
+    }
+}
+pub(crate) fn host_matches_domain_suffix(raw:&str,allowed_domains:&[String])->bool{
+    if allowed_domains.is_empty(){return false;}
+    let Ok(url)=Url::parse(raw) else{return false;};
+    let Some(Host::Domain(h))=url.host() else{return false;};
+    let host=h.trim_end_matches('.').to_ascii_lowercase();
+    allowed_domains.iter().any(|d|{
+        let suf=d.trim().trim_start_matches('.').to_ascii_lowercase();
+        !suf.is_empty()&&(host==suf||host.ends_with(&format!(".{suf}")))
+    })
 }
 pub(crate) fn public_client(builder:ClientBuilder,same_origin_only:bool)->ClientBuilder{
     builder.no_proxy().dns_resolver(Arc::new(PublicDnsResolver)).redirect(redirect_policy(false,same_origin_only))
@@ -302,6 +330,47 @@ impl CatalogImageDns{
         }
         Some(values)
     }
+    async fn resolve_public_tun_fallback(&self,host:&str)->Option<Vec<SocketAddr>>{
+        let name=canonical_doh_host(host)?;
+        if let Some(v)=self.cached(&name){
+            return (!v.is_empty()&&v.iter().all(|a|public_ip(a.ip()))).then_some(v);
+        }
+        let lock={
+            let mut locks=self.locks.lock().ok()?;
+            locks.retain(|_,v|v.strong_count()>0);
+            let next=locks.get(&name).and_then(Weak::upgrade).unwrap_or_else(||Arc::new(tokio::sync::Mutex::new(())));
+            locks.insert(name.clone(),Arc::downgrade(&next));
+            next
+        };
+        let _host_lock=lock.lock().await;
+        if let Some(v)=self.cached(&name){
+            return (!v.is_empty()&&v.iter().all(|a|public_ip(a.ip()))).then_some(v);
+        }
+        let _slot=self.slots.acquire().await.ok()?;
+        let (a,aaaa)=tokio::join!(self.query(&name,1),self.query(&name,28));
+        let resolved=match(a,aaaa){
+            (Some((mut v4,t4)),Some((v6,t6)))=>{
+                let ttl=if v4.is_empty(){t6}else if v6.is_empty(){t4}else{t4.min(t6)};
+                v4.extend(v6);
+                Some((v4,ttl))
+            }
+            (Some((v4,t4)),None) if !v4.is_empty()=>Some((v4,t4)),
+            (None,Some((v6,t6))) if !v6.is_empty()=>Some((v6,t6)),
+            _=>None,
+        };
+        let (values,ttl)=match resolved{
+            Some((v,t)) if !v.is_empty()&&v.iter().all(|a|public_ip(a.ip()))=>(v,t.clamp(Duration::from_secs(60),Duration::from_secs(600))),
+            _=>return None,
+        };
+        if let Ok(mut cache)=self.cache.lock(){
+            cache.retain(|_,(until,_)|*until>Instant::now());
+            if cache.len()>=IMAGE_DNS_CACHE_CAP{
+                if let Some(old)=cache.iter().min_by_key(|(_,v)|v.0).map(|(k,_)|k.clone()){cache.remove(&old);}
+            }
+            cache.insert(name,(Instant::now()+ttl,values.clone()));
+        }
+        Some(values)
+    }
 }
 impl CatalogImageDns{
     async fn vetted_catalog_addrs(&self,host:&str,allow_fake_fallback:bool)->Option<Vec<SocketAddr>>{
@@ -441,5 +510,19 @@ mod tests{
     assert_eq!(raster_mime(b"<svg xmlns='http://www.w3.org/2000/svg'/>"),None);
     assert_eq!(checked_image_mime(b"GIF89a\x01\x00\x01\x00"),Some("image/gif"));
     assert_eq!(raster_mime(&vec![0;MAX_IMAGE_BYTES+1]),None);
+ }
+ #[test]fn cloud_redirect_domain_and_public_ip_checks(){
+    let quark_domains = vec!["quark.cn".to_string()];
+    assert!(host_matches_domain_suffix("https://dl-pc-zb.drive.quark.cn/file.mp4", &quark_domains));
+    assert!(host_matches_domain_suffix("https://quark.cn/file.mp4", &quark_domains));
+    assert!(!host_matches_domain_suffix("https://evil-quark.cn/file.mp4", &quark_domains));
+    assert!(!host_matches_domain_suffix("https://quark.cn.evil.com/file.mp4", &quark_domains));
+    assert!(is_public_ip_literal("https://112.80.248.75/video.mp4"));
+    assert!(is_public_ip_literal("http://112.80.248.75:8080/video.mp4"));
+    assert!(!is_public_ip_literal("http://127.0.0.1/secret"));
+    assert!(!is_public_ip_literal("http://192.168.1.1/secret"));
+    assert!(!is_public_ip_literal("http://198.18.1.2/fake"));
+    assert!(!is_public_ip_literal("http://169.254.169.254/meta"));
+    assert!(!is_public_ip_literal("https://example.com/video.mp4"));
  }
 }

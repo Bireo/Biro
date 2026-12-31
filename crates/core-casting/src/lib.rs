@@ -651,4 +651,148 @@ mod tests {
             assert!(super::is_rfc1918_lan_v4(parsed));
         }
     }
+
+    #[tokio::test]
+    async fn live_hls_cast_proxy_rewrites_absolute_urls_strips_fake_png_ts_and_serves_head() {
+        // Upstream serves a master/media M3U8 plus a TS segment disguised with a PNG header.
+        let mut fake_png_ts = Vec::with_capacity(64 + 188 * 3);
+        fake_png_ts.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fake_png_ts.resize(64, 0xAA);
+        for pkt_idx in 0..3 {
+            let mut pkt = [0u8; 188];
+            pkt[0] = 0x47;
+            pkt[1] = pkt_idx as u8;
+            fake_png_ts.extend_from_slice(&pkt);
+        }
+        let seg_bytes = fake_png_ts.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/vod/index.m3u8",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")],
+                        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.png\n#EXT-X-ENDLIST\n",
+                    )
+                }),
+            )
+            .route(
+                "/vod/seg0.png",
+                get(move || {
+                    let body = seg_bytes.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "image/png")],
+                            body,
+                        )
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let proxy = LocalCastProxy::start(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+            .await
+            .unwrap();
+        let candidate = StreamCandidate {
+            id: "hls-1".into(),
+            source_id: "vod".into(),
+            source_kind: SourceKind::StremioAddon,
+            label: "HLS Test".into(),
+            url: format!("http://{upstream_addr}/vod/index.m3u8"),
+            headers: BTreeMap::new(),
+            specs: MediaSpecs::default(),
+            subtitles: vec![],
+            danmaku: None,
+            skip_segments: vec![],
+            measured_ttfb_ms: None,
+        };
+        let (_token, hls_url) = proxy.register_hls_session("127.0.0.1", candidate, true);
+        assert!(hls_url.contains(".m3u8"), "HLS cast URL must include .m3u8 extension: {hls_url}");
+
+        let client = reqwest::Client::new();
+        let head_resp = client.head(&hls_url).send().await.unwrap();
+        assert_eq!(head_resp.status().as_u16(), 200);
+        assert_eq!(
+            head_resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "application/vnd.apple.mpegurl"
+        );
+
+        let manifest = client.get(&hls_url).send().await.unwrap().text().await.unwrap();
+        let seg_line = manifest
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.starts_with('#'))
+            .expect("rewritten segment line");
+        assert!(
+            seg_line.starts_with("http://127.0.0.1:"),
+            "HLS cast proxy must rewrite segments to absolute URLs, got: {seg_line}"
+        );
+
+        let seg_resp = client.get(seg_line).send().await.unwrap();
+        assert_eq!(seg_resp.status().as_u16(), 200);
+        assert_eq!(
+            seg_resp.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+            "video/mp2t"
+        );
+        let cleaned = seg_resp.bytes().await.unwrap();
+        assert_eq!(cleaned.len(), 188 * 3);
+        assert_eq!(cleaned[0], 0x47);
+        assert_eq!(cleaned[188], 0x47);
+        assert_eq!(cleaned[376], 0x47);
+    }
+
+    #[tokio::test]
+    async fn live_lan_handoff_udp_beacon_responds_to_discovery_probe() {
+        use super::handoff::{
+            discover_lan_peers_on_port, LanHandoffServer, LanPeerAnnouncement,
+        };
+        use core_domain::PlatformOs;
+
+        let server = LanHandoffServer::start_with_beacon_port(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            LanPeerAnnouncement {
+                device_id: "peer-beacon-test".into(),
+                name: "Living Room Biro".into(),
+                os: PlatformOs::Windows,
+                http_port: 0,
+                supports_full_rtx_rife: false,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        let beacon_port = server.beacon_port().expect("UDP beacon must bind");
+        let peers = discover_lan_peers_on_port(
+            std::time::Duration::from_millis(600),
+            beacon_port,
+            true,
+        )
+        .await
+        .unwrap();
+        let found = peers
+            .iter()
+            .find(|p| p.id == "peer-beacon-test")
+            .expect("peer should respond over UDP beacon");
+        assert_eq!(found.name, "Living Room Biro");
+        assert!(found.endpoint.ends_with(&format!(":{}", server.local_addr().port())));
+    }
+
+    #[test]
+    fn dlna_protocol_info_and_ssdp_mx_match_media_types() {
+        use super::dlna::{build_ssdp_msearch_packet_with_mx, dlna_protocol_info};
+
+        assert_eq!(
+            dlna_protocol_info("http://192.168.1.5:18890/hls/abc.m3u8?raw=1"),
+            "http-get:*:application/vnd.apple.mpegurl:*"
+        );
+        assert!(dlna_protocol_info("http://192.168.1.5:18890/stream/abc.mp4").contains("video/mp4"));
+        assert!(dlna_protocol_info("http://192.168.1.5:18890/stream/abc.mkv").contains("video/x-matroska"));
+        assert!(build_ssdp_msearch_packet_with_mx("ssdp:all", 1).contains("MX: 1\r\n"));
+        assert!(build_ssdp_msearch_packet_with_mx("ssdp:all", 9).contains("MX: 5\r\n"));
+    }
 }

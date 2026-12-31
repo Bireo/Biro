@@ -454,3 +454,220 @@ use super::*;
         assert!(err.contains("开关未开启"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn parse_pansou_response_supports_multi_formats_and_provider_aliases() {
+        let mut enabled = HashSet::new();
+        enabled.insert("aliyun".to_string());
+        enabled.insert("quark".to_string());
+
+        // Root-level merged_by_type with provider aliases
+        let root_merged = json!({
+            "merged_by_type": {
+                "alipan": [{"url": "https://www.alipan.com/s/abc12345", "note": "沙丘2 4K Remux", "pwd": "abcd"}],
+                "123pan": [{"url": "https://www.123pan.com/s/xyz98765", "title": "沙丘2 2160p HDR"}]
+            }
+        });
+        let hits1 = parse_pansou_response(&root_merged, &enabled);
+        assert_eq!(hits1.len(), 2);
+        assert!(hits1.iter().any(|h| h.provider == "aliyun" && h.can_direct_play && h.passcode == "abcd"));
+        assert!(hits1.iter().any(|h| h.provider == "123" && h.can_direct_play));
+
+        // /data/results with nested links[] and URL-based provider inference
+        let results_nested = json!({
+            "data": {
+                "results": [
+                    {
+                        "title": "沙丘2 4K 杜比视界",
+                        "links": [
+                            {"type": "", "url": "https://pan.quark.cn/s/11223344aabb", "code": "9999"}
+                        ]
+                    }
+                ]
+            }
+        });
+        let hits2 = parse_pansou_response(&results_nested, &enabled);
+        assert_eq!(hits2.len(), 1);
+        assert_eq!(hits2[0].provider, "quark");
+        assert_eq!(hits2[0].passcode, "9999");
+        assert!(hits2[0].can_direct_play);
+    }
+
+    #[test]
+    fn pansou_api_token_persists_masks_and_clears_cleanly() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("biro_hub_token_{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mgr = PremiumHubManager::new(&tmp_dir);
+        mgr.save_pansou_settings_with_token(
+            true,
+            "https://so.example.test".into(),
+            true,
+            None,
+            Some("secret-bearer-token-123456".into()),
+            false,
+        )
+        .unwrap();
+        let summary = mgr.ui_summary_json();
+        assert_eq!(summary["pansou"]["has_api_token"], json!(true));
+        assert_eq!(summary["pansou"]["pending_temp_count"], json!(0));
+        assert_eq!(summary["pansou"]["active_temp_count"], json!(0));
+
+        // Updating without api_token preserves existing token
+        mgr.save_pansou_settings_with_token(true, "https://so.example.test".into(), true, None, None, false)
+            .unwrap();
+        assert_eq!(mgr.snapshot().pansou.api_token, "secret-bearer-token-123456");
+
+        // Explicit clear removes token
+        mgr.save_pansou_settings_with_token(true, "https://so.example.test".into(), true, None, None, true)
+            .unwrap();
+        assert!(mgr.snapshot().pansou.api_token.is_empty());
+        assert_eq!(mgr.ui_summary_json()["pansou"]["has_api_token"], json!(false));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn pansou_bearer_auth_no_truncation_and_timeout_does_not_poison_detail_cache() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = calls.clone();
+        let app = Router::new().route(
+            "/api/search",
+            get(move |headers: axum::http::HeaderMap| {
+                let c = calls_c.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bearer my-pan-token" {
+                        return (axum::http::StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"})));
+                    }
+                    // First call sleeps 300ms (triggers short 120ms detail timeout); second returns immediately.
+                    if n == 0 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    let items: Vec<Value> = (0..22)
+                        .map(|i| {
+                            json!({
+                                "url": format!("https://pan.quark.cn/s/share{:06}", i),
+                                "note": format!("沙丘2 4K HDR #{i}")
+                            })
+                        })
+                        .collect();
+                    (
+                        axum::http::StatusCode::OK,
+                        Json(json!({ "data": { "merged_by_type": { "quark": items } } })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("biro_hub_mock_{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mgr = PremiumHubManager::new(&tmp_dir);
+        mgr.save_pansou_settings_with_token(
+            true,
+            format!("http://{addr}"),
+            true,
+            None,
+            Some("my-pan-token".into()),
+            false,
+        )
+        .unwrap();
+
+        // 1. Short budget times out — MUST NOT poison detail_premium_cache or trip cooldown!
+        let (s1, h1, _) = mgr
+            .resolve_premium_for_detail_with_budget("沙丘2", "movie", None, 120, 120, 120)
+            .await;
+        assert!(s1.is_empty() && h1.is_empty());
+
+        // 2. Subsequent call with sufficient budget succeeds and returns un-truncated hits (probe_budget=0 skips live quark HTTP)
+        let res = mgr.search_pansou_with_stats_budget("沙丘2", false, 0).await.unwrap();
+        assert_eq!(res.hits.len(), 22);
+
+        // 3. Detail call now hits warm pansou_cache and returns playable 4K PanSou lines!
+        let (s2, h2, _) = mgr
+            .resolve_premium_for_detail_with_budget("沙丘2", "movie", None, 3000, 500, 500)
+            .await;
+        assert!(!s2.is_empty());
+        assert_eq!(h2.len(), 12);
+        assert!(s2.iter().any(|st| st.source_kind == "pansou" && st.url.starts_with("biro-hub://pansou")));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn openlist_resolve_fetches_fs_get_and_handles_empty_string_header() {
+        use axum::{routing::post, Json, Router};
+
+        let app = Router::new().route(
+            "/api/fs/get",
+            post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert_eq!(auth, "ol-token-123");
+                assert_eq!(body["path"], "/Movies/Dune.2.2160p.mkv");
+                Json(json!({
+                    "code": 200,
+                    "data": {
+                        "name": "Dune.2.2160p.mkv",
+                        "raw_url": "https://cdn.cloud.example/signed/dune2.mkv",
+                        "header": ""
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("biro_hub_ol_{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mgr = PremiumHubManager::new(&tmp_dir);
+        mgr.upsert_cloud_drive(CloudDriveAccount {
+            id: "drive:openlist:1".into(),
+            provider: "openlist".into(),
+            label: "我的 OpenList".into(),
+            enabled: true,
+            credential: "ol-token-123".into(),
+            endpoint_url: format!("http://{addr}"),
+            status: "已授权".into(),
+            last_checked_ms: None,
+        })
+        .unwrap();
+
+        let res = mgr
+            .resolve_cloud_share_direct(
+                "openlist",
+                &format!("http://{addr}/d/Movies/Dune.2.2160p.mkv"),
+                "",
+                "沙丘2",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["stream_url"], json!("https://cdn.cloud.example/signed/dune2.mkv"));
+        assert_eq!(res["file_name"], json!("Dune.2.2160p.mkv"));
+        assert_eq!(res["is_mkv"], json!(true));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }

@@ -14,28 +14,115 @@ use axum::routing::get;
 use axum::Router;
 use core_domain::{StreamCandidate, SubtitleTrack};
 use core_player::hls_cleaner::preserve_hls_manifest;
-use futures_util::stream;
+use futures_util::{stream, StreamExt};
 use reqwest::Client;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use url::Url;
 
+const MAX_PROXY_SESSIONS: usize = 64;
+const PROXY_SESSION_TTL: Duration = Duration::from_secs(2 * 3600);
+const PREFERRED_CAST_PORT_START: u16 = 18890;
+const PREFERRED_CAST_PORT_END: u16 = 18899;
+
 #[derive(Clone)]
 struct ProxySession {
     candidate: StreamCandidate,
+    advertise_host: String,
+    last_accessed: Instant,
 }
 
 #[derive(Clone)]
 struct ProxyState {
     sessions: Arc<RwLock<HashMap<String, ProxySession>>>,
     client: Client,
+    port: u16,
+}
+
+fn strip_token_ext(raw: &str) -> &str {
+    let lower = raw.to_ascii_lowercase();
+    for ext in [".m3u8", ".mp4", ".m4v", ".mkv", ".ts", ".webm", ".mov", ".avi"] {
+        if lower.ends_with(ext) && raw.len() > ext.len() {
+            return &raw[..raw.len() - ext.len()];
+        }
+    }
+    raw
+}
+
+fn infer_stream_ext(path_or_url: &str) -> &'static str {
+    let clean = path_or_url.split('?').next().unwrap_or(path_or_url).to_ascii_lowercase();
+    if clean.ends_with(".m3u8") {
+        ".m3u8"
+    } else if clean.ends_with(".mkv") {
+        ".mkv"
+    } else if clean.ends_with(".webm") {
+        ".webm"
+    } else if clean.ends_with(".ts") {
+        ".ts"
+    } else if clean.ends_with(".mov") {
+        ".mov"
+    } else {
+        ".mp4"
+    }
+}
+
+fn prune_sessions(map: &mut HashMap<String, ProxySession>) {
+    let now = Instant::now();
+    map.retain(|_, s| now.saturating_duration_since(s.last_accessed) < PROXY_SESSION_TTL);
+    while map.len() >= MAX_PROXY_SESSIONS {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, s)| s.last_accessed)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(key) => {
+                map.remove(&key);
+            }
+            None => break,
+        }
+    }
+}
+
+async fn bind_cast_listener(bind_addr: SocketAddr) -> Result<TcpListener, CastError> {
+    if bind_addr.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED) && bind_addr.port() == 0 {
+        for port in PREFERRED_CAST_PORT_START..=PREFERRED_CAST_PORT_END {
+            let candidate = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+            if let Ok(listener) = TcpListener::bind(candidate).await {
+                return Ok(listener);
+            }
+        }
+    }
+    Ok(TcpListener::bind(bind_addr).await?)
+}
+
+/// Detect HLS segments disguised with a fake JPEG/PNG/GIF/BMP/WebP image header
+/// prepended immediately before real 188-byte MPEG-TS packets (triple 0x47 sync).
+pub fn strip_fake_image_ts_prefix(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 378 {
+        return None;
+    }
+    let has_fake_image_magic = buf.starts_with(&[0xff, 0xd8, 0xff])
+        || buf.starts_with(b"\x89PNG\r\n\x1a\n")
+        || buf.starts_with(b"GIF8")
+        || buf.starts_with(b"BM")
+        || (buf.len() >= 12 && buf.starts_with(b"RIFF") && &buf[8..12] == b"WEBP");
+    if !has_fake_image_magic {
+        return None;
+    }
+    let limit = buf.len().saturating_sub(377).min(4096);
+    for i in 1..=limit {
+        if buf[i] == 0x47 && buf[i + 188] == 0x47 && buf[i + 376] == 0x47 {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// Running local HTTP streaming proxy server bound on LAN/loopback.
@@ -48,20 +135,22 @@ pub struct LocalCastProxy {
 impl LocalCastProxy {
     /// Starts the local proxy server on `bind_addr` (e.g. `0.0.0.0:0` for LAN DLNA or `127.0.0.1:0` for tests).
     pub async fn start(bind_addr: SocketAddr) -> Result<Self, CastError> {
-        let listener = TcpListener::bind(bind_addr).await?;
+        let listener = bind_cast_listener(bind_addr).await?;
         let addr = listener.local_addr()?;
         let client = Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(10))
             .build()?;
 
         let state = ProxyState {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             client,
+            port: addr.port(),
         };
 
         let app = Router::new()
             .route("/stream/{token}", get(handle_stream).head(handle_head))
-            .route("/hls/{token}", get(handle_hls))
+            .route("/hls/{token}", get(handle_hls).head(handle_hls_head))
             .route("/sub/{token}/{idx}", get(handle_subtitle))
             .with_state(state.clone());
 
@@ -87,19 +176,31 @@ impl LocalCastProxy {
 
     /// Registers a stream candidate under a fresh 256-bit random token and returns the proxy URL.
     pub fn register_session(&self, advertise_host: &str, candidate: StreamCandidate) -> (String, String) {
+        let ext = infer_stream_ext(&candidate.url);
         let token = format!(
             "{}{}",
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
         if let Ok(mut map) = self.state.sessions.write() {
-            map.insert(token.clone(), ProxySession { candidate });
+            prune_sessions(&mut map);
+            map.insert(
+                token.clone(),
+                ProxySession {
+                    candidate,
+                    advertise_host: advertise_host.to_string(),
+                    last_accessed: Instant::now(),
+                },
+            );
         }
-        let url = format!("http://{advertise_host}:{}/stream/{token}", self.addr.port());
+        let url = format!(
+            "http://{advertise_host}:{}/stream/{token}{ext}",
+            self.addr.port()
+        );
         (token, url)
     }
 
-    /// Registers an HLS stream candidate under a fresh token routed through the lossless ad-cleaning proxy.
+    /// Registers an HLS stream candidate under a fresh token routed through the lossless cast HLS proxy.
     pub fn register_hls_session(
         &self,
         advertise_host: &str,
@@ -112,10 +213,21 @@ impl LocalCastProxy {
             uuid::Uuid::new_v4().simple()
         );
         if let Ok(mut map) = self.state.sessions.write() {
-            map.insert(token.clone(), ProxySession { candidate });
+            prune_sessions(&mut map);
+            map.insert(
+                token.clone(),
+                ProxySession {
+                    candidate,
+                    advertise_host: advertise_host.to_string(),
+                    last_accessed: Instant::now(),
+                },
+            );
         }
         let suffix = if raw_bypass { "?raw=1" } else { "" };
-        let url = format!("http://{advertise_host}:{}/hls/{token}{suffix}", self.addr.port());
+        let url = format!(
+            "http://{advertise_host}:{}/hls/{token}.m3u8{suffix}",
+            self.addr.port()
+        );
         (token, url)
     }
 
@@ -141,16 +253,38 @@ impl Drop for LocalCastProxy {
     }
 }
 
-fn lookup_session(state: &ProxyState, token: &str) -> Option<ProxySession> {
-    state.sessions.read().ok()?.get(token).cloned()
+fn lookup_session(state: &ProxyState, raw_token: &str) -> Option<(String, ProxySession)> {
+    let clean = strip_token_ext(raw_token);
+    let mut map = state.sessions.write().ok()?;
+    let entry = map.get_mut(clean)?;
+    if entry.last_accessed.elapsed() >= PROXY_SESSION_TTL {
+        map.remove(clean);
+        return None;
+    }
+    entry.last_accessed = Instant::now();
+    Some((clean.to_string(), entry.clone()))
 }
 
 fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
+fn resolve_cast_origin_base(state: &ProxyState, session: &ProxySession, req_headers: &HeaderMap) -> String {
+    if let Some(host_hdr) = req_headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let host_trimmed = host_hdr.trim();
+        if !host_trimmed.is_empty()
+            && !host_trimmed.contains('/')
+            && !host_trimmed.contains('@')
+            && !host_trimmed.contains(' ')
+        {
+            return format!("http://{host_trimmed}");
+        }
+    }
+    format!("http://{}:{}", session.advertise_host, state.port)
+}
+
 async fn handle_head(State(state): State<ProxyState>, Path(token): Path<String>) -> Response {
-    let Some(session) = lookup_session(&state, &token) else {
+    let Some((_, session)) = lookup_session(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if is_http_url(&session.candidate.url) {
@@ -162,9 +296,13 @@ async fn handle_head(State(state): State<ProxyState>, Path(token): Path<String>)
             Ok(resp) => {
                 let mut builder = Response::builder()
                     .status(StatusCode::OK)
-                    .header(header::ACCEPT_RANGES, "bytes");
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header("transferMode.dlna.org", "Streaming");
                 if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
                     builder = builder.header(header::CONTENT_TYPE, ct);
+                } else {
+                    builder = builder.header(header::CONTENT_TYPE, guess_mime(&session.candidate.url));
                 }
                 if let Some(cl) = resp.headers().get(header::CONTENT_LENGTH) {
                     builder = builder.header(header::CONTENT_LENGTH, cl);
@@ -179,6 +317,8 @@ async fn handle_head(State(state): State<ProxyState>, Path(token): Path<String>)
             Ok(meta) => Response::builder()
                 .status(StatusCode::OK)
                 .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header("transferMode.dlna.org", "Streaming")
                 .header(header::CONTENT_TYPE, guess_mime(&session.candidate.url))
                 .header(header::CONTENT_LENGTH, meta.len().to_string())
                 .body(Body::empty())
@@ -193,12 +333,12 @@ async fn handle_stream(
     Path(token): Path<String>,
     req_headers: HeaderMap,
 ) -> Response {
-    let Some(session) = lookup_session(&state, &token) else {
+    let Some((_, session)) = lookup_session(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
 
     if is_http_url(&session.candidate.url) {
-        stream_upstream_http(&state.client, &session.candidate, &req_headers).await
+        stream_upstream_http(&state.client, &session.candidate, &req_headers, false).await
     } else {
         stream_local_or_smb_file(&session.candidate.url, &req_headers).await
     }
@@ -212,13 +352,40 @@ struct HlsQuery {
     raw: Option<u8>,
 }
 
+async fn handle_hls_head(
+    State(state): State<ProxyState>,
+    Path(token): Path<String>,
+    Query(q): Query<HlsQuery>,
+) -> Response {
+    let Some((_, session)) = lookup_session(&state, &token) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let target_url = q.url.as_deref().unwrap_or(&session.candidate.url);
+    if !is_http_url(target_url) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let ct = if q.url.is_none() || target_url.to_ascii_lowercase().contains(".m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else {
+        guess_mime(target_url)
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header("transferMode.dlna.org", "Streaming")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 async fn handle_hls(
     State(state): State<ProxyState>,
     Path(token): Path<String>,
     Query(q): Query<HlsQuery>,
     req_headers: HeaderMap,
 ) -> Response {
-    let Some(session) = lookup_session(&state, &token) else {
+    let Some((clean_token, session)) = lookup_session(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let target_url = q.url.as_deref().unwrap_or(&session.candidate.url);
@@ -226,11 +393,13 @@ async fn handle_hls(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let raw_bypass = q.raw == Some(1);
+    let is_manifest_request =
+        q.url.is_none() || target_url.to_ascii_lowercase().contains(".m3u8");
 
-    if !target_url.to_ascii_lowercase().contains(".m3u8") {
+    if !is_manifest_request {
         let mut sub_cand = session.candidate.clone();
         sub_cand.url = target_url.to_string();
-        return stream_upstream_http(&state.client, &sub_cand, &req_headers).await;
+        return stream_upstream_http(&state.client, &sub_cand, &req_headers, true).await;
     }
 
     let mut req = state.client.get(target_url);
@@ -251,10 +420,14 @@ async fn handle_hls(
     let rep = preserve_hls_manifest(&text);
     let (cleaned, stats) = (rep.cleaned_playlist, rep.stats);
 
-    let rewritten = rewrite_cast_m3u8(&token, &final_url, &cleaned, raw_bypass);
+    let origin_base = resolve_cast_origin_base(&state, &session, &req_headers);
+    let rewritten = rewrite_cast_m3u8(&origin_base, &clean_token, &final_url, &cleaned, raw_bypass);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/vnd.apple.mpegurl")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("transferMode.dlna.org", "Streaming")
         .header("X-Cinema-Ads-Removed", stats.removed_segments.to_string())
         .header(
             "X-Cinema-Ads-Skipped-Sec",
@@ -268,9 +441,16 @@ async fn handle_hls(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-fn rewrite_cast_m3u8(token: &str, base: &Url, playlist: &str, raw_bypass: bool) -> String {
+fn rewrite_cast_m3u8(
+    origin_base: &str,
+    token: &str,
+    base: &Url,
+    playlist: &str,
+    raw_bypass: bool,
+) -> String {
     let raw_suffix = if raw_bypass { "&raw=1" } else { "" };
-    let mut out = String::with_capacity(playlist.len() + 256);
+    let origin = origin_base.trim_end_matches('/');
+    let mut out = String::with_capacity(playlist.len() + 512);
     for line in playlist.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -291,7 +471,7 @@ fn rewrite_cast_m3u8(token: &str, base: &Url, playlist: &str, raw_bypass: bool) 
                             ""
                         };
                         out.push_str(&trimmed[..start]);
-                        out.push_str(&format!("/hls/{token}?url={enc}{child_suffix}"));
+                        out.push_str(&format!("{origin}/hls/{token}?url={enc}{child_suffix}"));
                         out.push_str(&trimmed[start + end_rel..]);
                         out.push('\n');
                         continue;
@@ -308,7 +488,7 @@ fn rewrite_cast_m3u8(token: &str, base: &Url, playlist: &str, raw_bypass: bool) 
             } else {
                 ""
             };
-            out.push_str(&format!("/hls/{token}?url={enc}{child_suffix}\n"));
+            out.push_str(&format!("{origin}/hls/{token}?url={enc}{child_suffix}\n"));
         } else {
             out.push_str(line);
             out.push('\n');
@@ -321,7 +501,7 @@ async fn handle_subtitle(
     State(state): State<ProxyState>,
     Path((token, idx)): Path<(String, usize)>,
 ) -> Response {
-    let Some(session) = lookup_session(&state, &token) else {
+    let Some((_, session)) = lookup_session(&state, &token) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(sub): Option<&SubtitleTrack> = session.candidate.subtitles.get(idx) else {
@@ -356,11 +536,13 @@ async fn stream_upstream_http(
     client: &Client,
     candidate: &StreamCandidate,
     req_headers: &HeaderMap,
+    strip_disguised_ts: bool,
 ) -> Response {
     let mut req = client.get(&candidate.url);
     for (k, v) in &candidate.headers {
         req = req.header(k, v);
     }
+    let has_range = req_headers.get(header::RANGE).is_some();
     // Forward TV/player Range seeking header transparently to WebDAV/Alist/CDN.
     if let Some(range) = req_headers.get(header::RANGE) {
         if let Ok(r_str) = range.to_str() {
@@ -374,7 +556,62 @@ async fn stream_upstream_http(
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
-    let mut builder = Response::builder().status(status);
+    let upstream_headers = resp.headers().clone();
+
+    if strip_disguised_ts && !has_range && status.is_success() {
+        let mut upstream = resp.bytes_stream();
+        let mut peek: Vec<u8> = Vec::with_capacity(4096);
+        while peek.len() < 4096 {
+            match upstream.next().await {
+                Some(Ok(chunk)) => peek.extend_from_slice(&chunk),
+                Some(Err(_)) => return StatusCode::BAD_GATEWAY.into_response(),
+                None => break,
+            }
+        }
+        let strip_off = strip_fake_image_ts_prefix(&peek).unwrap_or(0);
+        let first_slice = if strip_off > 0 && strip_off < peek.len() {
+            peek[strip_off..].to_vec()
+        } else {
+            peek
+        };
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header("transferMode.dlna.org", "Streaming");
+        if strip_off > 0 {
+            builder = builder.header(header::CONTENT_TYPE, "video/mp2t");
+            if let Some(cl) = upstream_headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                let adjusted = cl.saturating_sub(strip_off as u64);
+                builder = builder.header(header::CONTENT_LENGTH, adjusted.to_string());
+            }
+        } else {
+            for name in [header::CONTENT_TYPE, header::CONTENT_LENGTH] {
+                if let Some(val) = upstream_headers.get(&name) {
+                    if let Ok(hv) = HeaderValue::from_bytes(val.as_bytes()) {
+                        builder = builder.header(HeaderName::from(name), hv);
+                    }
+                }
+            }
+        }
+        let combined = stream::once(async move { Ok::<Vec<u8>, std::io::Error>(first_slice) })
+            .chain(upstream.map(|res| {
+                res.map(|b| b.to_vec())
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+            }));
+        return builder
+            .body(Body::from_stream(combined))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header("transferMode.dlna.org", "Streaming");
 
     for name in [
         header::CONTENT_TYPE,
@@ -382,13 +619,16 @@ async fn stream_upstream_http(
         header::CONTENT_RANGE,
         header::ACCEPT_RANGES,
     ] {
-        if let Some(val) = resp.headers().get(&name) {
+        if let Some(val) = upstream_headers.get(&name) {
             if let Ok(hv) = HeaderValue::from_bytes(val.as_bytes()) {
                 builder = builder.header(HeaderName::from(name), hv);
             }
         }
     }
-    if resp.headers().get(header::ACCEPT_RANGES).is_none() {
+    if upstream_headers.get(header::CONTENT_TYPE).is_none() {
+        builder = builder.header(header::CONTENT_TYPE, guess_mime(&candidate.url));
+    }
+    if upstream_headers.get(header::ACCEPT_RANGES).is_none() {
         builder = builder.header(header::ACCEPT_RANGES, "bytes");
     }
 
@@ -458,6 +698,8 @@ async fn stream_local_or_smb_file(path_str: &str, req_headers: &HeaderMap) -> Re
             StatusCode::OK
         })
         .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header("transferMode.dlna.org", "Streaming")
         .header(header::CONTENT_TYPE, guess_mime(path_str))
         .header(header::CONTENT_LENGTH, content_len.to_string());
 

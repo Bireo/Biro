@@ -10,7 +10,9 @@
 pub mod ffi;
 
 use chrono::Utc;
-use core_casting::dlna::{discover_ssdp_locations, DlnaController};
+use core_casting::dlna::{
+    discover_ssdp_locations, discover_ssdp_with_diagnostics, DlnaController, SsdpDiscoveryReport,
+};
 use core_casting::handoff::{
     discover_lan_peers, send_lan_handoff, CastTarget, HandoffPayload, LanHandoffServer,
     LanPeerAnnouncement,
@@ -550,6 +552,29 @@ impl CinemaCore {
         advertise_host: &str,
         candidate: StreamCandidate,
     ) -> Result<(String, String), BridgeError> {
+        self.ensure_cast_proxy_inner(bind, advertise_host, candidate, false, false)
+            .await
+    }
+
+    pub async fn ensure_cast_hls_proxy(
+        &self,
+        bind: SocketAddr,
+        advertise_host: &str,
+        candidate: StreamCandidate,
+        raw_bypass: bool,
+    ) -> Result<(String, String), BridgeError> {
+        self.ensure_cast_proxy_inner(bind, advertise_host, candidate, true, raw_bypass)
+            .await
+    }
+
+    async fn ensure_cast_proxy_inner(
+        &self,
+        bind: SocketAddr,
+        advertise_host: &str,
+        candidate: StreamCandidate,
+        is_hls: bool,
+        raw_bypass: bool,
+    ) -> Result<(String, String), BridgeError> {
         let already_started = {
             let slot = self.cast_proxy.lock().map_err(|_| BridgeError::LockPoisoned)?;
             slot.is_some()
@@ -563,11 +588,22 @@ impl CinemaCore {
         }
         let slot = self.cast_proxy.lock().map_err(|_| BridgeError::LockPoisoned)?;
         let proxy = slot.as_ref().expect("proxy initialized");
-        Ok(proxy.register_session(advertise_host, candidate))
+        if is_hls {
+            Ok(proxy.register_hls_session(advertise_host, candidate, raw_bypass))
+        } else {
+            Ok(proxy.register_session(advertise_host, candidate))
+        }
     }
 
     pub async fn discover_dlna(&self, timeout_ms: u64) -> Result<Vec<(String, String)>, BridgeError> {
         Ok(discover_ssdp_locations(Duration::from_millis(timeout_ms.clamp(300, 6000))).await?)
+    }
+
+    pub async fn discover_dlna_with_diagnostics(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<SsdpDiscoveryReport, BridgeError> {
+        Ok(discover_ssdp_with_diagnostics(Duration::from_millis(timeout_ms.clamp(300, 6000))).await?)
     }
 
     pub async fn cast_to_dlna(

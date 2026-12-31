@@ -543,9 +543,10 @@ export class DecodeArbiter {
     const videoWidth = Number(m.videoWidth) || 0;
     const paused = Boolean(m.paused);
     const ended = Boolean(m.ended);
+    const isWirelessCast = Boolean(m.isWirelessCast);
     const prefetchMbps = readPrefetchSpeed(prefetch);
 
-    if (paused || ended) {
+    if (paused || ended || isWirelessCast) {
       this._prevTotalFrames = totalFrames;
       this._prevDroppedFrames = droppedFrames;
       this._prevStallCount = stallCount;
@@ -553,6 +554,11 @@ export class DecodeArbiter {
       this._lastSnapshot.webglActive = webglActive;
       this._lastSnapshot.prefetchMbps = prefetchMbps;
       this._lastSnapshot.bufferAheadSec = bufferAheadSec;
+      if (isWirelessCast) {
+        this._decoderBadStreak = 0;
+        this._networkBadStreak = 0;
+        this._lastSnapshot.bottleneck = 'wireless_cast';
+      }
       return this._lastSnapshot;
     }
 

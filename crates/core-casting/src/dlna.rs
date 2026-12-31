@@ -31,15 +31,29 @@ pub struct DlnaPositionInfo {
     pub track_duration_sec: u64,
 }
 
-/// Builds a standard SSDP M-SEARCH packet for the given Search Target (`ST`).
-pub fn build_ssdp_msearch_packet_for(st: &str) -> String {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SsdpDiscoveryReport {
+    pub locations: Vec<(String, String)>,
+    pub interfaces_probed: usize,
+    pub multicast_blocked: bool,
+    pub send_errors: Vec<String>,
+}
+
+/// Builds a standard SSDP M-SEARCH packet for the given Search Target (`ST`) and `MX` wait seconds.
+pub fn build_ssdp_msearch_packet_with_mx(st: &str, mx: u8) -> String {
+    let clamped_mx = mx.clamp(1, 5);
     format!(
         "M-SEARCH * HTTP/1.1\r\n\
          HOST: 239.255.255.250:1900\r\n\
          MAN: \"ssdp:discover\"\r\n\
-         MX: 2\r\n\
+         MX: {clamped_mx}\r\n\
          ST: {st}\r\n\r\n"
     )
+}
+
+/// Builds a standard SSDP M-SEARCH packet for the given Search Target (`ST`).
+pub fn build_ssdp_msearch_packet_for(st: &str) -> String {
+    build_ssdp_msearch_packet_with_mx(st, 2)
 }
 
 /// Builds a standard SSDP M-SEARCH packet targeting UPnP AVTransport MediaRenderers.
@@ -71,16 +85,48 @@ pub fn parse_ssdp_response(raw: &str) -> Option<(String, String)> {
     Some((usn, loc))
 }
 
-async fn discover_ssdp_on_interface(local_ip: Ipv4Addr, timeout: Duration) -> Vec<(String, String)> {
+struct InterfaceDiscoveryOutcome {
+    found: Vec<(String, String)>,
+    multicast_blocked: bool,
+    send_error: Option<String>,
+}
+
+fn is_multicast_permission_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    // POSIX EPERM = 1 (iOS without com.apple.developer.networking.multicast),
+    // ENETUNREACH = 51 (macOS/iOS) / 101 (Linux), EHOSTUNREACH = 65 (macOS/iOS) / 113 (Linux),
+    // EHOSTDOWN = 64 (macOS/iOS)
+    matches!(err.raw_os_error(), Some(1 | 13 | 51 | 64 | 65 | 101 | 113 | 10013))
+}
+
+async fn discover_ssdp_on_interface(local_ip: Ipv4Addr, timeout: Duration) -> InterfaceDiscoveryOutcome {
     let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
-        return Vec::new();
+        return InterfaceDiscoveryOutcome {
+            found: Vec::new(),
+            multicast_blocked: false,
+            send_error: Some("failed to create UDP socket".into()),
+        };
     };
     let _ = sock.set_reuse_address(true);
     if sock.set_nonblocking(true).is_err() {
-        return Vec::new();
+        return InterfaceDiscoveryOutcome {
+            found: Vec::new(),
+            multicast_blocked: false,
+            send_error: Some("failed to configure non-blocking UDP socket".into()),
+        };
     }
-    if sock.bind(&SocketAddrV4::new(local_ip, 0).into()).is_err() {
-        return Vec::new();
+    if let Err(e) = sock.bind(&SocketAddrV4::new(local_ip, 0).into()) {
+        return InterfaceDiscoveryOutcome {
+            found: Vec::new(),
+            multicast_blocked: is_multicast_permission_error(&e),
+            send_error: Some(format!("bind {local_ip}: {e}")),
+        };
     }
     if !local_ip.is_unspecified() {
         let _ = sock.set_multicast_if_v4(&local_ip);
@@ -89,18 +135,46 @@ async fn discover_ssdp_on_interface(local_ip: Ipv4Addr, timeout: Duration) -> Ve
 
     let std_sock: std::net::UdpSocket = sock.into();
     let Ok(socket) = UdpSocket::from_std(std_sock) else {
-        return Vec::new();
+        return InterfaceDiscoveryOutcome {
+            found: Vec::new(),
+            multicast_blocked: false,
+            send_error: Some("failed to adopt tokio UdpSocket".into()),
+        };
     };
 
     let target = SocketAddrV4::new(SSDP_MULTICAST_ADDR, SSDP_PORT);
+    // Keep UPnP MX <= listening window so compliant devices do not reply after socket closes.
+    let mx: u8 = if timeout >= Duration::from_millis(2200) { 2 } else { 1 };
     let packets: Vec<String> = SSDP_SEARCH_TARGETS
         .iter()
-        .map(|st| build_ssdp_msearch_packet_for(st))
+        .map(|st| build_ssdp_msearch_packet_with_mx(st, mx))
         .collect();
+
+    let mut multicast_blocked = false;
+    let mut send_error: Option<String> = None;
+    let mut sent_any = false;
 
     // Round 1 (0ms)
     for pkt in &packets {
-        let _ = socket.send_to(pkt.as_bytes(), target).await;
+        match socket.send_to(pkt.as_bytes(), target).await {
+            Ok(_) => sent_any = true,
+            Err(e) => {
+                if is_multicast_permission_error(&e) {
+                    multicast_blocked = true;
+                }
+                if send_error.is_none() {
+                    send_error = Some(format!("{local_ip}: {e}"));
+                }
+            }
+        }
+    }
+
+    if !sent_any && multicast_blocked {
+        return InterfaceDiscoveryOutcome {
+            found: Vec::new(),
+            multicast_blocked: true,
+            send_error,
+        };
     }
 
     let now = tokio::time::Instant::now();
@@ -147,6 +221,9 @@ async fn discover_ssdp_on_interface(local_ip: Ipv4Addr, timeout: Duration) -> Ve
                 ) {
                     continue;
                 }
+                if is_multicast_permission_error(&e) {
+                    multicast_blocked = true;
+                }
                 break;
             }
             Err(_) => {
@@ -161,12 +238,17 @@ async fn discover_ssdp_on_interface(local_ip: Ipv4Addr, timeout: Duration) -> Ve
             }
         }
     }
-    found
+    let is_empty = found.is_empty();
+    InterfaceDiscoveryOutcome {
+        found,
+        multicast_blocked: multicast_blocked && is_empty,
+        send_error: if is_empty { send_error } else { None },
+    }
 }
 
 /// Sends SSDP multicast discovery packets concurrently across all physical LAN IPv4 NICs
-/// (2 staggered rounds x 3 search targets) and collects unique `(USN, LOCATION)` pairs.
-pub async fn discover_ssdp_locations(timeout: Duration) -> Result<Vec<(String, String)>, CastError> {
+/// and returns both discovered devices and diagnostic signals (such as iOS multicast EPERM).
+pub async fn discover_ssdp_with_diagnostics(timeout: Duration) -> Result<SsdpDiscoveryReport, CastError> {
     let mut bind_ips: Vec<Ipv4Addr> = crate::list_physical_lan_ipv4s()
         .into_iter()
         .filter_map(|iface| iface.ip.parse::<Ipv4Addr>().ok())
@@ -174,6 +256,7 @@ pub async fn discover_ssdp_locations(timeout: Duration) -> Result<Vec<(String, S
     if bind_ips.is_empty() {
         bind_ips.push(Ipv4Addr::UNSPECIFIED);
     }
+    let interfaces_probed = bind_ips.len();
 
     let futs = bind_ips
         .into_iter()
@@ -182,15 +265,34 @@ pub async fn discover_ssdp_locations(timeout: Duration) -> Result<Vec<(String, S
 
     let mut merged: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut any_blocked = false;
+    let mut send_errors: Vec<String> = Vec::new();
     for batch in batches {
-        for (usn, loc) in batch {
+        if batch.multicast_blocked {
+            any_blocked = true;
+        }
+        if let Some(err) = batch.send_error {
+            send_errors.push(err);
+        }
+        for (usn, loc) in batch.found {
             let key = loc.to_ascii_lowercase();
             if seen.insert(key) {
                 merged.push((usn, loc));
             }
         }
     }
-    Ok(merged)
+    Ok(SsdpDiscoveryReport {
+        multicast_blocked: any_blocked && merged.is_empty(),
+        interfaces_probed,
+        send_errors,
+        locations: merged,
+    })
+}
+
+/// Sends SSDP multicast discovery packets concurrently across all physical LAN IPv4 NICs
+/// (2 staggered rounds x 3 search targets) and collects unique `(USN, LOCATION)` pairs.
+pub async fn discover_ssdp_locations(timeout: Duration) -> Result<Vec<(String, String)>, CastError> {
+    Ok(discover_ssdp_with_diagnostics(timeout).await?.locations)
 }
 
 /// Parses a UPnP/DLNA device description XML document using `quick_xml` (namespace-agnostic,
@@ -305,12 +407,28 @@ pub fn parse_device_description_xml(location: &str, xml: &str) -> (String, Optio
     (name, control_url)
 }
 
+pub fn dlna_protocol_info(media_url: &str) -> &'static str {
+    let path = media_url.split('?').next().unwrap_or(media_url).to_ascii_lowercase();
+    if path.ends_with(".m3u8") || path.contains("/hls/") {
+        "http-get:*:application/vnd.apple.mpegurl:*"
+    } else if path.ends_with(".mkv") {
+        "http-get:*:video/x-matroska:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+    } else if path.ends_with(".ts") {
+        "http-get:*:video/mp2t:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+    } else if path.ends_with(".webm") {
+        "http-get:*:video/webm:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+    } else {
+        "http-get:*:video/mp4:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+    }
+}
+
 /// Builds a UPnP `SetAVTransportURI` SOAP envelope carrying the proxied media URL and title.
 pub fn build_set_uri_soap(media_url: &str, title: &str) -> String {
     let esc_url = escape_xml(media_url);
     let esc_title = escape_xml(title);
+    let protocol_info = dlna_protocol_info(media_url);
     let didl = escape_xml(&format!(
-        r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>{esc_title}</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:video/*:*">{esc_url}</res></item></DIDL-Lite>"#
+        r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>{esc_title}</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="{protocol_info}">{esc_url}</res></item></DIDL-Lite>"#
     ));
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>

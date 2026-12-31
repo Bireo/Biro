@@ -87,11 +87,23 @@ pub(super) async fn detail(state:&AppState,item:core_domain::MediaItem)->Respons
  if !current(state,&active.grant){return detail_value(item,vec![],"挂载已撤销或改变")}
  let mut result=Vec::new();
  for stream in streams.into_iter().take(8){
-  if stream.source_id!=item.source_id||!active.accepts_stream_url(&stream.url)||!is_safe_public_http_url(&stream.url,true){continue;}
+  if stream.source_id!=item.source_id{continue;}
+  let same_origin_ok=active.accepts_stream_url(&stream.url)&&is_safe_public_http_url(&stream.url,true);
+  // AList / OpenList `/api/fs/get` returns `raw_url` pointing directly to the mounted cloud
+  // drive CDN (cross-origin public HTTP/HTTPS). Permit those exact verified public CDN links
+  // under `public_scope` + `mount_grant` so revoking the mount still immediately revokes access
+  // and SSRF to private/LAN IPs remains strictly blocked.
+  let alist_public_cdn=!same_origin_ok&&active.kind==Kind::Alist&&is_safe_public_http_url(&stream.url,false);
+  if !same_origin_ok&&!alist_public_cdn{continue;}
   let is_hls=stream.url.to_ascii_lowercase().contains(".m3u8");
-  let token=register_media_token_scoped(state,stream.url,stream.headers.into_iter().collect(),true,false,is_hls);
-  if let Ok(mut map)=state.media_tokens.write(){if let Some(t)=map.get_mut(&token){t.mount_grant=Some(active.grant.clone());}else{continue}}else{continue}
-  result.push(catalog::WebPlayableStream{id:format!("mount:{}",stream.id),label:format!("{} 私有片库",code(active.kind).to_uppercase()),quality:"未实测".into(),url:format!("/api/media/{token}"),format:if is_hls{"hls".into()}else{"mp4".into()},specs:vec![],bitrate_label:"".into(),source_kind:"local".into(),note:"当前已验证挂载的精确媒体路径；真实质量由播放器回读".into()});
+  let token=register_media_token_scoped(state,stream.url,stream.headers.into_iter().collect(),same_origin_ok,alist_public_cdn,is_hls);
+  if let Ok(mut map)=state.media_tokens.write(){
+   if let Some(t)=map.get_mut(&token){
+    t.mount_grant=Some(active.grant.clone());
+    t.allow_public_mount_redirect=alist_public_cdn;
+   }else{continue}
+  }else{continue}
+  result.push(catalog::WebPlayableStream{id:format!("mount:{}",stream.id),label:format!("{} 私有片库",code(active.kind).to_uppercase()),quality:"未实测".into(),url:format!("/api/media/{token}"),format:if is_hls{"hls".into()}else{"mp4".into()},specs:vec![],bitrate_label:"".into(),source_kind:"local".into(),note:if alist_public_cdn{"AList / OpenList 云盘直链（已校验公网目标，挂载撤销即失效）".into()}else{"当前已验证挂载的精确媒体路径；真实质量由播放器回读".into()}});
  }
  let status=if result.is_empty(){"当前挂载无已验证同源媒体链接；跨域存储/CDN需进一步授权"}else{"已验证当前挂载路径；媒体尚未起播"};
  detail_value(item,result,status)

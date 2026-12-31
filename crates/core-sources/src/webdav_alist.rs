@@ -171,7 +171,32 @@ pub struct AlistSource{source_id:String,base_url:String,root_path:String,token:O
 #[derive(Debug,Deserialize)]
 struct AlistEnvelope<T>{code:i32,data:Option<T>}
 #[derive(Debug,Deserialize)]
-struct AlistGetData{raw_url:String,#[serde(default)]header:Option<BTreeMap<String,String>>}
+struct AlistGetData{
+ raw_url:String,
+ #[serde(default,deserialize_with="deserialize_alist_headers")]
+ header:Option<BTreeMap<String,String>>,
+}
+fn deserialize_alist_headers<'de,D>(deserializer:D)->Result<Option<BTreeMap<String,String>>,D::Error>
+where D:serde::Deserializer<'de>{
+ let val=Option::<Value>::deserialize(deserializer)?;
+ let Some(v)=val else{return Ok(None);};
+ match v{
+  Value::Null=>Ok(None),
+  Value::Object(map)=>{
+   let out:BTreeMap<String,String>=map.into_iter().filter_map(|(k,v)|v.as_str().map(|s|(k,s.to_string()))).collect();
+   Ok(if out.is_empty(){None}else{Some(out)})
+  }
+  Value::String(s)=>{
+   let t=s.trim();
+   if t.is_empty(){return Ok(None);}
+   if let Ok(map)=serde_json::from_str::<BTreeMap<String,String>>(t){
+    return Ok(if map.is_empty(){None}else{Some(map)});
+   }
+   Ok(None)
+  }
+  _=>Ok(None),
+ }
+}
 fn safe_alist_name(name:&str)->bool{
  !name.is_empty()&&name.len()<=1024&&name!="."&&name!=".."&&!name.contains('/')&&!name.contains('\\')&&!name.chars().any(char::is_control)&&!name.as_bytes().windows(3).any(|w|w[0]==b'%'&&matches!((hex(w[1]),hex(w[2])),(Some(2),Some(5|14|15))|(Some(5),Some(12))))
 }
@@ -248,5 +273,22 @@ impl MediaSource for AlistSource{
   let parsed=parse_media_filename(&item.source_path);
   Ok(vec![StreamCandidate{id:stable_id("alist",&item.source_path),source_id:self.source_id.clone(),source_kind:SourceKind::Alist,label:"Alist 云盘直链".into(),
     url:data.raw_url,headers:data.header.unwrap_or_default(),specs:parsed.specs,subtitles:Vec::new(),danmaku:None,skip_segments:Vec::new(),measured_ttfb_ms:None}])
+ }
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]
+ fn alist_get_data_accepts_empty_string_json_string_and_object_headers(){
+  let empty:AlistGetData=serde_json::from_str(r#"{"raw_url":"https://cdn.example/4k.mkv","header":""}"#).unwrap();
+  assert_eq!(empty.raw_url,"https://cdn.example/4k.mkv");
+  assert!(empty.header.is_none());
+
+  let json_str:AlistGetData=serde_json::from_str(r#"{"raw_url":"https://cdn.example/4k.mkv","header":"{\"Referer\":\"https://pan.quark.cn/\"}"}"#).unwrap();
+  assert_eq!(json_str.header.unwrap().get("Referer").map(String::as_str),Some("https://pan.quark.cn/"));
+
+  let obj:AlistGetData=serde_json::from_str(r#"{"raw_url":"https://cdn.example/4k.mkv","header":{"User-Agent":"Biro"}}"#).unwrap();
+  assert_eq!(obj.header.unwrap().get("User-Agent").map(String::as_str),Some("Biro"));
  }
 }

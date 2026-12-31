@@ -250,6 +250,10 @@ struct ProxiedTarget {
     configured_origin_required:bool,
     hub_grant:Option<premium_sources::HubMediaGrant>,
     mount_grant:Option<mount_registry::MountGrant>,
+    allow_public_mount_redirect:bool,
+    /// Trusted root-domain suffixes for server-minted cloud-drive tokens (e.g. quark.cn, baidupcs.com)
+    /// so cross-subdomain CDN 302 hops retain required UA/Referer/Cookie headers without leaking to third parties.
+    redirect_header_domains:Vec<String>,
     // For scanned local files, retain the actual indexed identity, not only a path.
     local_media_id:Option<String>,
     mount_hls_children:Arc<RwLock<HashMap<String,String>>>,
@@ -279,6 +283,22 @@ fn register_media_token(
     // These tokens are generated only from the server's actual configured Hub
     // resolver results, not an arbitrary caller URL.
     register_media_token_scoped(state,url_or_path,headers,trusted_origin,true,hls_hint)
+}
+fn register_cloud_media_token(
+    state: &AppState,
+    url_or_path: String,
+    headers: HashMap<String, String>,
+    redirect_header_domains: Vec<String>,
+) -> String {
+    let token = register_media_token(state, url_or_path, headers);
+    if !redirect_header_domains.is_empty() {
+        if let Ok(mut map) = state.media_tokens.write() {
+            if let Some(t) = map.get_mut(&token) {
+                t.redirect_header_domains = redirect_header_domains;
+            }
+        }
+    }
+    token
 }
 fn register_media_token_scoped(
     state:&AppState,url_or_path:String,headers:HashMap<String,String>,trusted_origin:bool,
@@ -327,6 +347,8 @@ fn register_media_token_scoped(
                 configured_origin_required:false,
                 hub_grant:None,
                 mount_grant:None,
+                allow_public_mount_redirect:false,
+                redirect_header_domains:Vec::new(),
                 local_media_id:None,
                 mount_hls_children:Arc::default(),
                 hls_children:Arc::default(),
@@ -763,6 +785,7 @@ async fn start_embedded_server_inner(
         .route("/api/ai-short-dramas", get(api_ai_short_dramas))
         .route("/api/ai-short-dramas/sources", get(api_ai_short_sources).post(api_ai_short_sources_save))
         .route("/api/detail/{kind}/{id}", get(api_detail))
+        .route("/api/detail/hub", get(api_detail_hub))
         .route("/api/detail/enrich", post(api_detail_enrich))
         .route("/api/play/health", post(api_play_health))
         // Multi-source MacCMS VOD Manager & ziyuanzhan Sync
@@ -1288,6 +1311,77 @@ async fn api_search(State(state): State<AppState>, Query(q): Query<SearchQuery>)
         "results": results,
         "stats": stats,
         "hub": hub_res,
+    }))
+}
+
+#[derive(Deserialize)]
+struct DetailHubQuery {
+    title: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+async fn api_detail_hub(
+    State(state): State<AppState>,
+    Query(q): Query<DetailHubQuery>,
+) -> Json<Value> {
+    let title = q.title.trim();
+    if title.is_empty() {
+        return Json(json!({
+            "ok": true,
+            "hub_streams": [],
+            "pansou_hits": [],
+            "magnet_hits": [],
+            "priority_policy": state.hub.snapshot().priority_policy,
+        }));
+    }
+    let kind = q.kind.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("movie");
+    let imdb_hint = q.id.as_deref().filter(|s| s.starts_with("tt"));
+    let (premium_streams, pansou_hits, magnet_hits) = state
+        .hub
+        .resolve_premium_for_detail_with_budget(title, kind, imdb_hint, 18000, 4500, 5000)
+        .await;
+    let policy = state.hub.snapshot().priority_policy;
+    let stub_detail = catalog::WebDetailResponse {
+        item: catalog::WebMediaCard {
+            id: q.id.unwrap_or_default(),
+            kind: kind.to_string(),
+            sub_category: None,
+            region: None,
+            heat_score: 0.0,
+            title: title.to_string(),
+            original_title: None,
+            year: None,
+            rating: None,
+            overview: String::new(),
+            genres: Vec::new(),
+            poster_url: None,
+            backdrop_url: None,
+            clear_logo_url: None,
+            runtime: None,
+            cast: Vec::new(),
+            director: Vec::new(),
+            awards: None,
+            badges: Vec::new(),
+            source_label: String::new(),
+            local_path: None,
+        },
+        episodes: Vec::new(),
+        streams: premium_streams.clone(),
+        danmaku_samples: Vec::new(),
+    };
+    let verified_lines: Vec<_> = premium_streams
+        .iter()
+        .map(|line| verified_hub_line_json(&state, &stub_detail, line))
+        .collect();
+    Json(json!({
+        "ok": true,
+        "hub_streams": verified_lines,
+        "pansou_hits": pansou_hits,
+        "magnet_hits": magnet_hits,
+        "priority_policy": policy,
     }))
 }
 
@@ -1916,7 +2010,7 @@ async fn media_token_authority_current(state:&AppState,target:&ProxiedTarget)->b
     state.catalog.any_enabled_maccms_source(&target.catalog_sources).await
 }
 fn media_client_for<'a>(state:&'a AppState,target:&'a ProxiedTarget,raw:&str,trusted:bool,has_headers:bool)->&'a Client{
-    if target.mount_grant.is_some(){return &state.mount_media_http;}
+    if target.mount_grant.is_some()&&!target.allow_public_mount_redirect{return &state.mount_media_http;}
     if trusted{return &state.media_http;}
     if let Some(scope)=target.public_scope.as_ref().filter(|scope|scope.admitted(raw)){return &scope.client;}
     if has_headers{&state.public_auth_media_http}else{&state.public_media_http}
@@ -2055,7 +2149,7 @@ async fn probe_registered_hls(state:&AppState,target:&ProxiedTarget)->Option<boo
         let attach=|mut r:reqwest::RequestBuilder|{for(k,v)in &target.headers{r=r.header(k,v);}r};
         let empty=HeaderMap::new();
         if let Ok(resp)=attach(client.head(raw)).timeout(Duration::from_secs(3)).send().await{
-            let resp=follow_public_media_redirect(resp,&state.public_media_http,&Method::HEAD,&empty,target.public_scope.as_deref(),probe_deadline).await;
+            let resp=follow_public_media_redirect(resp,&state.public_media_http,&Method::HEAD,&empty,target.public_scope.as_deref(),Some(target),probe_deadline).await;
             if resp.status().is_success(){
                 if response_is_hls(&resp){return Some(true);}
                 if resp.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).is_some_and(|m|m.starts_with("video/")||m.starts_with("audio/")){return Some(false);}
@@ -2063,7 +2157,7 @@ async fn probe_registered_hls(state:&AppState,target:&ProxiedTarget)->Option<boo
         }
         let mut range=HeaderMap::new();range.insert(header::RANGE,HeaderValue::from_static("bytes=0-63"));
         let resp=attach(client.get(raw)).header(header::RANGE,"bytes=0-63").header(header::ACCEPT_ENCODING,"identity").send().await.ok()?;
-        let mut resp=follow_public_media_redirect(resp,&state.public_media_http,&Method::GET,&range,target.public_scope.as_deref(),probe_deadline).await;
+        let mut resp=follow_public_media_redirect(resp,&state.public_media_http,&Method::GET,&range,target.public_scope.as_deref(),Some(target),probe_deadline).await;
         if !resp.status().is_success(){return None;}
         if response_is_hls(&resp){return Some(true);}
         let mut prefix=Vec::with_capacity(64);
@@ -3258,25 +3352,88 @@ async fn api_subtitles_convert(Json(req): Json<SubtitlesConvertReq>) -> Json<Val
 
 /// Proxies local/NAS files, upstream MP4s, OR authenticated HLS playlists (e.g. Quark/UC v2/play)
 /// with full HTTP 206 Range + preserved auth headers and same-origin CORS headers for WebGL2.
-async fn follow_public_media_redirect(mut resp:reqwest::Response,public_client:&Client,method:&Method,req_headers:&HeaderMap,scope:Option<&media_security::RegisteredMediaHttp>,deadline:Instant)->reqwest::Response{
-    for _ in 0..8{
-        if !resp.status().is_redirection(){return resp;}
-        let Some(location)=resp.headers().get(header::LOCATION).and_then(|v|v.to_str().ok()) else{return resp;};
-        let Ok(next)=resp.url().join(location) else{return resp;};
-        if !is_safe_public_http_url(next.as_str(),false)||next.origin()==resp.url().origin(){return resp;}
-        // An accepted HTTPS source/redirect must never silently downgrade.
-        if resp.url().scheme()=="https"&&next.scheme()!="https"{return resp;}
-        let client=if let Some(scope)=scope{
-            if scope.admit(next.as_str()){&scope.client}else{return resp;}
-        }else{public_client};
-        let mut req=if *method==Method::HEAD{client.head(next)}else{client.get(next)};
-        if let Some(range)=req_headers.get(header::RANGE){req=req.header(header::RANGE,range).header(header::ACCEPT_ENCODING,"identity");}
-        if let Some(if_range)=req_headers.get(header::IF_RANGE){req=req.header(header::IF_RANGE,if_range);}
-        // No Authorization, cookies, custom headers or private-origin request
-        // context are inherited by a different origin.
-        let remaining=deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero(){return resp;}
-        match tokio::time::timeout(remaining,req.send()).await{Ok(Ok(next))=>resp=next,_=>return resp}
+async fn follow_public_media_redirect(
+    mut resp: reqwest::Response,
+    public_client: &Client,
+    method: &Method,
+    req_headers: &HeaderMap,
+    scope: Option<&media_security::RegisteredMediaHttp>,
+    target: Option<&ProxiedTarget>,
+    deadline: Instant,
+) -> reqwest::Response {
+    let cloud_domains: &[String] = target.map(|t| t.redirect_header_domains.as_slice()).unwrap_or(&[]);
+    let is_cloud_token = !cloud_domains.is_empty();
+    for _ in 0..8 {
+        if !resp.status().is_redirection() {
+            return resp;
+        }
+        let Some(location) = resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()) else {
+            return resp;
+        };
+        let Ok(next) = resp.url().join(location) else {
+            return resp;
+        };
+        let next_str = next.as_str();
+        if !is_safe_public_http_url(next_str, false) || next.origin() == resp.url().origin() {
+            return resp;
+        }
+        // An accepted HTTPS source/redirect must not silently downgrade unless it is a
+        // server-minted cloud-drive CDN token whose edge node uses a signed HTTP URL.
+        let is_cloud_cdn_host = media_security::host_matches_domain_suffix(next_str, cloud_domains);
+        let is_public_ip = media_security::is_public_ip_literal(next_str);
+        if resp.url().scheme() == "https" && next.scheme() != "https" && !(is_cloud_token && (is_cloud_cdn_host || is_public_ip)) {
+            return resp;
+        }
+        let client = if is_public_ip || next.scheme() == "http" {
+            public_client
+        } else if let Some(scope) = scope {
+            if scope.admit(next_str) {
+                &scope.client
+            } else {
+                public_client
+            }
+        } else {
+            public_client
+        };
+        let mut req = if *method == Method::HEAD {
+            client.head(next.clone())
+        } else {
+            client.get(next.clone())
+        };
+        if let Some(range) = req_headers.get(header::RANGE) {
+            req = req
+                .header(header::RANGE, range)
+                .header(header::ACCEPT_ENCODING, "identity");
+        }
+        if let Some(if_range) = req_headers.get(header::IF_RANGE) {
+            req = req.header(header::IF_RANGE, if_range);
+        }
+        // Preserve cloud-drive CDN headers ONLY for server-minted cloud tokens jumping to
+        // allowlisted cloud CDN subdomains (or UA/Referer for their public IP edge nodes).
+        // Arbitrary third-party origins never inherit cookies or Authorization headers.
+        if let Some(t) = target {
+            if is_cloud_token && is_cloud_cdn_host {
+                for (k, v) in &t.headers {
+                    if matches!(k.as_str(), "user-agent" | "referer" | "origin" | "cookie") {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                }
+            } else if is_cloud_token && is_public_ip {
+                for (k, v) in &t.headers {
+                    if matches!(k.as_str(), "user-agent" | "referer") {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return resp;
+        }
+        match tokio::time::timeout(remaining, req.send()).await {
+            Ok(Ok(next_resp)) => resp = next_resp,
+            _ => return resp,
+        }
     }
     resp
 }
@@ -3355,7 +3512,7 @@ async fn api_media_proxy(
                 if remaining.is_zero(){break;}
                 match tokio::time::timeout(remaining,req.send()).await {
                     Ok(Ok(r)) => {
-                        let r = if target.mount_grant.is_some(){r}else{follow_public_media_redirect(r,&state.public_media_http,&method,&req_headers,target.public_scope.as_deref(),manifest_deadline).await};
+                        let r = if target.mount_grant.is_some()&&!target.allow_public_mount_redirect{r}else{follow_public_media_redirect(r,&state.public_media_http,&method,&req_headers,target.public_scope.as_deref(),Some(&target),manifest_deadline).await};
                         let code = r.status().as_u16();
                         if r.status().is_success() {
                             resp_opt = Some(r);
@@ -3491,7 +3648,7 @@ async fn api_media_proxy(
             &extra,
             &req_headers,
             Some((&token,&target)),
-            target.mount_grant.is_none().then_some(&state.public_media_http),
+            (target.mount_grant.is_none()||target.allow_public_mount_redirect).then_some(&state.public_media_http),
             (target.mount_grant.is_none()&&q.sub.is_none()).then_some(state.media_prefetch.as_ref()),
             first_response_deadline,
             q.sub.is_some(),
@@ -4177,7 +4334,7 @@ async fn proxy_http_stream(
         if remaining.is_zero(){break;}
         match tokio::time::timeout(remaining,req.send()).await {
             Ok(Ok(r)) => {
-                let r=if let Some(public)=redirect_public{follow_public_media_redirect(r,public,method,req_headers,media_token.and_then(|(_,t)|t.public_scope.as_deref()),first_byte_deadline).await}else{r};
+                let r=if let Some(public)=redirect_public{follow_public_media_redirect(r,public,method,req_headers,media_token.and_then(|(_,t)|t.public_scope.as_deref()),media_token.map(|(_,t)|t),first_byte_deadline).await}else{r};
                 let code = r.status().as_u16();
                 if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
                     tokio::time::sleep(Duration::from_millis(if attempt == 0 { 160 } else { 360 })).await;
@@ -5493,7 +5650,12 @@ async fn api_discover_dlna(State(state): State<AppState>) -> Json<Value> {
         .first()
         .map(|i| i.ip.clone())
         .unwrap_or_else(detect_lan_ipv4);
-    let raw_dlna = state.core.discover_dlna(1400).await.unwrap_or_default();
+    // Use 2800ms (>= UPnP MX:2 + 300ms round-2 stagger + LAN jitter) so compliant TVs aren't cut off.
+    let ssdp_report = state
+        .core
+        .discover_dlna_with_diagnostics(2800)
+        .await
+        .unwrap_or_default();
     let lan_http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -5502,7 +5664,7 @@ async fn api_discover_dlna(State(state): State<AppState>) -> Json<Value> {
         .unwrap_or_else(|_| state.http.clone());
 
     let mut dlna_futs = Vec::new();
-    for (usn, location) in raw_dlna {
+    for (usn, location) in ssdp_report.locations {
         let http = lan_http.clone();
         dlna_futs.push(async move {
             let resp = http.get(&location).send().await.ok()?;
@@ -5523,23 +5685,32 @@ async fn api_discover_dlna(State(state): State<AppState>) -> Json<Value> {
         .into_iter()
         .flatten()
         .collect();
-    let peers = state
+    let self_device_id = state.core.device_id().to_string();
+    let peers: Vec<_> = state
         .core
         .discover_lan_handoff_peers(800)
         .await
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.id != self_device_id)
+        .collect();
     Json(json!({
         "ok": true,
         "lan_ip": lan_ip,
         "lan_ips": lan_ips,
         "dlna": dlna,
         "lan_peers": peers,
+        "diagnostics": {
+            "interfaces_probed": ssdp_report.interfaces_probed,
+            "multicast_blocked": ssdp_report.multicast_blocked,
+            "send_errors": ssdp_report.send_errors,
+        },
     }))
 }
 
 #[derive(Deserialize)]
 struct CastPushReq {
-    /// `"dlna"` | `"handoff"` | `"lan_url"`
+    /// `"dlna"` | `"handoff"` | `"lan_url"` | `"airplay"`
     kind: String,
     #[serde(default)]
     control_url: String,
@@ -5564,6 +5735,126 @@ struct CastPushReq {
     lan_ip: Option<String>,
 }
 
+/// Fast probe (<2.5s) checking whether a public remote media URL can be pulled directly by a TV
+/// without custom anti-hotlink headers and without fake-image-prefixed MPEG-TS segments.
+async fn probe_tv_direct_reachable(client: &reqwest::Client, raw_url: &str, is_hls: bool) -> bool {
+    let deadline = Duration::from_millis(2400);
+    if is_hls {
+        let Ok(Ok(resp)) = tokio::time::timeout(deadline, client.get(raw_url).send()).await else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        let final_url = resp.url().clone();
+        let Ok(Some(bytes)) = tokio::time::timeout(
+            Duration::from_millis(1800),
+            media_security::bounded_bytes(resp, 128 * 1024),
+        )
+        .await
+        else {
+            return false;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return false;
+        };
+        if !text.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") {
+            return false;
+        }
+        // Check first non-comment URI: if it's a segment, verify it isn't blocked or fake-PNG disguised.
+        let Some(first_uri) = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+        else {
+            return true;
+        };
+        let Ok(seg_url) = final_url.join(first_uri) else {
+            return false;
+        };
+        if seg_url.as_str().to_ascii_lowercase().contains(".m3u8") {
+            // Master playlist pointing to variant playlist: check variant quickly.
+            let Ok(Ok(vresp)) = tokio::time::timeout(
+                Duration::from_millis(1800),
+                client.get(seg_url.as_str()).send(),
+            )
+            .await
+            else {
+                return false;
+            };
+            if !vresp.status().is_success() {
+                return false;
+            }
+            let v_final = vresp.url().clone();
+            let Ok(Some(vbytes)) = tokio::time::timeout(
+                Duration::from_millis(1600),
+                media_security::bounded_bytes(vresp, 128 * 1024),
+            )
+            .await
+            else {
+                return false;
+            };
+            let Ok(vtext) = String::from_utf8(vbytes) else {
+                return false;
+            };
+            let Some(v_seg) = vtext
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+            else {
+                return true;
+            };
+            let Ok(leaf_url) = v_final.join(v_seg) else {
+                return false;
+            };
+            return probe_segment_clean_and_open(client, leaf_url.as_str()).await;
+        }
+        return probe_segment_clean_and_open(client, seg_url.as_str()).await;
+    }
+
+    let Ok(Ok(resp)) = tokio::time::timeout(
+        deadline,
+        client.get(raw_url).header(header::RANGE, "bytes=0-1023").send(),
+    )
+    .await
+    else {
+        return false;
+    };
+    resp.status().is_success()
+}
+
+async fn probe_segment_clean_and_open(client: &reqwest::Client, seg_url: &str) -> bool {
+    let Ok(Ok(resp)) = tokio::time::timeout(
+        Duration::from_millis(1800),
+        client.get(seg_url).header(header::RANGE, "bytes=0-4095").send(),
+    )
+    .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let mut stream = resp.bytes_stream();
+    let mut peek = Vec::with_capacity(4096);
+    use futures_util::StreamExt;
+    while peek.len() < 4096 {
+        match tokio::time::timeout(Duration::from_millis(1200), stream.next()).await {
+            Ok(Some(Ok(chunk))) => peek.extend_from_slice(&chunk),
+            _ => break,
+        }
+    }
+    if peek.is_empty() {
+        return false;
+    }
+    // If segment is disguised with a fake PNG/JPEG/GIF/WebP header, TV cannot decode it directly -> must use LAN HLS proxy.
+    strip_fake_image_ts_prefix(&peek).is_none()
+}
+
+fn should_cast_via_local_media_hop(target: &ProxiedTarget) -> bool {
+    !target.redirect_header_domains.is_empty() || target.allow_public_mount_redirect
+}
+
 async fn api_cast_push(
     State(state): State<AppState>,
     Json(req): Json<CastPushReq>,
@@ -5575,19 +5866,62 @@ async fn api_cast_push(
         req.title.trim().to_string()
     };
 
-    // Unwrap internal `/api/media/{token}` or `/api/hls-proxy?url=...` back to original source + headers
+    // Unwrap internal `/api/media/{token}` (including ?query or /remux|/transcode suffix) or `/api/hls-proxy?url=...`
+    // back to the real upstream source + anti-hotlink headers so TVs never receive a 127.0.0.1 loopback URL.
     let mut raw_url = req.stream_url.trim().to_string();
-    let headers: HashMap<String, String> = HashMap::new();
-    let mut protected_token=false;
-    if let Some(tok) = raw_url.strip_prefix("/api/media/") {
-        if state.media_tokens.read().ok().is_some_and(|m|m.contains_key(tok)) {
-            raw_url=format!("http://127.0.0.1:{}/api/media/{}",state.server_port,tok);
-            protected_token=true;
-        }else{return Json(json!({"ok":false,"error":"媒体授权已失效"}));}
+    if let Ok(parsed_local) = Url::parse(&raw_url) {
+        if matches!(parsed_local.host_str(), Some("127.0.0.1" | "localhost"))
+            && parsed_local.port() == Some(state.server_port)
+        {
+            let mut rel = parsed_local.path().to_string();
+            if let Some(q) = parsed_local.query() {
+                rel.push('?');
+                rel.push_str(q);
+            }
+            raw_url = rel;
+        }
+    }
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    let mut protected_token = false;
+    let mut is_hls_hint = false;
+    let mut force_local_media_hop = false;
+
+    if let Some(rest) = raw_url.strip_prefix("/api/media/") {
+        let tok = rest
+            .split(['?', '#', '/'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let target_opt = state
+            .media_tokens
+            .read()
+            .ok()
+            .and_then(|m| m.get(tok).cloned());
+        let Some(target) = target_opt else {
+            return Json(json!({"ok": false, "error": "媒体授权已失效，请重新播放后再投屏"}));
+        };
+        if !media_token_authority_current(&state, &target).await {
+            return Json(json!({"ok": false, "error": "媒体来源授权已撤销"}));
+        }
+        target.touch();
+        is_hls_hint = target.hls_hint || target.url_or_path.to_ascii_lowercase().contains(".m3u8");
+        // Cloud-drive & OpenList tokens rely on cinema-server's cross-subdomain 302 header
+        // preservation and DoH TUN fallback; route LocalCastProxy through /api/media/{tok}
+        // so the TV still gets a clean LAN proxy URL without breaking CDN 302 auth.
+        if should_cast_via_local_media_hop(&target) {
+            raw_url = format!("http://127.0.0.1:{}/api/media/{}", state.server_port, tok);
+            force_local_media_hop = true;
+        } else {
+            raw_url = target.url_or_path.clone();
+            headers = target.headers.clone();
+        }
+        protected_token = true;
     } else if raw_url.starts_with("/api/hls-proxy?") {
         if let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{raw_url}")) {
             if let Some((_, u)) = parsed.query_pairs().find(|(k, _)| k == "url") {
                 raw_url = u.into_owned();
+                is_hls_hint = true;
             }
         }
     }
@@ -5595,23 +5929,65 @@ async fn api_cast_push(
     if raw_url.is_empty() {
         return Json(json!({ "ok": false, "error": "缺少可投屏的视频流地址" }));
     }
+    if raw_url.starts_with("biro-hub://") {
+        return Json(json!({ "ok": false, "error": "4K 网盘/磁力直链需先开始播放解析完成后再投屏" }));
+    }
 
     let is_remote_http = raw_url.starts_with("http://") || raw_url.starts_with("https://");
     if !protected_token {
-        if is_remote_http{
-            if !is_safe_public_http_url(&raw_url,false)&&!configured_media_origin(&state,&raw_url).await{
-                return Json(json!({"ok":false,"error":"未授权的视频来源"}));
+        if is_remote_http {
+            if !is_safe_public_http_url(&raw_url, false)
+                && !configured_media_origin(&state, &raw_url).await
+            {
+                return Json(json!({"ok": false, "error": "未授权的视频来源"}));
             }
-        }else{
-            let Some(path)=allowed_indexed_local_path(&state,&raw_url) else{return Json(json!({"ok":false,"error":"本地媒体尚未扫描授权"}));};
-            raw_url=path;
+        } else {
+            let Some(path) = allowed_indexed_local_path(&state, &raw_url) else {
+                return Json(json!({"ok": false, "error": "本地媒体尚未扫描授权"}));
+            };
+            raw_url = path;
         }
     }
-    let needs_lan_proxy = req.use_proxy
+
+    let raw_path_lower = raw_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&raw_url)
+        .to_ascii_lowercase();
+    let is_hls = is_hls_hint
+        || raw_path_lower.ends_with(".m3u8")
+        || raw_url.to_ascii_lowercase().contains(".m3u8");
+
+    let mut needs_lan_proxy = req.use_proxy
+        || force_local_media_hop
         || !is_remote_http
         || !headers.is_empty()
         || raw_url.contains("127.0.0.1")
         || raw_url.contains("localhost");
+
+    // For AirPlay & DLNA HLS without explicit proxy, verify the TV can actually fetch the public stream
+    // cleanly without anti-hotlink 403 or fake-PNG disguised MPEG-TS headers; auto-proxy if not.
+    let mut proxy_reason = if force_local_media_hop {
+        "cloud_drive_proxy"
+    } else if req.use_proxy {
+        "user_proxy"
+    } else if !is_remote_http {
+        "local_file"
+    } else if !headers.is_empty() {
+        "auth_headers"
+    } else if needs_lan_proxy {
+        "loopback_source"
+    } else {
+        "direct_public"
+    };
+
+    if !needs_lan_proxy && matches!(req.kind.as_str(), "airplay" | "dlna") {
+        let direct_ok = probe_tv_direct_reachable(&state.public_media_http, &raw_url, is_hls).await;
+        if !direct_ok {
+            needs_lan_proxy = true;
+            proxy_reason = "auto_proxy_compat";
+        }
+    }
 
     let make_candidate = |url_str: String, hdrs: &HashMap<String, String>| core_domain::StreamCandidate {
         id: format!("cast:{}", uuid::Uuid::new_v4().simple()),
@@ -5633,19 +6009,38 @@ async fn api_cast_push(
 
     let target_url = if needs_lan_proxy {
         let candidate = make_candidate(raw_url.clone(), &headers);
-        match state
-            .core
-            .ensure_cast_proxy(SocketAddr::from(([0, 0, 0, 0], 0)), &lan_ip, candidate)
-            .await
-        {
+        let reg_res = if is_hls && is_remote_http {
+            state
+                .core
+                .ensure_cast_hls_proxy(SocketAddr::from(([0, 0, 0, 0], 0)), &lan_ip, candidate, true)
+                .await
+        } else {
+            state
+                .core
+                .ensure_cast_proxy(SocketAddr::from(([0, 0, 0, 0], 0)), &lan_ip, candidate)
+                .await
+        };
+        match reg_res {
             Ok((_tok, proxy_url)) => proxy_url,
-            Err(e) => return Json(json!({ "ok": false, "error": format!("启动局域网投屏代理失败: {e}") })),
+            Err(e) => {
+                return Json(json!({ "ok": false, "error": format!("启动局域网投屏代理失败: {e}") }));
+            }
         }
     } else {
         raw_url.clone()
     };
 
     match req.kind.as_str() {
+        "airplay" => Json(json!({
+            "ok": true,
+            "mode": "airplay",
+            "url": target_url,
+            "lan_play_url": target_url,
+            "lan_ip": lan_ip,
+            "proxied": needs_lan_proxy,
+            "is_hls": is_hls,
+            "reason": proxy_reason,
+        })),
         "dlna" => {
             if req.control_url.trim().is_empty() {
                 return Json(json!({ "ok": false, "error": "该设备缺少 DLNA AVTransport 控制地址" }));
@@ -5666,6 +6061,8 @@ async fn api_cast_push(
                         "mode": "dlna",
                         "lan_play_url": target_url,
                         "proxied": needs_lan_proxy,
+                        "is_hls": is_hls,
+                        "reason": proxy_reason,
                     }))
                 }
                 Err(e) => Json(json!({ "ok": false, "error": format!("DLNA 推送失败: {e}") })),
@@ -5698,6 +6095,8 @@ async fn api_cast_push(
             "lan_ip": lan_ip,
             "lan_play_url": target_url,
             "proxied": needs_lan_proxy,
+            "is_hls": is_hls,
+            "reason": proxy_reason,
         })),
     }
 }
@@ -7342,6 +7741,92 @@ Wireless LAN adapter WLAN:
         assert!(!complete_first_media_fragment(&prefix));
         prefix.push(4);
         assert!(complete_first_media_fragment(&prefix));
+    }
+
+    #[tokio::test]
+    async fn cast_push_unwraps_media_token_and_probes_direct_vs_fake_png_hls() {
+        // 1. Direct clean HLS upstream -> probe_tv_direct_reachable returns true.
+        let mut clean_ts = vec![0u8; 188 * 3];
+        clean_ts[0] = 0x47;
+        clean_ts[188] = 0x47;
+        clean_ts[376] = 0x47;
+
+        let mut fake_png_ts = Vec::with_capacity(64 + 188 * 3);
+        fake_png_ts.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        fake_png_ts.resize(64, 0xCC);
+        fake_png_ts.extend_from_slice(&clean_ts);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let clean_clone = clean_ts.clone();
+        let fake_clone = fake_png_ts.clone();
+        let app = Router::new()
+            .route(
+                "/clean/index.m3u8",
+                get(|| async { "#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n" }),
+            )
+            .route(
+                "/clean/seg0.ts",
+                get(move || {
+                    let b = clean_clone.clone();
+                    async move { (StatusCode::OK, b) }
+                }),
+            )
+            .route(
+                "/disguised/index.m3u8",
+                get(|| async { "#EXTM3U\n#EXTINF:4.0,\nseg0.png\n#EXT-X-ENDLIST\n" }),
+            )
+            .route(
+                "/disguised/seg0.png",
+                get(move || {
+                    let b = fake_clone.clone();
+                    async move { (StatusCode::OK, b) }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert!(
+            probe_tv_direct_reachable(&client, &format!("http://{addr}/clean/index.m3u8"), true).await,
+            "clean open HLS stream must be recognized as TV direct-reachable"
+        );
+        assert!(
+            !probe_tv_direct_reachable(&client, &format!("http://{addr}/disguised/index.m3u8"), true).await,
+            "fake-PNG disguised HLS stream must fall back to LAN HLS proxy"
+        );
+    }
+
+    #[test]
+    fn cast_local_media_hop_preserves_cloud_and_openlist_redirects() {
+        let base = ProxiedTarget {
+            url_or_path: "https://dl-pc.drive.quark.cn/file.mp4".into(),
+            headers: HashMap::new(),
+            trusted_origin: false,
+            public_scope: None,
+            hls_hint: false,
+            clean_authorized_markers: false,
+            clean_vod_ads: false,
+            catalog_sources: Vec::new(),
+            configured_origin_required: false,
+            hub_grant: None,
+            mount_grant: None,
+            allow_public_mount_redirect: false,
+            redirect_header_domains: Vec::new(),
+            local_media_id: None,
+            mount_hls_children: Arc::default(),
+            hls_children: Arc::default(),
+            created_at: Instant::now(),
+            last_accessed_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        assert!(!should_cast_via_local_media_hop(&base));
+        let mut cloud = base.clone();
+        cloud.redirect_header_domains = vec!["quark.cn".into()];
+        assert!(should_cast_via_local_media_hop(&cloud));
+        let mut openlist = base;
+        openlist.allow_public_mount_redirect = true;
+        assert!(should_cast_via_local_media_hop(&openlist));
     }
 
 }

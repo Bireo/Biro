@@ -29,6 +29,10 @@ pub(crate) struct HubPanSouConfigReq {
     auto_clean_temp: bool,
     #[serde(default)]
     temp_folder_name: Option<String>,
+    #[serde(default)]
+    api_token: Option<String>,
+    #[serde(default)]
+    clear_api_token: bool,
 }
 
 pub(crate) fn hub_default_true() -> bool {
@@ -39,11 +43,13 @@ pub(crate) async fn api_hub_pansou_config(
     State(state): State<AppState>,
     Json(req): Json<HubPanSouConfigReq>,
 ) -> Json<Value> {
-    match state.hub.save_pansou_settings(
+    match state.hub.save_pansou_settings_with_token(
         req.enabled,
         req.api_url,
         req.auto_clean_temp,
         req.temp_folder_name,
+        req.api_token,
+        req.clear_api_token,
     ) {
         Ok(_) => Json(json!({ "ok": true, "hub": state.hub.ui_summary_json() })),
         Err(e) => Json(json!({ "ok": false, "error": e })),
@@ -224,6 +230,7 @@ pub(crate) async fn api_hub_pansou_resolve(
     {
         Ok(mut res) => {
             // Auto-register stream URL + raw_download_url + hls_url into same-origin /api/media/{token} proxy!
+            let redirect_domains = premium_sources::cloud_drive_redirect_domains(&req.provider);
             if let Some(stream_url) = res.get("stream_url").and_then(|v| v.as_str()).map(ToString::to_string) {
                 let mut hdrs = HashMap::new();
                 if let Some(obj) = res.get("headers").and_then(|v| v.as_object()) {
@@ -234,7 +241,7 @@ pub(crate) async fn api_hub_pansou_resolve(
                     }
                 }
                 let stream_url_is_hls = stream_url.to_ascii_lowercase().contains(".m3u8");
-                let token = register_media_token(&state, stream_url, hdrs.clone());
+                let token = register_cloud_media_token(&state, stream_url, hdrs.clone(), redirect_domains.clone());
                 if let Some(obj) = res.as_object_mut() {
                     obj.insert("proxy_url".into(), json!(format!("/api/media/{token}")));
                     if !obj.contains_key("is_hls") {
@@ -246,7 +253,7 @@ pub(crate) async fn api_hub_pansou_resolve(
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string)
                 {
-                    let raw_tok = register_media_token(&state, raw_url, hdrs.clone());
+                    let raw_tok = register_cloud_media_token(&state, raw_url, hdrs.clone(), redirect_domains.clone());
                     if let Some(obj) = res.as_object_mut() {
                         obj.insert("raw_proxy_url".into(), json!(format!("/api/media/{raw_tok}")));
                     }
@@ -256,13 +263,14 @@ pub(crate) async fn api_hub_pansou_resolve(
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string)
                 {
-                    let hls_tok = register_media_token(&state, hls_u, hdrs);
+                    let hls_tok = register_cloud_media_token(&state, hls_u, hdrs, redirect_domains);
                     if let Some(obj) = res.as_object_mut() {
                         obj.insert("hls_proxy_url".into(), json!(format!("/api/media/{hls_tok}")));
                     }
                 }
             }
             // Auto-scrape canonical title, poster/backdrop, episode & preserved source/spec badges
+            // Strictly bounded (900ms) so slow external metadata scraping never stalls 4K playback startup!
             let file_name = res
                 .get("file_name")
                 .and_then(|v| v.as_str())
@@ -273,22 +281,27 @@ pub(crate) async fn api_hub_pansou_resolve(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let resolved = resolve_universal_with_catalog(
-                &state,
-                premium_sources::ResolveMediaInput {
-                    id: format!("pansou:{}", req.share_url),
-                    raw_title: req.title.clone(),
-                    file_name,
-                    share_title: req.title.clone(),
-                    source_kind: "pansou".into(),
-                    provider: req.provider.clone(),
-                    quality_hint: q_hint,
-                    url: req.share_url.clone(),
-                },
+            if let Ok(resolved) = tokio::time::timeout(
+                Duration::from_millis(900),
+                resolve_universal_with_catalog(
+                    &state,
+                    premium_sources::ResolveMediaInput {
+                        id: format!("pansou:{}", req.share_url),
+                        raw_title: req.title.clone(),
+                        file_name,
+                        share_title: req.title.clone(),
+                        source_kind: "pansou".into(),
+                        provider: req.provider.clone(),
+                        quality_hint: q_hint,
+                        url: req.share_url.clone(),
+                    },
+                ),
             )
-            .await;
-            if let Some(obj) = res.as_object_mut() {
-                obj.insert("resolved_meta".into(), json!(resolved));
+            .await
+            {
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("resolved_meta".into(), json!(resolved));
+                }
             }
             Json(res)
         }

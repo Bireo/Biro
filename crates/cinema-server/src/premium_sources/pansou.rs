@@ -3,12 +3,19 @@ use super::*;
 impl PremiumHubManager {
     // ======================== Route A: PanSou Search & Quark/UC Temp Transfer ========================
 
-    async fn fetch_pansou_once(&self, base: &str, kw: &str) -> Result<Value, String> {
+    async fn fetch_pansou_once(&self, base: &str, kw: &str, api_token: &str) -> Result<Value, String> {
         let get_url = format!("{base}/api/search?kw={}&res=merge", urlencoding_simple(kw));
+        let auth_header = if api_token.trim().is_empty() {
+            None
+        } else if api_token.trim().to_ascii_lowercase().starts_with("bearer ") {
+            Some(api_token.trim().to_string())
+        } else {
+            Some(format!("Bearer {}", api_token.trim()))
+        };
         let mut last_err = String::new();
         for attempt in 0..2 {
             // Cold TG-channel searches on public PanSou take 10–18s; allow 22s per attempt with clean connection
-            let req = if attempt == 0 {
+            let mut req = if attempt == 0 {
                 self.http
                     .get(&get_url)
                     .header("Accept", "application/json")
@@ -22,6 +29,9 @@ impl PremiumHubManager {
                     .timeout(Duration::from_secs(20))
                     .json(&json!({ "kw": kw, "res": "merge" }))
             };
+            if let Some(ref auth) = auth_header {
+                req = req.header("Authorization", auth.as_str());
+            }
             match req.send().await {
                 Ok(r) if r.status().is_success() => match r.text().await {
                     Ok(txt) if !txt.trim().is_empty() => match serde_json::from_str::<Value>(&txt) {
@@ -31,6 +41,9 @@ impl PremiumHubManager {
                     Ok(_) => last_err = "PanSou 返回空响应".to_string(),
                     Err(e) => last_err = format!("PanSou 响应读取中断: {e}"),
                 },
+                Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
+                    return Err(format!("PanSou 节点需要鉴权（HTTP {}），请在配置中填写 API Token", r.status().as_u16()));
+                }
                 Ok(r) => last_err = format!("PanSou HTTP {}", r.status()),
                 Err(e) => last_err = format!("PanSou 请求失败: {e}"),
             }
@@ -42,7 +55,8 @@ impl PremiumHubManager {
     }
 
     pub async fn search_pansou(&self, keyword: &str) -> Result<Vec<PanSouHit>, String> {
-        Ok(self.search_pansou_with_stats(keyword, true).await?.hits)
+        // Keep search/detail interactive: bound live share probing to 2.2s and retain unprobed hits as Unknown.
+        Ok(self.search_pansou_with_stats_budget(keyword, true, 2200).await?.hits)
     }
 
     /// Deep 3-state liveness probe for Quark / UC public share links:
@@ -173,19 +187,29 @@ impl PremiumHubManager {
         if root_list.iter().any(is_playable_video_item) {
             return ShareProbeStatus::Alive;
         }
-        // Only folders at root: inspect up to 2 subfolders to confirm they are NOT empty copyright-wiped folders
+        // Only folders at root: inspect up to 2 subfolders to confirm video presence.
+        // Never mark a non-empty folder tree as `ConfirmedDead` just because a 3+ level
+        // 4K collection wasn't exhausted within our shallow sample — return `Unknown` instead.
         let sub_fids: Vec<String> = root_list
             .iter()
             .filter(|f| is_dir_item(f))
             .filter_map(|f| f.get("fid").and_then(|v| v.as_str()).map(ToString::to_string))
-            .take(2)
             .collect();
+        if sub_fids.is_empty() {
+            // Root has files only and none are playable videos (e.g. promo txt/jpg only)
+            self.mark_share_dead(share_url);
+            return ShareProbeStatus::ConfirmedDead;
+        }
         let mut saw_unknown = false;
-        for sfid in sub_fids {
+        let mut all_inspected_dirs_empty = sub_fids.len() <= 2;
+        for sfid in sub_fids.into_iter().take(2) {
             match check_dir(sfid).await {
                 Ok(sub_list) => {
                     if sub_list.iter().any(is_playable_video_item) {
                         return ShareProbeStatus::Alive;
+                    }
+                    if !sub_list.is_empty() {
+                        all_inspected_dirs_empty = false;
                     }
                     // One more hop for 2-level season folders (e.g. Root -> Show -> Season 1 -> E01.mkv)
                     if let Some(deep_fid) = sub_list
@@ -208,15 +232,20 @@ impl PremiumHubManager {
                         }
                     }
                 }
-                Err(ShareProbeStatus::Unknown) => saw_unknown = true,
-                Err(_) => {}
+                Err(ShareProbeStatus::Unknown) => {
+                    saw_unknown = true;
+                    all_inspected_dirs_empty = false;
+                }
+                Err(_) => {
+                    all_inspected_dirs_empty = false;
+                }
             }
         }
-        if saw_unknown {
-            ShareProbeStatus::Unknown
-        } else {
+        if !saw_unknown && all_inspected_dirs_empty {
             self.mark_share_dead(share_url);
             ShareProbeStatus::ConfirmedDead
+        } else {
+            ShareProbeStatus::Unknown
         }
     }
 
@@ -281,7 +310,9 @@ impl PremiumHubManager {
                 return ShareProbeStatus::Unknown;
             };
             let errno = vj.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
-            if matches!(errno, -21 | -9 | -7 | 105 | 140 | -12) {
+            // Only explicit dead/cancelled/deleted codes are ConfirmedDead.
+            // -9 (passcode mismatch/missing in PanSou), -12 (captcha/verify), -1 (login/anti-bot) stay Unknown.
+            if matches!(errno, -21 | -7 | 105 | 140) {
                 self.mark_share_dead(share_url);
                 return ShareProbeStatus::ConfirmedDead;
             }
@@ -322,7 +353,7 @@ impl PremiumHubManager {
             return ShareProbeStatus::Unknown;
         };
         let list_errno = lj.get("errno").and_then(|v| v.as_i64()).unwrap_or(0);
-        if matches!(list_errno, -21 | -9 | -7 | 105 | 140 | -1) {
+        if matches!(list_errno, -21 | -7 | 105 | 140) {
             self.mark_share_dead(share_url);
             return ShareProbeStatus::ConfirmedDead;
         }
@@ -358,6 +389,15 @@ impl PremiumHubManager {
         &self,
         keyword: &str,
         auto_filter_dead: bool,
+    ) -> Result<PanSouSearchResult, String> {
+        self.search_pansou_with_stats_budget(keyword, auto_filter_dead, 4200).await
+    }
+
+    pub async fn search_pansou_with_stats_budget(
+        &self,
+        keyword: &str,
+        auto_filter_dead: bool,
+        probe_budget_ms: u64,
     ) -> Result<PanSouSearchResult, String> {
         let cfg = self.snapshot().pansou;
         if !cfg.enabled {
@@ -419,11 +459,11 @@ impl PremiumHubManager {
         let mut hits = Vec::new();
         let mut last_err = String::new();
         for base in &nodes {
-            match self.fetch_pansou_once(base, search_kw).await {
+            match self.fetch_pansou_once(base, search_kw, &cfg.api_token).await {
                 Ok(body) => {
                     hits = parse_pansou_response(&body, &enabled_drives);
                     if hits.is_empty() && search_kw != kw {
-                        if let Ok(raw_body) = self.fetch_pansou_once(base, kw).await {
+                        if let Ok(raw_body) = self.fetch_pansou_once(base, kw, &cfg.api_token).await {
                             hits = parse_pansou_response(&raw_body, &enabled_drives);
                         }
                     }
@@ -443,7 +483,7 @@ impl PremiumHubManager {
         let total_before_filter = hits.len();
         let mut filtered_dead_count = 0usize;
 
-        if auto_filter_dead && !hits.is_empty() {
+        if auto_filter_dead && !hits.is_empty() && probe_budget_ms > 0 {
             let mut verifiable: Vec<PanSouHit> = Vec::new();
             let mut others: Vec<PanSouHit> = Vec::new();
             for h in hits {
@@ -454,9 +494,12 @@ impl PremiumHubManager {
                 }
             }
             let sem = Arc::new(tokio::sync::Semaphore::new(10));
-            let probe_slice: Vec<PanSouHit> = verifiable.into_iter().take(24).collect();
+            let split_at = verifiable.len().min(16);
+            let unprobed_verifiable = verifiable.split_off(split_at);
+            let probe_slice = verifiable;
             let mut statuses = vec![ShareProbeStatus::Unknown; probe_slice.len()];
             let mut futs = futures_util::stream::FuturesUnordered::new();
+            let per_item_ms = probe_budget_ms.clamp(1200, 2600);
             for (idx, h) in probe_slice.iter().enumerate() {
                 let sem_c = sem.clone();
                 let provider = h.provider.clone();
@@ -465,7 +508,7 @@ impl PremiumHubManager {
                 futs.push(async move {
                     let _permit = sem_c.acquire().await.ok();
                     let status = tokio::time::timeout(
-                        Duration::from_millis(3500),
+                        Duration::from_millis(per_item_ms),
                         async {
                             if provider == "baidu" {
                                 self.probe_baidu_share_status(&share_url, &passcode).await
@@ -479,17 +522,24 @@ impl PremiumHubManager {
                     (idx, status)
                 });
             }
-            let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(7500);
+            let probe_deadline = tokio::time::Instant::now() + Duration::from_millis(probe_budget_ms);
             use futures_util::StreamExt;
             while let Ok(Some((idx, status))) =
                 tokio::time::timeout_at(probe_deadline, futs.next()).await
             {
                 statuses[idx] = status;
             }
-            // Any items whose probe did not finish before `probe_deadline` remain `Unknown`
-            // and are retained (ranked after `Alive`) rather than silently dropped.
-            let probed: Vec<(PanSouHit, ShareProbeStatus)> =
+            // Any items whose probe did not finish before `probe_deadline`, plus overflow
+            // verifiable hits beyond index 16, remain `Unknown` rather than silently dropped.
+            let mut probed: Vec<(PanSouHit, ShareProbeStatus)> =
                 probe_slice.into_iter().zip(statuses).collect();
+            for h in unprobed_verifiable.into_iter().take(24) {
+                if self.is_share_dead(&h.share_url) {
+                    probed.push((h, ShareProbeStatus::ConfirmedDead));
+                } else {
+                    probed.push((h, ShareProbeStatus::Unknown));
+                }
+            }
             let (kept_hits, dead_cnt) = apply_probe_outcomes(probed, others);
             filtered_dead_count = dead_cnt;
             hits = kept_hits;

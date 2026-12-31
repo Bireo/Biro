@@ -972,7 +972,7 @@ function renderHubSheetBody(kind, ctx) {
         <div class="biro-list-row">
           <div>
             <div class="biro-row-title">停播自动清理临时文件</div>
-            <div class="biro-row-sub">待清理 ${hub.pansou?.active_temp_count || 0} 项</div>
+            <div class="biro-row-sub">待清理 ${hub.pansou?.pending_temp_count ?? hub.pansou?.active_temp_count ?? 0} 项</div>
           </div>
           <div style="display:flex;align-items:center;gap:8px">
             <button class="hub-chip-btn" id="hubCleanTempBtn" type="button">立即清理</button>
@@ -984,6 +984,10 @@ function renderHubSheetBody(kind, ctx) {
       <div class="form-row">
         <input class="cinema-input" id="hubPanSouUrl" value="${esc([hub.pansou?.api_url, ...(hub.pansou?.backup_api_urls || [])].filter(Boolean).join(', '))}" placeholder="PanSou 地址（支持逗号分隔主备节点自动故障转移）" />
         <button class="action-btn" id="hubSavePanSouBtn" type="button">保存</button>
+      </div>
+      <div class="form-row" style="margin-top:8px">
+        <input class="cinema-input" id="hubPanSouToken" type="password" value="" placeholder="${hub.pansou?.has_api_token ? `已配置 API Token (${esc(hub.pansou?.api_token_masked || '***')})，留空保留` : 'PanSou API Token（可选，仅 AUTH_ENABLED 节点需要）'}" />
+        ${hub.pansou?.has_api_token ? '<button class="hub-chip-btn danger" id="hubClearPanSouTokenBtn" type="button">清除 Token</button>' : ''}
       </div>
 
       ${
@@ -1065,21 +1069,25 @@ function renderHubSheetBody(kind, ctx) {
       </details>
     `;
 
-    const savePanSou = async () => {
+    const savePanSou = async (clearToken = false) => {
+      const apiToken = ($('#hubPanSouToken', body)?.value || '').trim();
       const res = await apiPost('/api/hub/pansou/config', {
         enabled: Boolean($('#hubPanSouEnabled', body)?.checked),
         api_url: ($('#hubPanSouUrl', body)?.value || '').trim(),
         auto_clean_temp: Boolean($('#hubPanSouAutoClean', body)?.checked),
+        ...(apiToken ? { api_token: apiToken } : {}),
+        ...(clearToken ? { clear_api_token: true } : {}),
       });
       if (res.ok && res.hub) {
         hubCache = res.hub;
-        showToast('已保存');
+        showToast(clearToken ? '已清除 API Token' : '已保存');
         refreshAll();
       } else showToast(res.error || '保存失败');
     };
-    $('#hubSavePanSouBtn', body)?.addEventListener('click', savePanSou);
-    $('#hubPanSouEnabled', body)?.addEventListener('change', savePanSou);
-    $('#hubPanSouAutoClean', body)?.addEventListener('change', savePanSou);
+    $('#hubSavePanSouBtn', body)?.addEventListener('click', () => savePanSou(false));
+    $('#hubClearPanSouTokenBtn', body)?.addEventListener('click', () => savePanSou(true));
+    $('#hubPanSouEnabled', body)?.addEventListener('change', () => savePanSou(false));
+    $('#hubPanSouAutoClean', body)?.addEventListener('change', () => savePanSou(false));
     $('#hubPanSouQuickFixBtn', body)?.addEventListener('click', async () => {
       const enabledChk = $('#hubPanSouEnabled', body);
       const urlInput = $('#hubPanSouUrl', body);
@@ -1249,7 +1257,8 @@ function renderHubSheetBody(kind, ctx) {
       setTopLoading(true);
       try {
         const res = await apiGet(
-          `/api/hub/pansou/search?q=${encodeURIComponent(q)}&filter_dead=${pansouFilterDead ? 'true' : 'false'}`
+          `/api/hub/pansou/search?q=${encodeURIComponent(q)}&filter_dead=${pansouFilterDead ? 'true' : 'false'}`,
+          { timeoutMs: 28000, retries: 0 }
         );
         pansouTestHits = res.hits || [];
         pansouFilterStats = res.ok
@@ -1373,10 +1382,10 @@ function renderHubSheetBody(kind, ctx) {
             <button class="action-btn outline" id="hubScanRemoteBtn" type="button">挂载</button>
           </div>
           <div class="hub-check-row">
-            <label class="hub-check-label"><input type="checkbox" id="srcRemoteRecursive" /><span>WebDAV / AList 同时扫描子目录</span></label>
+            <label class="hub-check-label"><input type="checkbox" id="srcRemoteRecursive" checked /><span>WebDAV / AList 同时扫描子目录</span></label>
             <label class="hub-inline-field"><span>深度</span><input class="cinema-input hub-depth-input" id="srcRemoteScanDepth" type="number" min="1" max="16" value="4" /></label>
           </div>
-          <p class="hub-muted">默认仅扫描远程当前目录；有界分页，失败时保留已入库记录。</p>
+          <p class="hub-muted">默认递归扫描最多 4 层子目录；有界分页，失败时保留已入库记录。</p>
           <div class="form-row">
             <select class="cinema-input" id="srcRemoteMountId" aria-label="选择挂载身份"><option value="">检查已有挂载／首次挂载</option><option value="__new">新建独立挂载</option></select>
             <button class="action-btn outline" id="hubRevokeMountBtn" type="button">撤销所选挂载</button>

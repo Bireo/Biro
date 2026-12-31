@@ -4515,7 +4515,7 @@ async function runProgressiveCloudSearch(q, seq) {
   state.cloudSearchAbort?.abort();
   const ctrl = new AbortController();
   state.cloudSearchAbort = ctrl;
-  const timer = setTimeout(() => ctrl.abort(), 16000);
+  const timer = setTimeout(() => ctrl.abort(), 26000);
   state.cloudSearchState = 'loading';
   state.cloudSearchError = '';
   renderSearchTabs();
@@ -4526,7 +4526,7 @@ async function runProgressiveCloudSearch(q, seq) {
   try {
     const res = await apiGet(
       `/api/hub/pansou/search?q=${encodeURIComponent(q)}&filter_dead=true`,
-      { timeoutMs: 16500, retries: 0, signal: ctrl.signal }
+      { timeoutMs: 26500, retries: 0, signal: ctrl.signal }
     );
     clearTimeout(timer);
     if (seq !== state.searchReqSeq) return;
@@ -4566,7 +4566,7 @@ async function runProgressiveCloudSearch(q, seq) {
     state.cloudSearchState = 'error';
     const isTimeout = ctrl.signal.aborted || err?.name === 'AbortError' || /timeout|abort/i.test(String(err?.message || ''));
     state.cloudSearchError = isTimeout
-      ? '4K 网盘检索超时（16 秒），PanSou 节点可能响应较慢，请点击重试。'
+      ? '4K 网盘检索超时（26 秒），PanSou 节点可能响应较慢，请点击重试。'
       : (err?.message || '4K 网盘检索暂时不可用，请检查 PanSou 节点或稍后重试。');
     renderSearchTabs();
     renderSearchBody();
@@ -5307,6 +5307,64 @@ function pendingMigrationReview(id) {
   return (state.favorites||[]).find(c=>c.id===id&&isImportedMigrationHistory(c))||null;
 }
 
+function hasAnyConfigured4kHub() {
+  const hub = getCachedHubState();
+  if (!hub) return true;
+  const hasPanSou = Boolean(hub.pansou?.enabled && String(hub.pansou?.api_url || '').trim());
+  const hasEmby = Array.isArray(hub.emby_servers) && hub.emby_servers.some((s) => s?.enabled && String(s?.base_url || '').trim());
+  const hasStremio = Array.isArray(hub.stremio_magnet?.addons) && hub.stremio_magnet.addons.some((a) => a?.enabled);
+  return hasPanSou || hasEmby || hasStremio;
+}
+
+function mergeHubStreamsList(existing, incoming) {
+  const out = Array.isArray(existing) ? existing.slice() : [];
+  const seen = new Set(out.map((s) => getCanonicalStreamKey(s)).filter(Boolean));
+  for (const st of Array.isArray(incoming) ? incoming : []) {
+    const k = getCanonicalStreamKey(st);
+    if (k && seen.has(k)) continue;
+    if (k) seen.add(k);
+    out.push(st);
+  }
+  return out;
+}
+
+async function fetchDetailHubAsync(detail, reqSeq) {
+  const title = String(detail?.item?.title || '').trim();
+  if (!title || reqSeq !== state.detailReqSeq) return;
+  state.detailHubLoading = true;
+  if (state.view === 'detail' && !state.detailLoading) renderDetailPage();
+  try {
+    const qs = new URLSearchParams({
+      title,
+      kind: String(detail.item?.kind || 'movie'),
+      id: String(detail.item?.id || ''),
+    });
+    const res = await apiGet(`/api/detail/hub?${qs.toString()}`, { timeoutMs: 21000, retries: 0 });
+    if (reqSeq !== state.detailReqSeq) return;
+    if (res && res.ok !== false) {
+      const incomingStreams = Array.isArray(res.hub_streams) ? res.hub_streams : [];
+      const incomingPansou = Array.isArray(res.pansou_hits) ? res.pansou_hits : [];
+      const incomingMagnets = Array.isArray(res.magnet_hits) ? res.magnet_hits : [];
+      if (state.activeDetail && state.activeDetail.item?.id === detail.item?.id) {
+        state.activeDetail._hubStreams = mergeHubStreamsList(state.activeDetail._hubStreams, incomingStreams);
+        if (incomingPansou.length) state.detailPansouHits = incomingPansou;
+        if (incomingMagnets.length) state.detailMagnetHits = incomingMagnets;
+      }
+      if (state.player.open && state.player.detail?.item?.id === detail.item?.id) {
+        state.player.detail._hubStreams = mergeHubStreamsList(state.player.detail._hubStreams, incomingStreams);
+        populateQualityMenu();
+      }
+    }
+  } catch {
+    // non-fatal progressive enrichment
+  } finally {
+    if (reqSeq === state.detailReqSeq) {
+      state.detailHubLoading = false;
+      if (state.view === 'detail' && !state.detailLoading) renderDetailPage();
+    }
+  }
+}
+
 async function openDetail(kind, id, { fromSearch = false, pushNav = true, exactRequested = false, migrationReview = null } = {}) {
   migrationReview = isImportedMigrationHistory(migrationReview) ? migrationReview : pendingMigrationReview(id);
   if (pushNav) {
@@ -5320,6 +5378,7 @@ async function openDetail(kind, id, { fromSearch = false, pushNav = true, exactR
   const reqSeq = state.detailReqSeq;
   state.lastDetailTarget = { kind: kind || 'movie', id, fromSearch, exactRequested, migrationReview };
   state.detailLoading = true;
+  state.detailHubLoading = false;
   state.detailLoadingCard = migrationReview || cardCache.get(id) || null;
   state.detailError = '';
   state.activeDetail = null;
@@ -5367,6 +5426,12 @@ async function openDetail(kind, id, { fromSearch = false, pushNav = true, exactR
     recordTasteSignal(detail.item, 1.5);
     if (!exactAiShort) prewarmDetailVodStreams(detail);
     if (state.view === 'detail') renderDetailPage();
+    // If any 4K Hub channel is configured and initial fast detail pass didn't return PanSou hits,
+    // fetch slow cold 4K Hub channels asynchronously so VOD renders instantly and 4K lines appear as soon as ready.
+    const hasPansouLine = (detail._hubStreams || []).some((s) => s?.source_kind === 'pansou' || String(s?.url || '').startsWith('biro-hub://pansou'));
+    if (!exactAiShort && hasAnyConfigured4kHub() && !hasPansouLine && state.detailPansouHits.length === 0) {
+      void fetchDetailHubAsync(detail, reqSeq);
+    }
   } catch (e) {
     if (reqSeq !== state.detailReqSeq) return;
     state.detailLoading = false;
@@ -5511,9 +5576,37 @@ function renderDetailPage() {
   const lastEpIdx = lastWatched && eps.length ? Math.max(0, Math.min(lastWatched.epIdx, eps.length - 1)) : 0;
   const lastEpNum=eps.length?episodeDisplayLabel(eps[lastEpIdx]):'';
   const streams=getUnifiedEpisodeStreams(data,eps.length?lastEpIdx:0);
-  const relatedHub=exactAiShort?[]:(data._hubStreams||[]).filter(line=>!streams.some(st=>getCanonicalStreamKey(st)===getCanonicalStreamKey(line))&&['emby','jellyfin','stremio'].includes(line.source_kind)&&/^https?:\/\//i.test(line.url||'')).slice(0,6);
+  const rawHubCandidates = exactAiShort ? [] : mergeHubStreamsList(
+    data._hubStreams || [],
+    [
+      ...(state.detailPansouHits || []).slice(0, 8).map((h, i) => ({
+        id: `hub:pansou:${h.provider || 'quark'}:${i}`,
+        label: `✦ ${h.provider === 'quark' ? '夸克网盘' : h.provider === 'uc' ? 'UC 网盘' : h.provider === 'baidu' ? '百度网盘' : h.provider === 'aliyun' ? '阿里云盘' : h.provider === '123' ? '123 云盘' : (h.provider || '网盘')} #${i + 1} · ${h.quality_tag || '4K HDR'}${h.can_direct_play ? '' : ' (待绑定)'}`,
+        quality: `${h.quality_tag || '4K HDR'} · 零水印`,
+        url: `biro-hub://pansou?provider=${encodeURIComponent(h.provider || 'quark')}&share_url=${encodeURIComponent(h.share_url || '')}&passcode=${encodeURIComponent(h.passcode || '')}&title=${encodeURIComponent(h.title || item.title || '')}`,
+        format: 'mp4',
+        source_kind: 'pansou',
+      })),
+      ...(state.detailMagnetHits || []).slice(0, 4).filter((m) => m?.magnet || m?.url).map((m, i) => ({
+        id: `hub:magnet:${i}`,
+        label: `✦ ${m.label || `磁力 #${i + 1}`}`,
+        quality: m.quality || '4K 原盘',
+        url: m.playable_immediately && m.url ? m.url : `biro-hub://magnet?magnet=${encodeURIComponent(m.magnet || '')}`,
+        format: 'mp4',
+        source_kind: m.playable_immediately && m.url ? 'stremio' : 'magnet',
+      })),
+    ]
+  );
+  const isAllowedHubCandidate = (line) =>
+    ['emby', 'jellyfin', 'stremio', 'pansou', 'magnet'].includes(String(line?.source_kind || '')) &&
+    (/^https?:\/\//i.test(line?.url || '') || /^biro-hub:\/\/(pansou|magnet)\b/i.test(line?.url || ''));
+  const relatedHub = exactAiShort
+    ? []
+    : rawHubCandidates
+        .filter((line) => isAllowedHubCandidate(line) && !streams.some((st) => getCanonicalStreamKey(st) === getCanonicalStreamKey(line)))
+        .slice(0, 16);
   if (state.detailSelectedLine >= streams.length) state.detailSelectedLine = 0;
-  const hasStreams=streams.length>0||eps.some((_,i)=>getUnifiedEpisodeStreams(data,i).length>0);
+  const hasStreams=streams.length>0||relatedHub.length>0||eps.some((_,i)=>getUnifiedEpisodeStreams(data,i).length>0);
   const playText = officialWatchUrl ? '前往官网观看' : !hasStreams
     ? '暂无线路'
     : lastWatched && lastWatched.pos > 3
@@ -5673,7 +5766,38 @@ function renderDetailPage() {
           </div>`;
         })()}
 
-        ${relatedHub.length?`<section class="ep-panel"><div class="ep-panel-head"><span class="search-section-title">相关来源 · 需核对</span></div><div class="line-pill-bar">${relatedHub.map((line,i)=>`<button class="line-pill" data-related-hub-index="${i}"><span class="line-pill-label">${esc(line.label||'相关来源')}</span><span class="line-pill-qual">需核对</span></button>`).join('')}</div></section>`:''}
+        ${
+          relatedHub.length || state.detailHubLoading
+            ? `<section class="ep-panel" id="detailHubCandidatesPanel">
+                <div class="ep-panel-head">
+                  <div class="ep-panel-title">
+                    <span>4K 网盘 / 磁力 / 媒体服线路 (${relatedHub.length})</span>
+                    <span class="ep-panel-sub">${state.detailHubLoading ? '正在后台补充检索 4K 网盘与磁力直链…' : '点选即刻直连播放（按当前选集匹配）'}</span>
+                  </div>
+                  <button class="hub-chip-btn" id="detailHubManageBtn2" type="button">配置 4K 通道</button>
+                </div>
+                ${
+                  relatedHub.length
+                    ? `<div class="line-pill-bar">
+                        ${relatedHub
+                          .map((line, i) => {
+                            const isShare = /^biro-hub:\/\/(pansou|magnet)\b/i.test(line.url || '');
+                            const qualTxt = line.quality ? String(line.quality).split(' · ')[0] : (line.source_kind === 'pansou' ? '4K 网盘' : line.source_kind === 'magnet' ? '4K 磁力' : '4K 原画');
+                            return `<div style="display:inline-flex;align-items:center;gap:4px;max-width:100%">
+                              <button class="line-pill" data-related-hub-index="${i}" title="${esc(line.note || line.label || '')}">
+                                <span class="line-pill-label">${esc(line.label || '4K 直连线路')}</span>
+                                <span class="line-pill-qual">${esc(qualTxt)}</span>
+                              </button>
+                              ${isShare ? `<button class="hub-chip-btn" data-related-hub-copy="${i}" type="button" title="复制网盘/磁力链接" style="padding:4px 8px;font-size:11px">复制</button>` : ''}
+                            </div>`;
+                          })
+                          .join('')}
+                      </div>`
+                    : ''
+                }
+              </section>`
+            : ''
+        }
         <!-- Tencent Video-Style Grouped Paginated Episode Panel (ZERO-FLASH Surgical Updates!) -->
         ${
           eps.length
@@ -5753,11 +5877,63 @@ function renderDetailPage() {
   };
 
   $('#detailBackBtn')?.addEventListener('click', () => navigateBack());
+  $('#detailHubManageBtn2')?.addEventListener('click', () => openProfilePage('pansou', { pushNav: true }));
+  $$('[data-related-hub-copy]', main).forEach((btn) =>
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const line = relatedHub[Number(btn.dataset.relatedHubCopy)];
+      if (!line?.url) return;
+      let text = line.url;
+      if (String(line.url).startsWith('biro-hub://')) {
+        try {
+          const u = new URL(line.url);
+          if (u.hostname === 'pansou') {
+            const share = u.searchParams.get('share_url') || '';
+            const code = u.searchParams.get('passcode') || '';
+            text = code ? `${share} 提取码: ${code}` : share;
+          } else if (u.hostname === 'magnet') {
+            text = u.searchParams.get('magnet') || line.url;
+          }
+        } catch {}
+      }
+      navigator.clipboard?.writeText(text).catch(() => {});
+      showToast('已复制 4K 分享/磁力链接');
+    })
+  );
   $$('[data-related-hub-index]',main).forEach(btn=>btn.addEventListener('click',()=>{
-    const line=relatedHub[Number(btn.dataset.relatedHubIndex)];if(!line)return;
-    const identity='hub:manual:'+(globalThis.crypto?.randomUUID?.()||Date.now());
-    launchPlayer({item:{id:identity,kind:'movie',title:line.label||'相关来源',source_label:line.source_kind,
-      hubReplay:{kind:'direct',source_kind:line.source_kind,url:line.url,label:line.label}},_manualHubSelection:true,episodes:[],streams:[line],danmaku_samples:[]},0,0,{manualLine:true});
+    const idx = Number(btn.dataset.relatedHubIndex);
+    const line=relatedHub[idx];if(!line)return;
+    const targetEpIdx = lastWatched && eps.length ? lastEpIdx : 0;
+    let hubReplay = { kind: 'direct', source_kind: line.source_kind, url: line.url, label: line.label };
+    if (String(line.url || '').startsWith('biro-hub://pansou')) {
+      try {
+        const u = new URL(line.url);
+        hubReplay = {
+          kind: 'pansou',
+          provider: u.searchParams.get('provider') || 'quark',
+          share_url: u.searchParams.get('share_url') || '',
+          passcode: u.searchParams.get('passcode') || '',
+          title: u.searchParams.get('title') || item.title || '',
+        };
+      } catch {}
+    } else if (String(line.url || '').startsWith('biro-hub://magnet')) {
+      try {
+        const u = new URL(line.url);
+        hubReplay = { kind: 'magnet', magnet: u.searchParams.get('magnet') || '', label: line.label || '', quality: line.quality || '4K' };
+      } catch {}
+    }
+    const orderedHub = [line, ...relatedHub.filter((_, i) => i !== idx)];
+    const hubDetail = {
+      ...data,
+      item: { ...item, hubReplay },
+      _manualHubSelection: true,
+      _hubStreams: mergeHubStreamsList(orderedHub, data._hubStreams || []),
+      streams: mergeHubStreamsList(orderedHub, data.streams || []),
+    };
+    const mergedForEp = getUnifiedEpisodeStreams(hubDetail, targetEpIdx);
+    const targetKey = getCanonicalStreamKey(line);
+    const pickedIdx = Math.max(0, mergedForEp.findIndex((st) => getCanonicalStreamKey(st) === targetKey));
+    launchPlayer(hubDetail, pickedIdx, targetEpIdx, { manualLine: true, preferredStreamKey: targetKey });
   }));
   $('#detailGoSourcesBtn')?.addEventListener('click', () => openProfilePage('vod', { pushNav: true }));
   $('#detailManageHubBtn')?.addEventListener('click', () => openProfilePage(null, { pushNav: true }));
@@ -5781,6 +5957,10 @@ function renderDetailPage() {
     if (exactAiShort && !hasStreams) return;
     const targetEp = lastWatched && eps.length ? lastEpIdx : 0;
     const selStream = streams[state.detailSelectedLine] || streams[0];
+    if (!selStream && relatedHub.length) {
+      main.querySelector('[data-related-hub-index="0"]')?.click();
+      return;
+    }
     launchPlayer(data, state.detailSelectedLine, targetEp, {
       manualLine: true,
       preferredStreamKey: selStream ? getCanonicalStreamKey(selStream) : '',
@@ -7315,10 +7495,160 @@ function retryCurrentPlayback(switchLine = false) {
   loadActiveStream(resume, { manualLine: true }).catch(() => {});
   return true;
 }
+function isAirPlayWirelessActive() {
+  if (!videoEl) return false;
+  return Boolean(
+    videoEl.webkitCurrentPlaybackTargetIsWireless === true ||
+    videoEl.webkitPresentationMode === 'external-display' ||
+    state.player.airplayWireless === true
+  );
+}
+
+function isLoopbackOrRelativeMediaUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return true;
+  if (s.startsWith('blob:') || s.startsWith('/')) return true;
+  try {
+    const u = new URL(s, location.href);
+    const host = (u.hostname || '').toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  } catch {
+    return true;
+  }
+}
+
+async function resolveAirPlayReachableUrl(streamUrl, { title = '', mediaId = '', useProxy = false, lanIp = '' } = {}) {
+  const cleanUrl = String(streamUrl || '').trim();
+  if (!cleanUrl) return { ok: false, error: '当前无可投屏的视频线路' };
+  if (isStaticWebRuntime()) {
+    return { ok: true, url: cleanUrl, proxied: false, reason: 'static_direct' };
+  }
+  const res = await apiPost('/api/cast/push', {
+    kind: 'airplay',
+    stream_url: cleanUrl,
+    title: title || state.player.detail?.item?.title || 'Biro 影院投屏',
+    media_id: mediaId || state.player.detail?.item?.id || '',
+    position_sec: Math.max(0, Math.floor(getActivePlaybackTime())),
+    use_proxy: Boolean(useProxy),
+    lan_ip: lanIp || _castSelectedLanIp || undefined,
+  });
+  if (res?.ok && (res.url || res.lan_play_url)) {
+    return {
+      ok: true,
+      url: String(res.url || res.lan_play_url),
+      proxied: Boolean(res.proxied),
+      is_hls: Boolean(res.is_hls),
+      reason: String(res.reason || ''),
+      lan_ip: String(res.lan_ip || lanIp || ''),
+    };
+  }
+  return { ok: false, error: res?.error || '获取 AirPlay 投屏地址失败' };
+}
+
+async function switchVideoToAirPlaySource({ useProxy = false, fromUserAction = false, lanIp = '' } = {}) {
+  if (!videoEl || !state.player.open) return { ok: false, error: '请先开始播放视频' };
+  if (state.player._airplaySwitching) return { ok: true, skipped: true };
+  const now = Date.now();
+  if (!fromUserAction && (state.player._airplayFailCount || 0) >= 2 && now - (state.player._airplayLastFailAt || 0) < 20000) {
+    return { ok: false, circuitOpen: true, error: 'AirPlay 连续失败已熔断，请手动重试或切换代理中转' };
+  }
+  const castCtx = resolveCastStreamContext(state.player.detail?.item);
+  const sourceRef = state.player.activeStreamUrl || castCtx.stream_url;
+  if (!sourceRef) return { ok: false, error: '当前无可投屏的视频流' };
+
+  const curSrc = videoEl.currentSrc || videoEl.src || '';
+  const alreadyReachable =
+    !state.player.hls &&
+    !isLoopbackOrRelativeMediaUrl(curSrc) &&
+    state.player._airplayResolvedFor === sourceRef &&
+    Boolean(state.player._airplayProxied) === Boolean(useProxy);
+
+  // Always disable WebGL2/FSR overlay when entering AirPlay so local GPU doesn't waste battery or obscure system AirPlay UI.
+  webgl.setZeroCopyBypass(true);
+  if (webglCanvas) webglCanvas.style.opacity = '0';
+
+  if (alreadyReachable) {
+    clearPlaybackWatchdogs();
+    playerLoadingUi.ready(state.player.streamLoadId);
+    return { ok: true, url: curSrc, proxied: Boolean(state.player._airplayProxied), reason: state.player._airplayReason || '' };
+  }
+
+  state.player._airplaySwitching = true;
+  try {
+    const resolved = await resolveAirPlayReachableUrl(sourceRef, {
+      title: castCtx.title,
+      mediaId: castCtx.media_id,
+      useProxy,
+      lanIp,
+    });
+    if (!resolved.ok || !resolved.url) {
+      if (!fromUserAction) {
+        state.player._airplayFailCount = (state.player._airplayFailCount || 0) + 1;
+        state.player._airplayLastFailAt = Date.now();
+      }
+      return resolved;
+    }
+    const pos = Math.max(0, getActivePlaybackTime());
+    const wasPaused = Boolean(videoEl.paused);
+    const loadId = state.player.streamLoadId;
+    destroyHls();
+    state.player.activeDecodeBackend = 'browser_native';
+    state.player.activeDecodeReason = resolved.proxied
+      ? 'AirPlay · 局域网代理流'
+      : 'AirPlay · 公网直连原流';
+    state.player._airplayResolvedFor = sourceRef;
+    state.player._airplayUrl = resolved.url;
+    state.player._airplayProxied = resolved.proxied;
+    state.player._airplayReason = resolved.reason;
+    if (fromUserAction) {
+      state.player._airplayFailCount = 0;
+    }
+    syncDecodeRouteUi();
+
+    videoEl.setAttribute('x-webkit-airplay', 'allow');
+    videoEl.disableRemotePlayback = false;
+    videoEl.src = resolved.url;
+    const applyPosOnce = () => {
+      if (loadId !== state.player.streamLoadId || !state.player.open) return;
+      if (pos > 0.5 && Number.isFinite(videoEl.duration) && pos < videoEl.duration - 2) {
+        try {
+          videoEl.currentTime = pos;
+        } catch {
+          // ignore
+        }
+      }
+      markBrowserPlaybackReady(loadId, true);
+    };
+    videoEl.addEventListener('loadedmetadata', applyPosOnce, { once: true });
+    videoEl.load();
+    clearPlaybackWatchdogs();
+    if (isAirPlayWirelessActive()) {
+      playerLoadingUi.ready(loadId);
+    }
+    if (!wasPaused || fromUserAction) {
+      videoEl.play().catch(() => {});
+    }
+    showGestureToast(
+      resolved.proxied ? '✦ AirPlay 已切换局域网代理中转流' : '✦ AirPlay 已切换公网直连（锁屏不中断）',
+      2400
+    );
+    return resolved;
+  } finally {
+    state.player._airplaySwitching = false;
+  }
+}
+
 function markBrowserPlaybackReady(generation, frameReceived = false) {
-  if (!currentPlayback(generation) || isWebCodecsActive() || isEmbeddedNativeActive() ||
-    videoEl.readyState < 2 || !(videoEl.videoWidth > 0) ||
-    (!frameReceived && typeof videoEl.requestVideoFrameCallback === 'function')) return false;
+  const wireless = isAirPlayWirelessActive();
+  if (!currentPlayback(generation) || isWebCodecsActive() || isEmbeddedNativeActive()) return false;
+  if (
+    !wireless &&
+    (videoEl.readyState < 2 ||
+      !(videoEl.videoWidth > 0) ||
+      (!frameReceived && typeof videoEl.requestVideoFrameCallback === 'function'))
+  ) {
+    return false;
+  }
   state.player._stallActive = false;
   if (state.player._browserFirstFrameGeneration !== generation) {
     state.player._browserFirstFrameGeneration = generation;
@@ -7335,8 +7665,8 @@ function markBrowserPlaybackReady(generation, frameReceived = false) {
 }
 function waitForBrowserFrame(generation) {
   if (!currentPlayback(generation)) return;
-  if (typeof videoEl.requestVideoFrameCallback !== 'function') {
-    markBrowserPlaybackReady(generation, false);
+  if (isAirPlayWirelessActive() || typeof videoEl.requestVideoFrameCallback !== 'function') {
+    markBrowserPlaybackReady(generation, true);
     return;
   }
   if (state.player._rvfcGeneration === generation && state.player._rvfcPending) return;
@@ -7504,6 +7834,7 @@ const decodeArbiter = new DecodeArbiter({
       videoWidth: Number(videoEl?.videoWidth || 0),
       paused: Boolean(videoEl?.paused),
       ended: Boolean(videoEl?.ended),
+      isWirelessCast: isAirPlayWirelessActive(),
     };
   },
   getPrefetchStats: () => latestPrefetchStats,
@@ -9007,7 +9338,7 @@ function getUnifiedEpisodeStreams(detail, episodeIdx=0) {
   const sameIdentity=st=>{
     const kind=String(st?.source_kind||'');
     if(!['emby','jellyfin','stremio','pansou','magnet','hub'].includes(kind))return true;
-    if(detail._manualHubSelection&&!episodic)return true;
+    if(detail._manualHubSelection)return true;
     if(st.verified_item_id!=null&&String(st.verified_item_id)!==String(detail.item?.id))return false;
     if(episodic)return st.verified_episode_id!=null&&ep?.id!=null&&String(st.verified_episode_id)===String(ep.id);
     return st.verified_item_id!=null&&String(st.verified_item_id)===String(detail.item?.id);
@@ -14119,6 +14450,17 @@ function populateQualityMenu() {
     }
   }
 
+  const det = state.player.detail;
+  const exactAiShortPlayer = Boolean(det && (det._aiShortExact || isAiShortItem(det.item) || isAiShortId(det.item?.id)));
+  const extraHubCandidates = exactAiShortPlayer
+    ? []
+    : (det?._hubStreams || []).filter(
+        (line) =>
+          ['emby', 'jellyfin', 'stremio', 'pansou', 'magnet'].includes(String(line?.source_kind || '')) &&
+          (/^https?:\/\//i.test(line?.url || '') || /^biro-hub:\/\/(pansou|magnet)\b/i.test(line?.url || '')) &&
+          !streams.some((st) => getCanonicalStreamKey(st) === getCanonicalStreamKey(line))
+      );
+
   const hiddenCount = Math.max(0, streams.length - PLAYER_LINE_COMPACT_LIMIT);
   list.innerHTML =
     visibleIndices
@@ -14136,6 +14478,20 @@ function populateQualityMenu() {
       ? `<button class="pop-line-more-btn" id="toggleAllQualityLinesBtn" type="button">${
           expanded ? '收起备用源 ▴' : `展开全部备用源 (+${hiddenCount}) ▾`
         }</button>`
+      : '') +
+    (extraHubCandidates.length
+      ? `<div style="padding:6px 10px 3px;font-size:11px;color:var(--text-tertiary);border-top:1px solid rgba(255,255,255,0.08);margin-top:4px">4K 网盘 / 磁力 / 媒体服候选</div>` +
+        extraHubCandidates
+          .slice(0, 12)
+          .map((st, hi) => {
+            const { title, badge } = formatCompactLineDisplay(st, hi);
+            return `
+          <button class="pop-menu-item pop-line-item" data-pick-hub-stream="${hi}" title="${esc(st.note || st.label || title)}">
+            <span class="pop-line-name">${esc(title)}</span>
+            <span class="pop-line-badge is-4k">${esc(badge || '4K')}</span>
+          </button>`;
+          })
+          .join('')
       : '');
 
   $('#toggleAllQualityLinesBtn', list)?.addEventListener('click', (e) => {
@@ -14143,6 +14499,32 @@ function populateQualityMenu() {
     resetPopoverIdleTimer();
     state.player.qualityListExpanded = !state.player.qualityListExpanded;
     populateQualityMenu();
+  });
+
+  $$('[data-pick-hub-stream]', list).forEach((el) => {
+    el.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      resetPopoverIdleTimer();
+      const picked = extraHubCandidates[Number(el.dataset.pickHubStream)];
+      if (!picked || !state.player.detail) return;
+      state.player.detail._manualHubSelection = true;
+      const expected = getCanonicalStreamKey(picked);
+      const current = getActiveEpisodeStreams();
+      const idx = current.findIndex((st) => getCanonicalStreamKey(st) === expected);
+      if (!expected || idx < 0) {
+        showToast('4K 线路已更新，请重试');
+        populateQualityMenu();
+        return;
+      }
+      const curT = getActivePlaybackTime();
+      playerLoadingUi.reset();
+      state.player.streamIdx = idx;
+      state.player.failoverTried = 0;
+      populateQualityMenu();
+      updatePlayerHeader();
+      showGestureToast(`正在切换 4K 线路：${current[idx].label}`, 1500);
+      await loadActiveStream(curT, { manualLine: true });
+    });
   });
 
   $$('[data-pick-stream]', list).forEach((el) => {
@@ -14436,6 +14818,11 @@ function armPlaybackStartupWatchdog(loadId, isLazyHubStream = false, isDirectPre
   state.player.startupWatchdogTimer = setTimeout(async () => {
     if (loadId !== state.player.streamLoadId || !state.player.open) return;
     if (state.player.nativeEmbedded || mpvRemote.isActive()) return;
+    if (isAirPlayWirelessActive()) {
+      playerLoadingUi.ready(loadId);
+      showGestureToast('电视正在缓冲 AirPlay 流；若长时间无画面请在投屏中切换「代理中转」或使用屏幕镜像', 3600);
+      return;
+    }
     if (playerLoadingUi.getState().phase === 'ready') return;
     const streams = getActiveEpisodeStreams();
     const cur = streams[state.player.streamIdx] || streams[0];
@@ -14472,7 +14859,7 @@ function armPlaybackStartupWatchdog(loadId, isLazyHubStream = false, isDirectPre
 
 function armPlaybackStallWatchdog() {
   if (!state.player.open || videoEl.paused || state.player.isDraggingSeek) return;
-  if (state.player.nativeEmbedded || mpvRemote.isActive()) return;
+  if (state.player.nativeEmbedded || mpvRemote.isActive() || isAirPlayWirelessActive()) return;
   if (state.player.stallWatchdogTimer) return;
   const loadId = state.player.streamLoadId;
   const frozenAt = videoEl.currentTime || 0;
@@ -14973,7 +15360,7 @@ async function loadActiveStream(
               file_name: selCloudFile?.name || null,
               client_mode: clientMode,
             },
-            { timeoutMs: 14000, retries: 0, signal: generationSignal }
+            { timeoutMs: 30000, retries: 0, signal: generationSignal }
           );
           if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
           if (!r.ok || !acceptedPlayerProxy(r.proxy_url)) {
@@ -15732,6 +16119,7 @@ async function loadActiveStream(
         });
         setTimeout(async () => {
           if (myLoadId !== state.player.streamLoadId || !state.player.open || videoEl.paused) return;
+          if (isAirPlayWirelessActive()) return;
           if (videoEl.videoWidth === 0 && videoEl.readyState >= 2) {
             await escalateDecodeFallback('检测到黑屏/编码不兼容');
           } else {
@@ -15747,6 +16135,35 @@ async function loadActiveStream(
   };
 
   state.player.activeStreamUrl = proxyUrl;
+  state.player._airplayResolvedFor = null;
+  if (videoEl) {
+    videoEl.setAttribute('x-webkit-airplay', 'allow');
+    videoEl.disableRemotePlayback = false;
+  }
+  // If AirPlay wireless routing is already active when starting/switching a stream, NEVER mount Hls.js MSE
+  // or a 127.0.0.1 loopback proxy onto <video>; resolve a TV-reachable URL directly!
+  let effectiveMediaSrc = proxyUrl;
+  if (isAirPlayWirelessActive()) {
+    forceNativeVideoEl = true;
+    webgl.setZeroCopyBypass(true);
+    if (webglCanvas) webglCanvas.style.opacity = '0';
+    const apRes = await resolveAirPlayReachableUrl(proxyUrl, {
+      title: state.player.detail?.item?.title || '',
+      mediaId: state.player.detail?.item?.id || '',
+      useProxy: Boolean(state.player._castPreferProxy),
+    });
+    if (!currentPlayback(myLoadId)) return;
+    if (apRes.ok && apRes.url) {
+      effectiveMediaSrc = apRes.url;
+      state.player._airplayResolvedFor = proxyUrl;
+      state.player._airplayUrl = apRes.url;
+      state.player._airplayProxied = Boolean(apRes.proxied);
+      state.player._airplayReason = apRes.reason || '';
+      state.player.activeDecodeBackend = 'browser_native';
+      state.player.activeDecodeReason = apRes.proxied ? 'AirPlay · 局域网代理流' : 'AirPlay · 公网直连原流';
+      syncDecodeRouteUi();
+    }
+  }
   const useHlsEngine = isHls && !forceNativeVideoEl && window.Hls && window.Hls.isSupported();
   const isLazyHubStream = String(stream.url || '').startsWith('biro-hub://');
   const isDirectPremium = isZeroWatermarkHub && !isLazyHubStream;
@@ -15864,10 +16281,30 @@ async function loadActiveStream(
       tryFailoverStream(stream,errData.type===window.Hls.ErrorTypes.MEDIA_ERROR?'decode':'network');
     });
   } else {
-    videoEl.src = proxyUrl;
+    videoEl.src = effectiveMediaSrc;
     state.player.isLoadingSource = false;
     const onNativeErr = async () => {
       if (myLoadId !== state.player.streamLoadId || !state.player.open) return;
+      if (isAirPlayWirelessActive()) {
+        const now = Date.now();
+        if (now - (state.player._airplayLastFailAt || 0) < 20000) {
+          state.player._airplayFailCount = (state.player._airplayFailCount || 0) + 1;
+        } else {
+          state.player._airplayFailCount = 1;
+        }
+        state.player._airplayLastFailAt = now;
+        clearPlaybackWatchdogs();
+        playerLoadingUi.ready(myLoadId);
+        // Auto-try LAN proxy ONCE if direct public URL failed on TV; afterwards trip circuit breaker to protect TV!
+        if (!state.player._airplayProxied && state.player._airplayFailCount === 1) {
+          state.player._castPreferProxy = true;
+          showGestureToast('电视直连失败，正在切换局域网代理中转重试…', 2600);
+          await switchVideoToAirPlaySource({ useProxy: true, fromUserAction: false });
+          return;
+        }
+        showToast('AirPlay 投屏拉流失败，已暂停自动重试；请检查网络或使用系统屏幕镜像', 4200);
+        return;
+      }
       const code = videoEl.error?.code;
       // Refresh expired signed cloud URL once before giving up on a cloud line
       if (
@@ -16855,6 +17292,15 @@ async function closePlayer({ fromHostWindow = false } = {}) {
   state.player.selectedAudioIdx = null;
   state.player.trackSelectionScope = null;
   state.player.confirmedRemuxTrack = null;
+  state.player.airplayWireless = false;
+  state.player._airplayResolvedFor = null;
+  state.player._airplayUrl = null;
+  state.player._airplayProxied = false;
+  state.player._airplayReason = '';
+  state.player._airplayFailCount = 0;
+  state.player._airplayLastFailAt = 0;
+  state.player._airplaySwitching = false;
+  webgl.setZeroCopyBypass(false);
   noteManualTrackSelection();
   clearTrackSubtitleRestore();
   activeStreamProxyTokenPrefix = '';
@@ -17087,10 +17533,16 @@ function resolveCastStreamContext(item) {
   if (state.player.open && state.player.detail) {
     const streams = getActiveEpisodeStreams();
     const active = streams[state.player.streamIdx] || streams[0];
+    const liveStreamUrl =
+      state.player.activeStreamUrl ||
+      active?._resolvedRawProxyUrl ||
+      active?._resolvedProxyUrl ||
+      active?.url ||
+      '';
     return {
       title: state.player.detail.item?.title || item?.title || 'Biro 影院投屏',
       media_id: state.player.detail.item?.id || item?.id || '',
-      stream_url: active?.url || '',
+      stream_url: liveStreamUrl,
       position_sec: Math.max(0, Math.floor(getActivePlaybackTime())),
       episode_id: String(state.player.detail.episodes?.[state.player.episodeIdx]?.id || state.player.episodeIdx),
       selected_audio_track: mpvRemote.isActive() && mpvRemote.activeAid != null ? String(mpvRemote.activeAid) : (audioTrackCtrl.getState()?.activeAudioId || null),
@@ -17152,15 +17604,27 @@ async function openCastModal(item) {
     videoEl.setAttribute('x-webkit-airplay', 'allow');
     videoEl.disableRemotePlayback = false;
   }
-  const canAirPlay = Boolean(videoEl && typeof videoEl.webkitShowPlaybackTargetPicker === 'function');
+  const canAirPlay = Boolean(
+    (videoEl && typeof videoEl.webkitShowPlaybackTargetPicker === 'function') ||
+    typeof window.__BIRO_NATIVE__?.openAirPlayPicker === 'function'
+  );
   const canRemote = !isWindowsDesktop() && Boolean(videoEl && videoEl.remote && typeof videoEl.remote.prompt === 'function');
   const canAndroidCast = Boolean(typeof window.__BIRO_NATIVE__?.openSystemCast === 'function');
+  const isIosShell = Boolean(state.platform?.isIos || ['ios', 'ipados'].includes(window.__BIRO_NATIVE__?.platform));
 
   try {
-    const res = await apiGet('/api/cast/dlna');
+    const bonjourPromise =
+      typeof window.__BIRO_NATIVE__?.scanBonjourAirPlay === 'function'
+        ? Promise.resolve(window.__BIRO_NATIVE__.scanBonjourAirPlay()).catch(() => [])
+        : Promise.resolve([]);
+    const [res, bonjourAirPlay] = await Promise.all([apiGet('/api/cast/dlna'), bonjourPromise]);
     if (scanSeq !== _castScanSeq || overlay.classList.contains('hidden')) return;
     const dlna = Array.isArray(res.dlna) ? res.dlna : [];
     const peers = Array.isArray(res.lan_peers) ? res.lan_peers : [];
+    const airplayDevs = Array.isArray(bonjourAirPlay) ? bonjourAirPlay.filter((d) => d && d.name) : [];
+    const diag = res.diagnostics || {};
+    const multicastBlocked = Boolean(diag.multicast_blocked);
+    const wirelessNow = isAirPlayWirelessActive();
     const rawNics = Array.isArray(res.lan_ips)
       ? res.lan_ips
           .map((x) => (typeof x === 'string' ? { ip: x, name: '局域网', kind: 'lan' } : { ip: String(x?.ip || '').trim(), name: String(x?.name || '').trim(), kind: String(x?.kind || '').trim() }))
@@ -17194,6 +17658,15 @@ async function openCastModal(item) {
 
     const getLanIp = () => _castSelectedLanIp || fallbackIp;
     const hasDevices = dlna.length > 0 || peers.length > 0;
+    const airplaySubtitle = wirelessNow
+      ? `已连接无线投屏（${state.player._airplayProxied ? '局域网代理流' : '公网直连原流'}）· 点击切换设备`
+      : airplayDevs.length
+        ? `已发现 ${airplayDevs.length} 台隔空播放设备：${airplayDevs.slice(0, 2).map((d) => d.name).join('、')}`
+        : '自动切原生直连 / 局域网代理，避免蓝屏纯音频';
+    const emptyDesc =
+      multicastBlocked || (isIosShell && !hasDevices)
+        ? '当前 iOS 签名受限于系统组播权限（无法自动扫描 DLNA），推荐使用上方 AirPlay、下方扫码/手动输入，或系统控制中心「屏幕镜像」'
+        : `确认电视与本机（${getLanIp()}）在同一 Wi-Fi，且路由器未开启 AP 隔离`;
 
     body.innerHTML = `
       ${
@@ -17204,12 +17677,25 @@ async function openCastModal(item) {
             <div class="cast-dev-info">
               <div class="cast-dev-title">
                 <span class="cast-dev-name">${canAirPlay ? 'AirPlay 隔空播放' : canAndroidCast ? '系统无线投屏' : '系统原生投屏'}</span>
-                <span class="cast-proto-pill">${canAirPlay ? 'AirPlay' : '系统'}</span>
+                <span class="cast-proto-pill">${wirelessNow ? '投屏中' : canAirPlay ? 'AirPlay' : '系统'}</span>
               </div>
-              <div class="cast-dev-sub">${canAirPlay ? '调用 Apple 原生隔空播放选择器' : canAndroidCast ? '打开手机无线投屏 / 屏幕镜像' : '调用浏览器系统投屏选择器'}</div>
+              <div class="cast-dev-sub">${esc(canAirPlay ? airplaySubtitle : canAndroidCast ? '打开手机无线投屏 / 屏幕镜像' : '调用浏览器系统投屏选择器')}</div>
             </div>
-            <button class="cast-btn-primary" id="btnCastNativeSystem" type="button">选择设备</button>
+            <button class="cast-btn-primary" id="btnCastNativeSystem" type="button">${wirelessNow ? '切换设备' : '选择设备'}</button>
           </div>
+          ${
+            canAirPlay && airplayDevs.length
+              ? `<div class="cast-dev-sub" style="margin-top:8px;opacity:.85">Bonjour 发现：${airplayDevs.map((d) => esc(d.name)).join(' · ')}</div>`
+              : ''
+          }
+          ${
+            canAirPlay && wirelessNow
+              ? `<div class="cast-manual-actions" style="margin-top:10px">
+                  <button class="cast-btn-ghost" id="btnCastAirPlayDirect" type="button">切换公网直连</button>
+                  <button class="cast-btn-ghost" id="btnCastAirPlayProxy" type="button">切换代理中转</button>
+                </div>`
+              : ''
+          }
         </div>`
           : ''
       }
@@ -17219,7 +17705,7 @@ async function openCastModal(item) {
           <span>附近设备 · DLNA / Biro 接力</span>
           <label class="cast-proxy-toggle" title="电视无法直连片源时，通过本机局域网代理转发视频流">
             <span>代理中转</span>
-            <span class="ios-switch sm"><input type="checkbox" id="castUseProxyChk" /><i></i></span>
+            <span class="ios-switch sm"><input type="checkbox" id="castUseProxyChk" ${state.player._castPreferProxy ? 'checked' : ''} /><i></i></span>
           </label>
         </div>
 
@@ -17261,8 +17747,8 @@ async function openCastModal(item) {
             : `
           <div class="cast-empty-inline">
             <div class="cast-empty-copy">
-              <div class="cast-empty-title">暂未发现同网络电视</div>
-              <div class="cast-empty-desc">确认电视与本机（${esc(getLanIp())}）在同一 Wi-Fi，且路由器未开启 AP 隔离</div>
+              <div class="cast-empty-title">${multicastBlocked ? 'DLNA 组播受系统权限限制' : '暂未发现同网络电视'}</div>
+              <div class="cast-empty-desc">${esc(emptyDesc)}</div>
             </div>
             <button class="cast-btn-ghost" id="btnCastRescan" type="button">重新扫描</button>
           </div>`
@@ -17276,6 +17762,17 @@ async function openCastModal(item) {
               <button class="cast-btn-ghost" id="btnCastManualDlna" type="button">DLNA 投屏</button>
               <button class="cast-btn-ghost" id="btnCastManualPeer" type="button">Biro 接力</button>
             </div>
+          </div>
+        </details>
+
+        <details class="cast-manual-fold" style="margin-top:6px">
+          <summary>投屏诊断信息</summary>
+          <div class="cast-manual-body" style="font-size:12px;line-height:1.55;opacity:.85">
+            <div>本机局域网：${esc(getLanIp())}（探测网卡 ${Number(diag.interfaces_probed || lanIps.length)}）</div>
+            <div>当前路线：${esc(state.player.hls ? 'Hls.js MSE（AirPlay 时自动切原生）' : state.player.activeDecodeReason || '原生直解')}</div>
+            <div>AirPlay 状态：${wirelessNow ? `已连接 · ${state.player._airplayProxied ? '局域网代理' : '公网直连'}` : '未连接'}${airplayDevs.length ? ` · Bonjour 发现 ${airplayDevs.length} 台` : ''}</div>
+            <div>SSDP 诊断：${multicastBlocked ? '组播被系统/签名拦截 (EPERM)' : Array.isArray(diag.send_errors) && diag.send_errors.length ? esc(diag.send_errors[0]) : '正常（窗口 2800ms）'}</div>
+            <div>酒店电视兜底：若目标电视仅允许镜像，请下拉控制中心 → 屏幕镜像选择对应房间号。</div>
           </div>
         </details>
       </div>
@@ -17299,13 +17796,61 @@ async function openCastModal(item) {
       </div>
     `;
 
+    $('#castUseProxyChk', body)?.addEventListener('change', (e) => {
+      state.player._castPreferProxy = Boolean(e.currentTarget?.checked);
+    });
+
     $('#btnCastRescan', body)?.addEventListener('click', () => openCastModal(item));
+
+    $('#btnCastAirPlayDirect', body)?.addEventListener('click', async () => {
+      state.player._castPreferProxy = false;
+      const chk = $('#castUseProxyChk', body);
+      if (chk) chk.checked = false;
+      await switchVideoToAirPlaySource({ useProxy: false, fromUserAction: true, lanIp: getLanIp() });
+      closeCastModal();
+    });
+
+    $('#btnCastAirPlayProxy', body)?.addEventListener('click', async () => {
+      state.player._castPreferProxy = true;
+      const chk = $('#castUseProxyChk', body);
+      if (chk) chk.checked = true;
+      await switchVideoToAirPlaySource({ useProxy: true, fromUserAction: true, lanIp: getLanIp() });
+      closeCastModal();
+    });
 
     $('#btnCastNativeSystem', body)?.addEventListener('click', async () => {
       try {
         if (canAirPlay) {
-          videoEl.setAttribute('x-webkit-airplay', 'allow');
-          videoEl.webkitShowPlaybackTargetPicker();
+          const useProxy = Boolean($('#castUseProxyChk', body)?.checked);
+          state.player._castPreferProxy = useProxy;
+          const hasNativePicker = typeof window.__BIRO_NATIVE__?.openAirPlayPicker === 'function';
+          if (hasNativePicker) {
+            if (state.player.open && castCtx.stream_url) {
+              const sw = await switchVideoToAirPlaySource({
+                useProxy,
+                fromUserAction: true,
+                lanIp: getLanIp(),
+              });
+              if (!sw.ok && sw.error) {
+                showToast(sw.error, 3200);
+              }
+            }
+            window.__BIRO_NATIVE__.openAirPlayPicker();
+          } else if (videoEl && typeof videoEl.webkitShowPlaybackTargetPicker === 'function') {
+            // Safari Web requires synchronous user activation for webkitShowPlaybackTargetPicker().
+            // Open the picker synchronously first, while switching the stream to a TV-reachable URL concurrently;
+            // handleAirPlayWirelessChange also enforces the switch once target routing completes.
+            videoEl.setAttribute('x-webkit-airplay', 'allow');
+            videoEl.disableRemotePlayback = false;
+            if (state.player.open && castCtx.stream_url) {
+              switchVideoToAirPlaySource({
+                useProxy,
+                fromUserAction: true,
+                lanIp: getLanIp(),
+              }).catch(() => {});
+            }
+            videoEl.webkitShowPlaybackTargetPicker();
+          }
         } else if (canAndroidCast) {
           window.__BIRO_NATIVE__.openSystemCast();
         } else if (canRemote) {
@@ -18202,7 +18747,23 @@ function bindTheaterSidePanel() {
 // ==================== Bind Player & Global Controls ====================
 
 function handlePlaybackEnded() {
-    queueEpisodeProgress(playbackSession.adTimeline ? getActivePlaybackDuration() : getActivePlaybackTime(), getActivePlaybackDuration(), true);
+    const cur = getActivePlaybackTime();
+    const dur = getActivePlaybackDuration();
+    // Prevent premature AirPlay disconnects from triggering an infinite auto-next-episode loop.
+    if (isAirPlayWirelessActive() && (dur <= 0 || cur < Math.max(0, dur - 15))) {
+      const now = Date.now();
+      if (now - (state.player._airplayLastFailAt || 0) < 20000) {
+        state.player._airplayFailCount = (state.player._airplayFailCount || 0) + 1;
+      } else {
+        state.player._airplayFailCount = 1;
+      }
+      state.player._airplayLastFailAt = now;
+      clearPlaybackWatchdogs();
+      playerLoadingUi.ready(state.player.streamLoadId);
+      showToast('AirPlay 投屏连接中断，已停止自动连播；可在投屏中切换「代理中转」或使用屏幕镜像', 4200);
+      return;
+    }
+    queueEpisodeProgress(playbackSession.adTimeline ? dur : cur, dur, true);
     if (state.player.sleepMode === 'episode') {
       clearPlayerSleepTimer();
       showGestureToast('定时关闭：本集播放完毕已停止', 2400);
@@ -18238,8 +18799,38 @@ function bindPlayerControls() {
     syncPlayPauseIcons();
     stage.classList.remove('hud-hidden');
   });
+  const handleAirPlayWirelessChange = () => {
+    const wireless = Boolean(
+      videoEl.webkitCurrentPlaybackTargetIsWireless === true ||
+      videoEl.webkitPresentationMode === 'external-display'
+    );
+    state.player.airplayWireless = wireless;
+    if (wireless) {
+      webgl.setZeroCopyBypass(true);
+      if (webglCanvas) webglCanvas.style.opacity = '0';
+      clearPlaybackWatchdogs();
+      if (state.player.open) {
+        playerLoadingUi.ready(state.player.streamLoadId);
+        // If user connected AirPlay via iOS Control Center while on Hls.js MSE or 127.0.0.1 loopback proxy,
+        // automatically switch <video> to a TV-reachable URL so AirPlay plays video instead of blue-screen audio!
+        if (state.player.hls || isLoopbackOrRelativeMediaUrl(videoEl.currentSrc || videoEl.src)) {
+          switchVideoToAirPlaySource({
+            useProxy: Boolean(state.player._castPreferProxy),
+            fromUserAction: false,
+          }).catch(() => {});
+        }
+      }
+    } else {
+      webgl.setZeroCopyBypass(false);
+      syncEnhancementUi();
+    }
+  };
+  videoEl.addEventListener('webkitcurrentplaybacktargetiswirelesschanged', handleAirPlayWirelessChange);
+  videoEl.addEventListener('webkitpresentationmodechanged', handleAirPlayWirelessChange);
+
   videoEl.addEventListener('waiting', () => {
     if (!state.player.open || isWebCodecsActive() || isEmbeddedNativeActive() || videoEl.seeking || videoEl.paused) return;
+    if (isAirPlayWirelessActive()) return;
     if (!state.player._stallActive) state.player.stallCount = (state.player.stallCount || 0) + 1;
     state.player._stallActive = true;
     if (!currentPlayback(state.player.streamLoadId)) return;
@@ -18248,6 +18839,7 @@ function bindPlayerControls() {
   });
   videoEl.addEventListener('stalled', () => {
     if (!state.player.open || isWebCodecsActive() || isEmbeddedNativeActive() || videoEl.seeking || videoEl.paused) return;
+    if (isAirPlayWirelessActive()) return;
     if (!state.player._stallActive) state.player.stallCount = (state.player.stallCount || 0) + 1;
     state.player._stallActive = true;
     armPlaybackStallWatchdog();

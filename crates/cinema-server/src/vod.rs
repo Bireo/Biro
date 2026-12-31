@@ -936,8 +936,17 @@ pub(crate) fn vod_work_id(raw:&ParsedVodRaw)->String{
 /// Never use a query string containing a media extension as proof that an endpoint is media.
 fn direct_url_path_format(url:&reqwest::Url)->Option<&'static str>{
     let path=url.path();
-    if path.get(path.len().saturating_sub(5)..).is_some_and(|s|s.eq_ignore_ascii_case(".m3u8")){Some("hls")}
-    else if path.get(path.len().saturating_sub(4)..).is_some_and(|s|s.eq_ignore_ascii_case(".mp4")){Some("mp4")}else{None}
+    let lower_tail = |n: usize| path.get(path.len().saturating_sub(n)..).map(|s| s.to_ascii_lowercase());
+    if lower_tail(5).as_deref() == Some(".m3u8") {
+        Some("hls")
+    } else if matches!(
+        lower_tail(4).as_deref(),
+        Some(".mp4" | ".mkv" | ".flv")
+    ) || lower_tail(5).as_deref() == Some(".webm") {
+        Some("mp4")
+    } else {
+        None
+    }
 }
 pub(crate) fn direct_vod_url_format(raw:&str)->Option<&'static str>{
     direct_url_path_format(&parsed_vod_http_url(raw)?)
@@ -959,7 +968,15 @@ pub(crate) fn maccms_playback_candidate_format(group:&str,raw:&str)->Option<&'st
     let leaf=url.path().rsplit('/').next().unwrap_or("");
     if leaf.is_empty()||leaf.contains('.') {return None;}
     let marker=group.trim().to_ascii_lowercase();
-    if marker.ends_with("m3u8")||marker.ends_with("mp4")||marker=="hls"||marker.ends_with("_hls")||marker.ends_with("-hls"){
+    if marker.ends_with("m3u8")
+        || marker.ends_with("mp4")
+        || marker == "hls"
+        || marker.ends_with("_hls")
+        || marker.ends_with("-hls")
+        || marker.ends_with("4k")
+        || marker.contains("2160")
+        || marker == "uhd"
+    {
         Some("unknown")
     }else{None}
 }
@@ -1678,13 +1695,45 @@ pub fn dedup_and_merge(mut raw_items: Vec<ParsedVodRaw>) -> Vec<AggregatedVodIte
         }
     }
 
+    // Phase 2: Build a deterministic single-year index `(kind, norm_title) -> Some(canonical_dated_id)`
+    // so stations that omitted `vod_year` cleanly merge into the unambiguous dated work instead of
+    // fracturing into isolated single-line `:p<hash>` duplicate cards. When 2+ distinct years exist
+    // for the same `(kind, norm_title)` (e.g. remakes), value becomes `None` so they never collide.
+    let mut dated_unique: HashMap<(&str, String), Option<String>> = HashMap::new();
+    for raw in &raw_items {
+        if identity_year(raw.year.as_deref()).is_none() {
+            continue;
+        }
+        let norm = normalize_dedup_title(&raw.title);
+        if norm.is_empty() {
+            continue;
+        }
+        let wid = vod_work_id(raw);
+        dated_unique
+            .entry((raw.kind, norm))
+            .and_modify(|slot| {
+                if slot.as_deref() != Some(wid.as_str()) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(wid));
+    }
+
     let mut grouped: HashMap<String, AggregatedVodItem> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
 
     for raw in raw_items {
 
         let kind_bucket = raw.kind;
-        let stable_id=vod_work_id(&raw);
+        let stable_id = if identity_year(raw.year.as_deref()).is_none() {
+            let norm = normalize_dedup_title(&raw.title);
+            dated_unique
+                .get(&(raw.kind, norm))
+                .and_then(|v| v.clone())
+                .unwrap_or_else(|| vod_work_id(&raw))
+        } else {
+            vod_work_id(&raw)
+        };
         let key=stable_id.clone();
 
 
@@ -2328,6 +2377,72 @@ mod tests {
         assert_eq!(merged_multi.len(), 1);
         assert_eq!(merged_multi[0].card.kind, "series");
         assert_eq!(merged_multi[0].lines.len(), 6);
+    }
+
+    #[test]
+    fn dedup_and_merge_unifies_yearless_station_with_single_dated_work_without_merging_remakes() {
+        let mk_src = |id: &str, name: &str, prio: u8| VodSourceConfig {
+            id: id.into(),
+            name: name.into(),
+            api_url: format!("https://{name}.example/api.php/provide/vod/"),
+            enabled: true,
+            ad_free: true,
+            priority: prio,
+            last_latency_ms: Some(100),
+            status: "在线".into(),
+        };
+        let s1 = mk_src("vod:s1", "站一", 1);
+        let s2 = mk_src("vod:s2", "站二", 2);
+        let s3 = mk_src("vod:s3", "站三", 3);
+        let dated = serde_json::json!({
+            "vod_id": "10", "vod_name": "沙丘2", "vod_year": "2024", "type_name": "科幻片",
+            "vod_remarks": "4K", "vod_play_from": "ikm3u8",
+            "vod_play_url": "正片$https://cdn1.example/dune2.m3u8"
+        });
+        let yearless = serde_json::json!({
+            "vod_id": "20", "vod_name": "沙丘2", "vod_year": "", "type_name": "科幻片",
+            "vod_remarks": "4K", "vod_play_from": "mtm3u8",
+            "vod_play_url": "正片$https://cdn2.example/dune2.m3u8"
+        });
+        let mut raws = Vec::new();
+        raws.extend(parse_vod_entry_multi(&dated, &s1, true, Some(100)).unwrap());
+        raws.extend(parse_vod_entry_multi(&yearless, &s2, true, Some(110)).unwrap());
+        let merged = dedup_and_merge(raws);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].card.id, "vod:movie:沙丘2:y2024");
+        assert_eq!(merged[0].lines.len(), 2);
+
+        // Two distinct years (remakes) + a yearless item: never merge the two remakes or guess wrong year!
+        let remake_old = serde_json::json!({
+            "vod_id": "31", "vod_name": "沙丘", "vod_year": "1984", "type_name": "科幻片",
+            "vod_remarks": "HD", "vod_play_from": "ikm3u8",
+            "vod_play_url": "正片$https://cdn1.example/dune1984.m3u8"
+        });
+        let remake_new = serde_json::json!({
+            "vod_id": "32", "vod_name": "沙丘", "vod_year": "2021", "type_name": "科幻片",
+            "vod_remarks": "4K", "vod_play_from": "mtm3u8",
+            "vod_play_url": "正片$https://cdn2.example/dune2021.m3u8"
+        });
+        let remake_yearless = serde_json::json!({
+            "vod_id": "33", "vod_name": "沙丘", "vod_year": "", "type_name": "科幻片",
+            "vod_remarks": "HD", "vod_play_from": "hnm3u8",
+            "vod_play_url": "正片$https://cdn3.example/dune_unk.m3u8"
+        });
+        let mut raws2 = Vec::new();
+        raws2.extend(parse_vod_entry_multi(&remake_old, &s1, true, Some(100)).unwrap());
+        raws2.extend(parse_vod_entry_multi(&remake_new, &s2, true, Some(100)).unwrap());
+        raws2.extend(parse_vod_entry_multi(&remake_yearless, &s3, true, Some(100)).unwrap());
+        let merged2 = dedup_and_merge(raws2);
+        assert_eq!(merged2.len(), 3);
+    }
+
+    #[test]
+    fn maccms_format_accepts_mkv_webm_and_4k_groups() {
+        assert_eq!(maccms_playback_candidate_format("", "https://cdn.example/movie.mkv"), Some("mp4"));
+        assert_eq!(maccms_playback_candidate_format("", "https://cdn.example/movie.webm"), Some("mp4"));
+        assert_eq!(maccms_playback_candidate_format("vip4k", "https://cdn.example/stream/999"), Some("unknown"));
+        assert_eq!(maccms_playback_candidate_format("uhd", "https://cdn.example/stream/999"), Some("unknown"));
+        assert_eq!(maccms_playback_candidate_format("vip4k", "https://cdn.example/share/999"), None);
     }
 }
 

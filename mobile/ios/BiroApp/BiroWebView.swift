@@ -1,6 +1,52 @@
 import SwiftUI
 import UIKit
 import WebKit
+import AVKit
+import Network
+
+/// Lightweight Bonjour `_airplay._tcp` scanner using `Network.framework`.
+/// Unlike raw SSDP multicast (`239.255.255.250:1900`), Bonjour browsing declared in
+/// `NSBonjourServices` does NOT require the restricted `com.apple.developer.networking.multicast`
+/// entitlement, so it works even on sideloaded IPAs.
+private final class BiroBonjourAirPlayScanner {
+    static func scan(duration: TimeInterval = 1.2, completion: @escaping ([[String: String]]) -> Void) {
+        let queue = DispatchQueue(label: "io.biro.bonjour.airplay", qos: .userInitiated)
+        let params = NWParameters()
+        params.includePeerToPeer = true
+        let browser = NWBrowser(for: .bonjour(type: "_airplay._tcp", domain: nil), using: params)
+        var discovered: [String] = []
+        var finished = false
+        let finish: () -> Void = {
+            guard !finished else { return }
+            finished = true
+            browser.cancel()
+            let unique = Array(Set(discovered)).sorted()
+            let payload = unique.map { ["name": $0, "protocol": "airplay"] }
+            DispatchQueue.main.async {
+                completion(payload)
+            }
+        }
+        browser.browseResultsChangedHandler = { results, _ in
+            for result in results {
+                if case let .service(name: name, type: _, domain: _, interface: _) = result.endpoint {
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        discovered.append(trimmed)
+                    }
+                }
+            }
+        }
+        browser.stateUpdateHandler = { state in
+            if case .failed(_) = state {
+                finish()
+            }
+        }
+        browser.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + duration) {
+            finish()
+        }
+    }
+}
 
 enum BiroPageLoadStatus: Equatable {
     case loading, ready, recovering, failed
@@ -177,9 +223,21 @@ enum BiroWebViewFactory {
               cb(Array.isArray(lines) ? lines : null);
             }
           };
+          const pendingAirPlayScans = new Map();
+          let airplayScanSeq = 1;
+          window.__biroNativeAirPlayScanResolve = function(token, id, devices) {
+            if (token !== pageToken) return;
+            const cb = pendingAirPlayScans.get(id);
+            if (cb) {
+              pendingAirPlayScans.delete(id);
+              cb(Array.isArray(devices) ? devices : []);
+            }
+          };
           window.addEventListener('pagehide', () => {
             pendingOcr.forEach(cb => cb(null));
             pendingOcr.clear();
+            pendingAirPlayScans.forEach(cb => cb([]));
+            pendingAirPlayScans.clear();
           });
           window.__BIRO_NATIVE__ = {
             platform: '\(platformName)',
@@ -242,6 +300,32 @@ enum BiroWebViewFactory {
               try {
                 post({ type: 'stopPip' });
               } catch (e) {}
+            },
+            openAirPlayPicker: function() {
+              try {
+                post({ type: 'openAirPlayPicker' });
+                return true;
+              } catch (e) {
+                return false;
+              }
+            },
+            scanBonjourAirPlay: function() {
+              return new Promise(function(resolve) {
+                const id = airplayScanSeq++;
+                pendingAirPlayScans.set(id, resolve);
+                setTimeout(function() {
+                  if (pendingAirPlayScans.has(id)) {
+                    pendingAirPlayScans.delete(id);
+                    resolve([]);
+                  }
+                }, 2200);
+                try {
+                  post({ type: 'scanBonjourAirPlay', id: id });
+                } catch (e) {
+                  pendingAirPlayScans.delete(id);
+                  resolve([]);
+                }
+              });
             },
             ocrProbe: function(imageB64, crop) {
               if (pendingOcr.size) return Promise.resolve(null);
@@ -825,6 +909,44 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                     guard self.pipRequest == request else { return }
                     BiroNativePipManager.shared.stop(owner: request)
                 }
+            }
+        case "openAirPlayPicker":
+            DispatchQueue.main.async { [weak self, weak attached] in
+                guard let self = self, let attached = attached,
+                      self.isCurrent(attached, generation: messageGeneration),
+                      self.activePageToken == token,
+                      let hostView = attached.window else { return }
+                let picker = AVRoutePickerView(frame: CGRect(x: -100, y: -100, width: 1, height: 1))
+                picker.prioritizesVideoDevices = true
+                picker.isHidden = true
+                hostView.addSubview(picker)
+                for sub in picker.subviews {
+                    if let btn = sub as? UIButton {
+                        btn.sendActions(for: .touchUpInside)
+                        break
+                    }
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    picker.removeFromSuperview()
+                }
+            }
+        case "scanBonjourAirPlay":
+            guard let reqId = dict["id"] as? Int, reqId > 0 else { return }
+            BiroBonjourAirPlayScanner.scan(duration: 1.2) { [weak self, weak attached] devices in
+                let result: String
+                if let json = try? JSONSerialization.data(withJSONObject: devices),
+                   let text = String(data: json, encoding: .utf8) {
+                    result = text
+                } else {
+                    result = "[]"
+                }
+                guard let self = self, let attached = attached,
+                      self.isCurrent(attached, generation: messageGeneration),
+                      self.activePageToken == token, self.isBackend(attached.url) else { return }
+                attached.evaluateJavaScript(
+                    "window.__biroNativeAirPlayScanResolve && window.__biroNativeAirPlayScanResolve('\(token)', \(reqId), \(result));",
+                    completionHandler: nil
+                )
             }
         case "ocr":
             guard let reqId = dict["id"] as? Int, reqId > 0,

@@ -903,7 +903,7 @@ impl PremiumHubManager {
                 };
                 return (Vec::new(), "disabled", err);
             }
-            match tokio::time::timeout(Duration::from_millis(8500), self.search_pansou(kw)).await {
+            match tokio::time::timeout(Duration::from_millis(10500), self.search_pansou(kw)).await {
                 Ok(Ok(hits)) => {
                     let status = if hits.is_empty() { "empty" } else { "ok" };
                     (hits, status, None)
@@ -912,7 +912,7 @@ impl PremiumHubManager {
                 Err(_) => (
                     Vec::new(),
                     "timeout",
-                    Some("PanSou 盘搜响应超时（>8.5s）".to_string()),
+                    Some("PanSou 盘搜响应超时（>10.5s），正在后台继续检索".to_string()),
                 ),
             }
         };
@@ -962,6 +962,19 @@ impl PremiumHubManager {
         kind: &str,
         imdb_id: Option<&str>,
     ) -> (Vec<WebPlayableStream>, Vec<PanSouHit>, Vec<PremiumStreamItem>) {
+        self.resolve_premium_for_detail_with_budget(title, kind, imdb_id, 4200, 2400, 2800)
+            .await
+    }
+
+    pub async fn resolve_premium_for_detail_with_budget(
+        &self,
+        title: &str,
+        kind: &str,
+        imdb_id: Option<&str>,
+        pansou_timeout_ms: u64,
+        emby_timeout_ms: u64,
+        stremio_timeout_ms: u64,
+    ) -> (Vec<WebPlayableStream>, Vec<PanSouHit>, Vec<PremiumStreamItem>) {
         let (cfg,generation)=self.snapshot_with_generation();
         let has_emby = cfg.emby_servers.iter().any(|s| s.enabled && !s.base_url.trim().is_empty());
         let has_stremio = cfg.stremio_magnet.addons.iter().any(|a| a.enabled);
@@ -973,7 +986,12 @@ impl PremiumHubManager {
         let cache_key=format!("{}|{}|{}|{}|{}",generation,kind,imdb_id.unwrap_or(""),cfg.priority_policy,title.trim().to_ascii_lowercase());
         if let Ok(cache) = self.detail_premium_cache.read() {
             if let Some((ts, playable, pansou_top, magnets_top)) = cache.get(&cache_key) {
-                if ts.elapsed() < Duration::from_secs(300) {
+                let ttl = if playable.is_empty() && pansou_top.is_empty() && magnets_top.is_empty() {
+                    Duration::from_secs(45)
+                } else {
+                    Duration::from_secs(300)
+                };
+                if ts.elapsed() < ttl {
                     return (playable.clone(), pansou_top.clone(), magnets_top.clone());
                 }
             }
@@ -981,17 +999,18 @@ impl PremiumHubManager {
 
         let emby_fut = async {
             if !has_emby {
-                return Vec::new();
+                return (Vec::new(), true);
             }
-            tokio::time::timeout(Duration::from_millis(1600), self.search_emby_streams(title))
-                .await
-                .unwrap_or_default()
+            match tokio::time::timeout(Duration::from_millis(emby_timeout_ms), self.search_emby_streams(title)).await {
+                Ok(v) => (v, true),
+                Err(_) => (Vec::new(), false),
+            }
         };
         let stremio_fut = async {
             if !has_stremio {
-                return Vec::new();
+                return (Vec::new(), true);
             }
-            tokio::time::timeout(Duration::from_millis(1800), async {
+            match tokio::time::timeout(Duration::from_millis(stremio_timeout_ms), async {
                 let resolved_imdb = match imdb_id.filter(|s| s.starts_with("tt")) {
                     Some(id) => Some(id.to_string()),
                     None => self.resolve_imdb_id_for_title(title, kind).await,
@@ -1006,8 +1025,10 @@ impl PremiumHubManager {
                     Vec::new()
                 }
             })
-            .await
-            .unwrap_or_default()
+            .await {
+                Ok(v) => (v, true),
+                Err(_) => (Vec::new(), false),
+            }
         };
         let pansou_in_cooldown = self
             .pansou_cooldown_until
@@ -1016,34 +1037,43 @@ impl PremiumHubManager {
             .and_then(|g| *g)
             .is_some_and(|until| Instant::now() < until);
         let pansou_fut = async {
-            if !has_pansou || pansou_in_cooldown {
-                return Vec::new();
+            // Long-budget explicit hub fetches bypass short cooldowns so users can always retry immediately.
+            let skip_for_cooldown = pansou_in_cooldown && pansou_timeout_ms < 8000;
+            if !has_pansou || skip_for_cooldown {
+                return (Vec::new(), !has_pansou);
             }
-            match tokio::time::timeout(Duration::from_millis(2200), self.search_pansou(title)).await {
+            match tokio::time::timeout(Duration::from_millis(pansou_timeout_ms), self.search_pansou(title)).await {
                 Ok(Ok(hits)) => {
                     self.pansou_consecutive_fails
                         .store(0, std::sync::atomic::Ordering::Relaxed);
                     if let Ok(mut cd) = self.pansou_cooldown_until.write() {
                         *cd = None;
                     }
-                    hits
+                    (hits, true)
                 }
-                _ => {
+                Ok(Err(_)) => {
+                    // Only hard upstream errors increment the circuit breaker; short 25s cooldown after 4 errors.
                     let fails = self
                         .pansou_consecutive_fails
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                         + 1;
-                    if fails >= 2 {
+                    if fails >= 4 {
                         if let Ok(mut cd) = self.pansou_cooldown_until.write() {
-                            *cd = Some(Instant::now() + Duration::from_secs(120));
+                            *cd = Some(Instant::now() + Duration::from_secs(25));
                         }
                     }
-                    Vec::new()
+                    (Vec::new(), false)
+                }
+                Err(_) => {
+                    // Soft timeout: do NOT trip global cooldown and do NOT cache empty result!
+                    (Vec::new(), false)
                 }
             }
         };
 
-        let (emby_items, stremio_items, pansou_hits) = tokio::join!(emby_fut, stremio_fut, pansou_fut);
+        let ((emby_items, emby_done), (stremio_items, stremio_done), (pansou_hits, pansou_done)) =
+            tokio::join!(emby_fut, stremio_fut, pansou_fut);
+        let all_channels_completed = emby_done && stremio_done && pansou_done;
         if self.config_generation.load(std::sync::atomic::Ordering::Acquire)!=generation{return (Vec::new(),Vec::new(),Vec::new());}
 
         let mut combined: Vec<PremiumStreamItem> = Vec::new();
@@ -1120,9 +1150,8 @@ impl PremiumHubManager {
             });
         }
 
-        // Only inject `biro-hub://magnet` entries into the player line dropdown when rqbit is actually
-        // enabled AND reachable/available (prevents unplayable magnet lines from failing on click!).
-        // Still return `magnets_top` in `magnet_hits` for the detail-page drawer.
+        // Surface magnet candidates on the detail page too so 4K Stremio magnets never vanish
+        // silently; label them clearly when local rqbit isn't enabled/running yet.
         let magnets_top: Vec<PremiumStreamItem> = magnets.into_iter().take(8).collect();
         let rqbit_base = cfg.stremio_magnet.rqbit_url.trim().trim_end_matches('/');
         let rqbit_ready_for_player = cfg.stremio_magnet.rqbit_enabled
@@ -1137,36 +1166,43 @@ impl PremiumHubManager {
                         .await
                         .map(|r| r.status().is_success())
                         .unwrap_or(false)));
-        if rqbit_ready_for_player {
-            for (idx, m) in magnets_top.iter().take(4).enumerate() {
-                if let Some(mag) = &m.magnet {
-                    let addon_name = m.label.split('·').next().unwrap_or("Stremio").trim();
-                    let lazy_url = format!("biro-hub://magnet?magnet={}", urlencoding_simple(mag));
-                    playable.push(WebPlayableStream {
-                        id: format!("hub:magnet:{idx}"),
-                        label: format!("✦ 磁力 #{} · {} · {addon_name}", idx + 1, m.quality),
-                        quality: m.quality.clone(),
-                        url: lazy_url,
-                        format: "mp4".into(),
-                        specs: vec![m.quality.clone(), "磁力流".into(), "无水印".into()],
-                        bitrate_label: "P2P 原盘".into(),
-                        source_kind: "magnet".into(),
-                        note: "自动唤醒本机 rqbit 引擎边下边播，停播自动清理".into(),
-                    });
-                }
+        for (idx, m) in magnets_top.iter().take(4).enumerate() {
+            if let Some(mag) = &m.magnet {
+                let addon_name = m.label.split('·').next().unwrap_or("Stremio").trim();
+                let lazy_url = format!("biro-hub://magnet?magnet={}", urlencoding_simple(mag));
+                let suffix = if rqbit_ready_for_player { "" } else { " (需开启 rqbit)" };
+                playable.push(WebPlayableStream {
+                    id: format!("hub:magnet:{idx}"),
+                    label: format!("✦ 磁力 #{} · {} · {addon_name}{suffix}", idx + 1, m.quality),
+                    quality: m.quality.clone(),
+                    url: lazy_url,
+                    format: "mp4".into(),
+                    specs: vec![m.quality.clone(), "磁力流".into(), "无水印".into()],
+                    bitrate_label: "P2P 原盘".into(),
+                    source_kind: "magnet".into(),
+                    note: if rqbit_ready_for_player {
+                        "自动唤醒本机 rqbit 引擎边下边播，停播自动清理".into()
+                    } else {
+                        "请先在「我的 → 扩展源与磁力」开启本机 rqbit 或复制磁力链接".into()
+                    },
+                });
             }
         }
 
         let Ok(_current_config)=self.config.read()else{return (Vec::new(),Vec::new(),Vec::new());};
         if self.config_generation.load(std::sync::atomic::Ordering::Acquire)!=generation{return (Vec::new(),Vec::new(),Vec::new());}
-        if let Ok(mut cache) = self.detail_premium_cache.write() {
-            if cache.len() > 160 {
-                cache.clear();
+        // Never poison detail_premium_cache with incomplete timeout/error empty snapshots!
+        let has_any = !playable.is_empty() || !pansou_top.is_empty() || !magnets_top.is_empty();
+        if has_any || all_channels_completed {
+            if let Ok(mut cache) = self.detail_premium_cache.write() {
+                if cache.len() > 160 {
+                    cache.clear();
+                }
+                cache.insert(
+                    cache_key,
+                    (Instant::now(), playable.clone(), pansou_top.clone(), magnets_top.clone()),
+                );
             }
-            cache.insert(
-                cache_key,
-                (Instant::now(), playable.clone(), pansou_top.clone(), magnets_top.clone()),
-            );
         }
 
         (playable, pansou_top, magnets_top)

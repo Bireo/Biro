@@ -44,15 +44,7 @@ impl PremiumHubManager {
                     .await
             }
             "openlist" => {
-                if drive.endpoint_url.trim().is_empty() {
-                    return Err("请先配置 OpenList / AList 服务地址".to_string());
-                }
-                Ok(json!({
-                    "ok": true,
-                    "provider": "openlist",
-                    "stream_url": share_url,
-                    "note": "OpenList 直链就绪"
-                }))
+                self.resolve_openlist_direct(&drive, share_url, title).await
             }
             _ => Err(format!(
                 "{} 分享链接已匹配；当前自动免囤片直链原生支持 夸克 / UC / 阿里云盘 / 百度网盘 / 123云盘，其他网盘可一键复制或通过 OpenList 挂载直连",
@@ -73,6 +65,121 @@ impl PremiumHubManager {
             }
         }
         res
+    }
+
+    async fn resolve_openlist_direct(
+        &self,
+        drive: &CloudDriveAccount,
+        share_url: &str,
+        title: &str,
+    ) -> Result<Value, String> {
+        let base = drive.endpoint_url.trim().trim_end_matches('/');
+        if base.is_empty() {
+            return Err("请先配置 OpenList / AList 服务地址".to_string());
+        }
+        let trimmed = share_url.trim();
+        let token = drive.credential.trim();
+
+        // Extract an OpenList filesystem path if caller passed `/path/...` or `<endpoint>/d/<path>` / `<endpoint>/<path>`.
+        let fs_path: Option<String> = if trimmed.starts_with('/') {
+            Some(trimmed.to_string())
+        } else if let (Ok(ep_url), Ok(sh_url)) = (reqwest::Url::parse(base), reqwest::Url::parse(trimmed)) {
+            if ep_url.origin() == sh_url.origin() {
+                let raw_path = sh_url.path();
+                let stripped = raw_path
+                    .strip_prefix("/d/")
+                    .or_else(|| raw_path.strip_prefix("/p/"))
+                    .map(|p| format!("/{p}"))
+                    .unwrap_or_else(|| raw_path.to_string());
+                Some(stripped)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(path) = fs_path {
+            let mut req = self
+                .http
+                .post(format!("{base}/api/fs/get"))
+                .timeout(Duration::from_secs(8))
+                .json(&json!({ "path": path, "password": "" }));
+            if !token.is_empty() {
+                req = req.header("Authorization", token);
+            }
+            if let Ok(resp) = req.send().await {
+                if let Ok(v) = resp.json::<Value>().await {
+                    if v.get("code").and_then(|c| c.as_i64()) == Some(200) {
+                        if let Some(data) = v.get("data") {
+                            let raw_url = data
+                                .get("raw_url")
+                                .and_then(|s| s.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            if let Some(direct) = raw_url {
+                                let fname = data
+                                    .get("name")
+                                    .and_then(|s| s.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(title)
+                                    .to_string();
+                                let mut hdrs = serde_json::Map::new();
+                                if let Some(hobj) = data.get("header").and_then(|h| h.as_object()) {
+                                    for (k, hv) in hobj {
+                                        if let Some(s) = hv.as_str() {
+                                            hdrs.insert(k.clone(), json!(s));
+                                        }
+                                    }
+                                } else if let Some(hstr) = data.get("header").and_then(|h| h.as_str()) {
+                                    if let Ok(parsed_h) = serde_json::from_str::<serde_json::Map<String, Value>>(hstr) {
+                                        for (k, hv) in parsed_h {
+                                            if let Some(s) = hv.as_str() {
+                                                hdrs.insert(k, json!(s));
+                                            }
+                                        }
+                                    }
+                                }
+                                let (is_mkv, is_dv, _, is_ddp_or_mkv, browser_compat) = analyze_media_compat(&fname);
+                                return Ok(json!({
+                                    "ok": true,
+                                    "provider": "openlist",
+                                    "file_name": fname,
+                                    "stream_url": direct,
+                                    "raw_download_url": direct,
+                                    "is_hls": direct.to_ascii_lowercase().contains(".m3u8"),
+                                    "is_mkv": is_mkv,
+                                    "is_dolby_vision": is_dv,
+                                    "browser_compat": browser_compat,
+                                    "needs_remux": !browser_compat,
+                                    "needs_native_audio": !browser_compat && is_ddp_or_mkv,
+                                    "headers": Value::Object(hdrs),
+                                    "note": "OpenList 直链就绪"
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let mut hdrs = serde_json::Map::new();
+            if !token.is_empty() && crate::media_security::same_http_origin(base, trimmed) {
+                hdrs.insert("Authorization".into(), json!(token));
+            }
+            return Ok(json!({
+                "ok": true,
+                "provider": "openlist",
+                "file_name": title,
+                "stream_url": trimmed,
+                "raw_download_url": trimmed,
+                "is_hls": trimmed.to_ascii_lowercase().contains(".m3u8"),
+                "headers": Value::Object(hdrs),
+                "note": "OpenList 直链就绪"
+            }));
+        }
+        Err("OpenList 无法解析该路径或分享链接，请确认 OpenList 地址、路径与 Token 正确".to_string())
     }
 
     async fn resolve_aliyun_temp_transfer(
@@ -1087,9 +1194,9 @@ impl PremiumHubManager {
                     .unwrap_or_else(|| title.to_string());
                 (pdir, ov_fid.trim().to_string(), fresh_token, resolved_name, dir_items.len().max(1))
             } else {
-                // Recursively inspect root + up to 3 subfolder levels with a hard 5.5s scan budget so giant mega-shares never stall playback!
+                // Recursively inspect root + up to 3 subfolder levels with a bounded 3.8s scan budget so giant mega-shares never stall playback!
                 let scan_started = Instant::now();
-                let scan_budget = Duration::from_millis(5500);
+                let scan_budget = Duration::from_millis(3800);
                 let mut videos: Vec<(String, Value)> = Vec::new();
                 let mut dirs_l1: Vec<(String, String)> = Vec::new();
                 let root_items = self
@@ -1242,7 +1349,7 @@ impl PremiumHubManager {
             .header("Cookie", &drive.credential)
             .header("Origin", origin)
             .header("Referer", &referer)
-            .timeout(Duration::from_secs(4))
+            .timeout(Duration::from_millis(2000))
             .send()
             .await
         {
@@ -1279,7 +1386,8 @@ impl PremiumHubManager {
                                 let cred = drive.credential.clone();
                                 let orig = origin.to_string();
                                 let refr = referer.clone();
-                                let handle = tokio::spawn(async move {
+                                // Non-blocking background prune so playback startup is never stalled by old-file cleanup.
+                                tokio::spawn(async move {
                                     let _ = http_cl
                                         .post(&del_url)
                                         .header("Cookie", &cred)
@@ -1294,7 +1402,6 @@ impl PremiumHubManager {
                                         .send()
                                         .await;
                                 });
-                                let _ = tokio::time::timeout(Duration::from_millis(1800), handle).await;
                             }
                         }
                     }

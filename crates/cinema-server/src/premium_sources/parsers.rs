@@ -829,59 +829,166 @@ pub fn clean_pansou_title(raw: &str) -> String {
     }
 }
 
+pub fn normalize_pansou_provider(raw: &str, url: &str) -> String {
+    let p = raw.trim().to_ascii_lowercase();
+    let mapped = match p.as_str() {
+        "quark" | "quarkpan" | "夸克" | "夸克网盘" => "quark",
+        "uc" | "ucpan" | "uc网盘" => "uc",
+        "baidu" | "baidupan" | "bd" | "百度" | "百度网盘" => "baidu",
+        "aliyun" | "alipan" | "ali" | "阿里" | "阿里云盘" => "aliyun",
+        "123" | "123pan" | "123云盘" => "123",
+        "115" | "115pan" | "115网盘" => "115",
+        "tianyi" | "189" | "cloud189" | "天翼" | "天翼云盘" => "tianyi",
+        "xunlei" | "xl" | "迅雷" | "迅雷云盘" => "xunlei",
+        "mobile" | "139" | "cmcc" | "移动" | "移动云盘" => "mobile",
+        "pikpak" => "pikpak",
+        "openlist" | "alist" => "openlist",
+        _ => "",
+    };
+    if !mapped.is_empty() {
+        return mapped.to_string();
+    }
+    let u = url.to_ascii_lowercase();
+    if u.contains("pan.quark.cn") {
+        "quark".into()
+    } else if u.contains("drive.uc.cn") {
+        "uc".into()
+    } else if u.contains("pan.baidu.com") {
+        "baidu".into()
+    } else if u.contains("alipan.com") || u.contains("aliyundrive.com") {
+        "aliyun".into()
+    } else if u.contains("123pan.com") || u.contains("123pan.cn") || u.contains("123684.com") || u.contains("123865.com") || u.contains("123912.com") {
+        "123".into()
+    } else if u.contains("115.com") || u.contains("115cdn.com") || u.contains("anxia.com") {
+        "115".into()
+    } else if u.contains("cloud.189.cn") {
+        "tianyi".into()
+    } else if u.contains("pan.xunlei.com") {
+        "xunlei".into()
+    } else if u.contains("caiyun.139.com") {
+        "mobile".into()
+    } else if u.contains("mypikpak.com") {
+        "pikpak".into()
+    } else if !p.is_empty() {
+        p
+    } else {
+        "quark".into()
+    }
+}
+
+pub fn cloud_drive_redirect_domains(provider: &str) -> Vec<String> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "quark" => vec!["quark.cn".into()],
+        "uc" => vec!["uc.cn".into(), "quark.cn".into()],
+        "baidu" => vec!["baidu.com".into(), "baidupcs.com".into()],
+        "aliyun" => vec!["alipan.com".into(), "aliyundrive.net".into(), "aliyundrive.com".into(), "aliyuncs.com".into()],
+        "123" => vec!["123pan.com".into(), "123pan.cn".into(), "123684.com".into(), "123865.com".into(), "123912.com".into()],
+        _ => Vec::new(),
+    }
+}
+
 pub fn parse_pansou_response(body: &Value, enabled_drives: &HashSet<String>) -> Vec<PanSouHit> {
     let mut hits = Vec::new();
     let mut seen_urls = HashSet::new();
 
-    // Standard PanSou format: `{ "data": { "merged_by_type": { "quark": [...], "115": [...], ... } } }`
+    let mut push_item = |raw_prov: &str, item: &Value, fallback_note: &str| {
+        let url = item
+            .get("url")
+            .or_else(|| item.get("link"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if url.is_empty() || !seen_urls.insert(url.to_string()) {
+            return;
+        }
+        let provider = normalize_pansou_provider(raw_prov, url);
+        let note = item
+            .get("note")
+            .or_else(|| item.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_note);
+        let clean_title = clean_pansou_title(note);
+        let passcode = item
+            .get("password")
+            .or_else(|| item.get("pwd"))
+            .or_else(|| item.get("code"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let (q_tag, q_score) = classify_quality_tag(note);
+        let direct = is_provider_direct_ready(&provider, enabled_drives);
+        hits.push(PanSouHit {
+            provider: provider.clone(),
+            title: clean_title,
+            share_url: url.to_string(),
+            passcode: passcode.to_string(),
+            quality_tag: q_tag.to_string(),
+            quality_score: q_score + if direct { 30 } else { 0 },
+            source_note: item
+                .get("source")
+                .or_else(|| item.get("channel"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("PanSou")
+                .to_string(),
+            can_direct_play: direct,
+            verified_alive: provider == "openlist",
+        });
+    };
+
+    // Format 1: Standard PanSou `{ "data": { "merged_by_type": { "quark": [...], ... } } }` or root `merged_by_type`
+    let mut found_any = false;
     if let Some(map) = body
         .pointer("/data/merged_by_type")
+        .or_else(|| body.get("merged_by_type"))
         .and_then(|v| v.as_object())
     {
         for (prov, arr_val) in map {
-            let provider = prov.to_ascii_lowercase();
             let Some(arr) = arr_val.as_array() else {
                 continue;
             };
             for item in arr {
-                let url = item
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                if url.is_empty() || !seen_urls.insert(url.to_string()) {
-                    continue;
-                }
-                let note = item
-                    .get("note")
-                    .or_else(|| item.get("title"))
+                push_item(prov, item, "4K 公开分享");
+                found_any = true;
+            }
+        }
+    }
+
+    // Format 2: Raw PanSou `{ "data": { "results": [ { "title": ..., "links": [ { "type": "quark", "url": ..., "password": ... } ] } ] } }`
+    // or flat item list under `/data/results` or `/results`
+    if !found_any {
+        if let Some(arr) = body
+            .pointer("/data/results")
+            .or_else(|| body.get("results"))
+            .and_then(|v| v.as_array())
+        {
+            for entry in arr {
+                let entry_title = entry
+                    .get("title")
+                    .or_else(|| entry.get("note"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("4K 公开分享")
                     .trim();
-                let clean_title = clean_pansou_title(note);
-                let passcode = item
-                    .get("password")
-                    .or_else(|| item.get("pwd"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                let (q_tag, q_score) = classify_quality_tag(note);
-                let direct = is_provider_direct_ready(&provider, enabled_drives);
-                hits.push(PanSouHit {
-                    provider: provider.clone(),
-                    title: clean_title,
-                    share_url: url.to_string(),
-                    passcode: passcode.to_string(),
-                    quality_tag: q_tag.to_string(),
-                    quality_score: q_score + if direct { 30 } else { 0 },
-                    source_note: item
-                        .get("source")
+                if let Some(links) = entry.get("links").and_then(|v| v.as_array()) {
+                    for link in links {
+                        let raw_prov = link
+                            .get("type")
+                            .or_else(|| link.get("cloud_type"))
+                            .or_else(|| link.get("provider"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        push_item(raw_prov, link, entry_title);
+                    }
+                } else {
+                    let raw_prov = entry
+                        .get("type")
+                        .or_else(|| entry.get("cloud_type"))
+                        .or_else(|| entry.get("provider"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("PanSou")
-                        .to_string(),
-                    can_direct_play: direct,
-                    verified_alive: provider == "openlist",
-                });
+                        .unwrap_or("");
+                    push_item(raw_prov, entry, entry_title);
+                }
             }
         }
     }

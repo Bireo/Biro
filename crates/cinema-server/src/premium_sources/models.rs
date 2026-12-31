@@ -31,6 +31,9 @@ pub struct PanSouHubConfig {
     /// Optional backup PanSou node URLs for automatic failover when primary is slow/throttled.
     #[serde(default)]
     pub backup_api_urls: Vec<String>,
+    /// Optional Bearer API token for PanSou instances with `AUTH_ENABLED=true`.
+    #[serde(default)]
+    pub api_token: String,
     #[serde(default = "default_true")]
     pub auto_clean_temp: bool,
     #[serde(default = "default_temp_dir_name")]
@@ -45,6 +48,7 @@ impl Default for PanSouHubConfig {
             enabled: false,
             api_url: String::new(),
             backup_api_urls: Vec::new(),
+            api_token: String::new(),
             auto_clean_temp: true,
             temp_folder_name: default_temp_dir_name(),
             drives: Vec::new(),

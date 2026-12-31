@@ -242,8 +242,17 @@ impl PremiumHubManager {
         for item in items{
             let Some(issuer)=item.provider.as_ref()else{continue;};
             if item.channel!="stremio"||!item.playable_immediately||item.url.len()>8192
-                ||!crate::media_security::safe_http_url(&item.url,false)
                 ||!cfg.stremio_magnet.addons.iter().any(|a|a.enabled&&a.id==*issuer){continue;}
+            let same_configured_origin = cfg
+                .stremio_magnet
+                .addons
+                .iter()
+                .any(|a| a.enabled && a.id == *issuer && crate::media_security::same_http_origin(&item.url, &a.manifest_url))
+                || (!cfg.stremio_magnet.mediaflow_proxy_url.trim().is_empty()
+                    && crate::media_security::same_http_origin(&item.url, &cfg.stremio_magnet.mediaflow_proxy_url));
+            if !crate::media_security::safe_http_url(&item.url, same_configured_origin) {
+                continue;
+            }
             if grants.len()>=2048&&!grants.contains_key(&item.url){
                 if let Some(old)=grants.iter().min_by_key(|(_,v)|v.observed).map(|(k,_)|k.clone()){grants.remove(&old);}
             }
@@ -306,10 +315,13 @@ impl PremiumHubManager {
                 "enabled": cfg.pansou.enabled,
                 "api_url": cfg.pansou.api_url,
                 "backup_api_urls": cfg.pansou.backup_api_urls,
+                "has_api_token": !cfg.pansou.api_token.trim().is_empty(),
+                "api_token_masked": mask_secret(&cfg.pansou.api_token),
                 "auto_clean_temp": cfg.pansou.auto_clean_temp,
                 "temp_folder_name": cfg.pansou.temp_folder_name,
                 "drives": drives,
                 "pending_temp_count": temp_count,
+                "active_temp_count": temp_count,
             },
             "stremio_magnet": {
                 "addons": cfg.stremio_magnet.addons,
@@ -400,6 +412,18 @@ impl PremiumHubManager {
         auto_clean_temp: bool,
         temp_folder_name: Option<String>,
     ) -> Result<HubConfig, String> {
+        self.save_pansou_settings_with_token(enabled, api_url, auto_clean_temp, temp_folder_name, None, false)
+    }
+
+    pub fn save_pansou_settings_with_token(
+        &self,
+        enabled: bool,
+        api_url: String,
+        auto_clean_temp: bool,
+        temp_folder_name: Option<String>,
+        api_token: Option<String>,
+        clear_api_token: bool,
+    ) -> Result<HubConfig, String> {
         let mut guard = self.config.write().map_err(|_| "hub lock poisoned".to_string())?;
         guard.pansou.enabled = enabled;
         let parsed_urls = parse_pansou_node_urls(&api_url);
@@ -409,6 +433,14 @@ impl PremiumHubManager {
         } else {
             guard.pansou.api_url = api_url.trim().trim_end_matches('/').to_string();
             guard.pansou.backup_api_urls.clear();
+        }
+        if clear_api_token {
+            guard.pansou.api_token.clear();
+        } else if let Some(tok) = api_token {
+            let clean_tok = tok.trim();
+            if !clean_tok.is_empty() {
+                guard.pansou.api_token = clean_tok.to_string();
+            }
         }
         guard.pansou.auto_clean_temp = auto_clean_temp;
         if let Some(folder) = temp_folder_name {

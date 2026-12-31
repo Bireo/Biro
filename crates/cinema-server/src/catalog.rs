@@ -1893,6 +1893,8 @@ impl LiveCatalogCache {
         }
 
         let mut matched_lines = Vec::new();
+        let mut inferred_year: Option<String> = agg.card.year.clone();
+        let mut dated_candidates_for_yearless: Vec<(Option<String>, Option<String>, vod::VodLineEpisodes)> = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(budget_ms);
         use futures_util::StreamExt;
         let target_norm = vod::normalize_dedup_title(&agg.card.title);
@@ -1902,11 +1904,16 @@ impl LiveCatalogCache {
                 // Match exact canonical work ID, or allow safe no-year merge when a station
                 // omitted `vod_year` on the exact same normalized title and media kind.
                 let exact_match = vod::vod_work_id(&item) == exact_id;
-                let safe_noyear_match = !exact_match
-                    && item.year.is_none()
-                    && item.kind == agg.card.kind
+                let same_norm_kind = item.kind == agg.card.kind
                     && !target_norm.is_empty()
                     && vod::normalize_dedup_title(&item.title) == target_norm;
+                let safe_noyear_match = !exact_match && item.year.is_none() && same_norm_kind;
+                // When the base card itself came from a yearless station (`:p<hash>`), collect
+                // exact-title dated matches so we can unify on the consensus/latest year without mixing remakes.
+                if !exact_match && !safe_noyear_match && agg.card.year.is_none() && same_norm_kind {
+                    dated_candidates_for_yearless.push((item.year.clone(), item.poster_url.clone(), item.line));
+                    continue;
+                }
                 if exact_match || safe_noyear_match {
                     if let Some(pic) = item.poster_url.clone() {
                         match agg.card.poster_url.clone() {
@@ -1938,6 +1945,40 @@ impl LiveCatalogCache {
             if agg.lines.len() + matched_lines.len() >= early_stop_lines {
                 break;
             }
+        }
+        if agg.card.year.is_none() && !dated_candidates_for_yearless.is_empty() {
+            // Pick the single year with the most station consensus (tie-break by newest year)
+            // so a yearless `:p<hash>` card can aggregate multi-station lines without mixing remakes.
+            let mut year_counts: HashMap<String, usize> = HashMap::new();
+            for (yr_opt, _, _) in &dated_candidates_for_yearless {
+                if let Some(y) = yr_opt {
+                    *year_counts.entry(y.clone()).or_insert(0) += 1;
+                }
+            }
+            if let Some((best_year, _)) = year_counts
+                .into_iter()
+                .max_by(|(ya, ca), (yb, cb)| ca.cmp(cb).then_with(|| ya.cmp(yb)))
+            {
+                inferred_year = Some(best_year.clone());
+                for (yr_opt, pic_opt, line) in dated_candidates_for_yearless {
+                    if yr_opt.as_deref() == Some(best_year.as_str()) {
+                        if let Some(pic) = pic_opt {
+                            if agg.card.poster_url.is_none() {
+                                agg.card.poster_url = Some(pic.clone());
+                                if agg.card.backdrop_url.is_none() {
+                                    agg.card.backdrop_url = Some(pic);
+                                }
+                            } else if !agg.poster_fallbacks.contains(&pic) {
+                                agg.poster_fallbacks.push(pic);
+                            }
+                        }
+                        matched_lines.push(line);
+                    }
+                }
+            }
+        }
+        if agg.card.year.is_none() && inferred_year.is_some() {
+            agg.card.year = inferred_year;
         }
 
         let health_snap = self.playback_source_health.read().await.clone();
@@ -1993,7 +2034,7 @@ impl LiveCatalogCache {
                 .await;
             if enriched.lines.is_empty() {
                 enriched = self
-                    .enrich_agg_across_all_sources(id,enriched,4200,16,true,true,generation)
+                    .enrich_agg_across_all_sources(id,enriched,4200,16,false,true,generation)
                     .await;
             }
             if self.item_index.read().await.generation!=generation{return None;}
@@ -2051,7 +2092,7 @@ impl LiveCatalogCache {
                     .await;
                 if agg.lines.is_empty() {
                     agg = self
-                        .enrich_agg_across_all_sources(id,agg,3600,24,true,true,generation)
+                        .enrich_agg_across_all_sources(id,agg,3600,24,false,true,generation)
                         .await;
                 }
             } else {

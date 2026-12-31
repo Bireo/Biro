@@ -10,12 +10,13 @@ use axum::{Json, Router};
 use core_domain::{PlatformOs, StreamCandidate};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 pub const HANDOFF_BEACON_PORT: u16 = 45888;
 
@@ -115,21 +116,44 @@ struct HandoffServerState {
     inbox: Arc<Mutex<VecDeque<QueuedHandoff>>>,
 }
 
-/// Running LAN Handoff HTTP receiver accepting incoming handoffs from phone/tablet peers.
+/// Running LAN Handoff HTTP receiver accepting incoming handoffs from phone/tablet peers,
+/// paired with a UDP discovery beacon responder on `HANDOFF_BEACON_PORT`.
 pub struct LanHandoffServer {
     addr: SocketAddr,
+    beacon_port: Option<u16>,
     inbox: Arc<Mutex<VecDeque<QueuedHandoff>>>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+}
+
+fn bind_handoff_beacon_udp(port: u16) -> Option<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    let _ = sock.set_reuse_address(true);
+    #[cfg(unix)]
+    let _ = sock.set_reuse_port(true);
+    sock.set_nonblocking(true).ok()?;
+    sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())
+        .ok()?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_sock).ok()
 }
 
 impl LanHandoffServer {
     pub async fn start(
         bind_addr: SocketAddr,
+        info: LanPeerAnnouncement,
+    ) -> Result<Self, CastError> {
+        Self::start_with_beacon_port(bind_addr, info, HANDOFF_BEACON_PORT).await
+    }
+
+    pub async fn start_with_beacon_port(
+        bind_addr: SocketAddr,
         mut info: LanPeerAnnouncement,
+        requested_beacon_port: u16,
     ) -> Result<Self, CastError> {
         let listener = TcpListener::bind(bind_addr).await?;
         let addr = listener.local_addr()?;
         info.http_port = addr.port();
+        let beacon_info = info.clone();
         let inbox = Arc::new(Mutex::new(VecDeque::new()));
         let state = HandoffServerState {
             info,
@@ -142,24 +166,58 @@ impl LanHandoffServer {
             .layer(DefaultBodyLimit::max(64 * 1024))
             .with_state(state);
 
-        let (tx, rx) = oneshot::channel::<()>();
+        let (shutdown_tx, mut http_rx) = watch::channel(false);
         tokio::spawn(async move {
             let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(async move {
-                    let _ = rx.await;
+                    let _ = http_rx.wait_for(|&stopped| stopped).await;
                 })
                 .await;
         });
 
+        // Start UDP peer-discovery beacon responder so other Biro clients on the LAN can find this host.
+        let mut bound_beacon_port = None;
+        if let Some(udp) = bind_handoff_beacon_udp(requested_beacon_port) {
+            bound_beacon_port = udp.local_addr().ok().map(|a| a.port());
+            let mut beacon_rx = shutdown_tx.subscribe();
+            let payload_bytes = serde_json::to_vec(&beacon_info).unwrap_or_default();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                loop {
+                    tokio::select! {
+                        _ = async {
+                            while !*beacon_rx.borrow_and_update() {
+                                if beacon_rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                        } => break,
+                        res = udp.recv_from(&mut buf) => {
+                            let Ok((n, src)) = res else { continue; };
+                            if !local_ip(src.ip()) { continue; }
+                            if buf[..n].starts_with(b"CINEMA_PEER_DISCOVER_V1") && !payload_bytes.is_empty() {
+                                let _ = udp.send_to(&payload_bytes, src).await;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         Ok(Self {
             addr,
+            beacon_port: bound_beacon_port,
             inbox,
-            shutdown_tx: Some(tx),
+            shutdown_tx: Some(shutdown_tx),
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub fn beacon_port(&self) -> Option<u16> {
+        self.beacon_port
     }
 
     pub fn pop_incoming(&self) -> Option<HandoffPayload> {
@@ -188,7 +246,7 @@ impl LanHandoffServer {
 impl Drop for LanHandoffServer {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
     }
 }
@@ -239,12 +297,37 @@ pub async fn send_lan_handoff(endpoint: &str, payload: &HandoffPayload) -> Resul
 
 /// Broadcasts a lightweight LAN discovery probe and collects responding Personal Cinema peers.
 pub async fn discover_lan_peers(timeout: Duration) -> Result<Vec<CastTarget>, CastError> {
+    discover_lan_peers_on_port(timeout, HANDOFF_BEACON_PORT, false).await
+}
+
+/// Broadcasts a peer discovery probe on a specific UDP port (optionally including loopback for tests).
+pub async fn discover_lan_peers_on_port(
+    timeout: Duration,
+    beacon_port: u16,
+    include_loopback: bool,
+) -> Result<Vec<CastTarget>, CastError> {
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
     sock.set_broadcast(true)?;
     let probe = b"CINEMA_PEER_DISCOVER_V1";
     let _ = sock
-        .send_to(probe, SocketAddrV4::new(Ipv4Addr::BROADCAST, HANDOFF_BEACON_PORT))
+        .send_to(probe, SocketAddrV4::new(Ipv4Addr::BROADCAST, beacon_port))
         .await;
+    if include_loopback {
+        let _ = sock
+            .send_to(probe, SocketAddrV4::new(Ipv4Addr::LOCALHOST, beacon_port))
+            .await;
+    } else {
+        // Also send subnet directed broadcasts on each physical LAN IPv4 interface (helps multi-NIC hosts).
+        for iface in crate::list_physical_lan_ipv4s() {
+            if let Ok(ip) = iface.ip.parse::<Ipv4Addr>() {
+                let o = ip.octets();
+                let bcast = Ipv4Addr::new(o[0], o[1], o[2], 255);
+                let _ = sock
+                    .send_to(probe, SocketAddrV4::new(bcast, beacon_port))
+                    .await;
+            }
+        }
+    }
 
     let mut peers = Vec::new();
     let mut buf = [0u8; 2048];

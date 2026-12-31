@@ -10,8 +10,12 @@ on:
       ios_run_id:
         description: "GitHub Actions run ID producing the iOS IPA artifact"
         required: true
+      android_run_id:
+        description: "Optional GitHub Actions run ID producing the Android ARM64 APK artifact"
+        required: false
+        default: ""
       draft_tag:
-        description: "Draft release tag ID holding pre-uploaded Windows & Android installers"
+        description: "Draft release tag ID holding pre-uploaded Windows (and optionally Android) installers"
         required: true
 
 concurrency:
@@ -20,9 +24,9 @@ concurrency:
 
 jobs:
   publish-release:
-    name: Wait iOS IPA, Publish Release & Update Manifest
+    name: Wait Mobile Builds, Publish Release & Update Manifest
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: write
       actions: read
@@ -30,6 +34,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ inputs.version }}
       IOS_RUN_ID: ${{ inputs.ios_run_id }}
+      ANDROID_RUN_ID: ${{ inputs.android_run_id }}
       DRAFT_TAG: ${{ inputs.draft_tag }}
     steps:
       - uses: actions/checkout@v4
@@ -40,10 +45,34 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Wait for iOS IPA build completion
+      - name: Wait for iOS IPA and Android APK jobs
         run: |
-          echo "Watching iOS workflow run $IOS_RUN_ID ..."
-          gh run watch "$IOS_RUN_ID" --exit-status
+          wait_job() {
+            local run_id="$1"
+            local job_name="$2"
+            echo "Waiting for job '$job_name' in run $run_id ..."
+            for i in $(seq 1 180); do
+              info="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" --jq ".jobs[] | select(.name == \"${job_name}\") | \"\(.status)|\(.conclusion // \"\")\"" | head -n 1)"
+              status="${info%%|*}"
+              conclusion="${info#*|}"
+              echo "[$i] run=${run_id} job=${job_name} status=${status:-pending} conclusion=${conclusion:-none}"
+              if [ "$status" = "completed" ]; then
+                if [ "$conclusion" = "success" ]; then
+                  return 0
+                fi
+                echo "Job $job_name failed with conclusion=$conclusion" >&2
+                return 1
+              fi
+              sleep 20
+            done
+            echo "Timed out waiting for job $job_name in run $run_id" >&2
+            return 1
+          }
+
+          wait_job "$IOS_RUN_ID" "ios-ipa"
+          if [ -n "$ANDROID_RUN_ID" ]; then
+            wait_job "$ANDROID_RUN_ID" "android-apk"
+          fi
 
       - name: Download iOS IPA and compute checksum
         run: |
@@ -61,14 +90,24 @@ jobs:
           echo "IOS_SHA=$ios_sha" >> "$GITHUB_ENV"
           echo "Verified iOS IPA: size=$ios_size sha256=$ios_sha"
 
-      - name: Verify Windows & Android draft assets and compute checksums
+      - name: Verify Windows & Android installers and compute checksums
         run: |
-          mkdir -p /tmp/draft-assets
+          mkdir -p /tmp/draft-assets /tmp/and-art
           win_name="Biro_${VERSION}_x64-setup.exe"
           and_name="Biro-Android-${VERSION}.apk"
-          gh release download "$DRAFT_TAG" -p "$win_name" -p "$and_name" -D /tmp/draft-assets --clobber
+          gh release download "$DRAFT_TAG" -p "$win_name" -D /tmp/draft-assets --clobber
           win_path="/tmp/draft-assets/$win_name"
           and_path="/tmp/draft-assets/$and_name"
+          if [ -n "$ANDROID_RUN_ID" ]; then
+            gh run download "$ANDROID_RUN_ID" -n "Biro-Android-arm64-${VERSION}-debug-signed" -D /tmp/and-art
+            src_apk="$(find /tmp/and-art -maxdepth 3 -name '*.apk' | head -n 1)"
+            test -s "$src_apk"
+            cp "$src_apk" "$and_path"
+            echo "AND_UPLOAD=1" >> "$GITHUB_ENV"
+          else
+            gh release download "$DRAFT_TAG" -p "$and_name" -D /tmp/draft-assets --clobber
+            echo "AND_UPLOAD=0" >> "$GITHUB_ENV"
+          fi
           test -s "$win_path"
           test -s "$and_path"
           win_size="$(stat -c%s "$win_path")"
@@ -77,6 +116,7 @@ jobs:
           and_sha="$(sha256sum "$and_path" | awk '{print $1}')"
           test "$win_size" -gt 1000000
           test "$and_size" -gt 1000000
+          echo "AND_APK=$and_path" >> "$GITHUB_ENV"
           echo "WIN_SIZE=$win_size" >> "$GITHUB_ENV"
           echo "WIN_SHA=$win_sha" >> "$GITHUB_ENV"
           echo "AND_SIZE=$and_size" >> "$GITHUB_ENV"
@@ -84,8 +124,11 @@ jobs:
           echo "Verified Windows: size=$win_size sha256=$win_sha"
           echo "Verified Android: size=$and_size sha256=$and_sha"
 
-      - name: Attach iOS IPA and publish GitHub Release
+      - name: Attach mobile installers and publish GitHub Release
         run: |
+          if [ "$AND_UPLOAD" = "1" ]; then
+            gh release upload "$DRAFT_TAG" "$AND_APK" --clobber
+          fi
           gh release upload "$DRAFT_TAG" "$IOS_IPA" --clobber
           python3 - <<'PY'
           import json, os
@@ -94,19 +137,21 @@ jobs:
           data = json.loads(Path("docs/update.json").read_text(encoding="utf-8"))
           notes = data.get("notes") or [f"Biro v{ver} 正式版发布：同步更新 Windows x64、Android ARM64 与 iOS/iPadOS 安装包"]
           bullet_lines = "\n".join(f"- {n}" for n in notes)
-          md = f"""## Biro v{ver}
-
-### 核心更新
-{bullet_lines}
-
-### 安装包校验（SHA-256）
-| 平台 | 安装包 | 大小 | SHA-256 |
-| :--- | :--- | :--- | :--- |
-| Windows x64 | `Biro_{ver}_x64-setup.exe` | {int(os.environ['WIN_SIZE']):,} B | `{os.environ['WIN_SHA']}` |
-| Android ARM64 | `Biro-Android-{ver}.apk` | {int(os.environ['AND_SIZE']):,} B | `{os.environ['AND_SHA']}` |
-| iOS / iPadOS (未签名) | `Biro-iOS-{ver}.ipa` | {int(os.environ['IOS_SIZE']):,} B | `{os.environ['IOS_SHA']}` |
-"""
-          Path("/tmp/release-notes.md").write_text(md, encoding="utf-8")
+          lines = [
+              f"## Biro v{ver}",
+              "",
+              "### 核心更新",
+              bullet_lines,
+              "",
+              "### 安装包校验（SHA-256）",
+              "| 平台 | 安装包 | 大小 | SHA-256 |",
+              "| :--- | :--- | :--- | :--- |",
+              f"| Windows x64 | `Biro_{ver}_x64-setup.exe` | {int(os.environ['WIN_SIZE']):,} B | `{os.environ['WIN_SHA']}` |",
+              f"| Android ARM64 | `Biro-Android-{ver}.apk` | {int(os.environ['AND_SIZE']):,} B | `{os.environ['AND_SHA']}` |",
+              f"| iOS / iPadOS (未签名) | `Biro-iOS-{ver}.ipa` | {int(os.environ['IOS_SIZE']):,} B | `{os.environ['IOS_SHA']}` |",
+              "",
+          ]
+          Path("/tmp/release-notes.md").write_text("\n".join(lines), encoding="utf-8")
           PY
           gh release edit "$DRAFT_TAG" \
             --tag "v${VERSION}" \

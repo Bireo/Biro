@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
@@ -270,8 +270,21 @@ pub fn resolve_mirrors_for_asset(asset_url:&str,_manifest_mirrors:&[UpdateMirror
 fn allowed_transport_url(raw:&str)->bool{
     let Ok(u)=url::Url::parse(raw)else{return false;};
     if u.scheme()!="https"||!u.username().is_empty()||u.password().is_some()||u.port().is_some()||u.fragment().is_some(){return false;}
-    matches!(u.host_str(),Some("github.com"|"api.github.com"|"release-assets.githubusercontent.com"|"objects.githubusercontent.com"|
-        "gh-proxy.com"|"gh-proxy.org"|"hk.gh-proxy.org"|"github.moeyy.xyz"))
+    let Some(host) = u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()) else { return false; };
+    matches!(host.as_str(), "github.com" | "api.github.com" | "github.moeyy.xyz")
+        || host == "githubusercontent.com" || host.ends_with(".githubusercontent.com")
+        || host == "gh-proxy.com" || host.ends_with(".gh-proxy.com")
+        || host == "gh-proxy.org" || host.ends_with(".gh-proxy.org")
+}
+fn pages_synthetic_release_id(version: &str) -> u64 {
+    let mut parts = version.split('.').filter_map(|p| p.parse::<u64>().ok());
+    1_000_000u64
+        + parts.next().unwrap_or(0) * 10_000
+        + parts.next().unwrap_or(0) * 100
+        + parts.next().unwrap_or(0)
+}
+fn is_pages_synthetic_manifest(m: &UpdateManifest) -> bool {
+    m.release_id == pages_synthetic_release_id(&m.version)
 }
 fn parse_official_pages_manifest(body:&Value)->Result<UpdateManifest,String>{
     let rejected=||"官方镜像更新数据无法验证".to_string();
@@ -284,8 +297,7 @@ fn parse_official_pages_manifest(body:&Value)->Result<UpdateManifest,String>{
         arr.iter().filter_map(Value::as_str).map(|l|l.trim().trim_start_matches(['-','*','•']).trim())
             .filter(|l|!l.is_empty()).take(20).map(|l|l.chars().take(512).collect()).collect()
     }).unwrap_or_default();
-    let mut parts=version.split('.').filter_map(|p|p.parse::<u64>().ok());
-    let release_id=1_000_000u64 + parts.next().unwrap_or(0)*10_000 + parts.next().unwrap_or(0)*100 + parts.next().unwrap_or(0);
+    let release_id = pages_synthetic_release_id(version);
     let mut platforms=HashMap::new();
     if let Some(map)=body.get("platforms").and_then(Value::as_object){
         for (idx,platform) in ReleaseChannel::Main.platforms().iter().copied().enumerate(){
@@ -669,14 +681,23 @@ impl UpdateManager {
         parse_official_pages_manifest(&body)
     }
     async fn fetch_manifest_from_github_api(&self,_channel:ReleaseChannel)->Result<UpdateManifest,String>{
-        // Race/prefer official GitHub Pages manifest (fast in China, includes curated notes & exact SHA-256
-        // for Windows/Android/iOS) and GitHub Releases /latest API (authoritative fallback).
-        if let Ok(pages_manifest)=self.fetch_manifest_from_pages_fallback().await {
-            return Ok(pages_manifest);
+        // Race official GitHub Pages manifest (fast in China, curated Chinese notes) and
+        // GitHub Releases /latest API concurrently so CDN-cached Pages never hides a newer
+        // release and blocked/rate-limited GitHub API never breaks China updates.
+        let (pages_res, api_res) = tokio::join!(
+            self.fetch_manifest_from_pages_fallback(),
+            async {
+                self.fetch_official_release_json(GITHUB_RELEASES_LATEST_API)
+                    .await
+                    .and_then(|body| parse_official_release(&body))
+            }
+        );
+        match (pages_res, api_res) {
+            (Ok(pages), Ok(api)) => Ok(select_preferred_manifest(pages, api)),
+            (Ok(pages), Err(_)) => Ok(pages),
+            (Err(_), Ok(api)) => Ok(api),
+            (Err(_), Err(api_err)) => Err(api_err),
         }
-        self.fetch_official_release_json(GITHUB_RELEASES_LATEST_API)
-            .await
-            .and_then(|body|parse_official_release(&body))
     }
     fn is_valid_cached_asset(&self,path:&Path,asset:&UpdatePlatformAsset)->bool{
         let Ok(root)=std::fs::canonicalize(&self.updates_dir)else{return false;};
@@ -1185,8 +1206,14 @@ impl UpdateManager {
                 .stderr(std::process::Stdio::null());
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(dir) = exe.parent() {
-                    // NSIS `/D=` MUST be the final argument and unquoted.
-                    cmd.arg(format!("/D={}", dir.display()));
+                    let dir_str = dir.to_string_lossy();
+                    // NSIS `/D=` MUST be the final argument and unquoted (even when path contains spaces).
+                    if !dir_str.is_empty()
+                        && !dir_str.chars().any(|c| matches!(c, '\0' | '\r' | '\n' | '"'))
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.raw_arg(format!("/D={dir_str}"));
+                    }
                 }
             }
             match cmd.spawn() {
@@ -1242,13 +1269,37 @@ fn verified_asset_bytes(asset:&UpdatePlatformAsset,count:u64,actual_sha:&str)->b
     valid_sha256(&asset.sha256)&&asset.size>0&&asset.size<=MAX_INSTALLER_BYTES
         &&count==asset.size&&actual_sha.eq_ignore_ascii_case(&asset.sha256)
 }
+fn select_preferred_manifest(pages: UpdateManifest, api: UpdateManifest) -> UpdateManifest {
+    if is_newer_version(&api.version, &pages.version) {
+        return api;
+    }
+    if is_newer_version(&pages.version, &api.version) {
+        return pages;
+    }
+    // Same version: keep authoritative GitHub API release_id/asset_ids, curated notes from Pages,
+    // and union any verified platform asset present in Pages (e.g. if GitHub API digest is absent).
+    let mut merged = api;
+    if !pages.notes.is_empty() {
+        merged.notes = pages.notes;
+    }
+    for (plat, asset) in pages.platforms {
+        if !merged.platforms.contains_key(&plat) && trusted_asset(&merged, &plat, &asset) {
+            merged.platforms.insert(plat, asset);
+        }
+    }
+    merged
+}
+
 fn handoff_authority_matches(official:&UpdateManifest,asset:&UpdatePlatformAsset,snap:&UpdateState,cached:Option<&UpdateManifest>,
     version:Option<&str>,digest:Option<&str>,current:&str)->bool{
+    let cross_pages_api = cached.is_some_and(|m| {
+        is_pages_synthetic_manifest(m) != is_pages_synthetic_manifest(official)
+    });
     is_newer_version(&official.version,current)&&version==Some(official.version.as_str())&&digest==Some(asset.sha256.as_str())
         &&snap.latest_version.as_deref()==Some(official.version.as_str())
         &&snap.release_channel.as_deref()==Some(ReleaseChannel::for_platform(&snap.platform).key())
-        &&cached.is_some_and(|m|m.release_id==official.release_id&&m.tag==official.tag&&m.repo==official.repo)
-        &&snap.asset.as_ref().is_some_and(|p|p.asset_id==asset.asset_id&&p.sha256==asset.sha256&&p.size==asset.size&&p.filename==asset.filename&&p.url==asset.url)
+        &&cached.is_some_and(|m|(cross_pages_api || m.release_id==official.release_id)&&m.tag==official.tag&&m.repo==official.repo)
+        &&snap.asset.as_ref().is_some_and(|p|(cross_pages_api || p.asset_id==asset.asset_id)&&p.sha256==asset.sha256&&p.size==asset.size&&p.filename==asset.filename&&p.url==asset.url)
 }
 async fn wait_download_chunk<F:std::future::Future>(future:F,cancel:&AtomicBool,deadline:tokio::time::Instant)->Result<F::Output,DownloadOutcome>{
     let mut future=Box::pin(future);
@@ -1408,6 +1459,44 @@ mod tests {
         assert!(!handoff_authority_matches(&m,asset,&snap,Some(&m),Some("1.2.3"),Some(&asset.sha256),"1.2.3"));
         let mut old=m.clone();old.release_id=999;
         assert!(!handoff_authority_matches(&m,asset,&snap,Some(&old),Some("1.2.3"),Some(&asset.sha256),"1.0.0"));
+
+        // Pages <-> GitHub API cross-source handoff for the exact same version + SHA-256 must succeed.
+        let pages_body = json!({
+            "version": "1.2.3",
+            "tag": "v1.2.3",
+            "released_at": "2026-12-28T00:00:00Z",
+            "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.2.3",
+            "notes": ["中文发布说明"],
+            "platforms": {
+                "windows": {
+                    "filename": "Biro_1.2.3_x64-setup.exe",
+                    "url": "https://github.com/Bireo/Biro/releases/download/v1.2.3/Biro_1.2.3_x64-setup.exe",
+                    "size": 4,
+                    "sha256": asset.sha256
+                }
+            }
+        });
+        let pages_m = parse_official_pages_manifest(&pages_body).unwrap();
+        let mut pages_snap = UpdateState::new_initial("windows");
+        pages_snap.release_channel = Some("main".into());
+        pages_snap.latest_version = Some(pages_m.version.clone());
+        pages_snap.asset = Some(pages_m.platforms["windows"].clone());
+        assert!(handoff_authority_matches(&m, asset, &pages_snap, Some(&pages_m), Some("1.2.3"), Some(&asset.sha256), "1.0.0"));
+
+        // Concurrent manifest selection prefers newer version & merges curated Pages notes on equal version.
+        let merged = select_preferred_manifest(pages_m.clone(), m.clone());
+        assert_eq!(merged.release_id, 100);
+        assert_eq!(merged.notes, vec!["中文发布说明".to_string()]);
+        let mut older_pages = pages_m;
+        older_pages.version = "1.2.2".into();
+        older_pages.tag = "v1.2.2".into();
+        let newer = select_preferred_manifest(older_pages, m);
+        assert_eq!(newer.version, "1.2.3");
+
+        // Subdomain mirror CDN redirects remain allowed while arbitrary hosts stay blocked.
+        assert!(allowed_transport_url("https://edgeone.gh-proxy.com/https://github.com/Bireo/Biro/releases/download/v1.2.3/Biro_1.2.3_x64-setup.exe"));
+        assert!(allowed_transport_url("https://release-assets.githubusercontent.com/file"));
+        assert!(!allowed_transport_url("https://evil-gh-proxy.com/file"));
     }
     #[test]
     fn official_pages_manifest_fallback_enforces_exact_urls_and_sha256(){

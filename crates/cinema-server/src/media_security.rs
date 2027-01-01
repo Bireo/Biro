@@ -47,10 +47,13 @@ impl Resolve for PublicDnsResolver{
         if !addresses.is_empty()&&addresses.iter().all(|a|public_ip(a.ip())){
             return Ok(Box::new(addresses.into_iter()) as Addrs);
         }
-        // Under Clash/Mihomo TUN Fake-IP (198.18.0.0/15), resolve verified public IPs via DoH
-        // for both HTTP and HTTPS public media hosts so cloud-drive/VOD streams never fail with 502.
+        // Under Clash/Mihomo/sing-box TUN Fake-IP (IPv4 198.18.0.0/15 and/or IPv6 fc00::/18,
+        // fdfe:dcba:9876::/64), verify via independent DoH that the domain resolves strictly to
+        // public IPs, then return verified public IPs first followed by TUN IPv4 Fake-IP as a
+        // proxy-routed fallback for overseas CDNs blocked on direct connect.
         if only_fake_tun_addrs(&addresses){
-            if let Some(verified)=CatalogImageDns::shared().resolve_public_tun_fallback(&host).await{
+            if let Some(mut verified)=CatalogImageDns::shared().resolve_public_tun_fallback(&host).await{
+                append_tun_ipv4_fallback(&mut verified,&addresses);
                 return Ok(Box::new(verified.into_iter()) as Addrs);
             }
         }
@@ -170,6 +173,7 @@ pub(crate) struct CatalogImageDns{
     slots:Arc<tokio::sync::Semaphore>,
     doh:Option<reqwest::Client>,
     doh_fallback:Option<reqwest::Client>,
+    doh_cf:Option<reqwest::Client>,
 }
 fn catalog_image_host(raw:&str)->Option<String>{
     let url=Url::parse(raw).ok()?;
@@ -184,14 +188,43 @@ fn canonical_doh_host(host:&str)->Option<String>{
         ||h.split('.').any(|label|label.is_empty()||label.len()>63||label.starts_with('-')||label.ends_with('-')||!label.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-')){return None;}
     Some(h)
 }
-fn fake_tun_ip(ip:IpAddr)->bool{
+fn is_v4_fake_tun(ip:IpAddr)->bool{
     match ip{
         IpAddr::V4(v)=>{let [a,b,_,_]=v.octets();a==198&&(18..=19).contains(&b)},
-        IpAddr::V6(v)=>v.to_ipv4_mapped().is_some_and(|x|fake_tun_ip(x.into())),
+        IpAddr::V6(v)=>v.to_ipv4_mapped().is_some_and(|x|is_v4_fake_tun(x.into())),
+    }
+}
+fn is_v6_ula(ip:IpAddr)->bool{
+    matches!(ip,IpAddr::V6(v) if (v.segments()[0]&0xfe00)==0xfc00)
+}
+fn fake_tun_ip(ip:IpAddr)->bool{
+    if is_v4_fake_tun(ip){return true;}
+    match ip{
+        IpAddr::V6(v)=>{
+            let s=v.segments();
+            // Mihomo / Clash Meta default IPv6 Fake-IP pool: fc00::/18 (RFC 4193 lower quarter)
+            // sing-box default IPv6 Fake-IP pool: fdfe:dcba:9876::/64
+            (s[0]==0xfc00&&(s[1]&0xc000)==0)||(s[0]==0xfdfe&&s[1]==0xdcba&&s[2]==0x9876)
+        }
+        IpAddr::V4(_)=>false,
     }
 }
 fn only_fake_tun_addrs(addrs:&[SocketAddr])->bool{
-    !addrs.is_empty()&&addrs.iter().all(|a|fake_tun_ip(a.ip()))
+    if addrs.is_empty(){return false;}
+    if addrs.iter().all(|a|fake_tun_ip(a.ip())){return true;}
+    // Dual-stack TUN with custom IPv6 ULA fake-ip-range6 alongside RFC 2544 198.18.0.0/15
+    addrs.iter().any(|a|is_v4_fake_tun(a.ip()))
+        && addrs.iter().all(|a|fake_tun_ip(a.ip())||is_v6_ula(a.ip()))
+}
+fn append_tun_ipv4_fallback(verified:&mut Vec<SocketAddr>,system:&[SocketAddr]){
+    // Only ever invoked AFTER DoH proved the domain resolves strictly to public IPs.
+    for addr in system{
+        if matches!(addr.ip(),IpAddr::V4(_))&&is_v4_fake_tun(addr.ip()){
+            let normalized=SocketAddr::new(addr.ip(),0);
+            if !verified.contains(&normalized){verified.push(normalized);}
+            break;
+        }
+    }
 }
 fn parse_public_doh_answer(payload:&serde_json::Value,host:&str,kind:u16)->Option<(Vec<SocketAddr>,Duration)>{
     if payload.get("Status")?.as_u64()!=Some(0)||payload.get("TC").and_then(serde_json::Value::as_bool)==Some(true){return None;}
@@ -238,7 +271,11 @@ impl CatalogImageDns{
         let doh_fallback=reqwest::Client::builder().no_proxy().resolve("dns.alidns.com",fallback_bootstrap)
             .redirect(Policy::none()).connect_timeout(Duration::from_millis(1800)).timeout(Duration::from_millis(2800))
             .tcp_nodelay(true).pool_max_idle_per_host(16).build().ok();
-        Self{admitted:Arc::default(),cache:Arc::default(),locks:Arc::default(),slots:Arc::new(tokio::sync::Semaphore::new(24)),doh,doh_fallback}
+        let cf_bootstrap=SocketAddr::from(([1,1,1,1],443));
+        let doh_cf=reqwest::Client::builder().no_proxy().resolve("cloudflare-dns.com",cf_bootstrap)
+            .redirect(Policy::none()).connect_timeout(Duration::from_millis(1800)).timeout(Duration::from_millis(2800))
+            .tcp_nodelay(true).pool_max_idle_per_host(16).build().ok();
+        Self{admitted:Arc::default(),cache:Arc::default(),locks:Arc::default(),slots:Arc::new(tokio::sync::Semaphore::new(24)),doh,doh_fallback,doh_cf}
     }
     pub(crate) fn admit_catalog_url(&self,raw:&str){
         let Some(host)=catalog_image_host(raw) else{return;};
@@ -271,9 +308,9 @@ impl CatalogImageDns{
     fn cached(&self,host:&str)->Option<Vec<SocketAddr>>{
         self.cache.lock().ok().and_then(|cache|cache.get(host).filter(|(until,_)|*until>Instant::now()).map(|(_,v)|v.clone()))
     }
-    async fn query_with(client:&reqwest::Client,host:&str,kind:u16)->Option<(Vec<SocketAddr>,Duration)>{
+    async fn query_with(client:&reqwest::Client,endpoint:&str,host:&str,kind:u16)->Option<(Vec<SocketAddr>,Duration)>{
         let qtype=if kind==1{"A"}else{"AAAA"};
-        let response=client.get("https://dns.alidns.com/resolve").query(&[("name",host),("type",qtype)])
+        let response=client.get(endpoint).query(&[("name",host),("type",qtype)])
             .header(reqwest::header::ACCEPT,"application/dns-json, application/json").send().await.ok()?.error_for_status().ok()?;
         let bytes=bounded_bytes(response,64*1024).await?;
         let value:serde_json::Value=serde_json::from_slice(&bytes).ok()?;
@@ -281,10 +318,13 @@ impl CatalogImageDns{
     }
     async fn query(&self,host:&str,kind:u16)->Option<(Vec<SocketAddr>,Duration)>{
         if let Some(client)=self.doh.as_ref(){
-            if let Some(res)=Self::query_with(client,host,kind).await{return Some(res);}
+            if let Some(res)=Self::query_with(client,"https://dns.alidns.com/resolve",host,kind).await{return Some(res);}
         }
         if let Some(client)=self.doh_fallback.as_ref(){
-            if let Some(res)=Self::query_with(client,host,kind).await{return Some(res);}
+            if let Some(res)=Self::query_with(client,"https://dns.alidns.com/resolve",host,kind).await{return Some(res);}
+        }
+        if let Some(client)=self.doh_cf.as_ref(){
+            if let Some(res)=Self::query_with(client,"https://cloudflare-dns.com/dns-query",host,kind).await{return Some(res);}
         }
         None
     }
@@ -379,7 +419,9 @@ impl CatalogImageDns{
         if !public.is_empty(){return (public.len()==system.len()).then_some(public);}
         if allow_fake_fallback&&only_fake_tun_addrs(&system){
             let name=canonical_doh_host(host)?;
-            return self.resolve_verified(&name).await.filter(|a|!a.is_empty()&&a.iter().all(|v|public_ip(v.ip())));
+            let mut verified=self.resolve_verified(&name).await.filter(|a|!a.is_empty()&&a.iter().all(|v|public_ip(v.ip())))?;
+            append_tun_ipv4_fallback(&mut verified,&system);
+            return Some(verified);
         }
         None
     }
@@ -412,7 +454,7 @@ impl RegisteredMediaHttp{
         }).clone()
     }
     pub(crate) fn new(shared:&CatalogImageDns,root:&str)->Option<Self>{
-        let policy=CatalogImageDns{admitted:Arc::default(),cache:shared.cache.clone(),locks:shared.locks.clone(),slots:shared.slots.clone(),doh:shared.doh.clone(),doh_fallback:shared.doh_fallback.clone()};
+        let policy=CatalogImageDns{admitted:Arc::default(),cache:shared.cache.clone(),locks:shared.locks.clone(),slots:shared.slots.clone(),doh:shared.doh.clone(),doh_fallback:shared.doh_fallback.clone(),doh_cf:shared.doh_cf.clone()};
         policy.admit_catalog_url(root);
         let client=Self::shared_client()?;
         Some(Self{policy,client})
@@ -467,6 +509,14 @@ mod tests{
  #[test]fn image_doh_scope_and_answers(){
     use serde_json::json;
     assert!(only_fake_tun_addrs(&["198.18.1.2:0".parse().unwrap(),"198.19.0.2:0".parse().unwrap()]));
+    assert!(only_fake_tun_addrs(&["[fc00::1]:0".parse().unwrap()]));
+    assert!(only_fake_tun_addrs(&["[fc00:3fff::abcd]:0".parse().unwrap()]));
+    assert!(only_fake_tun_addrs(&["[fdfe:dcba:9876::1]:0".parse().unwrap()]));
+    assert!(only_fake_tun_addrs(&["198.18.1.2:0".parse().unwrap(),"[fc00::2]:0".parse().unwrap()]));
+    assert!(only_fake_tun_addrs(&["198.18.1.2:0".parse().unwrap(),"[fd12:3456::1]:0".parse().unwrap()]));
+    assert!(!only_fake_tun_addrs(&["[fd12:3456::1]:0".parse().unwrap()]));
+    assert!(!only_fake_tun_addrs(&["[fc00::1]:0".parse().unwrap(),"127.0.0.1:0".parse().unwrap()]));
+    assert!(!only_fake_tun_addrs(&["[fc00::1]:0".parse().unwrap(),"192.168.1.1:0".parse().unwrap()]));
     assert!(!only_fake_tun_addrs(&["198.18.1.2:0".parse().unwrap(),"127.0.0.1:0".parse().unwrap()]));
     assert!(!only_fake_tun_addrs(&[]));
     let good=json!({"Status":0,"Question":[{"name":"poster.example.com.","type":1}],"Answer":[{"type":1,"TTL":40,"data":"143.244.50.89"}]});

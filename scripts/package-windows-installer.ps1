@@ -69,6 +69,16 @@ Copy-Item $ExePath (Join-Path $StageDir "Biro.exe") -Force
 Copy-Item (Join-Path $RepoRoot "apps\cinema_web\*") (Join-Path $StageDir "web") -Recurse -Force
 Copy-Item (Join-Path $RepoRoot "assets\shaders\*.glsl") (Join-Path $StageDir "assets\shaders") -Force
 
+$RqbitCandidate = @(
+    (Join-Path $RepoRoot "assets\tools\rqbit.exe"),
+    (Join-Path $env:LOCALAPPDATA "Biro\tools\rqbit.exe")
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+if ($RqbitCandidate) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "tools") | Out-Null
+    Copy-Item $RqbitCandidate (Join-Path $StageDir "tools\rqbit.exe") -Force
+    Write-Host "Bundled local rqbit.exe from $RqbitCandidate"
+}
+
 $StageIconPath = Join-Path $TempBuildDir "biro.ico"
 if (Test-Path $IconPath) {
     Copy-Item $IconPath $StageIconPath -Force

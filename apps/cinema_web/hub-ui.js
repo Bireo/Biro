@@ -97,9 +97,9 @@ const DRIVE_HELP = {
   '123': {
     btn: '打开 123 云盘 ↗',
     url: 'https://www.123pan.com/',
-    placeholder: '可选：Bearer Token（123 公开分享默认可直连）',
-    hint: '123 云盘公开分享已默认免绑直连；登录填入 Token 可解除大文件/频控限制',
-    snippet: "copy(localStorage.getItem('authorToken')||'')",
+    placeholder: '可选：Bearer Token（推荐点击上方「一键授权登录」自动获取）',
+    hint: '推荐直接点击「一键授权登录」，扫码/登录后自动提取填充；也支持手动粘贴 Token',
+    snippet: "prompt('复制下方 123 云盘 Token',(localStorage.getItem('authorToken')||'').replace(/^Bearer\\s+/i,''))",
   },
   '115': {
     btn: '打开 115 网盘 ↗',
@@ -726,8 +726,18 @@ function renderHubSheetBody(kind, ctx) {
 
   const hub = getHubSnapshot();
   const refreshAll = () => {
+    const winY = window.scrollY || 0;
+    const mainEl = document.getElementById('mainStage');
+    const mainY = mainEl ? mainEl.scrollTop : 0;
+    const bodyY = body ? body.scrollTop : 0;
     if (state.view === 'profile') renderProfilePage(ctx);
     else renderHubSheetBody(kind, ctx);
+    requestAnimationFrame(() => {
+      if (winY > 0) window.scrollTo(0, winY);
+      if (mainEl && mainY > 0) mainEl.scrollTop = mainY;
+      const nextBody = $('#hubSheetBody');
+      if (nextBody && bodyY > 0) nextBody.scrollTop = bodyY;
+    });
   };
 
   if (kind === 'vod') {
@@ -745,10 +755,22 @@ function renderHubSheetBody(kind, ctx) {
         </div>
         <div class="biro-list-row">
           <div>
-            <div class="biro-row-title">同步全网健康源</div>
-            <div class="biro-row-sub">自动补充最新可用高速高清站点</div>
+            <div class="biro-row-title">同步并体检全网源</div>
+            <div class="biro-row-sub">补充可用站点并执行目录+流首包真实体检；详情页自动精选 8~12 条极速活跃源</div>
           </div>
-          <button class="hub-chip-btn primary" id="hubSyncZyzBtn" type="button">一键同步</button>
+          <button class="hub-chip-btn primary" id="hubSyncZyzBtn" type="button">同步体检</button>
+        </div>
+        <div class="biro-list-row" style="flex-wrap:wrap;gap:8px">
+          <div style="flex:1 1 180px;min-width:0">
+            <div class="biro-row-title">批量调度与健康筛选</div>
+            <div class="biro-row-sub">可保留 30+ 源全开分级调度，或一键仅启用双检健康源</div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+            <button class="hub-chip-btn primary" id="hubVodHealthyOnlyBtn" type="button">一键健康质量源</button>
+            <button class="hub-chip-btn" id="hubVodProbeAllBtn" type="button">全量测速</button>
+            <button class="hub-chip-btn" id="hubVodEnableAllBtn" type="button">一键全开</button>
+            <button class="hub-chip-btn danger" id="hubVodDisableAllBtn" type="button">一键全关</button>
+          </div>
         </div>
       </div>
 
@@ -831,16 +853,51 @@ function renderHubSheetBody(kind, ctx) {
     $('#hubSyncZyzBtn', body)?.addEventListener('click', async () => {
       setTopLoading(true);
       try {
-        const res = await apiPost('/api/vod/sources/sync-ziyuanzhan', {});
+        const res = await apiPost('/api/vod/sources/sync-ziyuanzhan', {}, { timeoutMs: 25000 });
         if (res.ok) {
           if (res.sources) {state.vodSources = res.sources;ctx.invalidateCatalogForProviderChange?.();}
-          showToast(res.added_count > 0 ? `新增 ${res.added_count} 个健康源` : '已是最新健康源列表');
+          const rep = res.report;
+          const summary = rep
+            ? `${res.added_count > 0 ? `新增 ${res.added_count} 个源 · ` : ''}实测健康 ${rep.healthy_count} 个 / 异常 ${rep.dead_count} 个`
+            : (res.added_count > 0 ? `新增 ${res.added_count} 个健康源` : '已完成检测');
+          showToast(summary, 3200);
           refreshAll();
         } else showToast(res.error || '同步失败');
       } finally {
         setTopLoading(false);
       }
     });
+
+    const runVodBatch = async (action, label) => {
+      setTopLoading(true);
+      try {
+        if (action === 'healthy_only' || action === 'probe_all') {
+          showToast('正在并发检测目录与视频流首包，请稍候…', 2600);
+        }
+        const res = await apiPost('/api/vod/sources/batch', { action }, { timeoutMs: 25000 });
+        if (res.ok && Array.isArray(res.sources)) {
+          state.vodSources = res.sources;
+          ctx.invalidateCatalogForProviderChange?.();
+          const rep = res.report;
+          if (action === 'healthy_only' && rep) {
+            showToast(`已启用 ${rep.enabled_count} 个健康质量源，自动停用 ${rep.dead_count} 个异常源`, 3400);
+          } else if (action === 'probe_all' && rep) {
+            showToast(`全量体检完成：健康 ${rep.healthy_count} 个，异常 ${rep.dead_count} 个，已按速度重排`, 3400);
+          } else {
+            showToast(label);
+          }
+          refreshAll();
+        } else {
+          showToast(res?.error || '批量操作失败');
+        }
+      } finally {
+        setTopLoading(false);
+      }
+    };
+    $('#hubVodHealthyOnlyBtn', body)?.addEventListener('click', () => runVodBatch('healthy_only', '已启用健康质量源'));
+    $('#hubVodProbeAllBtn', body)?.addEventListener('click', () => runVodBatch('probe_all', '全量测速完成'));
+    $('#hubVodEnableAllBtn', body)?.addEventListener('click', () => runVodBatch('enable_all', '已开启全部片源（分级调度生效）'));
+    $('#hubVodDisableAllBtn', body)?.addEventListener('click', () => runVodBatch('disable_all', '已关闭全部片源'));
 
     $('#hubImportVodSubBtn', body)?.addEventListener('click', async () => {
       const url = ($('#hubVodSubUrl', body)?.value || '').trim();
@@ -916,9 +973,22 @@ function renderHubSheetBody(kind, ctx) {
       chk.addEventListener('change',async()=>{
         const desired=chk.checked,previous=!desired;chk.disabled=true;
         try{
-          const res=await apiPost('/api/vod/sources/toggle',{id:chk.dataset.hubToggleVod,enabled:desired});
+          const id=chk.dataset.hubToggleVod;
+          const res=await apiPost('/api/vod/sources/toggle',{id,enabled:desired});
           if(!res?.ok||!Array.isArray(res.sources))throw Error('片源设置未保存');
-          state.vodSources=res.sources;ctx.invalidateCatalogForProviderChange?.();refreshAll();
+          state.vodSources=res.sources;
+          ctx.invalidateCatalogForProviderChange?.();
+          // In-place DOM update: never destroy innerHTML or reset scroll position!
+          titleEl.textContent=`在线影视源 (${res.sources.filter((v)=>v.enabled).length}/${res.sources.length})`;
+          const updated=res.sources.find((v)=>v.id===id);
+          const row=chk.closest('.hub-vod-item');
+          const subEl=row?.querySelector('[data-source-health]');
+          if(updated && subEl){
+            const hp=sourceHealthPresentation(updated.runtime_health,updated.enabled);
+            subEl.textContent=hp.summary;
+            subEl.title=hp.detail;
+            subEl.setAttribute('aria-label',hp.detail);
+          }
         }catch{chk.checked=previous;showToast('片源设置未保存，请重试');}
         finally{chk.disabled=false;}
       });
@@ -928,7 +998,7 @@ function renderHubSheetBody(kind, ctx) {
 
   if (kind === 'pansou') {
     const drives = hub.pansou?.drives || [];
-    const needsPanSouDiag = drives.length > 0 && (!hub.pansou?.enabled || !(hub.pansou?.api_url || '').trim());
+    const needsPanSouDiag = drives.length > 0 && !hub.pansou?.enabled;
     titleEl.textContent = '网盘 4K 直链';
     body.innerHTML = `
       ${
@@ -965,8 +1035,11 @@ function renderHubSheetBody(kind, ctx) {
       </div>
 
       <div class="form-row">
-        <input class="cinema-input" id="hubPanSouUrl" value="${esc([hub.pansou?.api_url, ...(hub.pansou?.backup_api_urls || [])].filter(Boolean).join(', '))}" placeholder="PanSou 地址（支持逗号分隔主备节点自动故障转移）" />
+        <input class="cinema-input" id="hubPanSouUrl" value="${esc([hub.pansou?.api_url, ...(hub.pansou?.backup_api_urls || [])].filter(Boolean).join(', '))}" placeholder="可选 PanSou 地址（留空或节点失效时自动启用内置多频道检索）" />
         <button class="action-btn" id="hubSavePanSouBtn" type="button">保存</button>
+      </div>
+      <div style="font-size:11.5px;color:var(--text-secondary);margin-top:6px;line-height:1.45">
+        提示：若公共 PanSou 节点（如 so.252035.xyz）触发备案拦截或超时，Biro 会自动切换到内置多频道网盘检索兜底。
       </div>
       <div class="form-row" style="margin-top:8px">
         <input class="cinema-input" id="hubPanSouToken" type="password" value="" placeholder="${hub.pansou?.has_api_token ? `已配置 API Token (${esc(hub.pansou?.api_token_masked || '***')})，留空保留` : 'PanSou API Token（可选，仅 AUTH_ENABLED 节点需要）'}" />
@@ -1016,6 +1089,7 @@ function renderHubSheetBody(kind, ctx) {
               <option value="openlist">OpenList / AList</option>
             </select>
             <div class="hub-drive-links">
+              <button class="hub-chip-btn primary" id="hubDriveAutoAuthBtn" type="button">一键授权登录</button>
               <a class="hub-chip-btn drive-help-link" id="hubDriveGetLink" data-drive-link="quark" href="${DRIVE_HELP.quark.url}" target="_blank" rel="noopener noreferrer">${DRIVE_HELP.quark.btn}</a>
               <button class="hub-chip-btn hidden" id="hubDriveCopyCmd" type="button">复制提取命令</button>
             </div>
@@ -1110,8 +1184,64 @@ function renderHubSheetBody(kind, ctx) {
       if (cred) cred.placeholder = meta.placeholder;
       if (ep) ep.classList.toggle('hidden', prov !== 'openlist');
       if (copyBtn) copyBtn.classList.toggle('hidden', !meta.snippet);
+      const autoBtn = $('#hubDriveAutoAuthBtn', body);
+      if (autoBtn) autoBtn.classList.toggle('hidden', prov === 'openlist');
     };
     $('#hubDriveProvider', body)?.addEventListener('change', syncDriveHelpUi);
+
+    // Unified cross-platform Auto-Login Cookie/Token Capture (Windows/macOS WebView2 + Android WebView + iOS WKWebView)
+    window.__biroCloudAuthCaptured = async (provider, credential) => {
+      const prov = String(provider || '').trim().toLowerCase();
+      const cred = String(credential || '').trim();
+      if (!prov || !cred) return;
+      const label = PROVIDER_LABELS[prov] || prov;
+      const credInput = $('#hubDriveCred', body);
+      const provSel = $('#hubDriveProvider', body);
+      if (provSel) provSel.value = prov;
+      if (credInput) credInput.value = cred;
+      try {
+        setTopLoading(true);
+        const res = await apiPost('/api/hub/pansou/drive', {
+          provider: prov,
+          label,
+          credential: cred,
+          enabled: true,
+        });
+        if (res?.ok && res.hub) {
+          hubCache = res.hub;
+          showToast(`✓ 已自动捕获凭证并绑定「${label}」！`, 3200);
+          refreshAll();
+        } else {
+          showToast(res?.error || `已填充 ${label} 凭证，请点击绑定`);
+        }
+      } catch (err) {
+        showToast(err?.message || `自动绑定 ${label} 失败，请手动点击绑定`);
+      } finally {
+        setTopLoading(false);
+      }
+    };
+
+    $('#hubDriveAutoAuthBtn', body)?.addEventListener('click', () => {
+      const prov = ($('#hubDriveProvider', body)?.value || 'quark').trim().toLowerCase();
+      if (prov === 'openlist') return showToast('OpenList 请直接填写地址和 Token');
+      const name = PROVIDER_LABELS[prov] || prov;
+      if (window.__CINEMA_DESKTOP__ === true && typeof window.ipc?.postMessage === 'function') {
+        window.ipc.postMessage(JSON.stringify({ cmd: 'cloud_auth_login', provider: prov }));
+        showToast(`已打开 ${name} 授权窗口，登录后将自动提取并绑定`, 3000);
+        return;
+      }
+      if (typeof window.BiroAndroidBridge?.startCloudDriveAuth === 'function') {
+        window.BiroAndroidBridge.startCloudDriveAuth(prov);
+        showToast(`正在打开 ${name} 授权登录页…`, 2400);
+        return;
+      }
+      if (typeof window.BiroIosBridge?.startCloudDriveAuth === 'function') {
+        window.BiroIosBridge.startCloudDriveAuth(prov);
+        showToast(`正在打开 ${name} 授权登录页…`, 2400);
+        return;
+      }
+      showToast('当前为普通浏览器环境，请点击右侧打开网盘手动粘贴 Cookie/Token', 3200);
+    });
     const driveSel = $('#hubDriveProvider', body);
     if (driveSel && DRIVE_HELP[lastDriveProvider]) {
       driveSel.value = lastDriveProvider;
@@ -1564,23 +1694,40 @@ function renderHubSheetBody(kind, ctx) {
         </details>
       </div>
 
+      <div class="hub-sheet-section">
+        <div class="hub-sheet-caption">Debrid 云端秒播加速（全端通用 · Windows / Android / iOS 均可秒播 4K 磁力）</div>
+        <div class="form-row">
+          <select class="cinema-select" id="hubDebridProvider" style="min-width:138px">
+            <option value="" ${!(hub.stremio_magnet?.debrid_provider) ? 'selected' : ''}>未启用 Debrid</option>
+            <option value="realdebrid" ${hub.stremio_magnet?.debrid_provider === 'realdebrid' ? 'selected' : ''}>Real-Debrid</option>
+            <option value="alldebrid" ${hub.stremio_magnet?.debrid_provider === 'alldebrid' ? 'selected' : ''}>AllDebrid</option>
+            <option value="torbox" ${hub.stremio_magnet?.debrid_provider === 'torbox' ? 'selected' : ''}>TorBox</option>
+          </select>
+          <input class="cinema-input" id="hubDebridKey" type="password" value="" placeholder="${hub.stremio_magnet?.has_debrid_key ? `已保存 (${esc(hub.stremio_magnet?.debrid_api_key_masked || '***')})，留空保留` : '粘贴 Debrid API Token'}" autocomplete="off" />
+          <button class="action-btn" id="hubSaveDebridBtn" type="button">保存</button>
+        </div>
+      </div>
+
       ${
         touchUi
           ? ''
           : `<div class="hub-sheet-section">
-        <div class="hub-sheet-caption">PC 本地磁力边下边播（rqbit）</div>
+        <div class="hub-sheet-caption">PC 本地磁力边下边播（rqbit · ${hub.stremio_magnet?.rqbit_binary_installed ? '引擎已安装' : '未安装引擎'}）</div>
         <div class="biro-list-group">
           <div class="biro-list-row">
             <div>
               <div class="biro-row-title">启用本地 rqbit 桥接</div>
-              <div class="biro-row-sub">需本机运行 rqbit HTTP 服务</div>
+              <div class="biro-row-sub">${hub.stremio_magnet?.rqbit_binary_installed ? '已检测到本机 rqbit 程序，播放磁力自动唤醒' : '本机尚未安装 rqbit.exe，点击右侧一键安装'}</div>
             </div>
-            <label class="ios-switch sm"><input type="checkbox" id="hubRqbitEnabled" ${hub.stremio_magnet?.rqbit_enabled ? 'checked' : ''} /><i></i></label>
+            <div style="display:flex;align-items:center;gap:8px">
+              ${hub.stremio_magnet?.rqbit_binary_installed ? '' : '<button class="hub-chip-btn primary" id="hubInstallRqbitBtn" type="button">一键安装引擎</button>'}
+              <label class="ios-switch sm"><input type="checkbox" id="hubRqbitEnabled" ${hub.stremio_magnet?.rqbit_enabled ? 'checked' : ''} /><i></i></label>
+            </div>
           </div>
           <div class="biro-list-row">
             <div>
               <div class="biro-row-title">停播自动删种</div>
-              <div class="biro-row-sub">活跃 ${hub.stremio_magnet?.active_torrent_count || 0} 个</div>
+              <div class="biro-row-sub">活跃 ${hub.stremio_magnet?.active_torrents ?? hub.stremio_magnet?.active_torrent_count ?? 0} 个</div>
             </div>
             <div style="display:flex;align-items:center;gap:8px">
               <button class="hub-chip-btn" id="hubCleanRqbitBtn" type="button">清理</button>
@@ -1647,10 +1794,45 @@ function renderHubSheetBody(kind, ctx) {
       });
     });
 
+    $('#hubSaveDebridBtn', body)?.addEventListener('click', async () => {
+      const debrid_provider = ($('#hubDebridProvider', body)?.value || '').trim();
+      const debrid_api_key = ($('#hubDebridKey', body)?.value || '').trim();
+      const res = await apiPost('/api/hub/rqbit/debrid', {
+        debrid_provider,
+        ...(debrid_api_key ? { debrid_api_key } : {}),
+      });
+      if (res?.ok && res.hub) {
+        hubCache = res.hub;
+        showToast(debrid_provider ? 'Debrid 云端秒播已保存' : '已关闭 Debrid');
+        refreshAll();
+      } else {
+        showToast(res?.error || '保存 Debrid 失败');
+      }
+    });
+
+    $('#hubInstallRqbitBtn', body)?.addEventListener('click', async () => {
+      setTopLoading(true);
+      showToast('正在从镜像源下载安装本机 rqbit 磁力引擎…', 4000);
+      try {
+        const res = await apiPost('/api/hub/rqbit/install', {}, { timeoutMs: 110000 });
+        if (res?.ok) {
+          if (res.hub) hubCache = res.hub;
+          showToast(res.message || 'rqbit 引擎安装成功！', 3400);
+          refreshAll();
+        } else {
+          showToast(res?.error || '自动安装 rqbit 失败，请检查网络或改用 Debrid', 4000);
+        }
+      } catch (err) {
+        showToast(err?.message || '安装请求超时，请稍后重试', 3600);
+      } finally {
+        setTopLoading(false);
+      }
+    });
+
     $('#hubProbeRqbitBtn', body)?.addEventListener('click', async () => {
       const u = ($('#hubRqbitUrl', body)?.value || '').trim();
       const res = await apiGet(`/api/hub/rqbit/probe?url=${encodeURIComponent(u)}`);
-      showToast(res.online ? `本地 rqbit 在线 (${res.latency_ms}ms)` : res.hint || '未检测到本地 rqbit');
+      showToast(res.online ? `本地 rqbit 在线 (${res.latency_ms}ms)` : res.hint || '未检测到本地 rqbit', 3200);
     });
 
     const saveRq = async () => {

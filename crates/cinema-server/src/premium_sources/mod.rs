@@ -43,7 +43,7 @@ use parsers::{
     extract_share_passcode_from_url, has_exact_episode_match, has_local_rqbit_binary,
     is_audio_risk_filename, is_dir_item,
     is_playable_video_item, is_quark_uc_dead_code, is_quark_uc_transient_or_auth,
-    normalize_baidu_bdclnd, pan123_business_error,
+    normalize_baidu_bdclnd, pan123_business_error, parse_tg_channel_html_to_pansou_hits,
     parse_stremio_seeders, pick_best_video_for_episode,
     select_best_quark_v2_play_stream_detailed, upsert_cookie_pair, urlencoding_simple,
 };
@@ -81,7 +81,7 @@ pub struct PremiumHubManager {
     temp_transfers: RwLock<Vec<TempTransferRecord>>,
     active_torrents: RwLock<Vec<(String, u64)>>, // (rqbit_url, torrent_id)
     pansou_cache: RwLock<HashMap<String, (Instant, PanSouSearchResult)>>,
-    detail_premium_cache: RwLock<HashMap<String, (Instant, Vec<WebPlayableStream>, Vec<PanSouHit>, Vec<PremiumStreamItem>)>>,
+    detail_premium_cache: RwLock<HashMap<String, (Instant, bool, Vec<WebPlayableStream>, Vec<PanSouHit>, Vec<PremiumStreamItem>)>>,
     pansou_cooldown_until: RwLock<Option<Instant>>,
     pansou_consecutive_fails: std::sync::atomic::AtomicU32,
     imdb_cache: RwLock<HashMap<String, (Instant, Option<String>)>>,
@@ -327,11 +327,15 @@ impl PremiumHubManager {
                 "addons": cfg.stremio_magnet.addons,
                 "rqbit_enabled": cfg.stremio_magnet.rqbit_enabled,
                 "rqbit_url": cfg.stremio_magnet.rqbit_url,
+                "rqbit_binary_installed": has_local_rqbit_binary(),
                 "allow_mobile_p2p": cfg.stremio_magnet.allow_mobile_p2p,
                 "auto_delete_on_stop": cfg.stremio_magnet.auto_delete_on_stop,
                 "mediaflow_proxy_url": cfg.stremio_magnet.mediaflow_proxy_url,
                 "has_mediaflow_password": !cfg.stremio_magnet.mediaflow_api_password.trim().is_empty(),
                 "mediaflow_api_password_masked": mask_secret(&cfg.stremio_magnet.mediaflow_api_password),
+                "debrid_provider": cfg.stremio_magnet.debrid_provider,
+                "has_debrid_key": !cfg.stremio_magnet.debrid_api_key.trim().is_empty(),
+                "debrid_api_key_masked": mask_secret(&cfg.stremio_magnet.debrid_api_key),
                 "presets": curated_stremio_presets(),
                 "active_torrents": active_p2p,
             },
@@ -610,6 +614,34 @@ impl PremiumHubManager {
         guard.stremio_magnet.addons.retain(|a| a.id != addon_id);
         self.persist_locked(&guard)?;
         Ok(guard.clone())
+    }
+
+    pub fn save_debrid_settings(
+        &self,
+        provider: String,
+        api_key: Option<String>,
+    ) -> Result<Value, String> {
+        let norm_prov = provider.trim().to_ascii_lowercase();
+        if !norm_prov.is_empty()
+            && !matches!(norm_prov.as_str(), "realdebrid" | "alldebrid" | "torbox")
+        {
+            return Err("不支持的 Debrid 服务商，可选 realdebrid / alldebrid / torbox".into());
+        }
+        {
+            let mut guard = self.config.write().map_err(|_| "config lock poisoned")?;
+            guard.stremio_magnet.debrid_provider = norm_prov.clone();
+            if let Some(key) = api_key {
+                let trimmed = key.trim().to_string();
+                if !trimmed.contains("••••") {
+                    guard.stremio_magnet.debrid_api_key = trimmed;
+                }
+            }
+            if norm_prov.is_empty() {
+                guard.stremio_magnet.debrid_api_key.clear();
+            }
+            self.persist_locked(&guard)?;
+        }
+        Ok(self.ui_summary_json())
     }
 
     pub fn save_rqbit_settings(

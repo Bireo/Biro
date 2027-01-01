@@ -975,23 +975,57 @@ impl PremiumHubManager {
         emby_timeout_ms: u64,
         stremio_timeout_ms: u64,
     ) -> (Vec<WebPlayableStream>, Vec<PanSouHit>, Vec<PremiumStreamItem>) {
+        self.resolve_premium_for_detail_episode(
+            title,
+            kind,
+            imdb_id,
+            None,
+            None,
+            pansou_timeout_ms,
+            emby_timeout_ms,
+            stremio_timeout_ms,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_premium_for_detail_episode(
+        &self,
+        title: &str,
+        kind: &str,
+        imdb_id: Option<&str>,
+        season: Option<u32>,
+        episode: Option<u32>,
+        pansou_timeout_ms: u64,
+        emby_timeout_ms: u64,
+        stremio_timeout_ms: u64,
+    ) -> (Vec<WebPlayableStream>, Vec<PanSouHit>, Vec<PremiumStreamItem>) {
         let (cfg,generation)=self.snapshot_with_generation();
         let has_emby = cfg.emby_servers.iter().any(|s| s.enabled && !s.base_url.trim().is_empty());
         let has_stremio = cfg.stremio_magnet.addons.iter().any(|a| a.enabled);
-        let has_pansou = cfg.pansou.enabled && !cfg.pansou.api_url.trim().is_empty();
+        let has_pansou = cfg.pansou.enabled;
         if !has_emby && !has_stremio && !has_pansou {
             return (Vec::new(), Vec::new(), Vec::new());
         }
 
-        let cache_key=format!("{}|{}|{}|{}|{}",generation,kind,imdb_id.unwrap_or(""),cfg.priority_policy,title.trim().to_ascii_lowercase());
+        let s_num = season.filter(|&v| v > 0).unwrap_or(1);
+        let e_num = episode.filter(|&v| v > 0).unwrap_or(1);
+        let ep_key = match kind {
+            "series" | "anime" | "variety" => format!("s{s_num}e{e_num}"),
+            _ => String::new(),
+        };
+        let cache_key=format!("{}|{}|{}|{}|{}|{}",generation,kind,imdb_id.unwrap_or(""),ep_key,cfg.priority_policy,title.trim().to_ascii_lowercase());
         if let Ok(cache) = self.detail_premium_cache.read() {
-            if let Some((ts, playable, pansou_top, magnets_top)) = cache.get(&cache_key) {
+            if let Some((ts, all_completed, playable, pansou_top, magnets_top)) = cache.get(&cache_key) {
                 let ttl = if playable.is_empty() && pansou_top.is_empty() && magnets_top.is_empty() {
                     Duration::from_secs(45)
                 } else {
                     Duration::from_secs(300)
                 };
-                if ts.elapsed() < ttl {
+                // Never serve a partial snapshot (e.g. Stremio-only when PanSou timed out in the 4.2s
+                // initial detail call) to a long-budget `/api/detail/hub` enrichment request!
+                let acceptable = *all_completed || (pansou_timeout_ms < 8000 && !has_pansou);
+                if acceptable && ts.elapsed() < ttl {
                     return (playable.clone(), pansou_top.clone(), magnets_top.clone());
                 }
             }
@@ -1017,7 +1051,7 @@ impl PremiumHubManager {
                 };
                 if let Some(imdb) = resolved_imdb {
                     let query_id = match kind {
-                        "series" | "anime" | "variety" => format!("{imdb}:1:1"),
+                        "series" | "anime" | "variety" => format!("{imdb}:{s_num}:{e_num}"),
                         _ => imdb,
                     };
                     self.query_stremio_streams(kind, &query_id).await
@@ -1153,37 +1187,52 @@ impl PremiumHubManager {
         // Surface magnet candidates on the detail page too so 4K Stremio magnets never vanish
         // silently; label them clearly when local rqbit isn't enabled/running yet.
         let magnets_top: Vec<PremiumStreamItem> = magnets.into_iter().take(8).collect();
+        let has_debrid = !cfg.stremio_magnet.debrid_provider.trim().is_empty()
+            && !cfg.stremio_magnet.debrid_api_key.trim().is_empty();
         let rqbit_base = cfg.stremio_magnet.rqbit_url.trim().trim_end_matches('/');
-        let rqbit_ready_for_player = cfg.stremio_magnet.rqbit_enabled
-            && (!rqbit_base.is_empty()
-                && (!(rqbit_base.contains("127.0.0.1") || rqbit_base.contains("localhost"))
-                    || has_local_rqbit_binary()
-                    || self
-                        .http
-                        .get(format!("{rqbit_base}/torrents"))
-                        .timeout(Duration::from_millis(450))
-                        .send()
-                        .await
-                        .map(|r| r.status().is_success())
-                        .unwrap_or(false)));
+        let rqbit_ready_for_player = has_debrid
+            || (cfg.stremio_magnet.rqbit_enabled
+                && (!rqbit_base.is_empty()
+                    && (!(rqbit_base.contains("127.0.0.1") || rqbit_base.contains("localhost"))
+                        || has_local_rqbit_binary()
+                        || self
+                            .http
+                            .get(format!("{rqbit_base}/torrents"))
+                            .timeout(Duration::from_millis(450))
+                            .send()
+                            .await
+                            .map(|r| r.status().is_success())
+                            .unwrap_or(false))));
         for (idx, m) in magnets_top.iter().take(4).enumerate() {
             if let Some(mag) = &m.magnet {
                 let addon_name = m.label.split('·').next().unwrap_or("Stremio").trim();
                 let lazy_url = format!("biro-hub://magnet?magnet={}", urlencoding_simple(mag));
-                let suffix = if rqbit_ready_for_player { "" } else { " (需开启 rqbit)" };
+                let suffix = if has_debrid {
+                    " · Debrid"
+                } else if rqbit_ready_for_player {
+                    ""
+                } else {
+                    " (需安装/开启引擎)"
+                };
                 playable.push(WebPlayableStream {
                     id: format!("hub:magnet:{idx}"),
                     label: format!("✦ 磁力 #{} · {} · {addon_name}{suffix}", idx + 1, m.quality),
                     quality: m.quality.clone(),
                     url: lazy_url,
                     format: "mp4".into(),
-                    specs: vec![m.quality.clone(), "磁力流".into(), "无水印".into()],
-                    bitrate_label: "P2P 原盘".into(),
+                    specs: vec![
+                        m.quality.clone(),
+                        if has_debrid { "Debrid 极速".into() } else { "磁力流".into() },
+                        "无水印".into(),
+                    ],
+                    bitrate_label: if has_debrid { "云端原盘".into() } else { "P2P 原盘".into() },
                     source_kind: "magnet".into(),
-                    note: if rqbit_ready_for_player {
+                    note: if has_debrid {
+                        "已启用 Debrid 云端极速秒播，全端可用".into()
+                    } else if rqbit_ready_for_player {
                         "自动唤醒本机 rqbit 引擎边下边播，停播自动清理".into()
                     } else {
-                        "请先在「我的 → 扩展源与磁力」开启本机 rqbit 或复制磁力链接".into()
+                        "请先在「我的 → 扩展源与磁力」一键安装 rqbit 或配置 Debrid".into()
                     },
                 });
             }
@@ -1191,16 +1240,16 @@ impl PremiumHubManager {
 
         let Ok(_current_config)=self.config.read()else{return (Vec::new(),Vec::new(),Vec::new());};
         if self.config_generation.load(std::sync::atomic::Ordering::Acquire)!=generation{return (Vec::new(),Vec::new(),Vec::new());}
-        // Never poison detail_premium_cache with incomplete timeout/error empty snapshots!
-        let has_any = !playable.is_empty() || !pansou_top.is_empty() || !magnets_top.is_empty();
-        if has_any || all_channels_completed {
+        // Only cache complete snapshots where all enabled channels finished;
+        // a fast Stremio response must NEVER poison detail_premium_cache for 300s while PanSou timed out!
+        if all_channels_completed {
             if let Ok(mut cache) = self.detail_premium_cache.write() {
                 if cache.len() > 160 {
                     cache.clear();
                 }
                 cache.insert(
                     cache_key,
-                    (Instant::now(), playable.clone(), pansou_top.clone(), magnets_top.clone()),
+                    (Instant::now(), true, playable.clone(), pansou_top.clone(), magnets_top.clone()),
                 );
             }
         }

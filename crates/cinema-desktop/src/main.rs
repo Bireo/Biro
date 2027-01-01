@@ -46,6 +46,7 @@ use wry::WebViewBuilderExtWindows;
 enum UserEvent {
     Ipc { is_player: bool, raw: String },
     FolderPicked(String),
+    CloudAuthProbe { provider: String, token: String, force: bool },
 }
 
 #[derive(Debug, Deserialize)]
@@ -59,6 +60,194 @@ struct IpcMessage {
     payload: Option<String>,
     #[serde(default)]
     url: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+}
+
+fn cloud_auth_provider_spec(provider: &str) -> Option<(&'static str, &'static str, &'static [&'static str])> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "quark" => Some(("夸克网盘", "https://pan.quark.cn/", &["quark.cn"])),
+        "uc" => Some(("UC 网盘", "https://drive.uc.cn/", &["uc.cn"])),
+        "baidu" => Some(("百度网盘", "https://pan.baidu.com/disk/main", &["baidu.com"])),
+        "aliyun" => Some(("阿里云盘", "https://www.alipan.com/drive", &["alipan.com", "aliyundrive.com"])),
+        "123" => Some(("123 云盘", "https://www.123pan.com/", &["123pan.com", "123684.com", "123865.com", "123912.com"])),
+        "115" => Some(("115 网盘", "https://115.com/", &["115.com", "115cdn.com"])),
+        "tianyi" => Some(("天翼云盘", "https://cloud.189.cn/", &["189.cn"])),
+        "xunlei" => Some(("迅雷云盘", "https://pan.xunlei.com/", &["xunlei.com"])),
+        "mobile" => Some(("移动云盘", "https://yun.139.com/", &["139.com"])),
+        "pikpak" => Some(("PikPak", "https://mypikpak.com/", &["mypikpak.com", "pikpak.me"])),
+        _ => None,
+    }
+}
+
+fn extract_cloud_auth_credential(
+    provider: &str,
+    cookie_header: &str,
+    token: &str,
+    force: bool,
+) -> Option<String> {
+    let tok = token.trim();
+    let ck = cookie_header.trim();
+    match provider {
+        "quark" | "uc" => {
+            if ck.contains("__pus=") || ck.contains("__puus=") || (force && !ck.is_empty()) {
+                Some(ck.to_string())
+            } else {
+                None
+            }
+        }
+        "baidu" => {
+            if (ck.contains("BDUSS=") && ck.contains("STOKEN="))
+                || (force && (ck.contains("BDUSS=") || !ck.is_empty()))
+            {
+                Some(ck.to_string())
+            } else {
+                None
+            }
+        }
+        "123" => {
+            if !tok.is_empty() && tok.len() >= 16 {
+                Some(tok.to_string())
+            } else if force && !tok.is_empty() {
+                Some(tok.to_string())
+            } else {
+                // Also inspect sso-token in cookies if user forced extraction on newer 123pan web
+                if force && !ck.is_empty() {
+                    Some(ck.to_string())
+                } else {
+                    None
+                }
+            }
+        }
+        "aliyun" => {
+            if !tok.is_empty() && tok.len() >= 16 {
+                Some(tok.to_string())
+            } else {
+                None
+            }
+        }
+        "115" => {
+            if (ck.contains("UID=") && ck.contains("CID=") && ck.contains("SEID="))
+                || (force && !ck.is_empty())
+            {
+                Some(ck.to_string())
+            } else {
+                None
+            }
+        }
+        "tianyi" => {
+            if ck.contains("COOKIE_LOGIN_USER=") || (force && !ck.is_empty()) {
+                Some(ck.to_string())
+            } else {
+                None
+            }
+        }
+        _ => {
+            if !tok.is_empty() {
+                Some(tok.to_string())
+            } else if force && !ck.is_empty() {
+                Some(ck.to_string())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn build_cloud_auth_window(
+    event_loop: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+    auth_web_context: &mut WebContext,
+    provider: &str,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    main_pos: Option<PhysicalPosition<i32>>,
+) -> Result<(Window, wry::WebView), String> {
+    let (label, login_url, _) =
+        cloud_auth_provider_spec(provider).ok_or_else(|| "不支持的网盘类型".to_string())?;
+    let mut wb = WindowBuilder::new()
+        .with_title(format!("Biro 授权登录 · {label}（登录完成后自动提取）"))
+        .with_inner_size(LogicalSize::new(560.0, 760.0))
+        .with_min_inner_size(LogicalSize::new(420.0, 520.0))
+        .with_resizable(true)
+        .with_visible(true);
+    if let Some(icon) = load_window_icon() {
+        wb = wb.with_window_icon(Some(icon));
+    }
+    let awin = wb
+        .build(event_loop)
+        .map_err(|e| format!("无法打开登录窗口: {e}"))?;
+    if let Some(mp) = main_pos {
+        awin.set_outer_position(PhysicalPosition::new(mp.x + 120, mp.y + 40));
+    }
+    let prov_owned = provider.to_ascii_lowercase();
+    let prov_js = serde_json::to_string(&prov_owned).unwrap_or_else(|_| "\"\"".into());
+    let init_js = format!(
+        r#"(function(){{
+  const PROV = {prov_js};
+  function readToken(){{
+    try {{
+      if (PROV === '123') {{
+        return String(localStorage.getItem('authorToken') || localStorage.getItem('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
+      }}
+      if (PROV === 'aliyun') {{
+        const raw = localStorage.getItem('token');
+        if (raw) {{ const obj = JSON.parse(raw); return String(obj.refresh_token || '').trim(); }}
+      }}
+      if (PROV === 'pikpak') {{
+        for (let i = 0; i < localStorage.length; i++) {{
+          const k = localStorage.key(i) || '';
+          if (k.startsWith('credentials_')) {{
+            try {{ const v = JSON.parse(localStorage.getItem(k) || '{{}}'); if (v.refresh_token) return String(v.refresh_token); }} catch(_e){{}}
+          }}
+        }}
+      }}
+    }} catch(_e){{}}
+    return '';
+  }}
+  function sendProbe(force){{
+    try {{
+      window.ipc && window.ipc.postMessage(JSON.stringify({{
+        cmd: 'cloud_auth_probe',
+        provider: PROV,
+        payload: readToken(),
+        enabled: !!force
+      }}));
+    }} catch(_e){{}}
+  }}
+  function mountBar(){{
+    if (!document.body || document.getElementById('__biro_auth_bar')) return;
+    const bar = document.createElement('div');
+    bar.id = '__biro_auth_bar';
+    bar.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483647;display:flex;align-items:center;gap:10px;padding:8px 14px;border-radius:999px;background:rgba(16,18,24,0.92);color:#fff;font:500 13px/1.2 -apple-system,Segoe UI,sans-serif;box-shadow:0 8px 28px rgba(0,0,0,0.45);border:1px solid rgba(255,255,255,0.16);backdrop-filter:blur(12px)';
+    bar.innerHTML = '<span>登录完成后将自动捕获凭证</span><button id="__biro_auth_now" type="button" style="border:none;border-radius:999px;padding:5px 12px;background:#fff;color:#111;font-weight:700;cursor:pointer;font-size:12px">我已登录 · 立即提取</button>';
+    document.body.appendChild(bar);
+    const btn = document.getElementById('__biro_auth_now');
+    if (btn) btn.addEventListener('click', function(){{ sendProbe(true); }});
+  }}
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mountBar);
+  else mountBar();
+  setInterval(function(){{ mountBar(); sendProbe(false); }}, 1500);
+}})();"#
+    );
+    let prov_ipc = prov_owned.clone();
+    let builder = WebViewBuilder::new_with_web_context(auth_web_context)
+        .with_url(login_url)
+        .with_clipboard(true)
+        .with_initialization_script(&init_js)
+        .with_ipc_handler(move |req| {
+            if let Ok(m) = serde_json::from_str::<IpcMessage>(req.body()) {
+                if m.cmd == "cloud_auth_probe" {
+                    let _ = proxy.send_event(UserEvent::CloudAuthProbe {
+                        provider: m.provider.unwrap_or_else(|| prov_ipc.clone()),
+                        token: m.payload.unwrap_or_default(),
+                        force: m.enabled.unwrap_or(false),
+                    });
+                }
+            }
+        });
+    let awv = builder
+        .build(&awin)
+        .map_err(|e| format!("初始化登录 WebView 失败: {e}"))?;
+    Ok((awin, awv))
 }
 
 fn is_allowed_external_url(raw: &str) -> bool {
@@ -753,10 +942,13 @@ fn main() {
         "{\"supported\":false,\"mode\":\"unavailable\",\"wid\":0,\"dcomp_active\":false,\"active\":false}".to_string()
     });
     let init_script = format!(
-        "window.__CINEMA_DESKTOP__ = true; window.__BIRO_NATIVE_HOST__ = {initial_host_json}; window.__BIRO_PLATFORM_KIND__ = '{}';",
+        "window.__CINEMA_DESKTOP__ = true; window.__BIRO_SUPPORTS_AUTO_CLOUD_AUTH__ = true; window.__BIRO_NATIVE_HOST__ = {initial_host_json}; window.__BIRO_PLATFORM_KIND__ = '{}';",
         std::env::consts::OS,
     );
 
+    let auth_webview_dir = webview_dir.join("cloud-auth");
+    let _ = std::fs::create_dir_all(&auth_webview_dir);
+    let mut auth_web_context = WebContext::new(Some(auth_webview_dir));
     let mut web_context = WebContext::new(Some(webview_dir));
     let ipc_proxy = proxy.clone();
     let main_origin = app_url.trim_end_matches('/').to_string();
@@ -825,6 +1017,7 @@ fn main() {
 
     // Independent reusable Player Window (keeps main window strictly on the movie detail page!)
     let mut player_win_state: Option<(Window, NativeVideoHost, wry::WebView)> = None;
+    let mut auth_win_state: Option<(String, Window, wry::WebView)> = None;
     let mut p_ready = false;
     let mut p_pending_payload: Option<String> = None;
     let mut p_pinned = false;
@@ -843,6 +1036,12 @@ fn main() {
                 .map(|(pw, _, _)| pw.id() == id)
                 .unwrap_or(false)
         };
+        let is_auth_win_id = |id: tao::window::WindowId| -> bool {
+            auth_win_state
+                .as_ref()
+                .map(|(_, aw, _)| aw.id() == id)
+                .unwrap_or(false)
+        };
 
         match event {
             Event::WindowEvent {
@@ -850,7 +1049,10 @@ fn main() {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                if is_player_win_id(window_id) {
+                if is_auth_win_id(window_id) {
+                    auth_win_state = None;
+                    let _ = window.set_focus();
+                } else if is_player_win_id(window_id) {
                     cinema_server::stop_native_mpv();
                     if let Some((pw, ph, pwv)) = player_win_state.as_ref() {
                         let _ = ph.exit_video();
@@ -942,10 +1144,73 @@ fn main() {
                     let _ = webview.evaluate_script(&js);
                 }
             }
+            Event::UserEvent(UserEvent::CloudAuthProbe { provider, token, force }) => {
+                let captured = if let Some((active_prov, _, awv)) = auth_win_state.as_ref() {
+                    let prov = if provider.is_empty() { active_prov.as_str() } else { provider.as_str() };
+                    let domains = cloud_auth_provider_spec(prov).map(|(_, _, d)| d).unwrap_or(&[]);
+                    let mut pairs: Vec<(String, String)> = Vec::new();
+                    if let Ok(cookies) = awv.cookies() {
+                        for c in cookies {
+                            let dom = c.domain().unwrap_or("").trim_start_matches('.').to_ascii_lowercase();
+                            if domains.iter().any(|d| dom == *d || dom.ends_with(&format!(".{d}"))) {
+                                let name = c.name().to_string();
+                                let val = c.value().to_string();
+                                if let Some(slot) = pairs.iter_mut().find(|(k, _)| k == &name) {
+                                    slot.1 = val;
+                                } else {
+                                    pairs.push((name, val));
+                                }
+                            }
+                        }
+                    }
+                    let cookie_header = pairs
+                        .into_iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    extract_cloud_auth_credential(prov, &cookie_header, &token, force)
+                        .map(|cred| (prov.to_string(), cred))
+                } else {
+                    None
+                };
+                if let Some((prov, cred)) = captured {
+                    auth_win_state = None;
+                    let _ = window.set_focus();
+                    let p_json = serde_json::to_string(&prov).unwrap_or_else(|_| "\"\"".into());
+                    let c_json = serde_json::to_string(&cred).unwrap_or_else(|_| "\"\"".into());
+                    let js = format!(
+                        "window.__biroCloudAuthCaptured && window.__biroCloudAuthCaptured({p_json}, {c_json});"
+                    );
+                    let _ = webview.evaluate_script(&js);
+                }
+            }
             Event::UserEvent(UserEvent::Ipc { is_player, raw }) => {
                 let Ok(msg) = serde_json::from_str::<IpcMessage>(&raw) else {
                     return;
                 };
+                if msg.cmd == "cloud_auth_login" {
+                    let prov = msg.provider.unwrap_or_default().trim().to_ascii_lowercase();
+                    auth_win_state = None;
+                    match build_cloud_auth_window(
+                        elwt,
+                        &mut auth_web_context,
+                        &prov,
+                        player_proxy.clone(),
+                        window.outer_position().ok(),
+                    ) {
+                        Ok((awin, awv)) => {
+                            let _ = awin.set_focus();
+                            auth_win_state = Some((prov, awin, awv));
+                        }
+                        Err(err) => {
+                            let e_json = serde_json::to_string(&err).unwrap_or_else(|_| "\"打开登录窗口失败\"".into());
+                            let _ = webview.evaluate_script(&format!(
+                                "window.dispatchEvent(new CustomEvent('biro-toast',{{detail:{e_json}}}));"
+                            ));
+                        }
+                    }
+                    return;
+                }
                 if msg.cmd == "open_player_window" {
                     let payload = msg.payload.unwrap_or_else(|| "{}".into());
                     if player_win_state.is_none() {

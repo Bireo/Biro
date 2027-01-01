@@ -1225,6 +1225,129 @@ pub(super) fn apply_probe_outcomes(
     (kept, filtered_dead_count)
 }
 
+/// Extracts Quark / UC / Baidu / 123pan / Aliyun / 115 / Tianyi / Xunlei share links and passcodes
+/// from public Telegram web preview HTML (`https://t.me/s/<channel>?q=<kw>`).
+pub(super) fn parse_tg_channel_html_to_pansou_hits(
+    html: &str,
+    channel: &str,
+    enabled_drives: &HashSet<String>,
+) -> Vec<PanSouHit> {
+    const SHARE_HOSTS: &[(&str, &str)] = &[
+        ("pan.quark.cn/s/", "quark"),
+        ("drive.uc.cn/s/", "uc"),
+        ("pan.baidu.com/s/", "baidu"),
+        ("www.123pan.com/s/", "123"),
+        ("123pan.com/s/", "123"),
+        ("www.123684.com/s/", "123"),
+        ("www.123865.com/s/", "123"),
+        ("www.123912.com/s/", "123"),
+        ("www.alipan.com/s/", "aliyun"),
+        ("www.aliyundrive.com/s/", "aliyun"),
+        ("115.com/s/", "115"),
+        ("115cdn.com/s/", "115"),
+        ("cloud.189.cn/", "tianyi"),
+        ("pan.xunlei.com/s/", "xunlei"),
+    ];
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+    for segment in html.split("tgme_widget_message_text").skip(1) {
+        let block_end = segment.find("</div>").unwrap_or(segment.len()).min(8192);
+        let raw_block = &segment[..block_end];
+        let mut plain = String::with_capacity(raw_block.len().min(2048));
+        let mut in_tag = false;
+        let mut i = 0;
+        let bytes = raw_block.as_bytes();
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                if raw_block[i..].starts_with("<br") {
+                    plain.push('\n');
+                }
+                in_tag = true;
+            } else if bytes[i] == b'>' {
+                in_tag = false;
+            } else if !in_tag {
+                if let Some(ch) = raw_block[i..].chars().next() {
+                    plain.push(ch);
+                    i += ch.len_utf8();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        let plain = plain
+            .replace("&amp;", "&")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">");
+        let title_line = plain
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("http") && !l.starts_with('#'))
+            .unwrap_or("4K 网盘分享");
+        let clean_title = clean_pansou_title(title_line);
+        let (q_tag, q_score) = classify_quality_tag(&plain);
+        let fallback_pwd = extract_passcode_from_text(&plain).unwrap_or_default();
+
+        // Scan raw_block for both href="..." and plain-text https://... share URLs
+        let mut scan_pos = 0;
+        while let Some(rel) = raw_block[scan_pos..].find("http") {
+            let start = scan_pos + rel;
+            let rest = &raw_block[start..];
+            if !(rest.starts_with("https://") || rest.starts_with("http://")) {
+                scan_pos = start + 4;
+                continue;
+            }
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '）' | '】'))
+                .unwrap_or(rest.len());
+            let candidate = rest[..end].replace("&amp;", "&");
+            scan_pos = start + end.max(4);
+            let lower = candidate.to_ascii_lowercase();
+            let Some((_, prov)) = SHARE_HOSTS.iter().find(|(pat, _)| lower.contains(pat)) else {
+                continue;
+            };
+            if !seen.insert(candidate.clone()) {
+                continue;
+            }
+            let pwd = extract_share_passcode_from_url(&candidate).unwrap_or_else(|| fallback_pwd.clone());
+            let direct = is_provider_direct_ready(prov, enabled_drives);
+            hits.push(PanSouHit {
+                provider: (*prov).to_string(),
+                title: clean_title.clone(),
+                share_url: candidate,
+                passcode: pwd,
+                quality_tag: q_tag.to_string(),
+                quality_score: q_score + if direct { 30 } else { 0 },
+                source_note: format!("内置频道 @{channel}"),
+                can_direct_play: direct,
+                verified_alive: false,
+            });
+        }
+    }
+    hits
+}
+
+fn extract_passcode_from_text(text: &str) -> Option<String> {
+    for marker in ["提取码", "密码", "访问码", "pwd=", "code="] {
+        if let Some(idx) = text.find(marker) {
+            let tail = &text[idx + marker.len()..];
+            let trimmed = tail.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ':' | '：' | '=' | '【' | '[' | '(')
+            });
+            let token: String = trimmed
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .take(8)
+                .collect();
+            if token.len() == 4 || token.len() == 6 {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn urlencoding_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for b in s.bytes() {

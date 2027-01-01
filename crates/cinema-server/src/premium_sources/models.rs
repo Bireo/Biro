@@ -109,6 +109,12 @@ pub struct StremioMagnetConfig {
     /// Optional MediaFlow Proxy `api_password` query secret.
     #[serde(default)]
     pub mediaflow_api_password: String,
+    /// Optional Debrid provider (`"realdebrid" | "alldebrid" | "torbox"`) for instant cached 4K HTTP magnet playback on all platforms.
+    #[serde(default)]
+    pub debrid_provider: String,
+    /// Optional Debrid API token/key.
+    #[serde(default)]
+    pub debrid_api_key: String,
 }
 
 impl Default for StremioMagnetConfig {
@@ -121,6 +127,8 @@ impl Default for StremioMagnetConfig {
             auto_delete_on_stop: true,
             mediaflow_proxy_url: String::new(),
             mediaflow_api_password: String::new(),
+            debrid_provider: String::new(),
+            debrid_api_key: String::new(),
         }
     }
 }

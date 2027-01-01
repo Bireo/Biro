@@ -375,12 +375,23 @@ pub(crate) fn local_control_url(value: &str) -> bool {
     host.parse::<IpAddr>().is_ok_and(local_ip)
 }
 
-pub(crate) fn local_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_lan_peer_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match ip {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
-            || ip.to_ipv4_mapped().is_some_and(|mapped| mapped.is_private() || mapped.is_loopback() || mapped.is_link_local()),
+        IpAddr::V4(v4) => is_rfc1918_lan_v4(v4) || (allow_loopback && v4.is_loopback()),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                is_rfc1918_lan_v4(mapped) || (allow_loopback && mapped.is_loopback())
+            } else {
+                v6.is_unique_local() || (allow_loopback && v6.is_loopback())
+            }
+        }
     }
+}
+
+pub(crate) fn local_ip(ip: IpAddr) -> bool {
+    // Reject link-local (169.254.0.0/16, fe80::/10) everywhere; loopback is only
+    // permitted in unit tests and strictly forbidden in production builds.
+    is_lan_peer_ip(ip, cfg!(test))
 }
 
 #[derive(Debug, Error)]
@@ -920,5 +931,58 @@ mod tests {
         let (_tok2, redir_proxy_url) = proxy.register_session("127.0.0.1", redir_cand);
         let redir_resp = client.get(&redir_proxy_url).send().await.unwrap();
         assert_eq!(redir_resp.status().as_u16(), 403);
+    }
+
+    #[test]
+    fn sec04_sec05_local_ip_and_handoff_reject_metadata_and_loopback_in_production() {
+        // SEC-04: link-local (IMDS 169.254.169.254) is always rejected; loopback is rejected in prod mode.
+        assert!(!super::is_lan_peer_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), true));
+        assert!(!super::is_lan_peer_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), false));
+        assert!(!super::is_lan_peer_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), false));
+        assert!(!super::is_lan_peer_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), false));
+        assert!(super::is_lan_peer_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), false));
+        assert!(!super::local_control_url("http://169.254.169.254/latest/meta-data/"));
+        assert!(super::local_control_url("http://192.168.1.50:8096/avtransport"));
+
+        // SEC-05: handoff payload URL must reject loopback, link-local, Fake-IP, and metadata domains.
+        let mut p = super::handoff::HandoffPayload {
+            protocol_version: 1,
+            sender_device_id: "phone".into(),
+            media_id: "m1".into(),
+            episode_id: None,
+            handoff_id: Some("h1".into()),
+            title: "Test".into(),
+            candidate: StreamCandidate {
+                id: "s1".into(),
+                source_id: "lan".into(),
+                source_kind: SourceKind::Jellyfin,
+                label: "4K".into(),
+                url: "http://192.168.1.10:8096/stream.mp4".into(),
+                headers: BTreeMap::new(),
+                specs: MediaSpecs::default(),
+                subtitles: vec![],
+                danmaku: None,
+                skip_segments: vec![],
+                measured_ttfb_ms: None,
+            },
+            position_ms: 0,
+            selected_audio_track: None,
+            selected_subtitle_track: None,
+        };
+        assert!(super::handoff::is_valid_handoff_payload(&p));
+        for bad_url in [
+            "http://127.0.0.1:18789/api/user-state/export",
+            "http://localhost:18789/api/health",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://198.18.0.2/video.mp4",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[::1]:18789/",
+        ] {
+            p.candidate.url = bad_url.into();
+            assert!(
+                !super::handoff::is_valid_handoff_payload(&p),
+                "handoff must reject unsafe url: {bad_url}"
+            );
+        }
     }
 }

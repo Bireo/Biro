@@ -3,7 +3,7 @@ use super::*;
 impl PremiumHubManager {
     // ======================== Route A: PanSou Search & Quark/UC Temp Transfer ========================
 
-    async fn fetch_pansou_once(&self, base: &str, kw: &str, api_token: &str) -> Result<Value, String> {
+    pub(super) async fn fetch_pansou_once(&self, base: &str, kw: &str, api_token: &str) -> Result<Value, String> {
         let get_url = format!("{base}/api/search?kw={}&res=merge", urlencoding_simple(kw));
         let auth_header = if api_token.trim().is_empty() {
             None
@@ -34,10 +34,21 @@ impl PremiumHubManager {
             }
             match req.send().await {
                 Ok(r) if r.status().is_success() => match r.text().await {
-                    Ok(txt) if !txt.trim().is_empty() => match serde_json::from_str::<Value>(&txt) {
-                        Ok(v) => return Ok(v),
-                        Err(e) => last_err = format!("PanSou JSON 解析失败: {e}"),
-                    },
+                    Ok(txt) if !txt.trim().is_empty() => {
+                        let trimmed = txt.trim_start();
+                        let lower_head: String = trimmed.chars().take(512).collect::<String>().to_ascii_lowercase();
+                        if trimmed.starts_with('<')
+                            || lower_head.contains("non-compliance icp filing")
+                            || lower_head.contains("cf-browser-verification")
+                            || lower_head.contains("<title>just a moment")
+                        {
+                            return Err("PanSou 节点返回拦截网页（疑似 ICP 备案阻断或 Cloudflare 拦截），将尝试备用/内置通道".to_string());
+                        }
+                        match serde_json::from_str::<Value>(trimmed) {
+                            Ok(v) => return Ok(v),
+                            Err(e) => last_err = format!("PanSou JSON 解析失败: {e}"),
+                        }
+                    }
                     Ok(_) => last_err = "PanSou 返回空响应".to_string(),
                     Err(e) => last_err = format!("PanSou 响应读取中断: {e}"),
                 },
@@ -393,6 +404,67 @@ impl PremiumHubManager {
         self.search_pansou_with_stats_budget(keyword, auto_filter_dead, 4200).await
     }
 
+    /// Built-in zero-config cloud-drive search fallback via public Telegram web preview pages
+    /// when external PanSou nodes are ICP-blocked, down, or unconfigured.
+    async fn search_builtin_tg_cloud_shares(
+        &self,
+        keyword: &str,
+        enabled_drives: &HashSet<String>,
+    ) -> Vec<PanSouHit> {
+        const CHANNELS: &[&str] = &[
+            "Quark_Movies",
+            "tianyirigeng",
+            "ucquark",
+            "yunpanpan",
+            "BaiduCloudDisk",
+            "alyp_1",
+            "Q66Share",
+            "zyfb123",
+        ];
+        let enc_kw = urlencoding_simple(keyword);
+        let mut set = tokio::task::JoinSet::new();
+        for &ch in CHANNELS {
+            let client = self.http.clone();
+            let url = format!("https://t.me/s/{ch}?q={enc_kw}");
+            let drives = enabled_drives.clone();
+            set.spawn(async move {
+                let resp = client
+                    .get(&url)
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept", "text/html,application/xhtml+xml")
+                    .timeout(Duration::from_millis(5500))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let html = resp.text().await.ok()?;
+                Some(parse_tg_channel_html_to_pansou_hits(&html, ch, &drives))
+            });
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(6200);
+        while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, set.join_next()).await {
+            if let Ok(Some(list)) = joined {
+                for hit in list {
+                    if seen.insert(hit.share_url.clone()) {
+                        out.push(hit);
+                    }
+                }
+            }
+        }
+        set.abort_all();
+        out.sort_by(|a, b| {
+            b.can_direct_play
+                .cmp(&a.can_direct_play)
+                .then_with(|| b.quality_score.cmp(&a.quality_score))
+        });
+        out.truncate(36);
+        out
+    }
+
     pub async fn search_pansou_with_stats_budget(
         &self,
         keyword: &str,
@@ -402,9 +474,6 @@ impl PremiumHubManager {
         let cfg = self.snapshot().pansou;
         if !cfg.enabled {
             return Err("PanSou 盘搜开关未开启，请在个人中心开启后再试".to_string());
-        }
-        if cfg.api_url.trim().is_empty() {
-            return Err("请先在个人中心填写 PanSou 盘搜服务地址".to_string());
         }
         let kw = keyword.trim();
         if kw.is_empty() {
@@ -474,6 +543,14 @@ impl PremiumHubManager {
                 Err(e) => {
                     last_err = e;
                 }
+            }
+        }
+        if hits.is_empty() {
+            let tg_hits = self
+                .search_builtin_tg_cloud_shares(search_kw, &enabled_drives)
+                .await;
+            if !tg_hits.is_empty() {
+                hits = tg_hits;
             }
         }
         if hits.is_empty() && !last_err.is_empty() {

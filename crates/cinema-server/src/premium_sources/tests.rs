@@ -607,6 +607,45 @@ use super::*;
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    #[test]
+    fn tg_channel_html_parser_extracts_quark_baidu_and_123_shares() {
+        let html = r#"
+          <div class="tgme_widget_message_text js-message_text" dir="auto">
+            名称：仙逆 4K HDR 全173集 国漫<br/>
+            夸克：<a href="https://pan.quark.cn/s/abc123456789">https://pan.quark.cn/s/abc123456789</a><br/>
+            百度：https://pan.baidu.com/s/1xyz987654321 提取码：ab12<br/>
+            123：https://www.123684.com/s/9876-54321
+          </div>
+        "#;
+        let enabled: HashSet<String> = ["quark", "baidu", "123"].into_iter().map(String::from).collect();
+        let hits = parse_tg_channel_html_to_pansou_hits(html, "Quark_Movies", &enabled);
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().any(|h| h.provider == "quark" && h.can_direct_play));
+        assert!(hits.iter().any(|h| h.provider == "baidu" && h.passcode == "ab12" && h.can_direct_play));
+        assert!(hits.iter().any(|h| h.provider == "123" && h.share_url.contains("123684.com")));
+    }
+
+    #[tokio::test]
+    async fn icp_blocked_pansou_node_fails_fast_with_clear_message() {
+        use axum::{routing::get, Router};
+        let app = Router::new().route(
+            "/api/search",
+            get(|| async { "<html><head><title>Non-compliance ICP Filing</title></head><body>Blocked</body></html>" }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let tmp_dir = std::env::temp_dir().join(format!("biro_icp_test_{}", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mgr = PremiumHubManager::new(&tmp_dir);
+        let err = mgr.fetch_pansou_once(&format!("http://{addr}"), "仙逆", "").await.unwrap_err();
+        assert!(err.contains("拦截网页"), "unexpected err: {err}");
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
     #[tokio::test]
     async fn openlist_resolve_fetches_fs_get_and_handles_empty_string_header() {
         use axum::{routing::post, Json, Router};

@@ -154,15 +154,90 @@ pub(crate) async fn api_add_vod_source(
     Json(json!({ "ok": true, "sources": unified_vod_sources(&state).await }))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct BatchVodReq {
+    /// `"enable_all" | "disable_all" | "healthy_only" | "probe_all"`
+    action: String,
+}
+
+pub(crate) async fn api_batch_vod_sources(
+    State(state): State<AppState>,
+    Json(req): Json<BatchVodReq>,
+) -> Json<Value> {
+    let _guard = state.ai_short_grant_write.lock().await;
+    match req.action.trim().to_ascii_lowercase().as_str() {
+        "enable_all" => {
+            let mut sources = state.catalog.list_vod_sources().await;
+            for s in &mut sources {
+                s.enabled = true;
+            }
+            let _ = state.core.set_setting("vod_sources_v2", &json!(sources));
+            state.catalog.set_vod_sources(sources).await;
+            Json(json!({
+                "ok": true,
+                "action": "enable_all",
+                "sources": unified_vod_sources(&state).await,
+            }))
+        }
+        "disable_all" => {
+            let mut sources = state.catalog.list_vod_sources().await;
+            for s in &mut sources {
+                s.enabled = false;
+            }
+            let _ = state.core.set_setting("vod_sources_v2", &json!(sources));
+            state.catalog.set_vod_sources(sources).await;
+            Json(json!({
+                "ok": true,
+                "action": "disable_all",
+                "sources": unified_vod_sources(&state).await,
+            }))
+        }
+        "healthy_only" => {
+            let report = state
+                .catalog
+                .probe_and_score_vod_sources(&state.public_media_http, true)
+                .await;
+            let sources = state.catalog.list_vod_sources().await;
+            let _ = state.core.set_setting("vod_sources_v2", &json!(sources));
+            Json(json!({
+                "ok": true,
+                "action": "healthy_only",
+                "report": report,
+                "sources": unified_vod_sources(&state).await,
+            }))
+        }
+        "probe_all" => {
+            let report = state
+                .catalog
+                .probe_and_score_vod_sources(&state.public_media_http, false)
+                .await;
+            let sources = state.catalog.list_vod_sources().await;
+            let _ = state.core.set_setting("vod_sources_v2", &json!(sources));
+            Json(json!({
+                "ok": true,
+                "action": "probe_all",
+                "report": report,
+                "sources": unified_vod_sources(&state).await,
+            }))
+        }
+        _ => Json(json!({ "ok": false, "error": "不支持的批量操作" })),
+    }
+}
+
 pub(crate) async fn api_sync_ziyuanzhan(State(state): State<AppState>) -> Json<Value> {
     let _guard=state.ai_short_grant_write.lock().await;
     match state.catalog.sync_ziyuanzhan().await {
         Ok(added) => {
+            let report = state
+                .catalog
+                .probe_and_score_vod_sources(&state.public_media_http, false)
+                .await;
             let sources = state.catalog.list_vod_sources().await;
             let _ = state.core.set_setting("vod_sources_v2", &json!(sources));
             Json(json!({
                 "ok": true,
                 "added_count": added.len(),
+                "report": report,
                 "sources": unified_vod_sources(&state).await,
             }))
         }

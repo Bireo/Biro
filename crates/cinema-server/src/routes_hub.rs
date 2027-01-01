@@ -450,6 +450,39 @@ pub(crate) async fn api_hub_rqbit_config(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct HubDebridConfigReq {
+    #[serde(default)]
+    debrid_provider: String,
+    #[serde(default)]
+    debrid_api_key: Option<String>,
+}
+
+pub(crate) async fn api_hub_debrid_config(
+    State(state): State<AppState>,
+    Json(req): Json<HubDebridConfigReq>,
+) -> Json<Value> {
+    match state
+        .hub
+        .save_debrid_settings(req.debrid_provider, req.debrid_api_key)
+    {
+        Ok(hub) => Json(json!({ "ok": true, "hub": hub })),
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+pub(crate) async fn api_hub_rqbit_install(State(state): State<AppState>) -> Json<Value> {
+    match state.hub.install_local_rqbit_binary().await {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("hub".into(), state.hub.ui_summary_json());
+            }
+            Json(v)
+        }
+        Err(e) => Json(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[derive(Deserialize)]
 pub(crate) struct HubRqbitProbeQuery {
     #[serde(default)]
     url: Option<String>,

@@ -363,6 +363,22 @@ enum BiroWebViewFactory {
                 post({ type: 'stopPip' });
               } catch (e) {}
             },
+            openUrl: function(url) {
+              try {
+                post({ type: 'openUrl', url: String(url || '') });
+                return true;
+              } catch (e) {
+                return false;
+              }
+            },
+            startCloudDriveAuth: function(provider) {
+              try {
+                post({ type: 'cloudAuthLogin', provider: String(provider || '') });
+                return true;
+              } catch (e) {
+                return false;
+              }
+            },
             openAirPlayPicker: function() {
               try {
                 post({ type: 'openAirPlayPicker' });
@@ -942,6 +958,15 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                     UIApplication.shared.open(u, options: [:], completionHandler: nil)
                 }
             }
+        case "cloudAuthLogin":
+            if let provider = dict["provider"] as? String {
+                DispatchQueue.main.async { [weak self, weak attached] in
+                    guard let self = self, let attached = attached,
+                          self.isCurrent(attached, generation: messageGeneration),
+                          self.activePageToken == token else { return }
+                    self.presentCloudDriveAuth(provider: provider, webView: attached)
+                }
+            }
         case "enterPip":
             let startSec = max(0, (dict["startSec"] as? Double) ?? 0)
             guard pipRequest == nil else { return } // Ignore duplicate taps during an existing handoff.
@@ -1108,6 +1133,157 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
             }
         default:
             break
+        }
+    }
+
+    private func presentCloudDriveAuth(provider: String, webView: WKWebView) {
+        let prov = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let spec: (String, String, [String])? = {
+            switch prov {
+            case "quark": return ("夸克网盘", "https://pan.quark.cn/", ["quark.cn"])
+            case "uc": return ("UC 网盘", "https://drive.uc.cn/", ["uc.cn"])
+            case "baidu": return ("百度网盘", "https://pan.baidu.com/disk/main", ["baidu.com"])
+            case "aliyun": return ("阿里云盘", "https://www.alipan.com/drive", ["alipan.com", "aliyundrive.com"])
+            case "123": return ("123 云盘", "https://www.123pan.com/", ["123pan.com", "123684.com", "123865.com", "123912.com"])
+            case "115": return ("115 网盘", "https://115.com/", ["115.com", "115cdn.com"])
+            case "tianyi": return ("天翼云盘", "https://cloud.189.cn/", ["189.cn"])
+            case "xunlei": return ("迅雷云盘", "https://pan.xunlei.com/", ["xunlei.com"])
+            case "mobile": return ("移动云盘", "https://yun.139.com/", ["139.com"])
+            case "pikpak": return ("PikPak", "https://mypikpak.com/", ["mypikpak.com", "pikpak.me"])
+            default: return nil
+            }
+        }()
+        guard let (label, loginUrl, domains) = spec,
+              let url = URL(string: loginUrl),
+              let rootVC = webView.window?.rootViewController else { return }
+        var topVC = rootVC
+        while let presented = topVC.presentedViewController { topVC = presented }
+        let authVC = BiroCloudAuthViewController(provider: prov, label: label, loginURL: url, domains: domains) { [weak webView] captured in
+            guard let webView = webView, !captured.isEmpty else { return }
+            guard let pData = try? JSONSerialization.data(withJSONObject: [prov]),
+                  let pArr = String(data: pData, encoding: .utf8),
+                  let cData = try? JSONSerialization.data(withJSONObject: [captured]),
+                  let cArr = String(data: cData, encoding: .utf8) else { return }
+            let js = "window.__biroCloudAuthCaptured && window.__biroCloudAuthCaptured(\(pArr)[0], \(cArr)[0]);"
+            DispatchQueue.main.async {
+                webView.evaluateJavaScript(js, completionHandler: nil)
+            }
+        }
+        let nav = UINavigationController(rootViewController: authVC)
+        nav.modalPresentationStyle = .pageSheet
+        topVC.present(nav, animated: true, completion: nil)
+    }
+}
+
+private final class BiroCloudAuthViewController: UIViewController, WKNavigationDelegate {
+    private let provider: String
+    private let label: String
+    private let loginURL: URL
+    private let domains: [String]
+    private let onCapture: (String) -> Void
+    private var webView: WKWebView!
+    private var delivered = false
+
+    init(provider: String, label: String, loginURL: URL, domains: [String], onCapture: @escaping (String) -> Void) {
+        self.provider = provider
+        self.label = label
+        self.loginURL = loginURL
+        self.domains = domains
+        self.onCapture = onCapture
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        title = "授权登录 · \(label)"
+        navigationItem.leftBarButtonItem = UIBarButtonItem(title: "取消", style: .plain, target: self, action: #selector(handleCancel))
+        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "立即提取", style: .done, target: self, action: #selector(handleForceCapture))
+
+        let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
+        webView = WKWebView(frame: .zero, configuration: cfg)
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        webView.navigationDelegate = self
+        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
+        view.addSubview(webView)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
+        webView.load(URLRequest(url: loginURL))
+    }
+
+    @objc private func handleCancel() {
+        dismiss(animated: true, completion: nil)
+    }
+
+    @objc private func handleForceCapture() {
+        tryCapture(force: true)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        tryCapture(force: false)
+    }
+
+    private func tryCapture(force: Bool) {
+        guard !delivered else { return }
+        webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+            guard let self = self, !self.delivered else { return }
+            var pairs: [(String, String)] = []
+            for c in cookies {
+                let dom = c.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                if self.domains.contains(where: { dom == $0 || dom.hasSuffix(".\($0)") }) {
+                    if let idx = pairs.firstIndex(where: { $0.0 == c.name }) {
+                        pairs[idx].1 = c.value
+                    } else {
+                        pairs.append((c.name, c.value))
+                    }
+                }
+            }
+            let ck = pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "; ")
+            let tokenJS: String = {
+                switch self.provider {
+                case "123": return "(function(){try{return String(localStorage.getItem('authorToken')||'').replace(/^Bearer\\s+/i,'').trim();}catch(e){return '';}})()"
+                case "aliyun": return "(function(){try{return String(JSON.parse(localStorage.getItem('token')||'{}').refresh_token||'').trim();}catch(e){return '';}})()"
+                default: return "''"
+                }
+            }()
+            self.webView.evaluateJavaScript(tokenJS) { [weak self] res, _ in
+                guard let self = self, !self.delivered else { return }
+                let tok = (res as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let cred: String? = {
+                    switch self.provider {
+                    case "quark", "uc":
+                        return (ck.contains("__pus=") || ck.contains("__puus=") || (force && !ck.isEmpty)) ? ck : nil
+                    case "baidu":
+                        return ((ck.contains("BDUSS=") && ck.contains("STOKEN=")) || (force && !ck.isEmpty)) ? ck : nil
+                    case "123":
+                        if tok.count >= 16 { return tok }
+                        if force && !tok.isEmpty { return tok }
+                        return (force && !ck.isEmpty) ? ck : nil
+                    case "aliyun":
+                        return tok.count >= 16 ? tok : nil
+                    case "115":
+                        return ((ck.contains("UID=") && ck.contains("CID=") && ck.contains("SEID=")) || (force && !ck.isEmpty)) ? ck : nil
+                    case "tianyi":
+                        return (ck.contains("COOKIE_LOGIN_USER=") || (force && !ck.isEmpty)) ? ck : nil
+                    default:
+                        if !tok.isEmpty { return tok }
+                        return (force && !ck.isEmpty) ? ck : nil
+                    }
+                }()
+                if let valid = cred, !valid.isEmpty {
+                    self.delivered = true
+                    self.dismiss(animated: true) {
+                        self.onCapture(valid)
+                    }
+                }
+            }
         }
     }
 }

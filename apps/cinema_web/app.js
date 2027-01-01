@@ -5339,6 +5339,12 @@ async function fetchDetailHubAsync(detail, reqSeq) {
       kind: String(detail.item?.kind || 'movie'),
       id: String(detail.item?.id || ''),
     });
+    const resume = findResumeProgress(detail.item);
+    const activeEp = (Array.isArray(detail.episodes) && resume?.episode_id)
+      ? detail.episodes.find((ep) => String(ep.id) === String(resume.episode_id))
+      : null;
+    if (activeEp?.season > 0) qs.set('season', String(activeEp.season));
+    if (activeEp?.episode > 0) qs.set('episode', String(activeEp.episode));
     const res = await apiGet(`/api/detail/hub?${qs.toString()}`, { timeoutMs: 21000, retries: 0 });
     if (reqSeq !== state.detailReqSeq) return;
     if (res && res.ok !== false) {
@@ -15391,6 +15397,16 @@ async function loadActiveStream(
         if (failedKey) {
           state.player.failedStreamKeys.add(failedKey);
           state.player.lastFailedLineKey=failedKey;
+        }
+        // If local rqbit engine is missing or disabled, mark all magnet lines skipped immediately
+        // so failover jumps straight to live cloud/online streams instead of stalling 4x16s!
+        if (/rqbit|未安装|尚未启用本地/i.test(msg)) {
+          for (const st of streams) {
+            if (String(st.source_kind || '').toLowerCase() === 'magnet' || String(st.url || '').startsWith('biro-hub://magnet')) {
+              const mk = getCanonicalStreamKey(st);
+              if (mk) state.player.failedStreamKeys.add(mk);
+            }
+          }
         }
         if (state.player.failoverTried + 1 < streams.length) {
           showToast(`${msg}，正在切换备用线路…`, 2400);

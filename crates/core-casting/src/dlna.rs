@@ -652,6 +652,26 @@ fn has_soap_fault(xml: &str) -> Result<bool, CastError> {
     }
 }
 
+const MAX_DLNA_SOAP_BYTES: usize = 512 * 1024;
+
+async fn read_bounded_soap_text(mut resp: reqwest::Response) -> Result<String, CastError> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_DLNA_SOAP_BYTES as u64)
+    {
+        return Err(CastError::Protocol("DLNA SOAP response exceeded 512 KiB limit".into()));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_DLNA_SOAP_BYTES {
+            return Err(CastError::Protocol("DLNA SOAP response exceeded 512 KiB limit".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| CastError::Protocol("DLNA SOAP response is not valid UTF-8".into()))
+}
+
 pub struct DlnaController {
     client: Client,
 }
@@ -668,7 +688,7 @@ impl DlnaController {
         if !local_control_url(control_url) {
             return Err(CastError::Protocol("Renderer control URL is not a local numeric address".into()));
         }
-        let resp = self
+        let raw_resp = self
             .client
             .post(control_url)
             .header("Content-Type", "text/xml; charset=\"utf-8\"")
@@ -676,9 +696,8 @@ impl DlnaController {
             .body(body)
             .send()
             .await?
-            .error_for_status()?
-            .text()
-            .await?;
+            .error_for_status()?;
+        let resp = read_bounded_soap_text(raw_resp).await?;
         if has_soap_fault(&resp)? {
             return Err(CastError::Protocol("Renderer returned SOAP Fault".into()));
         }

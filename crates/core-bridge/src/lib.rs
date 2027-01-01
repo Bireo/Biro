@@ -344,6 +344,9 @@ impl CinemaCore {
     }
 
     pub fn get_media_item(&self,id:&str)->Result<Option<MediaItem>,BridgeError>{Ok(self.db.get_media_item(id)?)}
+    pub fn find_media_by_source_path(&self, source_path: &str) -> Result<Vec<MediaItem>, BridgeError> {
+        Ok(self.db.find_media_items_by_source_path(source_path)?)
+    }
     /// Caller holds the mount registry generation gate, after the scan completes.
     pub fn persist_scoped_mount_items(&self,source_id:&str,items:&[MediaItem])->Result<(),BridgeError>{
         if items.iter().any(|m|m.source_id!=source_id||!m.id.starts_with(&format!("{}:",source_id))){

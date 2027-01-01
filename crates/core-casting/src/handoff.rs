@@ -3,16 +3,17 @@
 
 use crate::{CastError, local_control_url, local_ip};
 use async_trait::async_trait;
-use axum::extract::{ConnectInfo, State, DefaultBodyLimit};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use core_domain::{PlatformOs, StreamCandidate};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::VecDeque;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UdpSocket};
@@ -90,9 +91,60 @@ struct QueuedHandoff {
 }
 
 const HANDOFF_TTL: Duration = Duration::from_secs(120);
+const HANDOFF_RATE_WINDOW: Duration = Duration::from_secs(60);
+const HANDOFF_RATE_MAX_PER_IP: usize = 8;
+const HANDOFF_RATE_MAX_IPS: usize = 64;
 
 fn prune_inbox(inbox: &mut VecDeque<QueuedHandoff>) {
     inbox.retain(|entry| entry.accepted_at.elapsed() < HANDOFF_TTL);
+}
+
+fn is_safe_handoff_media_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Ipv4(v4)) => {
+            let [a, b, _, _] = v4.octets();
+            if v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || (a == 198 && (18..=19).contains(&b))
+                || v4.octets() == [100, 100, 100, 200]
+            {
+                return false;
+            }
+            true
+        }
+        Some(url::Host::Ipv6(v6)) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return !mapped.is_loopback()
+                    && !mapped.is_unspecified()
+                    && !mapped.is_link_local()
+                    && !mapped.is_multicast()
+                    && !(mapped.octets()[0] == 198 && (18..=19).contains(&mapped.octets()[1]));
+            }
+            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_unicast_link_local() && !v6.is_multicast()
+        }
+        Some(url::Host::Domain(h)) => {
+            let low = h.trim_end_matches('.').to_ascii_lowercase();
+            !low.is_empty()
+                && low != "localhost"
+                && !low.ends_with(".localhost")
+                && low != "metadata"
+                && low != "metadata.google.internal"
+        }
+        None => false,
+    }
+}
+
+pub(crate) fn is_valid_handoff_payload(payload: &HandoffPayload) -> bool {
+    valid_handoff(payload)
 }
 
 fn valid_handoff(payload: &HandoffPayload) -> bool {
@@ -105,15 +157,14 @@ fn valid_handoff(payload: &HandoffPayload) -> bool {
         || payload.handoff_id.as_deref().is_some_and(|v| !bounded(v, 128)) {
         return false;
     }
-    url::Url::parse(&payload.candidate.url).is_ok_and(|u|
-        matches!(u.scheme(), "http" | "https") && u.host_str().is_some()
-        && u.username().is_empty() && u.password().is_none())
+    is_safe_handoff_media_url(&payload.candidate.url)
 }
 
 #[derive(Clone)]
 struct HandoffServerState {
     info: LanPeerAnnouncement,
     inbox: Arc<Mutex<VecDeque<QueuedHandoff>>>,
+    rate_limits: Arc<Mutex<HashMap<IpAddr, VecDeque<Instant>>>>,
 }
 
 /// Running LAN Handoff HTTP receiver accepting incoming handoffs from phone/tablet peers,
@@ -156,6 +207,7 @@ impl LanHandoffServer {
         let state = HandoffServerState {
             info,
             inbox: inbox.clone(),
+            rate_limits: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let app = Router::new()
@@ -249,8 +301,34 @@ impl Drop for LanHandoffServer {
     }
 }
 
-async fn handle_info(State(state): State<HandoffServerState>) -> Json<LanPeerAnnouncement> {
-    Json(state.info)
+async fn handle_info(
+    State(state): State<HandoffServerState>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+) -> impl IntoResponse {
+    if !local_ip(remote.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    Json(state.info).into_response()
+}
+
+fn allow_handoff_rate(state: &HandoffServerState, ip: IpAddr) -> bool {
+    let Ok(mut map) = state.rate_limits.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    map.retain(|_, q| {
+        q.retain(|t| now.saturating_duration_since(*t) < HANDOFF_RATE_WINDOW);
+        !q.is_empty()
+    });
+    if map.len() >= HANDOFF_RATE_MAX_IPS && !map.contains_key(&ip) {
+        return false;
+    }
+    let bucket = map.entry(ip).or_default();
+    if bucket.len() >= HANDOFF_RATE_MAX_PER_IP {
+        return false;
+    }
+    bucket.push_back(now);
+    true
 }
 
 async fn handle_incoming_handoff(
@@ -258,10 +336,11 @@ async fn handle_incoming_handoff(
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     Json(mut payload): Json<HandoffPayload>,
 ) -> StatusCode {
-    // Restrict incoming requests to local peers. The UI still requires an explicit
-    // accept gesture before opening media (this is not cryptographic pairing).
+    // Restrict incoming requests to local peers and enforce per-IP rate limit.
+    // The UI still requires an explicit accept gesture before opening media.
     if !local_ip(remote.ip()) { return StatusCode::FORBIDDEN; }
     if !valid_handoff(&payload) { return StatusCode::BAD_REQUEST; }
+    if !allow_handoff_rate(&state, remote.ip()) { return StatusCode::TOO_MANY_REQUESTS; }
     if payload.handoff_id.is_none() { payload.handoff_id = Some(uuid::Uuid::new_v4().to_string()); }
     if let Ok(mut q) = state.inbox.lock() {
         prune_inbox(&mut q);

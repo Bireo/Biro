@@ -197,8 +197,8 @@ struct AppState {
     /// Map of token -> local/remote stream target for same-origin CORS-safe media proxy.
     media_tokens: Arc<RwLock<HashMap<String, ProxiedTarget>>>,
     track_probes: track_probe_jobs::TrackProbeRegistry,
-    /// Ultra-fast RAM poster cache (key -> (content_type, bytes, inserted_at)) — <0.2ms hit, zero Mutex stall!
-    img_ram_cache: Arc<RwLock<HashMap<String, (String, Vec<u8>, Instant)>>>,
+    /// Ultra-fast RAM poster cache (key -> (content_type, Bytes, inserted_at)) — O(1) zero-copy hit, byte-bounded LRU!
+    img_ram_cache: Arc<RwLock<HashMap<String, (String, axum::body::Bytes, Instant)>>>,
     /// In-flight deduplication table so identical image URLs share a single upstream fetch.
     img_inflight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     /// Optional modular resource pack manager (shaders / RIFE / LaMa / multi-mirror developer config).
@@ -209,8 +209,14 @@ struct AppState {
     img_host_failures: Arc<RwLock<HashMap<String, (u32, Instant)>>>,
     /// Pre-raced M3U8 playlist RAM cache keyed by (raw_url, clean_enabled) so ?raw=1 never hits a scrubbed cache!
     hls_manifest_cache: Arc<RwLock<HashMap<(String, bool), CachedManifest>>>,
-    /// Pre-fetched first-2 `.ts` segment RAM cache (segment_url -> (content_type, bytes, inserted_at)).
-    hls_seg_cache: Arc<RwLock<HashMap<String, (String, Vec<u8>, Instant)>>>,
+    /// Pre-fetched opening `.ts` segment RAM cache (key -> (content_type, Bytes, inserted_at)), byte-bounded LRU!
+    hls_seg_cache: Arc<RwLock<HashMap<String, (String, axum::body::Bytes, Instant)>>>,
+    /// Short-TTL cache for verified indexed local media canonical paths so rapid 206 Range reads avoid sync disk I/O.
+    local_authority_cache: Arc<RwLock<HashMap<(String, String), Instant>>>,
+    /// Shared LAN HTTP client (no_proxy, no redirect) for UPnP/DLNA device XML discovery.
+    lan_http: Client,
+    /// Shared DLNA AVTransport SOAP controller reusing persistent HTTP connections across polls.
+    dlna_ctrl: Option<Arc<core_casting::dlna::DlnaController>>,
     /// Unified 4K zero-watermark multi-channel hub (PanSou + Cloud Temp Transfer, Stremio + rqbit, Emby/Jellyfin).
     hub: Arc<premium_sources::PremiumHubManager>,
     /// Real DirectML GPU ONNX neural inpainting / blind decomposition engine (SLBR / LaMa / MI-GAN).
@@ -687,6 +693,14 @@ async fn start_embedded_server_inner(
         img_host_failures: Arc::new(RwLock::new(HashMap::new())),
         hls_manifest_cache: Arc::new(RwLock::new(HashMap::new())),
         hls_seg_cache: Arc::new(RwLock::new(HashMap::new())),
+        local_authority_cache: Arc::new(RwLock::new(HashMap::new())),
+        lan_http: Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_millis(2200))
+            .build()
+            .unwrap_or_else(|_| Client::new()),
+        dlna_ctrl: core_casting::dlna::DlnaController::new().ok().map(Arc::new),
         hub: hub_mgr,
         ai_gpu: ai_engine::AiGpuEngine::new(),
         purify_export: alpha_deblend::PurifyExportManager::new(),
@@ -808,6 +822,7 @@ async fn start_embedded_server_inner(
         // Multi-source MacCMS VOD Manager & ziyuanzhan Sync
         .route("/api/vod/sources", get(api_list_vod_sources).post(api_toggle_vod_source))
         .route("/api/vod/sources/toggle", post(api_toggle_vod_source))
+        .route("/api/vod/sources/batch", post(api_batch_vod_sources))
         .route("/api/vod/sources/add", post(api_add_vod_source))
         .route("/api/vod/sources/sync-ziyuanzhan", post(api_sync_ziyuanzhan))
         // Unified 4K Zero-Watermark Multi-Channel Hub (Route A PanSou, Route B Stremio+rqbit, Route C Emby, Route 4 JSON Subs)
@@ -827,6 +842,8 @@ async fn start_embedded_server_inner(
         .route("/api/hub/stremio/remove", post(api_hub_stremio_remove))
         .route("/api/hub/stremio/config", post(api_hub_rqbit_config))
         .route("/api/hub/rqbit/config", post(api_hub_rqbit_config))
+        .route("/api/hub/rqbit/debrid", post(api_hub_debrid_config))
+        .route("/api/hub/rqbit/install", post(api_hub_rqbit_install))
         .route("/api/hub/rqbit/probe", get(api_hub_rqbit_probe))
         .route("/api/hub/rqbit/stream", post(api_hub_rqbit_stream))
         .route("/api/hub/rqbit/cleanup", post(api_hub_rqbit_cleanup))
@@ -1169,10 +1186,13 @@ async fn serve_static(State(state): State<AppState>, Path(path): Path<String>) -
     }
 }
 
+const APP_HTML_CSP: &str = "default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; font-src 'self' data:; media-src 'self' blob: data:; connect-src 'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*; worker-src 'self' blob:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
+
 async fn serve_file(path: PathBuf) -> Response {
     match tokio::fs::read(&path).await {
         Ok(bytes) => {
-            let ct = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let ct = match ext {
                 "html" => "text/html; charset=utf-8",
                 "css" => "text/css; charset=utf-8",
                 "js" | "mjs" => "application/javascript; charset=utf-8",
@@ -1183,12 +1203,19 @@ async fn serve_file(path: PathBuf) -> Response {
                 "glsl" => "text/plain; charset=utf-8",
                 _ => "application/octet-stream",
             };
-            Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, ct)
                 .header(header::CACHE_CONTROL, "no-cache")
+                .header("X-Content-Type-Options", "nosniff")
+                .header("X-Frame-Options", "DENY")
+                .header("Referrer-Policy", "no-referrer");
+            if ext == "html" {
+                builder = builder.header("Content-Security-Policy", APP_HTML_CSP);
+            }
+            builder
                 .body(Body::from(bytes))
-                .unwrap()
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
@@ -1499,6 +1526,10 @@ struct DetailHubQuery {
     kind: Option<String>,
     #[serde(default)]
     id: Option<String>,
+    #[serde(default)]
+    season: Option<u32>,
+    #[serde(default)]
+    episode: Option<u32>,
 }
 
 async fn api_detail_hub(
@@ -1519,7 +1550,7 @@ async fn api_detail_hub(
     let imdb_hint = q.id.as_deref().filter(|s| s.starts_with("tt"));
     let (premium_streams, pansou_hits, magnet_hits) = state
         .hub
-        .resolve_premium_for_detail_with_budget(title, kind, imdb_hint, 18000, 4500, 5000)
+        .resolve_premium_for_detail_episode(title, kind, imdb_hint, q.season, q.episode, 18000, 4500, 5000)
         .await;
     let policy = state.hub.snapshot().priority_policy;
     let stub_detail = catalog::WebDetailResponse {
@@ -1823,7 +1854,7 @@ fn image_failure_scope(url_str:&str,admitted:bool)->Option<String>{
 fn is_host_cooled_down(state:&AppState,url_str:&str,admitted:bool)->bool{
     let Some(key)=image_failure_scope(url_str,admitted)else{return false;};
     state.img_host_failures.read().ok().and_then(|map|map.get(&key).copied())
-        .is_some_and(|(fails,last)|fails>=3&&last.elapsed()<Duration::from_secs(if admitted{12}else{60}))
+        .is_some_and(|(fails,last)|fails>=4&&last.elapsed()<Duration::from_secs(if admitted{10}else{15}))
 }
 // Return first failure within the scope to permit coarse, rate-limited diagnostics.
 fn record_host_result(state:&AppState,url_str:&str,admitted:bool,ok:bool)->bool{
@@ -1846,11 +1877,11 @@ async fn fetch_single_upstream_image(state:&AppState,url:&str)->Option<(String,V
     if !image_origin_allowed(state,url).await||is_host_cooled_down(state,url,admitted){return None;}
     let neg_key=format!("{}:{url}",if admitted{"catalog"}else{"ordinary"});
     if let Ok(neg)=state.img_neg_cache.read(){
-        if neg.get(&neg_key).is_some_and(|t|t.elapsed()<Duration::from_secs(if admitted{15}else{180})){return None;}
+        if neg.get(&neg_key).is_some_and(|t|t.elapsed()<Duration::from_secs(if admitted{12}else{25})){return None;}
     }
     let client=if !is_safe_public_http_url(url,false)&&configured_media_origin(state,url).await{&state.media_http}
         else if admitted{&state.catalog_img_http}else{&state.img_http};
-    let mut req=client.get(url).timeout(Duration::from_secs(if admitted{15}else{4})).header(header::ACCEPT,"image/webp,image/avif,image/png,image/jpeg,image/gif");
+    let mut req=client.get(url).timeout(Duration::from_secs(if admitted{15}else{8})).header(header::ACCEPT,"image/webp,image/avif,image/png,image/jpeg,image/gif");
     if url.contains("bgm.tv"){req=req.header(header::REFERER,"https://bgm.tv/");}
     else if url.contains("douban"){req=req.header(header::REFERER,"https://movie.douban.com/");}
     let resp=match req.send().await{
@@ -1886,10 +1917,10 @@ async fn fetch_and_cache_image(
     primary_url: &str,
     max_w: u32,
     preserve_raw: bool,
-) -> Option<(String, Vec<u8>, &'static str)> {
+) -> Option<(String, axum::body::Bytes, &'static str)> {
     let cache_key = format!("img:{max_w}:{preserve_raw}:{primary_url}");
 
-    // 1. Instant lock-free RAM cache (<0.2ms, zero disk/SQLite Mutex lock!)
+    // 1. Instant zero-copy RAM cache (<0.1ms, O(1) Bytes refcount clone, zero disk/SQLite lock!)
     if let Ok(ram) = state.img_ram_cache.read() {
         if let Some((ct, bytes, ts)) = ram.get(&cache_key) {
             if ts.elapsed() < Duration::from_secs(3600) && media_security::raster_mime(bytes).is_some_and(|mime|mime==ct) {
@@ -1906,7 +1937,7 @@ async fn fetch_and_cache_image(
         if std::fs::metadata(&path).ok()?.len()>media_security::MAX_IMAGE_BYTES as u64{return None;}
         let bytes=std::fs::read(&path).ok()?;
         let ct=media_security::checked_image_mime(&bytes)?.to_string();
-        Some((ct, bytes))
+        Some((ct, axum::body::Bytes::from(bytes)))
     })
     .await
     .ok()
@@ -2020,6 +2051,7 @@ async fn fetch_and_cache_image(
             }
         };
 
+    let final_bytes = axum::body::Bytes::from(final_bytes);
     insert_img_ram_cache(
         &state.img_ram_cache,
         cache_key,
@@ -2029,25 +2061,91 @@ async fn fetch_and_cache_image(
     Some((final_ct, final_bytes, tag))
 }
 
-/// Partial oldest-25% eviction keeps hot posters permanently warm in RAM instead of clearing all 480 at once.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const IMG_RAM_CACHE_MAX_BYTES: usize = 24 * 1024 * 1024;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const IMG_RAM_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const IMG_RAM_CACHE_MAX_ENTRIES: usize = 520;
+const HLS_SEG_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+const HLS_SEG_CACHE_MAX_ENTRIES: usize = 24;
+
+/// Byte- and count-bounded oldest-first eviction keeps hot posters in RAM without unbounded heap growth.
 fn insert_img_ram_cache(
-    ram_lock: &RwLock<HashMap<String, (String, Vec<u8>, Instant)>>,
+    ram_lock: &RwLock<HashMap<String, (String, axum::body::Bytes, Instant)>>,
     key: String,
     ct: String,
-    bytes: Vec<u8>,
+    bytes: axum::body::Bytes,
 ) {
+    let incoming = bytes.len();
+    if incoming == 0 || incoming > IMG_RAM_CACHE_MAX_BYTES / 4 {
+        return;
+    }
     if let Ok(mut ram) = ram_lock.write() {
-        if ram.len() >= 520 {
-            let mut entries: Vec<(String, Instant)> = ram
-                .iter()
-                .map(|(k, (_, _, ts))| (k.clone(), *ts))
-                .collect();
-            entries.sort_by_key(|(_, ts)| *ts);
-            for (old_k, _) in entries.into_iter().take(130) {
-                ram.remove(&old_k);
+        let mut total_bytes: usize = ram.values().map(|(_, b, _)| b.len()).sum();
+        if let Some((_, existing, _)) = ram.get(&key) {
+            total_bytes = total_bytes.saturating_sub(existing.len());
+        }
+        if ram.len() >= IMG_RAM_CACHE_MAX_ENTRIES || total_bytes.saturating_add(incoming) > IMG_RAM_CACHE_MAX_BYTES {
+            let now = Instant::now();
+            ram.retain(|_, (_, _, ts)| now.saturating_duration_since(*ts) < Duration::from_secs(3600));
+            total_bytes = ram.values().map(|(_, b, _)| b.len()).sum();
+            if ram.len() >= IMG_RAM_CACHE_MAX_ENTRIES || total_bytes.saturating_add(incoming) > IMG_RAM_CACHE_MAX_BYTES {
+                let mut entries: Vec<(String, Instant, usize)> = ram
+                    .iter()
+                    .map(|(k, (_, b, ts))| (k.clone(), *ts, b.len()))
+                    .collect();
+                entries.sort_by_key(|(_, ts, _)| *ts);
+                for (old_k, _, old_sz) in entries {
+                    if ram.len() < IMG_RAM_CACHE_MAX_ENTRIES
+                        && total_bytes.saturating_add(incoming) <= IMG_RAM_CACHE_MAX_BYTES
+                    {
+                        break;
+                    }
+                    if ram.remove(&old_k).is_some() {
+                        total_bytes = total_bytes.saturating_sub(old_sz);
+                    }
+                }
             }
         }
         ram.insert(key, (ct, bytes, Instant::now()));
+    }
+}
+
+fn insert_hls_seg_cache(
+    seg_lock: &RwLock<HashMap<String, (String, axum::body::Bytes, Instant)>>,
+    key: String,
+    ct: String,
+    bytes: axum::body::Bytes,
+) {
+    let incoming = bytes.len();
+    if incoming == 0 || incoming > HLS_SEG_CACHE_MAX_BYTES / 2 {
+        return;
+    }
+    if let Ok(mut cache) = seg_lock.write() {
+        let now = Instant::now();
+        cache.retain(|_, (_, _, t)| now.saturating_duration_since(*t) < Duration::from_secs(45));
+        let mut total_bytes: usize = cache.values().map(|(_, b, _)| b.len()).sum();
+        if let Some((_, existing, _)) = cache.get(&key) {
+            total_bytes = total_bytes.saturating_sub(existing.len());
+        }
+        if cache.len() >= HLS_SEG_CACHE_MAX_ENTRIES || total_bytes.saturating_add(incoming) > HLS_SEG_CACHE_MAX_BYTES {
+            let mut entries: Vec<(String, Instant, usize)> = cache
+                .iter()
+                .map(|(k, (_, b, ts))| (k.clone(), *ts, b.len()))
+                .collect();
+            entries.sort_by_key(|(_, ts, _)| *ts);
+            for (old_k, _, old_sz) in entries {
+                if cache.len() < HLS_SEG_CACHE_MAX_ENTRIES
+                    && total_bytes.saturating_add(incoming) <= HLS_SEG_CACHE_MAX_BYTES
+                {
+                    break;
+                }
+                if cache.remove(&old_k).is_some() {
+                    total_bytes = total_bytes.saturating_sub(old_sz);
+                }
+            }
+        }
+        cache.insert(key, (ct, bytes, now));
     }
 }
 
@@ -2066,7 +2164,7 @@ async fn configured_media_origin(state:&AppState,raw:&str)->bool{
     false
 }
 fn indexed_local_media_authority(state:&AppState,raw:&str)->Option<(String,String)>{
-    let media=state.core.list_library(None,10000).ok()?.into_iter()
+    let media=state.core.find_media_by_source_path(raw).ok()?.into_iter()
         .find(|m|!mount_registry::remote_source_id(&m.source_id)&&m.source_path==raw)?;
     let path=std::fs::canonicalize(raw).ok()?;
     if !path.is_file(){return None;}
@@ -2075,10 +2173,38 @@ fn indexed_local_media_authority(state:&AppState,raw:&str)->Option<(String,Strin
 fn allowed_indexed_local_path(state:&AppState,raw:&str)->Option<String>{
     indexed_local_media_authority(state,raw).map(|(path,_)|path)
 }
-fn indexed_local_authority_current(state:&AppState,media_id:&str,canonical:&str)->bool{
-    state.core.get_media_item(media_id).ok().flatten().is_some_and(|media|
-        !mount_registry::remote_source_id(&media.source_id) && std::fs::canonicalize(&media.source_path).ok()
-            .is_some_and(|path|path.is_file()&&path==std::path::Path::new(canonical)))
+async fn indexed_local_authority_current(state:&AppState,media_id:&str,canonical:&str)->bool{
+    let cache_key = (media_id.to_string(), canonical.to_string());
+    if let Ok(cache) = state.local_authority_cache.read() {
+        if cache.get(&cache_key).is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return true;
+        }
+    }
+    let core = state.core.clone();
+    let mid = media_id.to_string();
+    let canon = canonical.to_string();
+    let verified = tokio::task::spawn_blocking(move || {
+        core.get_media_item(&mid).ok().flatten().is_some_and(|media| {
+            !mount_registry::remote_source_id(&media.source_id)
+                && std::fs::canonicalize(&media.source_path)
+                    .ok()
+                    .is_some_and(|path| path.is_file() && path == std::path::Path::new(&canon))
+        })
+    })
+    .await
+    .unwrap_or(false);
+    if verified {
+        if let Ok(mut cache) = state.local_authority_cache.write() {
+            if cache.len() >= 128 {
+                cache.retain(|_, t| t.elapsed() < Duration::from_secs(2));
+                if cache.len() >= 128 {
+                    cache.clear();
+                }
+            }
+            cache.insert(cache_key, Instant::now());
+        }
+    }
+    verified
 }
 async fn image_origin_allowed(state:&AppState,url:&str)->bool{
     is_safe_public_http_url(url,false)||configured_media_origin(state,url).await
@@ -2099,12 +2225,12 @@ async fn api_image_proxy(State(state): State<AppState>, Query(q): Query<ImgQuery
             .header(header::CACHE_CONTROL, "public, max-age=604800, immutable")
             .header("X-Cinema-Cache", cache_tag)
             .body(Body::from(bytes))
-            .unwrap(),
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         None => Response::builder()
             .status(StatusCode::NOT_FOUND)
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::empty())
-            .unwrap(),
+            .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response()),
     }
 }
 
@@ -2178,7 +2304,7 @@ async fn api_purify_local_compat_verify(State(state):State<AppState>,Json(req):J
 
 async fn media_token_authority_current(state:&AppState,target:&ProxiedTarget)->bool{
     if let Some(grant)=target.mount_grant.as_ref(){return mounted_library::current(state,grant);}
-    if let Some(media_id)=target.local_media_id.as_deref(){return indexed_local_authority_current(state,media_id,&target.url_or_path);}
+    if let Some(media_id)=target.local_media_id.as_deref(){return indexed_local_authority_current(state,media_id,&target.url_or_path).await;}
     // Internal Hub tokens and indexed local files have already been resolved
     // through their own server-authorized routes. Catalog tokens retain only
     // the actual enabled provider ids, not the transient discovery TTL.
@@ -3583,17 +3709,29 @@ async fn follow_public_media_redirect(
         }
         // Preserve cloud-drive CDN headers ONLY for server-minted cloud tokens jumping to
         // allowlisted cloud CDN subdomains (or UA/Referer for their public IP edge nodes).
-        // Arbitrary third-party origins never inherit cookies or Authorization headers.
+        // Never transmit Cookies over plaintext HTTP downgrades; arbitrary third-party
+        // origins never inherit cookies or Authorization headers.
         if let Some(t) = target {
+            let next_is_https = next.scheme() == "https";
             if is_cloud_token && is_cloud_cdn_host {
                 for (k, v) in &t.headers {
-                    if matches!(k.as_str(), "user-agent" | "referer" | "origin" | "cookie") {
+                    let allowed = if next_is_https {
+                        matches!(k.as_str(), "user-agent" | "referer" | "origin" | "cookie")
+                    } else {
+                        matches!(k.as_str(), "user-agent" | "referer")
+                    };
+                    if allowed {
                         req = req.header(k.as_str(), v.as_str());
                     }
                 }
             } else if is_cloud_token && is_public_ip {
                 for (k, v) in &t.headers {
-                    if matches!(k.as_str(), "user-agent" | "referer") {
+                    let allowed = if next_is_https {
+                        matches!(k.as_str(), "user-agent" | "referer")
+                    } else {
+                        k.as_str() == "user-agent"
+                    };
+                    if allowed {
                         req = req.header(k.as_str(), v.as_str());
                     }
                 }
@@ -4139,13 +4277,12 @@ async fn api_fastest_stream(
                         full.extend_from_slice(&chunk);
                     }
                     if !full.is_empty() {
-                        if let Ok(mut cache) = seg_cache_state.hls_seg_cache.write() {
-                            if cache.len() >= 24 {
-                                cache.retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(45));
-                                if cache.len() >= 24 { cache.clear(); }
-                            }
-                            cache.insert(seg_cache_key, (ct, full, Instant::now()));
-                        }
+                        insert_hls_seg_cache(
+                            &seg_cache_state.hls_seg_cache,
+                            seg_cache_key,
+                            ct,
+                            axum::body::Bytes::from(full),
+                        );
                     }
                 });
                 for src_id in &sources {
@@ -4221,118 +4358,12 @@ fn spawn_scoped_hls_segment_prefetch(
                                     ct = "video/mp2t".into();
                                 }
                             }
-                            if let Ok(mut cache) = st.hls_seg_cache.write() {
-                                if cache.len() >= 24 {
-                                    cache.retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(45));
-                                    if cache.len() >= 24 { cache.clear(); }
-                                }
-                                cache.insert(cache_key, (ct, bytes, Instant::now()));
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-}
-
-fn spawn_hls_prefetch(
-    state: AppState,
-    base_url: Url,
-    playlist: String,
-    clean_enabled: bool,
-    raw_bypass: bool,
-) {
-    tokio::spawn(async move {
-        let mut media_base = base_url;
-        let mut media_text = playlist;
-        if media_text.contains("#EXT-X-STREAM-INF") {
-            let first_variant = media_text
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && !l.starts_with('#'))
-                .and_then(|u| media_base.join(u).ok());
-            if let Some(var_url) = first_variant {
-                let var_str = var_url.to_string();
-                if is_allowed_hls_url(&var_str) {
-                    if let Ok(resp) = state
-                        .stream_http
-                        .get(&var_str)
-                        .timeout(Duration::from_millis(3200))
-                        .send()
-                        .await
-                    {
-                        if resp.status().is_success() {
-                            let f_url = resp.url().clone();
-                            if let Some(bytes)=media_security::bounded_bytes(resp,media_security::MAX_MANIFEST_BYTES).await {
-                                let txt=String::from_utf8_lossy(&bytes).into_owned();
-                                let (cl, rw, stats) = clean_and_rewrite_m3u8(
-                                    &state,
-                                    &f_url,
-                                    &txt,
-                                    clean_enabled,
-                                    raw_bypass,
-                                )
-                                .await;
-                                if let Ok(mut cache) = state.hls_manifest_cache.write() {
-                                    insert_hls_manifest_cache(
-                                        &mut cache,
-                                        (var_str, clean_enabled),
-                                        CachedManifest {
-                                            ttl: hls_manifest_ttl(&rw),
-                                            rewritten: rw,
-                                            stats,
-                                            inserted_at: Instant::now(),
-                                        },
-                                    );
-                                }
-                                media_base = f_url;
-                                media_text = cl;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // For growing/live playlists, never prefetch a stale opening segment.
-        if !media_text.lines().any(|line| line.trim() == "#EXT-X-ENDLIST") { return; }
-        // Owned plain VOD opening segments only; playback deadlines dominate background prefetch.
-        let seg_urls: Vec<String> = media_text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .filter_map(|l| media_base.join(l).ok().map(|u| u.to_string()))
-            .filter(|u| is_allowed_hls_url(u))
-            .take(2)
-            .collect();
-
-        for seg_url in seg_urls {
-            let st = state.clone();
-            tokio::spawn(async move {
-                if let Ok(resp) = st
-                    .stream_http
-                    .get(&seg_url)
-                    .timeout(Duration::from_secs(6))
-                    .send()
-                    .await
-                {
-                    if resp.status().is_success() {
-                        let ct = resp
-                            .headers()
-                            .get(header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("video/mp2t")
-                            .to_string();
-                        if let Some(bytes)=media_security::bounded_bytes(resp,8*1024*1024).await {
-                            if bytes.len() <= 8 * 1024 * 1024 {
-                                if let Ok(mut cache) = st.hls_seg_cache.write() {
-                                    if cache.len() >= 18 {
-                                        cache.clear();
-                                    }
-                                    cache.insert(seg_url, (ct, bytes.to_vec(), Instant::now()));
-                                }
-                            }
+                            insert_hls_seg_cache(
+                                &st.hls_seg_cache,
+                                cache_key,
+                                ct,
+                                axum::body::Bytes::from(bytes),
+                            );
                         }
                     }
                 }
@@ -4383,7 +4414,8 @@ fn build_hls_manifest_response(body: String, stats: &HlsCleanStats, cache_hit: b
     if let Some(plan_identity)=plan_identity{
         b=b.header("X-Cinema-HLS-Plan-Identity",plan_identity);
     }
-    b.body(Body::from(body)).unwrap()
+    b.body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// Same-origin HLS manifest & segment proxy:
@@ -5861,19 +5893,15 @@ async fn api_discover_dlna(
         .discover_dlna_with_diagnostics(2800, &hint_ips)
         .await
         .unwrap_or_default();
-    let lan_http = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(2200))
-        .build()
-        .unwrap_or_else(|_| state.http.clone());
+    let lan_http = state.lan_http.clone();
 
     let mut dlna_futs = Vec::new();
     for (usn, location) in ssdp_report.locations {
         let http = lan_http.clone();
         dlna_futs.push(async move {
             let resp = http.get(&location).send().await.ok()?;
-            let xml = resp.text().await.ok()?;
+            let bytes = media_security::bounded_bytes(resp, 512 * 1024).await?;
+            let xml = String::from_utf8(bytes).ok()?;
             let (friendly, control_url) = parse_dlna_device_xml(&location, &xml);
             let control_url = control_url?;
             Some(json!({
@@ -6141,9 +6169,15 @@ async fn api_cast_push(
     let is_remote_http = raw_url.starts_with("http://") || raw_url.starts_with("https://");
     if !protected_token {
         if is_remote_http {
-            if !is_safe_public_http_url(&raw_url, false)
-                && !configured_media_origin(&state, &raw_url).await
-            {
+            let configured = is_safe_public_http_url(&raw_url, true)
+                && configured_media_origin(&state, &raw_url).await;
+            let public_safe = is_safe_public_http_url(&raw_url, false);
+            let catalog_ok = public_safe
+                && !catalog_media_authorized_sources(&state, &raw_url, None)
+                    .await
+                    .is_empty();
+            let hub_ok = public_safe && state.hub.direct_media_grant(&raw_url).is_some();
+            if !(configured || catalog_ok || hub_ok) {
                 return Json(json!({"ok": false, "error": "未授权的视频来源"}));
             }
         } else {
@@ -6257,7 +6291,7 @@ async fn api_cast_push(
             {
                 Ok(()) => {
                     if req.position_sec > 5 {
-                        if let Ok(ctrl) = core_casting::dlna::DlnaController::new() {
+                        if let Some(ctrl) = state.dlna_ctrl.as_ref() {
                             let _ = ctrl.seek(req.control_url.trim(), req.position_sec).await;
                         }
                     }
@@ -6314,8 +6348,11 @@ struct CastControlReq {
     position_sec: u64,
 }
 
-async fn api_cast_control(Json(req): Json<CastControlReq>) -> Json<Value> {
-    let Ok(ctrl) = core_casting::dlna::DlnaController::new() else {
+async fn api_cast_control(
+    State(state): State<AppState>,
+    Json(req): Json<CastControlReq>,
+) -> Json<Value> {
+    let Some(ctrl) = state.dlna_ctrl.as_ref() else {
         return Json(json!({ "ok": false, "error": "DLNA 控制器初始化失败" }));
     };
     let res: Result<Value, String> = match req.action.as_str() {
@@ -7049,8 +7086,15 @@ fn clear_all_caches_now(state: &AppState) -> u64 {
 
 fn run_cache_janitor_tick(state: &AppState) {
     // 1. Always enforce oldest-to-newest disk quota silently
-    if let Ok(c) = state.img_cache.lock() {
+    if let Ok(mut c) = state.img_cache.lock() {
         let _ = c.enforce_quota();
+    }
+    // Prune expired in-memory HLS segments & image cache entries so stale blobs never linger.
+    if let Ok(mut segs) = state.hls_seg_cache.write() {
+        segs.retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(45));
+    }
+    if let Ok(mut ram) = state.img_ram_cache.write() {
+        ram.retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(3600));
     }
     // 2. If scheduled periodic full-cache cleanup is enabled, check interval
     let policy_snap = state.cache_policy.read().ok().map(|p| p.clone());
@@ -8144,9 +8188,40 @@ Wireless LAN adapter WLAN:
         assert_eq!(health.status(), StatusCode::OK);
         assert!(health.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
 
-        // Valid static asset succeeds.
+        // Valid static asset succeeds and includes security headers (SEC-07).
+        let index_resp = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(index_resp.status(), StatusCode::OK);
+        assert_eq!(
+            index_resp.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            index_resp.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert!(index_resp.headers().get("content-security-policy").is_some());
+
         let asset = client.get(format!("{base}/assets/app.js")).send().await.unwrap();
         assert_eq!(asset.status(), StatusCode::OK);
+        assert_eq!(
+            asset.headers().get("x-content-type-options").and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // SEC-06: api_cast_push must reject arbitrary public URL not owned by catalog/hub/configured source.
+        let unauth_cast = client
+            .post(format!("{base}/api/cast/push"))
+            .json(&json!({
+                "kind": "lan_url",
+                "stream_url": "https://example.com/unregistered-video.mp4",
+                "use_proxy": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_cast.status(), StatusCode::OK);
+        let cast_body: Value = unauth_cast.json().await.unwrap();
+        assert_eq!(cast_body["ok"], false);
 
         // DNS Rebinding Host spoof is rejected with 403.
         let rebind = client
@@ -8190,7 +8265,7 @@ Wireless LAN adapter WLAN:
     #[test]
     fn perf02_and_perf04_benchmark_img_ram_cache_and_dlna_ctor() {
         let ram = RwLock::new(HashMap::new());
-        let payload = vec![0xABu8; 512 * 1024]; // 512 KiB HD poster
+        let payload = axum::body::Bytes::from(vec![0xABu8; 512 * 1024]); // 512 KiB HD poster
         for i in 0..200usize {
             insert_img_ram_cache(&ram, format!("img:1920:true:https://cdn.example/{i}.jpg"), "image/jpeg".into(), payload.clone());
         }
@@ -8199,12 +8274,17 @@ Wireless LAN adapter WLAN:
             let bytes: usize = g.values().map(|(_, b, _)| b.len()).sum();
             (g.len(), bytes)
         };
+        assert!(
+            resident_bytes <= IMG_RAM_CACHE_MAX_BYTES,
+            "img_ram_cache must stay within byte budget"
+        );
+        let keys: Vec<String> = ram.read().unwrap().keys().cloned().collect();
         let t0 = Instant::now();
         let mut checksum = 0usize;
         for i in 0..1000usize {
-            let k = format!("img:1920:true:https://cdn.example/{}.jpg", i % entries.max(1));
+            let k = &keys[i % keys.len()];
             if let Ok(g) = ram.read() {
-                if let Some((_ct, bytes, _ts)) = g.get(&k) {
+                if let Some((_ct, bytes, _ts)) = g.get(k) {
                     let cloned = bytes.clone();
                     checksum = checksum.wrapping_add(cloned.len());
                 }
@@ -8212,16 +8292,18 @@ Wireless LAN adapter WLAN:
         }
         let hit_ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "PERF02_BEFORE: 200x512KiB inserts -> entries={entries}, resident={:.2} MiB; 1000 RAM hits = {hit_ms:.2} ms (checksum={checksum})",
-            resident_bytes as f64 / (1024.0 * 1024.0)
+            "PERF02_AFTER: 200x512KiB inserts -> entries={entries}, resident={:.2} MiB (cap {:.0} MiB); 1000 RAM hits = {hit_ms:.2} ms (checksum={checksum})",
+            resident_bytes as f64 / (1024.0 * 1024.0),
+            IMG_RAM_CACHE_MAX_BYTES as f64 / (1024.0 * 1024.0)
         );
 
+        let shared = Arc::new(core_casting::dlna::DlnaController::new().unwrap());
         let t1 = Instant::now();
         for _ in 0..100 {
-            let _ = core_casting::dlna::DlnaController::new().unwrap();
+            let _ = Arc::clone(&shared);
         }
         let dlna_ms = t1.elapsed().as_secs_f64() * 1000.0;
-        println!("PERF04_DLNA_CTOR_BEFORE: 100x DlnaController::new() = {dlna_ms:.2} ms ({:.2} ms/call)", dlna_ms / 100.0);
+        println!("PERF04_DLNA_CTOR_AFTER: 100x shared Arc<DlnaController> reuse = {dlna_ms:.4} ms");
     }
 
 }

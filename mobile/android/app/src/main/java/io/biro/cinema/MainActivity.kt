@@ -1,6 +1,7 @@
 package io.biro.cinema
 
 import android.annotation.SuppressLint
+import android.app.Dialog
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
@@ -24,6 +25,7 @@ import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.view.Gravity
 import android.view.View
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.ConsoleMessage
 import android.webkit.WebResourceError
@@ -1312,6 +1314,143 @@ class MainActivity : AppCompatActivity() {
                     startActivity(intent)
                 } catch (_: Throwable) {
                 }
+            }
+        }
+
+        @JavascriptInterface
+        fun startCloudDriveAuth(provider: String) {
+            val prov = provider.trim().lowercase()
+            val spec: Triple<String, String, List<String>> = when (prov) {
+                "quark" -> Triple("夸克网盘", "https://pan.quark.cn/", listOf("https://pan.quark.cn", "https://drive-pc.quark.cn", "https://quark.cn"))
+                "uc" -> Triple("UC 网盘", "https://drive.uc.cn/", listOf("https://drive.uc.cn", "https://pc-api.uc.cn", "https://uc.cn"))
+                "baidu" -> Triple("百度网盘", "https://pan.baidu.com/disk/main", listOf("https://pan.baidu.com", "https://baidu.com"))
+                "aliyun" -> Triple("阿里云盘", "https://www.alipan.com/drive", listOf("https://www.alipan.com", "https://alipan.com"))
+                "123" -> Triple("123 云盘", "https://www.123pan.com/", listOf("https://www.123pan.com", "https://www.123684.com", "https://www.123865.com"))
+                "115" -> Triple("115 网盘", "https://115.com/", listOf("https://115.com", "https://webapi.115.com"))
+                "tianyi" -> Triple("天翼云盘", "https://cloud.189.cn/", listOf("https://cloud.189.cn", "https://e.189.cn"))
+                "xunlei" -> Triple("迅雷云盘", "https://pan.xunlei.com/", listOf("https://pan.xunlei.com"))
+                "mobile" -> Triple("移动云盘", "https://yun.139.com/", listOf("https://yun.139.com"))
+                "pikpak" -> Triple("PikPak", "https://mypikpak.com/", listOf("https://mypikpak.com"))
+                else -> return
+            }
+            runOnUiThread {
+                if (rendererTerminated || isFinishing || isDestroyed || !isBackendPage(webView.url)) return@runOnUiThread
+                val (label, loginUrl, cookieDomains) = spec
+                val dialog = Dialog(this@MainActivity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+                val container = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(Color.parseColor("#0B0C10"))
+                }
+                val topBar = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(24, 32, 24, 20)
+                    setBackgroundColor(Color.parseColor("#14161D"))
+                }
+                val cancelBtn = Button(this@MainActivity).apply {
+                    text = "取消"
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(Color.TRANSPARENT)
+                    setOnClickListener { dialog.dismiss() }
+                }
+                val titleView = TextView(this@MainActivity).apply {
+                    text = "授权登录 · $label"
+                    setTextColor(Color.WHITE)
+                    textSize = 15f
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val captureBtn = Button(this@MainActivity).apply {
+                    text = "立即提取"
+                    setTextColor(Color.parseColor("#111111"))
+                    setBackgroundColor(Color.WHITE)
+                }
+                topBar.addView(cancelBtn)
+                topBar.addView(titleView)
+                topBar.addView(captureBtn)
+
+                val authWv = WebView(this@MainActivity).apply {
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.databaseEnabled = true
+                    settings.userAgentString = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                }
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                cm.setAcceptThirdPartyCookies(authWv, true)
+
+                var delivered = false
+                fun finishWithCred(cred: String) {
+                    if (delivered || cred.isBlank()) return
+                    delivered = true
+                    runCatching { dialog.dismiss() }
+                    runCatching { authWv.destroy() }
+                    val pJson = JSONObject.quote(prov)
+                    val cJson = JSONObject.quote(cred.trim())
+                    webView.evaluateJavascript(
+                        "window.__biroCloudAuthCaptured && window.__biroCloudAuthCaptured($pJson, $cJson);",
+                        null,
+                    )
+                }
+
+                fun mergeCookies(currentUrl: String?): String {
+                    cm.flush()
+                    val map = LinkedHashMap<String, String>()
+                    val urls = buildList {
+                        addAll(cookieDomains)
+                        if (!currentUrl.isNullOrBlank()) add(currentUrl)
+                    }
+                    for (u in urls) {
+                        val raw = cm.getCookie(u) ?: continue
+                        for (part in raw.split(";")) {
+                            val idx = part.indexOf('=')
+                            if (idx > 0) {
+                                val k = part.substring(0, idx).trim()
+                                val v = part.substring(idx + 1).trim()
+                                if (k.isNotEmpty()) map[k] = v
+                            }
+                        }
+                    }
+                    return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
+                }
+
+                fun tryCapture(currentUrl: String?, force: Boolean) {
+                    if (delivered) return
+                    val ck = mergeCookies(currentUrl)
+                    val tokenJs = when (prov) {
+                        "123" -> "(function(){try{return String(localStorage.getItem('authorToken')||'').replace(/^Bearer\\s+/i,'').trim();}catch(e){return '';}})()"
+                        "aliyun" -> "(function(){try{return String(JSON.parse(localStorage.getItem('token')||'{}').refresh_token||'').trim();}catch(e){return '';}})()"
+                        else -> "''"
+                    }
+                    authWv.evaluateJavascript(tokenJs) { rawTok ->
+                        val tok = (rawTok ?: "").trim().trim('"').replace("\\\"", "\"")
+                        val cred: String? = when (prov) {
+                            "quark", "uc" -> if (ck.contains("__pus=") || ck.contains("__puus=") || (force && ck.isNotEmpty())) ck else null
+                            "baidu" -> if ((ck.contains("BDUSS=") && ck.contains("STOKEN=")) || (force && ck.isNotEmpty())) ck else null
+                            "123" -> if (tok.length >= 16) tok else if (force && tok.isNotEmpty()) tok else if (force && ck.isNotEmpty()) ck else null
+                            "aliyun" -> if (tok.length >= 16) tok else null
+                            "115" -> if ((ck.contains("UID=") && ck.contains("CID=") && ck.contains("SEID=")) || (force && ck.isNotEmpty())) ck else null
+                            "tianyi" -> if (ck.contains("COOKIE_LOGIN_USER=") || (force && ck.isNotEmpty())) ck else null
+                            else -> if (tok.isNotEmpty()) tok else if (force && ck.isNotEmpty()) ck else null
+                        }
+                        if (!cred.isNullOrBlank()) finishWithCred(cred)
+                    }
+                }
+
+                captureBtn.setOnClickListener { tryCapture(authWv.url, force = true) }
+                authWv.webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        tryCapture(url, force = false)
+                    }
+                }
+                dialog.setOnDismissListener { runCatching { authWv.destroy() } }
+                container.addView(topBar)
+                container.addView(authWv)
+                dialog.setContentView(container)
+                dialog.show()
+                authWv.loadUrl(loginUrl)
             }
         }
     }

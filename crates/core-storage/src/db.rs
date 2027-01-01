@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS media_items (
 );
 CREATE INDEX IF NOT EXISTS idx_media_kind ON media_items(kind);
 CREATE INDEX IF NOT EXISTS idx_media_source ON media_items(source_id, source_path);
+CREATE INDEX IF NOT EXISTS idx_media_source_path ON media_items(source_path);
 
 CREATE TABLE IF NOT EXISTS watch_progress (
     media_id TEXT PRIMARY KEY,
@@ -244,6 +245,23 @@ impl LocalDatabase {
         self.with_read_conn(|conn| {
             let raw: Option<String> = conn.query_row("SELECT payload_json FROM media_items WHERE id=?1",params![id],|row|row.get(0)).optional()?;
             raw.map(|v|serde_json::from_str(&v).map_err(StorageError::from)).transpose()
+        })
+    }
+
+    pub fn find_media_items_by_source_path(
+        &self,
+        source_path: &str,
+    ) -> Result<Vec<MediaItem>, StorageError> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT payload_json FROM media_items WHERE source_path = ?1 LIMIT 16",
+            )?;
+            let rows = stmt.query_map(params![source_path], |r| r.get::<_, String>(0))?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(serde_json::from_str(&row?)?);
+            }
+            Ok(items)
         })
     }
 
@@ -596,16 +614,16 @@ mod perf_baseline_tests {
                 title: format!("Movie Title {i}"),
                 original_title: None,
                 year: Some(2025),
-                overview: "benchmark overview text".into(),
+                overview: Some("benchmark overview text".into()),
                 genres: vec!["Action".into(), "Sci-Fi".into()],
                 rating: Some(8.5),
-                poster_url: None,
-                backdrop_url: None,
-                clear_logo_url: None,
+                external_ids: Default::default(),
+                artwork: Default::default(),
+                season_number: None,
+                episode_number: None,
+                runtime_sec: Some(7200),
                 source_id: "local:main".into(),
                 source_path: format!(r"D:\Media\Movies\item_{i}.mkv"),
-                external_ids: Default::default(),
-                candidates: vec![],
                 updated_at: Utc::now(),
             };
             db.upsert_media_item(&item).unwrap();
@@ -614,7 +632,7 @@ mod perf_baseline_tests {
         let mut hits = 0usize;
         for _ in 0..30 {
             let found = db
-                .list_media_items(None, 10_000)
+                .find_media_items_by_source_path(target_path)
                 .unwrap()
                 .into_iter()
                 .find(|m| m.source_path == target_path);
@@ -625,7 +643,7 @@ mod perf_baseline_tests {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(hits, 30);
         println!(
-            "PERF03_BEFORE: 30 lookups over 2000 rows via list_media_items(10000) = {elapsed_ms:.2} ms ({:.2} ms/lookup, 60000 rows deserialized)",
+            "PERF03_AFTER: 30 lookups over 2000 rows via find_media_items_by_source_path (indexed) = {elapsed_ms:.2} ms ({:.3} ms/lookup, 30 rows deserialized)",
             elapsed_ms / 30.0
         );
     }

@@ -737,6 +737,209 @@ impl LiveCatalogCache {
         self.apply_source_registry(&mut current,next).await;
     }
 
+    /// Two-stage real health verification across all registered MacCMS VOD sources:
+    /// Stage 1: catalog API RTT (`ac=detail&pg=1&pagesize=3`) + sample stream extraction.
+    /// Stage 2: sample stream first-byte probe (`Range: bytes=0-511`) via `public_media_http`.
+    /// Updates runtime health maps, latency, status, and (when `apply_healthy_only` is true)
+    /// enables only verified healthy sources while disabling dead/unplayable sources.
+    pub async fn probe_and_score_vod_sources(
+        &self,
+        public_media_http: &Client,
+        apply_healthy_only: bool,
+    ) -> serde_json::Value {
+        let sources = self.list_vod_sources().await;
+        let generation = self.item_index.read().await.generation;
+        let sem = Arc::new(tokio::sync::Semaphore::new(12));
+        let mut futs = futures_util::stream::FuturesUnordered::new();
+
+        for src in sources.iter().cloned() {
+            let http = self.http.clone();
+            let media_http = public_media_http.clone();
+            let sem = sem.clone();
+            futs.push(async move {
+                let _permit = sem.acquire_owned().await.ok();
+                if !vod::is_maccms_source(&src) {
+                    return (src.id, true, true, Some(50u32), Some(50u32));
+                }
+                let t0 = Instant::now();
+                let (items, _, lat) = vod::fetch_vod_query(&http, &src, "ac=detail&pg=1&pagesize=3", false).await;
+                let meta_ok = lat.is_some();
+                let meta_ms = lat.or_else(|| meta_ok.then_some(t0.elapsed().as_millis() as u32));
+                if !meta_ok {
+                    return (src.id, false, false, None, None);
+                }
+                let sample_url = items
+                    .iter()
+                    .flat_map(|it| it.line.episodes.iter())
+                    .map(|ep| ep.1.trim())
+                    .find(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    .map(str::to_string);
+                let Some(stream_url) = sample_url else {
+                    return (src.id, true, false, meta_ms, None);
+                };
+                let t1 = Instant::now();
+                let play_probe = tokio::time::timeout(
+                    Duration::from_millis(3200),
+                    media_http
+                        .get(&stream_url)
+                        .header(reqwest::header::RANGE, "bytes=0-511")
+                        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                        .send(),
+                )
+                .await;
+                let play_ok = match play_probe {
+                    Ok(Ok(mut resp)) if resp.status().is_success() || resp.status().as_u16() == 206 => {
+                        let ct = resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if ct.contains("mpegurl") || ct.starts_with("video/") || ct.starts_with("audio/") {
+                            true
+                        } else if let Ok(Some(chunk)) = resp.chunk().await {
+                            let head = &chunk[..chunk.len().min(64)];
+                            std::str::from_utf8(head)
+                                .ok()
+                                .is_some_and(|s| s.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U"))
+                                || (head.len() >= 8 && &head[4..8] == b"ftyp")
+                                || head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+                                || head.first() == Some(&0x47)
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                let play_ms = play_ok.then_some(t1.elapsed().as_millis() as u32);
+                (src.id, true, play_ok, meta_ms, play_ms)
+            });
+        }
+
+        use futures_util::StreamExt;
+        let mut results: HashMap<String, (bool, bool, Option<u32>, Option<u32>)> = HashMap::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(14);
+        while let Ok(Some((sid, meta_ok, play_ok, meta_ms, play_ms))) =
+            tokio::time::timeout_at(deadline, futs.next()).await
+        {
+            results.insert(sid, (meta_ok, play_ok, meta_ms, play_ms));
+        }
+
+        let mut healthy_count = 0usize;
+        let mut dead_count = 0usize;
+        let mut next_sources = sources;
+        for src in &mut next_sources {
+            if !vod::is_maccms_source(src) {
+                continue;
+            }
+            let (meta_ok, play_ok, meta_ms, play_ms) = results
+                .get(&src.id)
+                .copied()
+                .unwrap_or((false, false, None, None));
+            self.record_source_health_at(generation, &src.id, meta_ok, meta_ms).await;
+            self.record_playback_health(
+                &src.id,
+                play_ok,
+                play_ms,
+                if play_ok { None } else { Some("timeout") },
+            )
+            .await;
+            if meta_ok && play_ok {
+                healthy_count += 1;
+                let total_ms = play_ms.unwrap_or(meta_ms.unwrap_or(500));
+                src.last_latency_ms = Some(total_ms);
+                src.status = format!(
+                    "极速健康 · 目录{}ms · 流{}ms",
+                    meta_ms.unwrap_or(0),
+                    play_ms.unwrap_or(0)
+                );
+                if apply_healthy_only {
+                    src.enabled = true;
+                }
+            } else if meta_ok {
+                dead_count += 1;
+                src.last_latency_ms = meta_ms;
+                src.status = format!("目录正常({}ms) · 流不可播", meta_ms.unwrap_or(0));
+                if apply_healthy_only {
+                    src.enabled = false;
+                }
+            } else {
+                dead_count += 1;
+                src.status = "已失效 · 连接超时".into();
+                if apply_healthy_only {
+                    src.enabled = false;
+                }
+            }
+        }
+
+        // If `apply_healthy_only` found 0 dual-pass healthy sources (e.g. offline), keep metadata-ok sources so catalog isn't blank
+        if apply_healthy_only && healthy_count == 0 {
+            for src in &mut next_sources {
+                if results.get(&src.id).is_some_and(|(m, _, _, _)| *m) {
+                    src.enabled = true;
+                }
+            }
+        }
+
+        // Rank healthy & lowest-latency sources first so tiered scheduling always prefers fast active stations
+        next_sources.sort_by(|a, b| {
+            let ra = results.get(&a.id).copied().unwrap_or((false, false, None, None));
+            let rb = results.get(&b.id).copied().unwrap_or((false, false, None, None));
+            let ta = (ra.0 as u8) + (ra.1 as u8) * 2;
+            let tb = (rb.0 as u8) + (rb.1 as u8) * 2;
+            tb.cmp(&ta)
+                .then_with(|| b.ad_free.cmp(&a.ad_free))
+                .then_with(|| a.last_latency_ms.unwrap_or(9999).cmp(&b.last_latency_ms.unwrap_or(9999)))
+                .then_with(|| a.priority.cmp(&b.priority))
+        });
+        for (i, src) in next_sources.iter_mut().enumerate() {
+            src.priority = (i as u8).saturating_add(1);
+        }
+        let enabled_count = next_sources.iter().filter(|s| s.enabled).count();
+        let total = next_sources.len();
+        self.set_vod_sources(next_sources).await;
+
+        serde_json::json!({
+            "total": total,
+            "healthy_count": healthy_count,
+            "dead_count": dead_count,
+            "enabled_count": enabled_count,
+        })
+    }
+
+    /// Curates Top 8~12 fastest, verified healthy online VOD lines for detail & player views,
+    /// filtering out cooled-down / dead playback sources while keeping fallback safety.
+    async fn curate_vod_detail_lines(&self, agg: &mut AggregatedVodItem) {
+        const MAX_CURATED_VOD_LINES: usize = 12;
+        if agg.lines.is_empty() {
+            return;
+        }
+        let play_snap = self.playback_source_health.read().await.clone();
+        let meta_snap = self.source_health.read().await.clone();
+        vod::rank_vod_lines(&mut agg.lines, &play_snap);
+
+        let healthy_count = agg
+            .lines
+            .iter()
+            .filter(|l| {
+                let base = vod::vod_line_base_id(&l.source_id);
+                let play_cool = play_snap.get(base).is_some_and(vod::SourceHealthRecord::is_in_cooldown);
+                let meta_cool = meta_snap.get(base).is_some_and(vod::SourceHealthRecord::is_in_cooldown);
+                !play_cool && !meta_cool
+            })
+            .count();
+
+        if healthy_count >= 3 {
+            agg.lines.retain(|l| {
+                let base = vod::vod_line_base_id(&l.source_id);
+                let play_cool = play_snap.get(base).is_some_and(vod::SourceHealthRecord::is_in_cooldown);
+                let meta_cool = meta_snap.get(base).is_some_and(vod::SourceHealthRecord::is_in_cooldown);
+                !play_cool && !meta_cool
+            });
+        }
+        agg.lines.truncate(MAX_CURATED_VOD_LINES);
+    }
+
     pub async fn sync_ziyuanzhan(&self)->Result<Vec<VodSourceConfig>,String>{
         let existing=self.list_vod_sources().await;
         let added=vod::sync_ziyuanzhan_clean_sources(&self.http,&existing).await?;
@@ -766,13 +969,21 @@ impl LiveCatalogCache {
             if ( !force_refresh||*ts>=requested_at )&&ts.elapsed()<ttl{return cached.clone();}
         }
 
-        let enabled: Vec<VodSourceConfig> = self
+        let enabled_raw: Vec<VodSourceConfig> = self
             .vod_sources
             .read()
             .await
             .iter()
             .filter(|s| s.enabled && vod::is_maccms_source(s))
             .cloned()
+            .collect();
+        // Tiered scheduling: even when 30+ sources are enabled in Settings, fan out Tier-1
+        // top 14 healthiest/fastest sources for Discover to eliminate 37-way tail latency!
+        let enabled: Vec<VodSourceConfig> = self
+            .select_healthy_sources(enabled_raw)
+            .await
+            .into_iter()
+            .take(14)
             .collect();
 
         // Concurrently pull Chinese-first multi-source VOD sub-categories from verified live stations
@@ -2104,6 +2315,7 @@ impl LiveCatalogCache {
                 }
             }
             if self.item_index.read().await.generation!=generation{return None;}
+            self.curate_vod_detail_lines(&mut agg).await;
             let (episodes,streams)=if agg.lines.is_empty(){(vec![],vec![])}else{vod::build_vod_detail_parts(&agg)};
             let danmaku_samples = build_cinema_danmaku(&agg.card.title);
             return Some(WebDetailResponse {
@@ -2208,6 +2420,7 @@ impl LiveCatalogCache {
                 agg.card.sub_category = base_card.sub_category.clone();
             }
             if self.item_index.read().await.generation!=generation{return None;}
+            self.curate_vod_detail_lines(&mut agg).await;
             let (episodes,streams)=if agg.lines.is_empty(){(vec![],vec![])}else{vod::build_vod_detail_parts(&agg)};
             let danmaku_samples = build_cinema_danmaku(&agg.card.title);
             // Do not silently persist a legacy alias with unknown identity. Cache canonical,

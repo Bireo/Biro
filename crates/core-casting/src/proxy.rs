@@ -20,7 +20,8 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
@@ -35,12 +36,17 @@ const PROXY_SESSION_TTL: Duration = Duration::from_secs(2 * 3600);
 const PREFERRED_CAST_PORT_START: u16 = 18890;
 const PREFERRED_CAST_PORT_END: u16 = 18899;
 
+fn cast_clock_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 #[derive(Clone)]
 struct ProxySession {
     candidate: StreamCandidate,
     advertise_host: String,
     allowed_hls_urls: Arc<RwLock<HashSet<String>>>,
-    last_accessed: Instant,
+    last_accessed_ms: Arc<AtomicU64>,
 }
 
 impl ProxySession {
@@ -55,8 +61,16 @@ impl ProxySession {
             candidate,
             advertise_host,
             allowed_hls_urls: Arc::new(RwLock::new(allowed)),
-            last_accessed: Instant::now(),
+            last_accessed_ms: Arc::new(AtomicU64::new(cast_clock_ms())),
         }
+    }
+
+    fn touch(&self, now_ms: u64) {
+        self.last_accessed_ms.store(now_ms, Ordering::Relaxed);
+    }
+
+    fn last_accessed_ms(&self) -> u64 {
+        self.last_accessed_ms.load(Ordering::Relaxed)
     }
 
     fn admit_hls_url(&self, abs: &Url) -> bool {
@@ -294,12 +308,13 @@ fn infer_stream_ext(path_or_url: &str) -> &'static str {
 }
 
 fn prune_sessions(map: &mut HashMap<String, ProxySession>) {
-    let now = Instant::now();
-    map.retain(|_, s| now.saturating_duration_since(s.last_accessed) < PROXY_SESSION_TTL);
+    let now_ms = cast_clock_ms();
+    let ttl_ms = PROXY_SESSION_TTL.as_millis() as u64;
+    map.retain(|_, s| now_ms.saturating_sub(s.last_accessed_ms()) < ttl_ms);
     while map.len() >= MAX_PROXY_SESSIONS {
         let oldest = map
             .iter()
-            .min_by_key(|(_, s)| s.last_accessed)
+            .min_by_key(|(_, s)| s.last_accessed_ms())
             .map(|(k, _)| k.clone());
         match oldest {
             Some(key) => {
@@ -468,14 +483,28 @@ impl Drop for LocalCastProxy {
 
 fn lookup_session(state: &ProxyState, raw_token: &str) -> Option<(String, ProxySession)> {
     let clean = strip_token_ext(raw_token);
-    let mut map = state.sessions.write().ok()?;
-    let entry = map.get_mut(clean)?;
-    if entry.last_accessed.elapsed() >= PROXY_SESSION_TTL {
-        map.remove(clean);
-        return None;
+    let now_ms = cast_clock_ms();
+    let ttl_ms = PROXY_SESSION_TTL.as_millis() as u64;
+    let expired = {
+        let map = state.sessions.read().ok()?;
+        let entry = map.get(clean)?;
+        if now_ms.saturating_sub(entry.last_accessed_ms()) < ttl_ms {
+            entry.touch(now_ms);
+            return Some((clean.to_string(), entry.clone()));
+        }
+        true
+    };
+    if expired {
+        if let Ok(mut map) = state.sessions.write() {
+            if map
+                .get(clean)
+                .is_some_and(|e| cast_clock_ms().saturating_sub(e.last_accessed_ms()) >= ttl_ms)
+            {
+                map.remove(clean);
+            }
+        }
     }
-    entry.last_accessed = Instant::now();
-    Some((clean.to_string(), entry.clone()))
+    None
 }
 
 fn is_http_url(url: &str) -> bool {
@@ -1136,7 +1165,7 @@ mod perf_baseline_tests {
         assert_eq!(total, 200_000);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "PERF04_LOOKUP_BEFORE: 8 threads x 25k lookup_session (200k ops) = {elapsed_ms:.2} ms ({:.0} ops/s)",
+            "PERF04_LOOKUP_AFTER: 8 threads x 25k lookup_session (200k ops, RwLock::read+AtomicU64) = {elapsed_ms:.2} ms ({:.0} ops/s)",
             200_000.0 / (elapsed_ms / 1000.0)
         );
     }

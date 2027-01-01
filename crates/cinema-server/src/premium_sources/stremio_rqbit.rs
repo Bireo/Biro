@@ -104,6 +104,7 @@ impl PremiumHubManager {
                 json!({
                     "ok": true,
                     "online": true,
+                    "binary_installed": has_local_rqbit_binary(),
                     "url": base,
                     "latency_ms": started.elapsed().as_millis() as u64,
                     "active_torrents": count,
@@ -112,15 +113,443 @@ impl PremiumHubManager {
             Ok(resp) => json!({
                 "ok": false,
                 "online": false,
+                "binary_installed": has_local_rqbit_binary(),
                 "url": base,
                 "error": format!("HTTP {}", resp.status().as_u16()),
             }),
-            Err(e) => json!({
-                "ok": false,
-                "online": false,
-                "url": base,
-                "error": format!("未检测到本地 rqbit 服务（{e}）"),
-            }),
+            Err(e) => {
+                let installed = has_local_rqbit_binary();
+                json!({
+                    "ok": false,
+                    "online": false,
+                    "binary_installed": installed,
+                    "url": base,
+                    "hint": if installed {
+                        "已检测到本机 rqbit 程序，播放磁力时将自动启动"
+                    } else {
+                        "本机尚未安装 rqbit 引擎，可点击「一键安装引擎」或配置 Debrid 秒播"
+                    },
+                    "error": format!("未检测到本地 rqbit 服务（{e}）"),
+                })
+            }
+        }
+    }
+
+    /// Downloads official Windows x86_64 `rqbit.exe` into `%LOCALAPPDATA%\Biro\tools\rqbit.exe`
+    /// with multi-mirror GitHub failover and starts it immediately.
+    pub async fn install_local_rqbit_binary(&self) -> Result<Value, String> {
+        #[cfg(not(target_os = "windows"))]
+        {
+            return Err("移动端/非 Windows 平台请通过上方 Debrid 极速加速播磁力，或连接局域网 PC 的 rqbit 地址".to_string());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let local_app = std::env::var("LOCALAPPDATA")
+                .map_err(|_| "无法定位 LOCALAPPDATA 目录".to_string())?;
+            let tools_dir = PathBuf::from(&local_app).join("Biro").join("tools");
+            std::fs::create_dir_all(&tools_dir)
+                .map_err(|e| format!("创建工具目录失败: {e}"))?;
+            let dest_path = tools_dir.join("rqbit.exe");
+
+            if dest_path.is_file() {
+                let base = self.snapshot().stremio_magnet.rqbit_url;
+                let _ = self.ensure_rqbit_running(base.trim_end_matches('/')).await;
+                return Ok(json!({
+                    "ok": true,
+                    "installed": true,
+                    "path": dest_path.to_string_lossy(),
+                    "message": "本机 rqbit 引擎已存在并已就绪",
+                }));
+            }
+
+            // Resolve latest release asset URL via GitHub Releases API (with mirror failover)
+            let api_urls = [
+                "https://api.github.com/repos/ikatson/rqbit/releases/latest",
+                "https://gh-proxy.com/https://api.github.com/repos/ikatson/rqbit/releases/latest",
+            ];
+            let mut download_url: Option<String> = None;
+            let mut asset_name = String::new();
+            for api in api_urls {
+                if let Ok(r) = self
+                    .http
+                    .get(api)
+                    .header("User-Agent", "Biro-Desktop")
+                    .header("Accept", "application/vnd.github+json")
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    if r.status().is_success() {
+                        if let Ok(v) = r.json::<Value>().await {
+                            if let Some(assets) = v.get("assets").and_then(|a| a.as_array()) {
+                                for a in assets {
+                                    let name = a.get("name").and_then(|s| s.as_str()).unwrap_or("");
+                                    let lower = name.to_ascii_lowercase();
+                                    let url = a.get("browser_download_url").and_then(|s| s.as_str()).unwrap_or("");
+                                    if url.is_empty() {
+                                        continue;
+                                    }
+                                    if (lower.contains("windows") || lower.ends_with(".exe"))
+                                        && (lower.contains("x86_64") || lower.contains("amd64") || lower.contains("win64") || lower == "rqbit.exe")
+                                        && !lower.contains("desktop")
+                                        && !lower.ends_with(".msi")
+                                        && !lower.ends_with(".sha256")
+                                    {
+                                        download_url = Some(url.to_string());
+                                        asset_name = name.to_string();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if download_url.is_some() {
+                    break;
+                }
+            }
+
+            let raw_dl = download_url.ok_or_else(|| {
+                "未能获取 rqbit Windows 版本下载地址，请检查网络或配置 Debrid 加速".to_string()
+            })?;
+            let dl_candidates = [
+                raw_dl.clone(),
+                format!("https://gh-proxy.com/{raw_dl}"),
+                format!("https://ghfast.top/{raw_dl}"),
+            ];
+
+            let mut downloaded: Option<Vec<u8>> = None;
+            let mut last_err = String::new();
+            for cand in dl_candidates {
+                match self
+                    .http
+                    .get(&cand)
+                    .header("User-Agent", "Biro-Desktop")
+                    .timeout(Duration::from_secs(90))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                        Ok(b) if b.len() > 200_000 => {
+                            downloaded = Some(b.to_vec());
+                            break;
+                        }
+                        Ok(_) => last_err = "下载文件过小（疑似拦截页）".into(),
+                        Err(e) => last_err = format!("读取安装包失败: {e}"),
+                    },
+                    Ok(resp) => last_err = format!("镜像返回 HTTP {}", resp.status().as_u16()),
+                    Err(e) => last_err = format!("下载连接失败: {e}"),
+                }
+            }
+            let bytes = downloaded.ok_or_else(|| format!("下载 rqbit 失败: {last_err}"))?;
+
+            // Support raw .exe (MZ header) OR .zip archive (PK header) containing rqbit.exe
+            let exe_bytes: Vec<u8> = if bytes.starts_with(b"MZ") {
+                bytes
+            } else if bytes.starts_with(b"PK") {
+                // Extract rqbit.exe from zip via PowerShell Expand-Archive into temp dir
+                let tmp_zip = tools_dir.join(format!("rqbit_dl_{}.zip", now_ms()));
+                let tmp_ext = tools_dir.join(format!("rqbit_ext_{}", now_ms()));
+                std::fs::write(&tmp_zip, &bytes).map_err(|e| format!("写入临时压缩包失败: {e}"))?;
+                let _ = std::fs::create_dir_all(&tmp_ext);
+                let mut ps = std::process::Command::new("powershell.exe");
+                ps.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!(
+                        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                        tmp_zip.display(),
+                        tmp_ext.display()
+                    ),
+                ]);
+                use std::os::windows::process::CommandExt;
+                ps.creation_flags(0x0800_0000);
+                let status = ps.status().map_err(|e| format!("解压失败: {e}"))?;
+                let _ = std::fs::remove_file(&tmp_zip);
+                if !status.success() {
+                    let _ = std::fs::remove_dir_all(&tmp_ext);
+                    return Err("解压 rqbit 压缩包失败".into());
+                }
+                let found = std::fs::read_dir(&tmp_ext)
+                    .ok()
+                    .and_then(|rd| {
+                        rd.filter_map(|e| e.ok())
+                            .map(|e| e.path())
+                            .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("rqbit.exe")))
+                    })
+                    .and_then(|p| std::fs::read(p).ok());
+                let _ = std::fs::remove_dir_all(&tmp_ext);
+                found.filter(|b| b.starts_with(b"MZ")).ok_or_else(|| "压缩包内未找到有效的 rqbit.exe".to_string())?
+            } else {
+                return Err(format!("下载产物（{asset_name}）不是有效的 Windows 可执行文件"));
+            };
+
+            let tmp_exe = tools_dir.join("rqbit.exe.tmp");
+            std::fs::write(&tmp_exe, &exe_bytes).map_err(|e| format!("写入 rqbit.exe 失败: {e}"))?;
+            std::fs::rename(&tmp_exe, &dest_path).map_err(|e| format!("保存 rqbit.exe 失败: {e}"))?;
+
+            // Enable rqbit and start daemon immediately
+            {
+                if let Ok(mut guard) = self.config.write() {
+                    guard.stremio_magnet.rqbit_enabled = true;
+                    let _ = self.persist_locked(&guard);
+                }
+            }
+            let base = self.snapshot().stremio_magnet.rqbit_url;
+            let _ = self.ensure_rqbit_running(base.trim_end_matches('/')).await;
+
+            Ok(json!({
+                "ok": true,
+                "installed": true,
+                "path": dest_path.to_string_lossy(),
+                "message": "本机 rqbit 磁力引擎安装并启动成功！",
+            }))
+        }
+    }
+
+    /// Resolves a magnet link via configured Debrid cloud-offline API (Real-Debrid / AllDebrid / TorBox),
+    /// returning an instant 4K direct HTTP stream playable on Desktop, Android, AND iOS.
+    async fn resolve_magnet_via_debrid(
+        &self,
+        provider: &str,
+        api_key: &str,
+        magnet_url: &str,
+        episode: Option<u32>,
+    ) -> Result<Value, String> {
+        let key = api_key.trim();
+        if key.is_empty() {
+            return Err("未配置 Debrid API Key".into());
+        }
+        match provider {
+            "realdebrid" => {
+                let auth = format!("Bearer {key}");
+                let add_r = self
+                    .http
+                    .post("https://api.real-debrid.com/rest/1.0/torrents/addMagnet")
+                    .header("Authorization", &auth)
+                    .form(&[("magnet", magnet_url)])
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Real-Debrid 连接失败: {e}"))?;
+                if !add_r.status().is_success() {
+                    return Err(format!("Real-Debrid 鉴权或添加失败 (HTTP {})", add_r.status().as_u16()));
+                }
+                let add_v: Value = add_r.json().await.map_err(|e| format!("Real-Debrid 解析失败: {e}"))?;
+                let tid = add_v.get("id").and_then(|v| v.as_str()).ok_or("Real-Debrid 未返回任务 ID")?;
+
+                // Fetch file list & select target episode or all files
+                let info_url = format!("https://api.real-debrid.com/rest/1.0/torrents/info/{tid}");
+                let mut files: Vec<Value> = Vec::new();
+                for _ in 0..5 {
+                    if let Ok(ir) = self.http.get(&info_url).header("Authorization", &auth).timeout(Duration::from_secs(6)).send().await {
+                        if let Ok(iv) = ir.json::<Value>().await {
+                            if let Some(arr) = iv.get("files").and_then(|v| v.as_array()) {
+                                if !arr.is_empty() {
+                                    files = arr.clone();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                let mut video_entries: Vec<(String, Value)> = Vec::new();
+                for f in &files {
+                    let fid = f.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let size = f.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let item = json!({ "idx": fid, "file_name": path, "size": size });
+                    if is_playable_video_item(&item) {
+                        video_entries.push((fid.to_string(), item));
+                    }
+                }
+                let select_id = pick_best_video_for_episode(&video_entries, episode)
+                    .and_then(|(_, it)| it.get("idx").and_then(|v| v.as_u64()))
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "all".to_string());
+
+                let _ = self
+                    .http
+                    .post(format!("https://api.real-debrid.com/rest/1.0/torrents/selectFiles/{tid}"))
+                    .header("Authorization", &auth)
+                    .form(&[("files", select_id.as_str())])
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await;
+
+                // Poll briefly for instant cached link
+                let mut link_url: Option<String> = None;
+                for _ in 0..8 {
+                    if let Ok(ir) = self.http.get(&info_url).header("Authorization", &auth).timeout(Duration::from_secs(6)).send().await {
+                        if let Ok(iv) = ir.json::<Value>().await {
+                            if let Some(first) = iv.get("links").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_str()) {
+                                link_url = Some(first.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                }
+                let raw_link = link_url.ok_or("Real-Debrid 尚未缓存该磁力（需云端下载完成）")?;
+                let un_r = self
+                    .http
+                    .post("https://api.real-debrid.com/rest/1.0/unrestrict/link")
+                    .header("Authorization", &auth)
+                    .form(&[("link", raw_link.as_str())])
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .map_err(|e| format!("Real-Debrid 解锁直链失败: {e}"))?;
+                let un_v: Value = un_r.json().await.map_err(|e| format!("Real-Debrid 解析直链失败: {e}"))?;
+                let dl = un_v.get("download").and_then(|v| v.as_str()).filter(|s| s.starts_with("http"))
+                    .ok_or("Real-Debrid 未返回有效直链")?;
+                let fname = un_v.get("filename").and_then(|v| v.as_str()).unwrap_or("debrid.mp4").to_string();
+                let (is_mkv, is_dv, _, is_ddp, compat) = analyze_media_compat(&fname);
+                Ok(json!({
+                    "ok": true,
+                    "debrid": "realdebrid",
+                    "file_name": fname,
+                    "is_mkv": is_mkv,
+                    "is_dolby_vision": is_dv,
+                    "browser_compat": compat,
+                    "needs_remux": !compat,
+                    "needs_native_audio": !compat && is_ddp,
+                    "stream_url": dl,
+                    "raw_download_url": dl,
+                    "is_hls": false,
+                }))
+            }
+            "torbox" => {
+                let auth = format!("Bearer {key}");
+                let add_r = self
+                    .http
+                    .post("https://api.torbox.app/v1/api/torrents/createtorrent")
+                    .header("Authorization", &auth)
+                    .form(&[("magnet", magnet_url), ("seed", "1")])
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .map_err(|e| format!("TorBox 连接失败: {e}"))?;
+                let add_v: Value = add_r.json().await.map_err(|e| format!("TorBox 响应解析失败: {e}"))?;
+                let tid = add_v.pointer("/data/torrent_id").and_then(|v| v.as_u64())
+                    .ok_or_else(|| add_v.get("detail").and_then(|v| v.as_str()).unwrap_or("TorBox 添加磁力失败").to_string())?;
+                let list_r = self
+                    .http
+                    .get(format!("https://api.torbox.app/v1/api/torrents/mylist?id={tid}"))
+                    .header("Authorization", &auth)
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .map_err(|e| format!("TorBox 查询任务失败: {e}"))?;
+                let list_v: Value = list_r.json().await.map_err(|e| format!("TorBox 解析任务失败: {e}"))?;
+                let files = list_v.pointer("/data/files").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let mut video_entries: Vec<(String, Value)> = Vec::new();
+                for f in &files {
+                    let fid = f.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let name = f.get("short_name").or_else(|| f.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+                    let size = f.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let item = json!({ "idx": fid, "file_name": name, "size": size });
+                    if is_playable_video_item(&item) {
+                        video_entries.push((fid.to_string(), item));
+                    }
+                }
+                let picked = pick_best_video_for_episode(&video_entries, episode)
+                    .map(|(_, it)| it)
+                    .ok_or("TorBox 种子未就绪或无视频文件")?;
+                let fid = picked.get("idx").and_then(|v| v.as_u64()).unwrap_or(0);
+                let fname = picked.get("file_name").and_then(|v| v.as_str()).unwrap_or("torbox.mp4").to_string();
+                let dl_r = self
+                    .http
+                    .get(format!("https://api.torbox.app/v1/api/torrents/requestdl?token={}&torrent_id={tid}&file_id={fid}", urlencoding_simple(key)))
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .map_err(|e| format!("TorBox 获取直链失败: {e}"))?;
+                let dl_v: Value = dl_r.json().await.map_err(|e| format!("TorBox 解析直链失败: {e}"))?;
+                let dl = dl_v.get("data").and_then(|v| v.as_str()).filter(|s| s.starts_with("http"))
+                    .ok_or("TorBox 尚未返回有效直链")?;
+                let (is_mkv, is_dv, _, is_ddp, compat) = analyze_media_compat(&fname);
+                Ok(json!({
+                    "ok": true,
+                    "debrid": "torbox",
+                    "file_name": fname,
+                    "is_mkv": is_mkv,
+                    "is_dolby_vision": is_dv,
+                    "browser_compat": compat,
+                    "needs_remux": !compat,
+                    "needs_native_audio": !compat && is_ddp,
+                    "stream_url": dl,
+                    "raw_download_url": dl,
+                    "is_hls": false,
+                }))
+            }
+            "alldebrid" => {
+                let add_r = self
+                    .http
+                    .post("https://api.alldebrid.com/v4/magnet/upload")
+                    .header("Authorization", format!("Bearer {key}"))
+                    .form(&[("magnets[]", magnet_url)])
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .map_err(|e| format!("AllDebrid 连接失败: {e}"))?;
+                let add_v: Value = add_r.json().await.map_err(|e| format!("AllDebrid 解析失败: {e}"))?;
+                let mid = add_v.pointer("/data/magnets/0/id").and_then(|v| v.as_u64())
+                    .ok_or("AllDebrid 添加磁力失败")?;
+                let st_r = self
+                    .http
+                    .get(format!("https://api.alldebrid.com/v4/magnet/status?id={mid}"))
+                    .header("Authorization", format!("Bearer {key}"))
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .map_err(|e| format!("AllDebrid 查询状态失败: {e}"))?;
+                let st_v: Value = st_r.json().await.map_err(|e| format!("AllDebrid 状态解析失败: {e}"))?;
+                let links = st_v.pointer("/data/magnets/links").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                let mut video_entries: Vec<(String, Value)> = Vec::new();
+                for (i, l) in links.iter().enumerate() {
+                    let name = l.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+                    let size = l.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let link = l.get("link").and_then(|v| v.as_str()).unwrap_or("");
+                    let item = json!({ "idx": i, "file_name": name, "size": size, "link": link });
+                    if !link.is_empty() && is_playable_video_item(&item) {
+                        video_entries.push((i.to_string(), item));
+                    }
+                }
+                let picked = pick_best_video_for_episode(&video_entries, episode)
+                    .map(|(_, it)| it)
+                    .ok_or("AllDebrid 尚未缓存该磁力")?;
+                let raw_link = picked.get("link").and_then(|v| v.as_str()).unwrap_or("");
+                let un_r = self
+                    .http
+                    .get(format!("https://api.alldebrid.com/v4/link/unlock?link={}", urlencoding_simple(raw_link)))
+                    .header("Authorization", format!("Bearer {key}"))
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .map_err(|e| format!("AllDebrid 解锁直链失败: {e}"))?;
+                let un_v: Value = un_r.json().await.map_err(|e| format!("AllDebrid 解析直链失败: {e}"))?;
+                let dl = un_v.pointer("/data/link").and_then(|v| v.as_str()).filter(|s| s.starts_with("http"))
+                    .ok_or("AllDebrid 未返回直链")?;
+                let fname = picked.get("file_name").and_then(|v| v.as_str()).unwrap_or("alldebrid.mp4").to_string();
+                let (is_mkv, is_dv, _, is_ddp, compat) = analyze_media_compat(&fname);
+                Ok(json!({
+                    "ok": true,
+                    "debrid": "alldebrid",
+                    "file_name": fname,
+                    "is_mkv": is_mkv,
+                    "is_dolby_vision": is_dv,
+                    "browser_compat": compat,
+                    "needs_remux": !compat,
+                    "needs_native_audio": !compat && is_ddp,
+                    "stream_url": dl,
+                    "raw_download_url": dl,
+                    "is_hls": false,
+                }))
+            }
+            _ => Err("未配置有效的 Debrid 服务商".into()),
         }
     }
 
@@ -191,7 +620,13 @@ impl PremiumHubManager {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let _ = cmd.spawn();
+        cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "本机尚未安装 rqbit 磁力引擎，请前往「我的 → 扩展源与磁力」点击「一键安装引擎」或配置 Debrid 秒播".to_string()
+            } else {
+                format!("启动本机 rqbit 引擎失败: {e}")
+            }
+        })?;
 
         for _ in 0..15 {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -221,8 +656,17 @@ impl PremiumHubManager {
             .ok_or_else(|| "无效的磁力链接（需以 magnet:?xt=urn:btih: 开头）".to_string())?;
 
         let cfg = self.snapshot().stremio_magnet;
+        // Priority 1: If user configured Debrid (Real-Debrid / AllDebrid / TorBox), resolve instant 4K HTTP stream first (works on ALL platforms!)
+        if !cfg.debrid_provider.trim().is_empty() && !cfg.debrid_api_key.trim().is_empty() {
+            if let Ok(debrid_ok) = self
+                .resolve_magnet_via_debrid(&cfg.debrid_provider, &cfg.debrid_api_key, trimmed_magnet, episode)
+                .await
+            {
+                return Ok(debrid_ok);
+            }
+        }
         if !cfg.rqbit_enabled {
-            return Err("尚未启用本地 rqbit 磁力边下边播引擎，请前往「我的 → 扩展源与磁力」开启".to_string());
+            return Err("尚未启用本地 rqbit 磁力边下边播引擎（或未配置 Debrid），请前往「我的 → 扩展源与磁力」一键安装或配置".to_string());
         }
         let base = cfg.rqbit_url.trim_end_matches('/');
         self.ensure_rqbit_running(base).await?;

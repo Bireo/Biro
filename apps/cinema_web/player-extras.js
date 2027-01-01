@@ -2662,19 +2662,31 @@ export class LanHandoffController {
     }
   }
 
+  _formatDeviceName(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '同局域网设备';
+    if (/^biro-ios-/i.test(s)) return 'Biro iOS 设备';
+    if (/^biro-ipad-/i.test(s)) return 'Biro iPad';
+    if (/^biro-android-/i.test(s)) return 'Biro Android 设备';
+    if (/^biro-win/i.test(s) || /^biro-desktop-/i.test(s)) return 'Biro 桌面端';
+    if (/^biro-mac/i.test(s)) return 'Biro Mac';
+    return s.replace(/-[0-9a-f]{8,}$/i, '');
+  }
+
   _renderBanner(handoff) {
     const banner = this._getBannerEl();
     if (!banner) return;
 
     const posText = handoff.position_sec > 0 ? ` · 进度 ${formatClock(handoff.position_sec)}` : '';
+    const deviceName = this._formatDeviceName(handoff.from_device);
     banner.innerHTML = `
-      <div class="handoff-info">
-        <div class="handoff-from">来自 ${escapeHtml(handoff.from_device)}${escapeHtml(posText)}</div>
-        <div class="handoff-title">${escapeHtml(handoff.title)}</div>
+      <div class="lan-handoff-copy">
+        <div class="lan-handoff-title">${escapeHtml(handoff.title)}</div>
+        <div class="lan-handoff-sub">来自 ${escapeHtml(deviceName)}${escapeHtml(posText)}</div>
       </div>
-      <div class="handoff-actions">
-        <button type="button" class="handoff-btn primary" data-handoff-act="accept">立即接续播放</button>
-        <button type="button" class="handoff-btn ghost" data-handoff-act="ignore">忽略</button>
+      <div class="lan-handoff-actions">
+        <button type="button" class="lan-handoff-btn primary" data-handoff-act="accept">立即接续</button>
+        <button type="button" class="lan-handoff-btn" data-handoff-act="ignore">忽略</button>
       </div>
     `;
 

@@ -1235,8 +1235,9 @@ function renderHubSheetBody(kind, ctx) {
         showToast(`正在打开 ${name} 授权登录页…`, 2400);
         return;
       }
-      if (typeof window.BiroIosBridge?.startCloudDriveAuth === 'function') {
-        window.BiroIosBridge.startCloudDriveAuth(prov);
+      const iosAuthFn = window.__BIRO_NATIVE__?.startCloudDriveAuth || window.BiroIosBridge?.startCloudDriveAuth;
+      if (typeof iosAuthFn === 'function') {
+        iosAuthFn(prov);
         showToast(`正在打开 ${name} 授权登录页…`, 2400);
         return;
       }

@@ -8,6 +8,7 @@ export class CinemaAudioDsp {
     this.source = null;
     this.profile = 'native';
     this.volumeBoost = 1.0;
+    this.masterVolume = 1.0;
     this.nodes = {};
   }
 
@@ -176,20 +177,28 @@ export class CinemaAudioDsp {
   setVolumeBoost(boost) {
     const factor = typeof boost === 'boolean' ? (boost ? 1.5 : 1.0) : Number(boost) || 1.0;
     this.volumeBoost = Math.max(1.0, Math.min(2.0, factor));
-    if (this.volumeBoost <= 1.01 && this.profile === 'native' && !this.ctx) return;
+    if (this.volumeBoost <= 1.01 && this.masterVolume >= 0.99 && this.profile === 'native' && !this.ctx) return;
+    this.setProfile(this.profile);
+  }
+
+  setMasterVolume(vol) {
+    const clamped = Math.max(0.0, Math.min(1.0, Number(vol)));
+    this.masterVolume = Number.isFinite(clamped) ? clamped : 1.0;
+    if (this.masterVolume >= 0.99 && this.volumeBoost <= 1.01 && this.profile === 'native' && !this.ctx) return;
     this.setProfile(this.profile);
   }
 
   setProfile(profile) {
     this.profile = profile || 'native';
     const boosted = this.volumeBoost > 1.01;
-    if (this.profile === 'native' && !boosted && !this.ctx) return;
+    const attenuated = this.masterVolume < 0.99;
+    if (this.profile === 'native' && !boosted && !attenuated && !this.ctx) return;
     if (!this._ensureInit()) return;
     this.resume();
 
     const { highpass, bassShelf, voiceEq, airShelf, comp, dryGain, wetGain, masterGain } = this.nodes;
     const now = this.ctx.currentTime;
-    const mult = this.volumeBoost;
+    const mult = this.volumeBoost * this.masterVolume;
 
     if (this.profile === 'native' || this.profile === 'bitstream_passthrough') {
       highpass.frequency.setTargetAtTime(20, now, 0.04);

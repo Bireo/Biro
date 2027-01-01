@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 import WebKit
 import AVKit
+import AVFoundation
+import MediaPlayer
 
 /// Bonjour `_airplay._tcp.` & `_googlecast._tcp.` scanner + IPv4 resolver.
 /// Uses standard Foundation `NetServiceBrowser` + `NetService.resolve` (requires only
@@ -265,6 +267,7 @@ enum BiroWebViewFactory {
 
         let initScript = """
         (function() {
+          window.__biroSystemVolume = 0.85;
           // Document identity, not an authorization credential. Discard late
           // messages and native OCR responses from a prior WebKit document.
           const pageToken = Array.from(crypto.getRandomValues(new Uint32Array(4))).map(x=>x.toString(16).padStart(8,'0')).join('');
@@ -379,6 +382,17 @@ enum BiroWebViewFactory {
                 return false;
               }
             },
+            setSystemVolume: function(level) {
+              try {
+                const v = Math.max(0, Math.min(1, Number(level)));
+                if (!Number.isFinite(v)) return false;
+                window.__biroSystemVolume = v;
+                post({ type: 'setSystemVolume', volume: v });
+                return true;
+              } catch (e) {
+                return false;
+              }
+            },
             openAirPlayPicker: function() {
               try {
                 post({ type: 'openAirPlayPicker' });
@@ -447,6 +461,7 @@ enum BiroWebViewFactory {
               });
             }
           };
+          window.BiroIosBridge = window.__BIRO_NATIVE__;
         })();
         """
 
@@ -967,6 +982,16 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
                     self.presentCloudDriveAuth(provider: provider, webView: attached)
                 }
             }
+        case "setSystemVolume":
+            if let vol = dict["volume"] as? Double, vol.isFinite {
+                let clamped = Float(max(0.0, min(1.0, vol)))
+                DispatchQueue.main.async { [weak self, weak attached] in
+                    guard let self = self, let attached = attached,
+                          self.isCurrent(attached, generation: messageGeneration),
+                          self.activePageToken == token else { return }
+                    BiroSystemVolumeController.shared.setVolume(clamped, in: attached.window)
+                }
+            }
         case "enterPip":
             let startSec = max(0, (dict["startSec"] as? Double) ?? 0)
             guard pipRequest == nil else { return } // Ignore duplicate taps during an existing handoff.
@@ -1172,6 +1197,32 @@ final class BiroWebCoordinator: NSObject, WKScriptMessageHandler, WKNavigationDe
         let nav = UINavigationController(rootViewController: authVC)
         nav.modalPresentationStyle = .pageSheet
         topVC.present(nav, animated: true, completion: nil)
+    }
+}
+
+private final class BiroSystemVolumeController {
+    static let shared = BiroSystemVolumeController()
+    private var volumeView: MPVolumeView?
+    private weak var hostWindow: UIWindow?
+
+    func setVolume(_ value: Float, in window: UIWindow?) {
+        let clamped = max(0.0, min(1.0, value))
+        if volumeView == nil {
+            let vv = MPVolumeView(frame: CGRect(x: -1000, y: -1000, width: 100, height: 40))
+            vv.alpha = 0.001
+            vv.isUserInteractionEnabled = false
+            volumeView = vv
+        }
+        if let vv = volumeView, let win = window, vv.superview == nil || hostWindow !== win {
+            vv.removeFromSuperview()
+            win.addSubview(vv)
+            hostWindow = win
+        }
+        guard let vv = volumeView else { return }
+        if let slider = vv.subviews.first(where: { $0 is UISlider }) as? UISlider {
+            slider.setValue(clamped, animated: false)
+            slider.sendActions(for: .valueChanged)
+        }
     }
 }
 

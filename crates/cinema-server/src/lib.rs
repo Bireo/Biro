@@ -196,6 +196,7 @@ struct AppState {
     mount_credential_tags: Arc<RwLock<HashMap<String,String>>>,
     /// Map of token -> local/remote stream target for same-origin CORS-safe media proxy.
     media_tokens: Arc<RwLock<HashMap<String, ProxiedTarget>>>,
+    admitted_handoff_urls: Arc<RwLock<HashMap<String, Instant>>>,
     track_probes: track_probe_jobs::TrackProbeRegistry,
     /// Ultra-fast RAM poster cache (key -> (content_type, Bytes, inserted_at)) — O(1) zero-copy hit, byte-bounded LRU!
     img_ram_cache: Arc<RwLock<HashMap<String, (String, axum::body::Bytes, Instant)>>>,
@@ -685,6 +686,7 @@ async fn start_embedded_server_inner(
         mount_runtime: Arc::default(),
         mount_credential_tags: Arc::default(),
         media_tokens: Arc::new(RwLock::new(HashMap::new())),
+        admitted_handoff_urls: Arc::new(RwLock::new(HashMap::new())),
         track_probes: track_probe_jobs::TrackProbeRegistry::default(),
         img_ram_cache: Arc::new(RwLock::new(HashMap::new())),
         img_inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -2372,6 +2374,35 @@ async fn current_custom_hls_edit_issuer(state:&AppState,raw:&str,catalog_sources
             media_security::same_http_origin(raw,&s.api_url),catalog_sources.contains(&s.id)))
 }
 
+fn admit_handoff_url(state: &AppState, raw: &str) {
+    let url = raw.trim();
+    if url.is_empty() || !is_safe_public_http_url(url, true) {
+        return;
+    }
+    if let Ok(mut map) = state.admitted_handoff_urls.write() {
+        map.retain(|_, ts| ts.elapsed() < Duration::from_secs(600));
+        if map.len() >= 32 {
+            if let Some(oldest) = map.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| k.clone()) {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(url.to_string(), Instant::now());
+    }
+}
+
+fn is_admitted_handoff_url(state: &AppState, raw: &str) -> bool {
+    let url = raw.trim();
+    if url.is_empty() {
+        return false;
+    }
+    state
+        .admitted_handoff_urls
+        .read()
+        .ok()
+        .and_then(|map| map.get(url).copied())
+        .is_some_and(|ts| ts.elapsed() < Duration::from_secs(600))
+}
+
 async fn api_register_stream(
     State(state): State<AppState>,
     Json(req): Json<RegisterStreamReq>,
@@ -2381,13 +2412,14 @@ async fn api_register_stream(
     let public=is_safe_public_http_url(&req.url,false);
     let remote=is_safe_public_http_url(&req.url,true);
     let configured=remote&&configured_media_origin(&state,&req.url).await;
+    let handoff_allowed=remote&&is_admitted_handoff_url(&state,&req.url);
     let catalog_sources=if public{catalog_media_authorized_sources(&state,&req.url,req.stream_id.as_deref()).await}else{Vec::new()};
     let catalog_allowed=!catalog_sources.is_empty();
     let hub_grant=if public{state.hub.direct_media_grant(&req.url)}else{None};
     let hub_allowed=hub_grant.is_some();
-    let trusted=configured&&(!public||media_security::resolves_configured_lan(&req.url).await);
+    let trusted=(configured||handoff_allowed)&&(!public||media_security::resolves_configured_lan(&req.url).await);
     let mut local_media_id=None;
-    let target=if remote&&(configured||catalog_allowed||hub_allowed){req.url.clone()} else if !remote && !req.url.starts_with("http://") && !req.url.starts_with("https://") {
+    let target=if remote&&(configured||catalog_allowed||hub_allowed||handoff_allowed){req.url.clone()} else if !remote && !req.url.starts_with("http://") && !req.url.starts_with("https://") {
         match indexed_local_media_authority(&state,&req.url){Some((path,id))=>{local_media_id=Some(id);path},None=>return Json(json!({"ok":false,"error":"本地媒体未扫描或授权","code":"source_not_authorized"}))}
     }else{return Json(json!({"ok":false,"error":"该媒体不属于当前已启用来源或已授权媒体","code":"source_not_authorized"}));};
     // A caller may present a previous opaque token, but only for the exact
@@ -2413,7 +2445,7 @@ async fn api_register_stream(
             }
         }
     }
-    let token=register_media_token_scoped(&state,target,normalized_headers,trusted,configured||catalog_allowed||hub_allowed,initial_hls);
+    let token=register_media_token_scoped(&state,target,normalized_headers,trusted,configured||catalog_allowed||hub_allowed||handoff_allowed,initial_hls);
     attach_token_authority(&state,&token,catalog_sources,configured);
     if let Ok(mut map)=state.media_tokens.write(){if let Some(t)=map.get_mut(&token){t.hub_grant=hub_grant;t.clean_authorized_markers=clean_authorized_markers;t.clean_vod_ads=clean_vod_ads;t.local_media_id=local_media_id;}}
     // Signed playlists routinely omit their suffix. For unknown remote types,
@@ -6380,7 +6412,12 @@ async fn api_cast_control(
 
 async fn api_cast_handoff_pending(State(state): State<AppState>) -> Json<Value> {
     match state.core.peek_incoming_handoff() {
-        Ok(payload) => Json(json!({"ok":true,"handoff":payload})),
+        Ok(payload) => {
+            if let Some(ref p) = payload {
+                admit_handoff_url(&state, &p.candidate.url);
+            }
+            Json(json!({"ok":true,"handoff":payload}))
+        }
         Err(error) => Json(json!({"ok":false,"error":error.to_string()})),
     }
 }

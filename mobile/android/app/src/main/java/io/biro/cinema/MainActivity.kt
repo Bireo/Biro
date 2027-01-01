@@ -13,6 +13,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.media.AudioManager
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -1300,6 +1301,33 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             return true
+        }
+
+        @JavascriptInterface
+        fun getSystemVolume(): Float {
+            return try {
+                val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, max)
+                cur.toFloat() / max.toFloat()
+            } catch (_: Throwable) {
+                0.85f
+            }
+        }
+
+        @JavascriptInterface
+        fun setSystemVolume(level: Float) {
+            val clamped = level.coerceIn(0f, 1f)
+            runOnUiThread {
+                if (rendererTerminated || isFinishing || isDestroyed || !isBackendPage(webView.url)) return@runOnUiThread
+                try {
+                    val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val target = kotlin.math.round(clamped * max).toInt().coerceIn(0, max)
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+                } catch (_: Throwable) {
+                }
+            }
         }
 
         @JavascriptInterface

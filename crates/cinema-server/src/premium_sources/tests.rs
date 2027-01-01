@@ -553,14 +553,14 @@ use super::*;
                     let items: Vec<Value> = (0..22)
                         .map(|i| {
                             json!({
-                                "url": format!("https://pan.quark.cn/s/share{:06}", i),
+                                "url": format!("https://www.alipan.com/s/share{:06}", i),
                                 "note": format!("沙丘2 4K HDR #{i}")
                             })
                         })
                         .collect();
                     (
                         axum::http::StatusCode::OK,
-                        Json(json!({ "data": { "merged_by_type": { "quark": items } } })),
+                        Json(json!({ "data": { "merged_by_type": { "aliyun": items } } })),
                     )
                 }
             }),

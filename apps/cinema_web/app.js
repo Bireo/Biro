@@ -8885,13 +8885,19 @@ const lanHandoff = new LanHandoffController({
       badges: ['局域网接力'],
       source_label: '局域网接力',
     };
+    const friendlyDevice = String(payload.from_device || 'LAN')
+      .replace(/^biro-ipados-.*/i, 'Biro iPadOS')
+      .replace(/^biro-ios-.*/i, 'Biro iOS')
+      .replace(/^biro-android-.*/i, 'Biro Android')
+      .replace(/^biro-(?:win|desktop)-.*/i, 'Biro 桌面端')
+      .replace(/-[0-9a-f]{8,}$/i, '');
     const detail = {
       item,
       episodes: [],
       streams: [
         {
           id: 'handoff:0',
-          label: `接力直连 · ${payload.from_device || 'LAN'}`,
+          label: `接力直连 · ${friendlyDevice}`,
           quality: '原画',
           url: payload.stream_url,
           format: String(payload.stream_url).toLowerCase().includes('.m3u8') ? 'hls' : 'mp4',
@@ -9901,9 +9907,71 @@ function syncPlayPauseIcons() {
 
 let volActiveTimer = null;
 let volOsdTimer = null;
+
+function getEffectivePlayerVolume() {
+  if (typeof window.BiroAndroidBridge?.getSystemVolume === 'function') {
+    if (typeof state.player.virtualVolume === 'number' && Number.isFinite(state.player.virtualVolume)) {
+      return Math.max(0, Math.min(1, state.player.virtualVolume));
+    }
+    try {
+      const sys = Number(window.BiroAndroidBridge.getSystemVolume());
+      if (Number.isFinite(sys) && sys >= 0 && sys <= 1) return sys;
+    } catch {}
+  }
+  const iosVolBridge = window.__BIRO_NATIVE__?.setSystemVolume ? window.__BIRO_NATIVE__ : window.BiroIosBridge;
+  if (typeof iosVolBridge?.setSystemVolume === 'function') {
+    if (typeof state.player.virtualVolume === 'number' && Number.isFinite(state.player.virtualVolume)) {
+      return Math.max(0, Math.min(1, state.player.virtualVolume));
+    }
+    const sys = Number(window.__biroSystemVolume);
+    if (Number.isFinite(sys) && sys >= 0 && sys <= 1) return sys;
+  }
+  if (typeof state.player.virtualVolume === 'number' && Number.isFinite(state.player.virtualVolume) && state.player.softwareVolumeActive) {
+    return Math.max(0, Math.min(1, state.player.virtualVolume));
+  }
+  return Math.max(0, Math.min(1, videoEl.volume ?? 0.85));
+}
+
+function setEffectivePlayerVolume(nextVol, { expandControl = false, showOsd = true, persist = false } = {}) {
+  const clamped = Math.max(0, Math.min(1, Math.round(Number(nextVol) * 100) / 100));
+  const isMuted = clamped <= 0.001;
+  state.player.virtualVolume = clamped;
+  const iosVolBridge = window.__BIRO_NATIVE__?.setSystemVolume ? window.__BIRO_NATIVE__ : window.BiroIosBridge;
+  if (typeof iosVolBridge?.setSystemVolume === 'function') {
+    window.__biroSystemVolume = clamped;
+    try { iosVolBridge.setSystemVolume(clamped); } catch {}
+    videoEl.muted = isMuted;
+  } else if (typeof window.BiroAndroidBridge?.setSystemVolume === 'function') {
+    try { window.BiroAndroidBridge.setSystemVolume(clamped); } catch {}
+    videoEl.muted = isMuted;
+  } else {
+    videoEl.volume = clamped;
+    videoEl.muted = isMuted;
+    // iOS/iPadOS Safari & read-only WebKit ignore HTMLMediaElement.volume writes:
+    // detect read-only volume and fall back cleanly to Web Audio GainNode attenuation!
+    if (!isMuted && Math.abs(videoEl.volume - clamped) > 0.04) {
+      state.player.softwareVolumeActive = true;
+      try { audioDsp.setMasterVolume(clamped); } catch {}
+    } else if (state.player.softwareVolumeActive) {
+      try { audioDsp.setMasterVolume(1.0); } catch {}
+      state.player.softwareVolumeActive = false;
+    }
+  }
+  if (isEmbeddedNativeActive()) {
+    mpvRemote.setVolume(Math.round(clamped * 100)).catch(() => {});
+    mpvRemote.setMuted(isMuted).catch(() => {});
+  }
+  if (persist) {
+    saveUiPrefs({ volume: clamped, muted: isMuted });
+  }
+  syncVolumeIcons({ expandControl, showOsd });
+  return clamped;
+}
+
 function syncVolumeIcons({ expandControl = false, showOsd = false } = {}) {
-  const muted = videoEl.muted || videoEl.volume <= 0.001;
-  const effVol = muted ? 0 : Math.max(0, Math.min(1, videoEl.volume));
+  const rawVol = getEffectivePlayerVolume();
+  const muted = videoEl.muted || rawVol <= 0.001;
+  const effVol = muted ? 0 : Math.max(0, Math.min(1, rawVol));
   const pct = Math.round(effVol * 100);
   const stateCls = muted ? 'vol-muted' : pct <= 45 ? 'vol-low' : 'vol-high';
 
@@ -9951,16 +10019,9 @@ function syncVolumeIcons({ expandControl = false, showOsd = false } = {}) {
 }
 
 function adjustVolumeBy(delta, { expandControl = true, showOsd = true } = {}) {
-  const base = videoEl.muted ? 0 : videoEl.volume;
+  const base = videoEl.muted ? 0 : getEffectivePlayerVolume();
   const next = Math.max(0, Math.min(1, Math.round((base + delta) * 100) / 100));
-  videoEl.volume = next;
-  videoEl.muted = next <= 0.001;
-  if (isEmbeddedNativeActive()) {
-    mpvRemote.setVolume(Math.round(next * 100)).catch(() => {});
-    mpvRemote.setMuted(videoEl.muted).catch(() => {});
-  }
-  saveUiPrefs({ volume: next, muted: videoEl.muted });
-  syncVolumeIcons({ expandControl, showOsd });
+  setEffectivePlayerVolume(next, { expandControl, showOsd, persist: true });
   bumpHud();
 }
 
@@ -20210,7 +20271,19 @@ function bindPlayerControls() {
         startY: e.clientY,
         mode: null, // 'seek' | 'vol' | 'bright' | 'ignore'
         startTime: getActivePlaybackTime(),
-        startVol: videoEl.volume ?? 0.85,
+        startVol: (() => {
+          // Refresh live OS volume right at gesture start so hardware button changes stay in sync
+          if (typeof window.BiroAndroidBridge?.getSystemVolume === 'function') {
+            try {
+              const s = Number(window.BiroAndroidBridge.getSystemVolume());
+              if (Number.isFinite(s) && s >= 0 && s <= 1) state.player.virtualVolume = s;
+            } catch {}
+          } else if (typeof window.__BIRO_NATIVE__?.setSystemVolume === 'function' || typeof window.BiroIosBridge?.setSystemVolume === 'function') {
+            const s = Number(window.__biroSystemVolume);
+            if (Number.isFinite(s) && s >= 0 && s <= 1) state.player.virtualVolume = s;
+          }
+          return getEffectivePlayerVolume();
+        })(),
         startBright: clampPlayerBrightness(state.player.brightnessPct),
         startNativeBrightness: mpvRemote.isActive()?mpvRemote.getState().effectiveNativeBrightnessOffset:null,
         wasHudHidden: stage.classList.contains('hud-hidden'),
@@ -20248,16 +20321,9 @@ function bindPlayerControls() {
       if (Math.abs(dx) > Math.abs(dy) * 1.2) {
         touchGesture.mode = 'seek';
       } else {
-        const isMobilePortrait =
-          document.body.classList.contains('biro-mobile') &&
-          !document.body.classList.contains('mobile-player-landscape');
-        if (isMobilePortrait) {
-          touchGesture.mode = 'ignore';
-          return;
-        }
         const relX = (touchGesture.startX - rect.left) / Math.max(1, rect.width);
-        if (relX < 0.33) touchGesture.mode = 'bright';
-        else if (relX > 0.67) touchGesture.mode = 'vol';
+        if (relX < 0.38) touchGesture.mode = 'bright';
+        else if (relX > 0.62) touchGesture.mode = 'vol';
         else {
           touchGesture.mode = 'ignore';
           return;
@@ -20283,9 +20349,7 @@ function bindPlayerControls() {
       }
     } else if (touchGesture.mode === 'vol') {
       const nextVol = Math.max(0, Math.min(1, touchGesture.startVol - dy / Math.max(180, rect.height * 0.55)));
-      videoEl.volume = nextVol;
-      videoEl.muted = nextVol === 0;
-      syncVolumeIcons({ showOsd: true });
+      setEffectivePlayerVolume(nextVol, { showOsd: true, expandControl: false, persist: false });
     } else if (touchGesture.mode === 'bright') {
       if(mpvRemote.isActive()){
         const observed=mpvRemote.getState();
@@ -20324,6 +20388,9 @@ function bindPlayerControls() {
             webgl.dirty = true;
             bumpHud();
           }
+        } else if (touchGesture.mode === 'vol') {
+          const curVol = getEffectivePlayerVolume();
+          saveUiPrefs({ volume: curVol, muted: curVol <= 0.001 });
         }
       } else if (e && (e.pointerType === 'touch' || isTouchPlayerShell()) && !state.player.activePopover) {
         // Mobile tap vs double-tap:

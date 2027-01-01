@@ -3466,6 +3466,7 @@ body.theme-light .ios-switch i { background: rgba(17, 19, 24, 0.18); }
   overflow: clip;
   background: #000000;
   color: #f5f7fa;
+  touch-action: none;
 }
 
 #cinemaVideo, .webgl-canvas, .danmaku-canvas {

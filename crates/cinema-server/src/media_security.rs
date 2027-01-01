@@ -15,7 +15,12 @@ fn public_ip(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v) => {
             if let Some(v4)=v.to_ipv4_mapped(){return public_ip(v4.into());}
-            let s=v.segments();(s[0]&0xe000)==0x2000&&!(s[0]==0x2001&&s[1]==0x0db8)
+            let s=v.segments();
+            // Exclude RFC 3849 documentation (2001:db8::/32) AND RFC 5180 benchmarking (2001:2::/48),
+            // which Clash Verge Rev / Mihomo uses as its default IPv6 Fake-IP pool on Windows!
+            (s[0]&0xe000)==0x2000
+                && !(s[0]==0x2001&&s[1]==0x0db8)
+                && !(s[0]==0x2001&&s[1]==0x0002&&s[2]==0x0000)
         }
     }
 }
@@ -202,9 +207,12 @@ fn fake_tun_ip(ip:IpAddr)->bool{
     match ip{
         IpAddr::V6(v)=>{
             let s=v.segments();
-            // Mihomo / Clash Meta default IPv6 Fake-IP pool: fc00::/18 (RFC 4193 lower quarter)
+            // Clash Verge Rev / Mihomo RFC 5180 IPv6 Fake-IP pool: 2001:2::/48
+            // Mihomo / Clash Meta default ULA IPv6 Fake-IP pool: fc00::/18
             // sing-box default IPv6 Fake-IP pool: fdfe:dcba:9876::/64
-            (s[0]==0xfc00&&(s[1]&0xc000)==0)||(s[0]==0xfdfe&&s[1]==0xdcba&&s[2]==0x9876)
+            (s[0]==0x2001&&s[1]==0x0002&&s[2]==0x0000)
+                ||(s[0]==0xfc00&&(s[1]&0xc000)==0)
+                ||(s[0]==0xfdfe&&s[1]==0xdcba&&s[2]==0x9876)
         }
         IpAddr::V4(_)=>false,
     }
@@ -509,6 +517,9 @@ mod tests{
  #[test]fn image_doh_scope_and_answers(){
     use serde_json::json;
     assert!(only_fake_tun_addrs(&["198.18.1.2:0".parse().unwrap(),"198.19.0.2:0".parse().unwrap()]));
+    assert!(only_fake_tun_addrs(&["[2001:2::66]:0".parse().unwrap()]));
+    assert!(only_fake_tun_addrs(&["198.18.0.111:0".parse().unwrap(),"[2001:2::66]:0".parse().unwrap()]));
+    assert!(!public_ip("2001:2::66".parse().unwrap()));
     assert!(only_fake_tun_addrs(&["[fc00::1]:0".parse().unwrap()]));
     assert!(only_fake_tun_addrs(&["[fc00:3fff::abcd]:0".parse().unwrap()]));
     assert!(only_fake_tun_addrs(&["[fdfe:dcba:9876::1]:0".parse().unwrap()]));

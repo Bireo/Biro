@@ -19,7 +19,7 @@
           "date": "2027-01-01",
           "localizedDescription": "• 修复 Clash/Mihomo/sing-box TUN + IPv6 Fake-IP 环境下全站封面空白与在线视频播放超时问题，新增 Cloudflare DoH 三路备源与公网验明兜底路由\n• 根治详情页网盘 4K 线路消失（修复同步超时缓存毒化）并新增 PanSou 节点 ICP 拦截快识别与内置多频道网盘检索兜底\n• 全端上线「网盘一键授权登录自动捕获 Cookie/Token」（Windows WebView2 / Android WebView / iOS WKWebView 原生支持 HttpOnly Cookie 与 123/阿里 Token 自动提取填充）\n• 完善磁力 4K 双引擎闭环：Windows 安装包内置/一键安装 rqbit 引擎，全端新增 Real-Debrid / AllDebrid / TorBox 云端秒播支持，修复剧集磁力集数错配与死种连环卡顿\n• 建立在线影视源两阶段真实体检（目录 + 流首包），支持设置页保留 30+ 源全开分级调度、一键健康质量源/全量测速/全开全关，详情页与播放器精选 8~12 条极速活跃源，并修复片源开关回顶 Bug\n• 修复局域网接续横幅玻璃按钮样式、搜索灵动岛比例与自动更新全链路安全性与稳定性问题",
           "downloadURL": "https://github.com/Bireo/Biro/releases/download/v1.0.20/Biro-iOS-1.0.20.ipa",
-          "size": 7134649
+          "size": 7146433
         }
       ]
     }

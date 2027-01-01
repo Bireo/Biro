@@ -1,7 +1,7 @@
 {
   "version": "1.0.20",
   "tag": "v1.0.20",
-  "released_at": "2027-01-01T04:47:07.000Z",
+  "released_at": "2027-01-01T12:28:42.000Z",
   "repo": "Bireo/Biro",
   "release_url": "https://github.com/Bireo/Biro/releases/tag/v1.0.20",
   "web_url": "https://bireo.github.io/Biro/",
@@ -47,20 +47,20 @@
     "windows": {
       "filename": "Biro_1.0.20_x64-setup.exe",
       "url": "https://github.com/Bireo/Biro/releases/download/v1.0.20/Biro_1.0.20_x64-setup.exe",
-      "size": 31005073,
-      "sha256": "f95cee64aeade7fa85a7d31f1f426435602f728f63c9713ce0030a7815856631"
+      "size": 31014700,
+      "sha256": "47bcb662323d4cc6a4f5193a80577ecc5a65ac41100a1c722e8a47f75073e26f"
     },
     "android": {
       "filename": "Biro-Android-1.0.20.apk",
       "url": "https://github.com/Bireo/Biro/releases/download/v1.0.20/Biro-Android-1.0.20.apk",
       "size": 33609219,
-      "sha256": "8068bbe523ddaf1c8a5b883c73678acb80addb5db60d41a311b9902aecf92259"
+      "sha256": "028ba798dabe0b98489c0114b8de9a5fd6ecb464d559863da2e710451ad2c0b0"
     },
     "ios": {
       "filename": "Biro-iOS-1.0.20.ipa",
       "url": "https://github.com/Bireo/Biro/releases/download/v1.0.20/Biro-iOS-1.0.20.ipa",
-      "size": 7134649,
-      "sha256": "c08ac5b838fd07b1db44836a30ec02cc0109eb090c8d4c1a2ad88780af1e70ef"
+      "size": 7146433,
+      "sha256": "9ca9c57b2f96d06ee7691e59c8d136873b50297e374dada7270f2a5019ea1e2d"
     }
   }
 }

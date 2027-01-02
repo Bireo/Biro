@@ -6303,15 +6303,23 @@ async function fetchPacksStatus({ silent = false } = {}) {
             if (!$('#resourcePacksHost')) {
               clearInterval(state.packsData.pollTimer);
               state.packsData.pollTimer = null;
+              state.packsData.pollInFlight = false;
               return;
             }
-            await fetchPacksStatus({ silent: true });
-            updatePacksSectionDom();
+            if (state.packsData.pollInFlight) return;
+            state.packsData.pollInFlight = true;
+            try {
+              await fetchPacksStatus({ silent: true });
+              updatePacksSectionDom();
+            } finally {
+              state.packsData.pollInFlight = false;
+            }
           }, 650);
         }
       } else if (state.packsData.pollTimer) {
         clearInterval(state.packsData.pollTimer);
         state.packsData.pollTimer = null;
+        state.packsData.pollInFlight = false;
       }
     }
   } catch {

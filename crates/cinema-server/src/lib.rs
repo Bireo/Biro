@@ -7123,7 +7123,7 @@ fn clear_all_caches_now(state: &AppState) -> u64 {
 
 fn run_cache_janitor_tick(state: &AppState) {
     // 1. Always enforce oldest-to-newest disk quota silently
-    if let Ok(mut c) = state.img_cache.lock() {
+    if let Ok(c) = state.img_cache.lock() {
         let _ = c.enforce_quota();
     }
     // Prune expired in-memory HLS segments & image cache entries so stale blobs never linger.

@@ -224,6 +224,7 @@ function getUpdaterCardSig(u) {
   return [
     u.stage || 'idle',
     u.has_update ? '1' : '0',
+    u.trusted_release ? '1' : '0',
     u.current_version || '',
     u.latest_version || '',
     u.error || '',
@@ -236,10 +237,16 @@ function getUpdaterCardSig(u) {
 
 function renderAboutVersionHtml(u) {
   const cur = u.current_version || '1.0.20';
-  const badge =
-    u.has_update && u.latest_version
-      ? `<span class="meta-pill gold">发现新版本 v${esc(u.latest_version)}</span>`
-      : `<span class="meta-pill ok">已是最新</span>`;
+  let badge = `<span class="meta-pill">待检查</span>`;
+  if (u.stage === 'checking') {
+    badge = `<span class="meta-pill">检查中…</span>`;
+  } else if (u.stage === 'error' || u.error) {
+    badge = `<span class="meta-pill danger">检查失败</span>`;
+  } else if (u.has_update && u.latest_version) {
+    badge = `<span class="meta-pill gold">发现新版本 v${esc(u.latest_version)}</span>`;
+  } else if (u.trusted_release) {
+    badge = `<span class="meta-pill ok">已是最新</span>`;
+  }
   return `<div class="update-version-pills"><span class="meta-pill">Biro v${esc(cur)}</span>${badge}</div>`;
 }
 
@@ -294,6 +301,8 @@ function renderUpdaterCardInnerHtml(u) {
   let statusPill = u.trusted_release ? `<span class="meta-pill ok">已是最新</span>` : `<span class="meta-pill">未检查</span>`;
   if (checking) {
     statusPill = `<span class="meta-pill">检查中…</span>`;
+  } else if (stage === 'error' || u.error) {
+    statusPill = `<span class="meta-pill danger">检查失败</span>`;
   } else if (u.has_update && u.latest_version) {
     statusPill = `<span class="meta-pill gold">新版本 v${esc(u.latest_version)}</span>`;
   }
@@ -473,7 +482,7 @@ export function renderProfilePage(ctx, initialSubpage = null) {
   const isTouchUi = document.body.classList.contains('biro-mobile') || document.body.classList.contains('biro-ipad');
 
   const pansouDrives = hub.pansou?.drives || [];
-  const pansouOn = Boolean(hub.pansou?.enabled && hub.pansou?.api_url);
+  const pansouOn = Boolean(hub.pansou?.enabled);
   const embyCount = (hub.emby_servers || []).filter((s) => s.enabled).length;
   const addonCount = (hub.stremio_magnet?.addons || []).filter((a) => a.enabled).length;
   const rqbitOn = Boolean(hub.stremio_magnet?.rqbit_enabled);
@@ -1876,9 +1885,9 @@ function renderHubSheetBody(kind, ctx) {
     body.innerHTML = `<div id="resourcePacksHost">${renderResourcePacksInnerHtml()}</div>`;
     const host = $('#resourcePacksHost', body);
     bindResourcePackEvents(host);
-    if (!state.packsData.packs.length && !state.packsData.loading) {
-      fetchPacksStatus({ silent: true }).then(() => updatePacksSectionDom());
-    }
+    // Always re-sync live pack status on re-entry so completed/extracting jobs never stay
+    // frozen on a stale in-memory snapshot after pollTimer was cleared on navigation away.
+    fetchPacksStatus({ silent: true }).then(() => updatePacksSectionDom());
   }
 }
 
@@ -2601,7 +2610,7 @@ export function renderRevampedSettingsPage(ctx) {
           !isTouchUi
             ? `<div class="setting-row">
                  <div class="setting-row-label">图形处理器</div>
-                 <span style="font-size:12.5px;color:var(--text-secondary)">${esc(hw?.gpu_name || '自动适配')}</span>
+                 <span style="font-size:12.5px;color:var(--text-secondary)">${esc(state.aiStatus?.ai?.gpu_name || hw?.gpu_name || '自动适配')}</span>
                </div>`
             : ''
         }

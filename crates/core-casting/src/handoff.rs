@@ -129,7 +129,15 @@ fn is_safe_handoff_media_url(raw: &str) -> bool {
                     && !mapped.is_multicast()
                     && !(mapped.octets()[0] == 198 && (18..=19).contains(&mapped.octets()[1]));
             }
-            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_unicast_link_local() && !v6.is_multicast()
+            let s = v6.segments();
+            let is_fake_tun_v6 = (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000)
+                || (s[0] == 0xfc00 && (s[1] & 0xc000) == 0)
+                || (s[0] == 0xfdfe && s[1] == 0xdcba && s[2] == 0x9876);
+            !is_fake_tun_v6
+                && !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_unicast_link_local()
+                && !v6.is_multicast()
         }
         Some(url::Host::Domain(h)) => {
             let low = h.trim_end_matches('.').to_ascii_lowercase();
@@ -143,6 +151,7 @@ fn is_safe_handoff_media_url(raw: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn is_valid_handoff_payload(payload: &HandoffPayload) -> bool {
     valid_handoff(payload)
 }

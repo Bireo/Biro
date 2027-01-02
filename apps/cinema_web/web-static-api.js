@@ -568,7 +568,7 @@ export function createStaticWebApi() {
       return {
         ok: true,
         mode: 'github-pages-web',
-        version: manifest?.version || '1.0.7',
+        version: manifest?.version || DEFAULT_MANIFEST.version,
         static_web: true,
       };
     }
@@ -903,7 +903,7 @@ export function createStaticWebApi() {
     if(pathname==='/api/updater/check'||pathname==='/api/updater/status'){
       const manifest=await loadUpdateManifest();
       return {ok:true,has_update:false,trusted_release:manifest.trusted_release===true,download_allowed:false,
-        stage:'idle',platform:'web',current_version:'Web',version:manifest.version,latest_version:manifest.version,tag:manifest.tag,released_at:manifest.released_at,
+        stage:'idle',platform:'web',current_version:manifest.version,version:manifest.version,latest_version:manifest.version,tag:manifest.tag,released_at:manifest.released_at,
         notes:manifest.notes,release_url:manifest.release_url,web_url:manifest.web_url||OFFICIAL_RELEASES_PAGE,
         esign_source_url:manifest.esign_source_url||ESIGN_SOURCE_DEFAULT,
         esign_source_cn_url:manifest.esign_source_cn_url||ESIGN_SOURCE_CN,

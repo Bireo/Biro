@@ -34,20 +34,20 @@ const ESIGN_SOURCE_DEFAULT = 'https://bireo.github.io/Biro/esign-source.json';
 const ESIGN_SOURCE_CN = 'https://bireo.github.io/Biro/esign-source-cn.json';
 const FALLBACK_UPDATE_JSON_URL = 'https://cdn.jsdelivr.net/gh/Bireo/Biro@main/docs/update.json';
 const DEFAULT_MANIFEST = {
-  version: '1.0.17',
-  tag: 'v1.0.17',
+  version: '1.0.20',
+  tag: 'v1.0.20',
   released_at: null,
   repo: 'Bireo/Biro',
-  release_url: `${OFFICIAL_RELEASES_PAGE}/tag/v1.0.17`,
+  release_url: `${OFFICIAL_RELEASES_PAGE}/tag/v1.0.20`,
   web_url: 'https://bireo.github.io/Biro/',
   esign_source_url: ESIGN_SOURCE_DEFAULT,
   esign_source_cn_url: ESIGN_SOURCE_CN,
-  notes: ['全网源重排与极速起播', '国内加速下载与全能签源'],
+  notes: ['多源高清聚合与 4K 网盘免囤片直连', '国内加速下载与全能签双线路源'],
   mirrors: DEFAULT_MIRRORS,
   platforms: {
-    windows: { filename: 'Biro_1.0.17_x64-setup.exe', url: `${OFFICIAL_RELEASES_PAGE}/download/v1.0.17/Biro_1.0.17_x64-setup.exe`, size: 0, sha256: '' },
-    android: { filename: 'Biro-Android-1.0.17.apk', url: `${OFFICIAL_RELEASES_PAGE}/download/v1.0.17/Biro-Android-1.0.17.apk`, size: 0, sha256: '' },
-    ios: { filename: 'Biro-iOS-1.0.17.ipa', url: `${OFFICIAL_RELEASES_PAGE}/download/v1.0.17/Biro-iOS-1.0.17.ipa`, size: 0, sha256: '' },
+    windows: { filename: 'Biro_1.0.20_x64-setup.exe', url: `${OFFICIAL_RELEASES_PAGE}/download/v1.0.20/Biro_1.0.20_x64-setup.exe`, size: 0, sha256: '' },
+    android: { filename: 'Biro-Android-1.0.20.apk', url: `${OFFICIAL_RELEASES_PAGE}/download/v1.0.20/Biro-Android-1.0.20.apk`, size: 0, sha256: '' },
+    ios: { filename: 'Biro-iOS-1.0.20.ipa', url: `${OFFICIAL_RELEASES_PAGE}/download/v1.0.20/Biro-iOS-1.0.20.ipa`, size: 0, sha256: '' },
   },
   trusted_release: false,
 };
@@ -903,9 +903,12 @@ export function createStaticWebApi() {
     if(pathname==='/api/updater/check'||pathname==='/api/updater/status'){
       const manifest=await loadUpdateManifest();
       return {ok:true,has_update:false,trusted_release:manifest.trusted_release===true,download_allowed:false,
-        stage:'idle',platform:'web',current_version:'Web',latest_version:manifest.version,tag:manifest.tag,released_at:manifest.released_at,
-        notes:manifest.notes,release_url:manifest.release_url,web_url:manifest.web_url||OFFICIAL_RELEASES_PAGE,asset:null,
-        platforms:manifest.platforms||{},mirrors:manifest.mirrors||DEFAULT_MIRRORS,mirrors_resolved:[],checked_at:Date.now()};
+        stage:'idle',platform:'web',current_version:'Web',version:manifest.version,latest_version:manifest.version,tag:manifest.tag,released_at:manifest.released_at,
+        notes:manifest.notes,release_url:manifest.release_url,web_url:manifest.web_url||OFFICIAL_RELEASES_PAGE,
+        esign_source_url:manifest.esign_source_url||ESIGN_SOURCE_DEFAULT,
+        esign_source_cn_url:manifest.esign_source_cn_url||ESIGN_SOURCE_CN,
+        altstore_source_url:manifest.altstore_source_url||'',
+        asset:null,platforms:manifest.platforms||{},mirrors:manifest.mirrors||DEFAULT_MIRRORS,mirrors_resolved:[],checked_at:Date.now()};
     }
     if(pathname==='/api/updater/download'||pathname==='/api/updater/install'){
       return {ok:false,error:'网页仅提供官方发布页，无法校验或启动本地安装程序',release_url:OFFICIAL_RELEASES_PAGE};
@@ -1171,10 +1174,14 @@ export function mountStaticWebClientDownloadButton(updateManifest) {
   if (!navRight) return null;
   ensureDownloadModalStyles();
 
-  const manifest = updateManifest && updateManifest.version ? updateManifest : DEFAULT_MANIFEST;
-  const ver = String(manifest.version || '1.0.17');
+  const incomingVer = String(updateManifest?.version || updateManifest?.latest_version || '').trim();
+  const manifest = incomingVer ? { ...DEFAULT_MANIFEST, ...updateManifest, version: incomingVer } : DEFAULT_MANIFEST;
+  const ver = String(manifest.version || DEFAULT_MANIFEST.version);
   const mirrors = Array.isArray(manifest.mirrors) && manifest.mirrors.length ? manifest.mirrors : DEFAULT_MIRRORS;
-  const platforms = manifest.platforms || DEFAULT_MANIFEST.platforms;
+  const platforms =
+    manifest.platforms && typeof manifest.platforms === 'object' && Object.keys(manifest.platforms).length > 0
+      ? manifest.platforms
+      : DEFAULT_MANIFEST.platforms;
   const notes = Array.isArray(manifest.notes) ? manifest.notes.slice(0, 5) : [];
   const esignDefault = manifest.esign_source_url || ESIGN_SOURCE_DEFAULT;
   const esignCn = manifest.esign_source_cn_url || ESIGN_SOURCE_CN;
@@ -1182,10 +1189,13 @@ export function mountStaticWebClientDownloadButton(updateManifest) {
 
   const formatMB = (b) => (Number(b) > 0 ? ` · ${(Number(b) / 1048576).toFixed(1)} MB` : '');
   const shortMirrorLabel = (m, idx) => {
-    const raw = String(m?.label || '');
     if (!m?.prefix) return 'GitHub 直连';
-    if (raw.includes('香港')) return '香港加速';
-    return `国内加速 ${idx + 1}`;
+    const cleaned = String(m?.label || '')
+      .replace(/\s*\([^)]*\)\s*/g, '')
+      .replace(/节点/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return cleaned || `加速线路 ${idx + 1}`;
   };
 
   let backdrop = document.getElementById('biroStaticDlBackdrop');

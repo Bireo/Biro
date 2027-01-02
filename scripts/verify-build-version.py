@@ -29,4 +29,6 @@ for key in ("CFBundleVersion","CURRENT_PROJECT_VERSION"):
     assert f'{key}: "{version_code}"' in ios,"iOS build version mismatch"
 web=(root/"apps/cinema_web/updater-ui.js").read_text("utf-8")
 assert f"current_version: '{version}'" in web,"Web version mismatch"
+static_web=(root/"apps/cinema_web/web-static-api.js").read_text("utf-8")
+assert f"version: '{version}'" in static_web,"Static web fallback version mismatch"
 print(f"Verified source/build versions {version} ({version_code}), workspace lock has only public crates.io and local workspace sources.")

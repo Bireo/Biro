@@ -22099,7 +22099,7 @@ async function init() {
   });
   if (isStaticWebRuntime()) {
     getStaticWebApi()
-      .get('/api/updater/check')
+      .loadUpdateManifest()
       .then((m) => mountStaticWebClientDownloadButton(m))
       .catch(() => mountStaticWebClientDownloadButton());
   }

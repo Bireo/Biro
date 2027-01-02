@@ -48,6 +48,57 @@ const AI_SHORT_MAX_CATEGORIES_PER_SOURCE = 2;
 const AI_SHORT_MAX_ITEMS_PER_CATEGORY = 40;
 const AI_SHORT_MAX_ITEMS_PER_SOURCE = 60;
 
+const ORDINARY_KIND_CAPS = {
+  movie: 260,
+  series: 140,
+  anime: 120,
+  variety: 80,
+  documentary: 60,
+};
+
+const ORDINARY_MOVIE_LEAF_NAMES = [
+  '动作片', '科幻片', '喜剧片', '爱情片', '悬疑片', '剧情片',
+  '恐怖片', '战争片', '动画片', '犯罪片', '惊悚片',
+];
+const ORDINARY_SERIES_LEAF_GROUPS = [
+  ['国产剧', '内地剧', '大陆剧'],
+  ['韩剧', '韩国剧'],
+  ['日剧', '日本剧'],
+  ['欧美剧'],
+  ['香港剧', '港澳剧', '台湾剧', '港台剧'],
+  ['泰国剧', '泰剧', '马泰剧'],
+];
+const ORDINARY_ANIME_LEAF_GROUPS = [
+  ['国产动漫', '中国动漫'],
+  ['日韩动漫', '日本动漫'],
+  ['欧美动漫'],
+  ['动漫电影', '动画电影'],
+];
+const ORDINARY_VARIETY_LEAF_GROUPS = [
+  ['大陆综艺'],
+  ['日韩综艺'],
+  ['港台综艺'],
+  ['欧美综艺'],
+];
+const ORDINARY_DOC_LEAF_NAMES = ['纪录片', '记录片'];
+
+const BLOCK_ORDINARY_TYPE_RE =
+  /(伦理|福利|成人|里番|写真|三级|情色|色情|午夜|美女|热舞|擦边|体育|足球|篮球|赛事|NBA|CBA|WCBA|LPL|UFC|WWE|德甲|意甲|英超|西甲|法甲|欧冠|中超|网球|台球|斯诺克|排球|短剧|爽文|女频|反转|漫剧|动态漫|沙雕漫|AI漫剧|AI短剧|AI动漫|AI动画|AI真人|AIGC|现代都市|古装仙侠|穿越年代|年代穿越|穿越现代|言情总裁|重生民国|脑洞悬疑|悬疑烧脑|成长逆袭|新闻资讯|电影资讯|娱乐新闻|资讯|公告|头条|内地明星|港台明星|有声|解说|预告|花絮|短片|未分类)/i;
+const BLOCK_ORDINARY_TITLE_RE =
+  /(同步图片专用|请勿删除|\b(?:NBA|CBA|WCBA|LPL|UFC|WWE)\b|常规赛|季后赛|总决赛|\d+月\d+日.{0,24}vs|体育赛事|AI漫剧|AI短剧|AI微短剧|动态漫|沙雕漫|(?:^|[\s·\-_（(\[【])AI(?:$|[\s）)\]】]))/i;
+const BLOCK_ORDINARY_CLASS_TOKEN_RE =
+  /(短剧|漫剧|动态漫|沙雕漫|擦边|女频|爽文|反转爽剧|AIGC|NBA|CBA|WCBA|LPL|篮球|足球|体育|赛事|伦理|福利|里番|解说)/i;
+
+const PLACEHOLDER_POSTER_SUBSTR = [
+  'nopic', 'no_pic', 'no-pic', 'mac_default', 'default_pic', 'placeholder', 'notfound', 'not_found',
+];
+const PLACEHOLDER_POSTER_FILES = new Set([
+  'default.jpg', 'default.jpeg', 'default.png', 'default.gif', 'default.webp',
+  'none.jpg', 'none.png', 'empty.jpg', 'empty.png', 'blank.png', 'blank.gif',
+  '404.jpg', '404.png', 'error.jpg', 'error.png',
+]);
+const BAD_POSTER_EXTS = ['.svg', '.mp4', '.m3u8', '.ts', '.html', '.htm', '.php', '.js', '.css', '.xml'];
+
 const BLOCK_LQ_NSFW_RE =
   /(TC|TS|CAM|HDTC|HDTS|枪版|抢先|抢版|预告|先导|片花|解说|伦理|福利|写真|色情|三级|里番|情色|成人)/i;
 
@@ -86,12 +137,23 @@ function splitList(raw, limit = 8) {
 }
 
 function normalizePosterUrl(raw) {
-  const u = String(raw || '').trim();
-  if (!u) return '';
-  if (u.startsWith('//')) return `https:${u}`;
-  if (/^http:\/\//i.test(u)) return u.replace(/^http:\/\//i, 'https://');
-  if (/^https:\/\//i.test(u)) return u;
-  return '';
+  let u = String(raw || '').trim();
+  if (!u || u.length > 2048 || /[\s\u0000-\u001f]/.test(u)) return '';
+  if (u.startsWith('//')) u = `https:${u}`;
+  else if (/^http:\/\//i.test(u)) u = u.replace(/^http:\/\//i, 'https://');
+  else if (!/^https:\/\//i.test(u)) return '';
+  try {
+    const parsed = new URL(u);
+    if (!parsed.hostname || !parsed.hostname.includes('.')) return '';
+    const pathLower = parsed.pathname.toLowerCase();
+    if (PLACEHOLDER_POSTER_SUBSTR.some((k) => pathLower.includes(k))) return '';
+    const file = pathLower.split('/').pop() || '';
+    if (PLACEHOLDER_POSTER_FILES.has(file)) return '';
+    if (BAD_POSTER_EXTS.some((ext) => pathLower.endsWith(ext))) return '';
+    return u;
+  } catch {
+    return '';
+  }
 }
 
 function normalizeYear(raw) {
@@ -123,42 +185,109 @@ function parseScore(vod) {
   return 0;
 }
 
-function classifyVod(vod, area) {
-  const typeText = `${vod.type_name || ''} ${vod.vod_class || ''}`;
-  const fullText = `${typeText} ${area || ''} ${vod.vod_area || ''}`;
+function isOrdinaryBlockedVod(vod, title) {
+  const typeName = String(vod?.type_name || '').trim();
+  const remarks = String(vod?.vod_remarks || '').trim();
+  const clsRaw = String(vod?.vod_class || '').trim();
+  if (BLOCK_ORDINARY_TYPE_RE.test(typeName)) return true;
+  if (typeName && explicitAiDrama(typeName) !== null) return true;
+  if (BLOCK_LQ_NSFW_RE.test(`${title} ${remarks} ${typeName} ${clsRaw}`)) return true;
+  if (BLOCK_ORDINARY_TITLE_RE.test(`${title} ${remarks}`)) return true;
+  if (clsRaw) {
+    const tokens = clsRaw.split(/[,，/、;；|\s]+/).map((s) => s.trim()).filter(Boolean);
+    if (tokens.some((tok) => explicitAiDrama(tok) !== null || BLOCK_ORDINARY_CLASS_TOKEN_RE.test(tok))) {
+      return true;
+    }
+  }
+  return false;
+}
 
-  if (/纪录|记录/.test(typeText)) {
+const EXACT_MOVIE_SUB_MAP = {
+  动作片: '动作片',
+  科幻片: '科幻片',
+  喜剧片: '喜剧片',
+  爱情片: '爱情片',
+  悬疑片: '悬疑片',
+  剧情片: '剧情片',
+  恐怖片: '恐怖片',
+  战争片: '战争片',
+  动画片: '动画片',
+  惊悚片: '惊悚片',
+  犯罪片: '犯罪片',
+  灾难片: '灾难片',
+  古装片: '古装片',
+  历史片: '历史片',
+  家庭片: '家庭片',
+  家庭篇: '家庭片',
+  西部片: '西部片',
+};
+
+const MOVIE_CLASS_GENRE_HINTS = [
+  ['动作', '动作片'],
+  ['科幻', '科幻片'],
+  ['喜剧', '喜剧片'],
+  ['爱情', '爱情片'],
+  ['悬疑', '悬疑片'],
+  ['恐怖', '恐怖片'],
+  ['惊悚', '惊悚片'],
+  ['战争', '战争片'],
+  ['动画', '动画片'],
+  ['犯罪', '犯罪片'],
+  ['灾难', '灾难片'],
+  ['古装', '古装片'],
+  ['历史', '历史片'],
+  ['家庭', '家庭片'],
+  ['剧情', '剧情片'],
+];
+
+function classifyVod(vod, area) {
+  const typeName = String(vod?.type_name || '').trim();
+  if (!typeName) return null;
+  const typeAndArea = `${typeName} ${area || ''} ${vod?.vod_area || ''}`;
+
+  if (/纪录|记录/.test(typeName)) {
     return { kind: 'documentary', sub: '纪录片' };
   }
-  if (/动漫|动画|番剧|国漫|日漫|少儿/.test(typeText)) {
-    if (/日漫|日本/.test(fullText)) return { kind: 'anime', sub: '日漫' };
-    if (/欧美|美国|英国|法国/.test(fullText)) return { kind: 'anime', sub: '欧美动漫' };
+  if (/动漫电影|动画电影/.test(typeName)) {
+    return { kind: 'anime', sub: '动漫电影' };
+  }
+  if (/^动画片$/.test(typeName)) {
+    return { kind: 'movie', sub: '动画片' };
+  }
+  if (/动漫|动画|番剧|国漫|日漫|少儿/.test(typeName)) {
+    if (/日漫|日本|日韩/.test(typeAndArea)) return { kind: 'anime', sub: '日漫' };
+    if (/欧美|美国|英国|法国/.test(typeAndArea)) return { kind: 'anime', sub: '欧美动漫' };
     return { kind: 'anime', sub: '国漫' };
   }
-  if (/综艺|真人秀|脱口秀|晚会|演唱会/.test(typeText)) {
-    if (/日韩|韩国|日本/.test(fullText)) return { kind: 'variety', sub: '日韩综艺' };
-    if (/欧美|美国|英国/.test(fullText)) return { kind: 'variety', sub: '欧美综艺' };
-    if (/港台|香港|台湾/.test(fullText)) return { kind: 'variety', sub: '港台综艺' };
+  if (/综艺|真人秀|脱口秀|晚会|演唱会/.test(typeName)) {
+    if (/日韩|韩国|日本/.test(typeAndArea)) return { kind: 'variety', sub: '日韩综艺' };
+    if (/欧美|美国|英国/.test(typeAndArea)) return { kind: 'variety', sub: '欧美综艺' };
+    if (/港台|香港|台湾/.test(typeAndArea)) return { kind: 'variety', sub: '港台综艺' };
     return { kind: 'variety', sub: '大陆综艺' };
   }
-  if (/电影|片$/.test(typeText) && !/剧|连续|短剧/.test(typeText)) {
-    if (/中国|大陆|内地|香港|台湾|港台/.test(fullText)) return { kind: 'movie', sub: '华语电影' };
-    if (/韩国/.test(fullText)) return { kind: 'movie', sub: '韩国电影' };
-    if (/日本/.test(fullText)) return { kind: 'movie', sub: '日本电影' };
+  if (/(动作片|科幻片|喜剧片|爱情片|悬疑片|剧情片|恐怖片|战争片|惊悚片|犯罪片|灾难片|家庭片|家庭篇|古装片|历史片|西部片|电影)/.test(typeName)) {
+    if (EXACT_MOVIE_SUB_MAP[typeName]) {
+      return { kind: 'movie', sub: EXACT_MOVIE_SUB_MAP[typeName] };
+    }
+    const cls = String(vod?.vod_class || '');
+    for (const [kw, sub] of MOVIE_CLASS_GENRE_HINTS) {
+      if (cls.includes(kw)) return { kind: 'movie', sub };
+    }
+    if (/中国|大陆|内地|香港|台湾|港台/.test(typeAndArea)) return { kind: 'movie', sub: '华语电影' };
+    if (/韩国/.test(typeAndArea)) return { kind: 'movie', sub: '韩国电影' };
+    if (/日本/.test(typeAndArea)) return { kind: 'movie', sub: '日本电影' };
     return { kind: 'movie', sub: '海外电影' };
   }
-  if (/剧|连续|短剧/.test(typeText)) {
-    if (/韩剧|韩国/.test(fullText)) return { kind: 'series', sub: '韩剧' };
-    if (/日剧|日本/.test(fullText)) return { kind: 'series', sub: '日剧' };
-    if (/美剧|欧美|美国|英国/.test(fullText)) return { kind: 'series', sub: '欧美剧' };
-    if (/港剧|台剧|香港|台湾|港台/.test(fullText)) return { kind: 'series', sub: '港台剧' };
-    if (/泰剧|泰国|海外/.test(fullText)) return { kind: 'series', sub: '海外剧' };
+  if (/(国产剧|内地剧|大陆剧|香港剧|港澳剧|台湾剧|港台剧|韩剧|韩国剧|日剧|日本剧|欧美剧|泰剧|泰国剧|马泰剧|海外剧|连续剧|电视剧)/.test(typeName)) {
+    if (/韩剧|韩国/.test(typeAndArea)) return { kind: 'series', sub: '韩剧' };
+    if (/日剧|日本/.test(typeAndArea)) return { kind: 'series', sub: '日剧' };
+    if (/欧美|美国|英国|法国|德国|澳洲|澳大利亚|加拿大/.test(typeAndArea)) return { kind: 'series', sub: '欧美剧' };
+    if (/港|台/.test(typeAndArea)) return { kind: 'series', sub: '港台剧' };
+    if (/泰|马泰/.test(typeAndArea)) return { kind: 'series', sub: '泰剧' };
+    if (/海外/.test(typeName)) return { kind: 'series', sub: '海外剧' };
     return { kind: 'series', sub: '国产剧' };
   }
-  return {
-    kind: 'movie',
-    sub: /中国|大陆|内地|香港|台湾|港台/.test(fullText) ? '华语电影' : '海外电影',
-  };
+  return null;
 }
 
 function detectQuality(vod) {
@@ -222,8 +351,48 @@ function stableItemId(kind, titleNorm) {
   return `${kind}_${hash}`;
 }
 
-async function fetchSourcePage(source, pg) {
-  const url = `${source.api_url}?ac=detail&pg=${pg}`;
+async function runWithConcurrency(items, worker, limit = 16) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const run = async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  return results;
+}
+
+async function probeSourceClasses(source) {
+  const sep = source.api_url.includes('?') ? '&' : '?';
+  const url = `${source.api_url}${sep}ac=list&pg=1&pagesize=1`;
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 BiroPagesBuilder/1.0',
+      Accept: 'application/json, text/plain, */*',
+    },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = JSON.parse(await res.text());
+  const rawClasses = Array.isArray(data?.class) ? data.class : [];
+  const classes = [];
+  const seen = new Set();
+  for (const row of rawClasses) {
+    const id = String(row?.type_id ?? '').trim();
+    const name = String(row?.type_name ?? '').trim();
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    classes.push({ id, name });
+  }
+  return classes;
+}
+
+async function fetchSourceCategoryPage(source, typeId, pg) {
+  const sep = source.api_url.includes('?') ? '&' : '?';
+  const typeParam = typeId != null ? `&t=${encodeURIComponent(typeId)}` : '';
+  const url = `${source.api_url}${sep}ac=detail${typeParam}&pg=${pg}`;
   const res = await fetch(url, {
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     headers: {
@@ -235,36 +404,124 @@ async function fetchSourcePage(source, pg) {
   const text = await res.text();
   const data = JSON.parse(text);
   const list = Array.isArray(data?.list) ? data.list : [];
-  return { source, pg, list };
+  return { source, typeId, pg, list };
 }
 
-function buildMergedItemEpisodes(lines) {
+function buildOrdinaryFetchJobs(classMap) {
+  const jobs = [];
+  const seen = new Set();
+  const pushJob = (source, typeId, pg = 1) => {
+    const k = `${source.id}:${typeId ?? 'all'}:${pg}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    jobs.push({ source, typeId, pg });
+  };
+  for (let sIdx = 0; sIdx < CURATED_SOURCES.length; sIdx++) {
+    const source = CURATED_SOURCES[sIdx];
+    pushJob(source, null, 1);
+    const info = classMap.get(source.id);
+    const classes = info && !info.failed ? info.classes : [];
+    if (!classes.length) continue;
+
+    // Movie leaf categories (up to 8 per source across first 6 sources, plus 动作/科幻/喜剧 on rest)
+    const movieCap = sIdx < 6 ? 8 : 4;
+    let movieCount = 0;
+    for (const name of ORDINARY_MOVIE_LEAF_NAMES) {
+      if (movieCount >= movieCap) break;
+      const hit = classes.find((c) => c.name === name);
+      if (hit) {
+        pushJob(source, hit.id, 1);
+        movieCount++;
+      }
+    }
+
+    // Series leaf categories (up to 4 per source)
+    let seriesCount = 0;
+    for (const group of ORDINARY_SERIES_LEAF_GROUPS) {
+      if (seriesCount >= 4) break;
+      const hit = classes.find((c) => group.includes(c.name));
+      if (hit) {
+        pushJob(source, hit.id, 1);
+        seriesCount++;
+      }
+    }
+
+    // Anime leaf categories (up to 4 per source)
+    let animeCount = 0;
+    for (const group of ORDINARY_ANIME_LEAF_GROUPS) {
+      if (animeCount >= 4) break;
+      const hit = classes.find((c) => group.includes(c.name));
+      if (hit) {
+        pushJob(source, hit.id, 1);
+        animeCount++;
+      }
+    }
+
+    // Variety leaf categories (up to 2 per source)
+    let varietyCount = 0;
+    for (const group of ORDINARY_VARIETY_LEAF_GROUPS) {
+      if (varietyCount >= 2) break;
+      const hit = classes.find((c) => group.includes(c.name));
+      if (hit) {
+        pushJob(source, hit.id, 1);
+        varietyCount++;
+      }
+    }
+
+    // Documentary leaf category (1 per source)
+    const docHit = classes.find((c) => ORDINARY_DOC_LEAF_NAMES.includes(c.name));
+    if (docHit) pushJob(source, docHit.id, 1);
+  }
+  return jobs;
+}
+
+const WEBNOVEL_SPAM_TAGS = new Set([
+  '逆袭', '系统', '重生', '神豪', '打脸', '爽剧', '末日题材', '赘婿', '战神', '无敌流', '签到',
+]);
+
+function isUnverifiedMicroAiAnime(kind, sub, clsRaw, year, episodeCount, hasDoubanId, hasCast) {
+  if (kind !== 'anime' || sub !== '国漫' || hasDoubanId || hasCast) return false;
+  const y = Number(year) || 0;
+  if (y >= 2024) {
+    const yearsElapsed = Math.max(1, Math.min(20, Math.max(y, 2026) - y + 1));
+    if (episodeCount >= 120 && Math.floor(episodeCount / yearsElapsed) >= 115) return true;
+  } else if (!y && episodeCount >= 150) {
+    return true;
+  }
+  if (episodeCount >= 80 && clsRaw) {
+    const hasSpamTag = String(clsRaw)
+      .split(/[,，/、;；|\s]+/)
+      .map((s) => s.trim())
+      .some((tok) => WEBNOVEL_SPAM_TAGS.has(tok));
+    if (hasSpamTag) return true;
+  }
+  return false;
+}
+
+function buildMergedItemEpisodes(lines, kind) {
   const epMap = new Map();
-  for (const line of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx];
     for (let idx = 0; idx < line.episodes.length; idx++) {
       const ep = line.episodes[idx];
       const epNum = idx + 1;
       if (!epMap.has(epNum)) {
         epMap.set(epNum, {
-          episode: epNum,
-          title: ep.title || `第${epNum}集`,
-          streams: [],
+          e: epNum,
+          t: ep.title || `第${epNum}集`,
+          s: [],
         });
       }
       const target = epMap.get(epNum);
-      if (target.streams.length < MAX_LINES_PER_ITEM && !target.streams.some((s) => s.url === ep.url)) {
-        target.streams.push({
-          id: `${line.id}_ep${epNum}`,
-          label: line.label,
-          url: ep.url,
-          quality: line.quality,
-          source_kind: 'vod',
-          is_hls: true,
-        });
+      if (target.s.length < MAX_LINES_PER_ITEM && !target.s.some((pair) => pair[1] === ep.url)) {
+        target.s.push([lineIdx, ep.url]);
       }
     }
   }
-  return Array.from(epMap.values()).sort((a, b) => a.episode - b.episode);
+  const list = Array.from(epMap.values()).sort((a, b) => a.e - b.e);
+  if (kind === 'variety' && list.length > 120) return list.slice(-120);
+  if (list.length > 150) return list.slice(0, 150);
+  return list;
 }
 
 function computeHotScore(item) {
@@ -330,22 +587,20 @@ function buildCalendar(animeItems) {
   return buckets;
 }
 
-async function fetchAndBuildCatalog() {
-  const tasks = [];
-  for (const source of CURATED_SOURCES) {
-    for (const pg of PAGES_PER_SOURCE) {
-      tasks.push(
-        fetchSourcePage(source, pg).catch((err) => ({
-          source,
-          pg,
-          error: err?.message || String(err),
-          list: [],
-        }))
-      );
-    }
-  }
-
-  const results = await Promise.all(tasks);
+async function fetchAndBuildCatalog(classMap) {
+  const jobs = buildOrdinaryFetchJobs(classMap);
+  const results = await runWithConcurrency(
+    jobs,
+    (job) =>
+      fetchSourceCategoryPage(job.source, job.typeId, job.pg).catch((err) => ({
+        source: job.source,
+        typeId: job.typeId,
+        pg: job.pg,
+        error: err?.message || String(err),
+        list: [],
+      })),
+    16
+  );
   const okSourceIds = new Set();
   let rawCount = 0;
   let filteredLowQuality = 0;
@@ -355,7 +610,7 @@ async function fetchAndBuildCatalog() {
 
   for (const res of results) {
     if (res.error) {
-      console.warn(`[warn] ${res.source.name} pg=${res.pg} failed: ${res.error}`);
+      console.warn(`[warn] ${res.source.name} t=${res.typeId ?? 'all'} pg=${res.pg} failed: ${res.error}`);
       continue;
     }
     okSourceIds.add(res.source.id);
@@ -364,11 +619,18 @@ async function fetchAndBuildCatalog() {
       const title = cleanText(vod.vod_name, 120);
       if (!title) continue;
 
-      const filterHay = `${title} ${vod.vod_remarks || ''} ${vod.type_name || ''} ${vod.vod_class || ''} ${vod.vod_sub || ''}`;
-      if (BLOCK_LQ_NSFW_RE.test(filterHay)) {
+      if (isOrdinaryBlockedVod(vod, title)) {
         filteredLowQuality++;
         continue;
       }
+
+      const area = normalizeArea(vod.vod_area);
+      const classified = classifyVod(vod, area);
+      if (!classified) {
+        filteredLowQuality++;
+        continue;
+      }
+      const { kind, sub } = classified;
 
       const newLines = parseMacCmsM3u8Lines(vod, res.source);
       if (!newLines.length) {
@@ -376,18 +638,24 @@ async function fetchAndBuildCatalog() {
         continue;
       }
 
+      const year = normalizeYear(vod.vod_year);
+      const actors = splitList(vod.vod_actor, 8);
+      const maxEpCount = newLines[0].episodes.length;
+      const hasDoubanId = Number(vod.vod_douban_id) > 0;
+      if (isUnverifiedMicroAiAnime(kind, sub, vod.vod_class, year, maxEpCount, hasDoubanId, actors.length > 0)) {
+        filteredLowQuality++;
+        continue;
+      }
+
       const key = normKey(title);
       if (!key) continue;
 
-      const area = normalizeArea(vod.vod_area);
-      const { kind, sub } = classifyVod(vod, area);
       const poster = normalizePosterUrl(vod.vod_pic);
       const score = parseScore(vod);
-      const year = normalizeYear(vod.vod_year);
-      const overview = cleanText(vod.vod_blurb || vod.vod_content, 300);
+      const overview = cleanText(vod.vod_blurb || vod.vod_content, 240);
       const director = splitList(vod.vod_director, 4);
-      const actors = splitList(vod.vod_actor, 8);
-      const genres = splitList(vod.vod_class || vod.type_name, 4);
+      const rawTypeNorm = String(vod.type_name || '').trim().replace(/^家庭篇$/, '家庭片').replace(/^记录片$/, '纪录片');
+      const genres = Array.from(new Set([rawTypeNorm, ...splitList(vod.vod_class, 4)].filter(Boolean))).slice(0, 5);
       const remarks = cleanText(vod.vod_remarks || 'HD', 32);
       const updatedAt = String(vod.vod_time || '').trim() || new Date().toISOString();
 
@@ -463,11 +731,10 @@ async function fetchAndBuildCatalog() {
     }
   }
 
-  const items = [];
+  const allItems = [];
   for (const entry of mergedByKey.values()) {
-    const episodes = buildMergedItemEpisodes(entry.lines);
-    const streams = episodes[0]?.streams || [];
-    if (!streams.length) continue;
+    const compactEpisodes = buildMergedItemEpisodes(entry.lines, entry.kind);
+    if (!compactEpisodes.length || !compactEpisodes[0].s.length) continue;
 
     const lineCount = entry.lines.length;
     const badges = [entry.quality, lineCount > 1 ? `${lineCount}线` : entry.lines[0].source, entry.sub]
@@ -477,17 +744,27 @@ async function fetchAndBuildCatalog() {
 
     const fullItem = {
       ...entry,
+      lines: entry.lines.map(({ episodes: _ep, ...meta }) => meta),
       source_label: sourceLabel,
       badges,
       specBadges: badges,
-      streams,
-      episodes,
+      episodes: compactEpisodes,
     };
     fullItem.hot_score = computeHotScore(fullItem);
-    items.push(fullItem);
+    allItems.push(fullItem);
   }
 
-  items.sort((a, b) => b.hot_score - a.hot_score || b.score - a.score);
+  allItems.sort((a, b) => b.hot_score - a.hot_score || b.score - a.score);
+
+  const kindCounts = {};
+  const items = [];
+  for (const it of allItems) {
+    const cap = ORDINARY_KIND_CAPS[it.kind] ?? 60;
+    const cur = kindCounts[it.kind] || 0;
+    if (cur >= cap) continue;
+    kindCounts[it.kind] = cur + 1;
+    items.push(it);
+  }
 
   const byKind = (kind) => items.filter((it) => it.kind === kind);
   const movies = byKind('movie');
@@ -778,62 +1055,21 @@ function buildCctvOfficialAiItem() {
   };
 }
 
-async function probeAiCategories(source) {
-  const sep = source.api_url.includes('?') ? '&' : '?';
-  const url = `${source.api_url}${sep}ac=list&pg=1&pagesize=1`;
-  const res = await fetch(url, {
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 BiroPagesBuilder/1.0',
-      Accept: 'application/json, text/plain, */*',
-    },
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const data = JSON.parse(await res.text());
-  const classes = Array.isArray(data?.class) ? data.class : [];
-  const seen = new Set();
-  const categories = [];
-  for (const row of classes) {
-    const id = String(row?.type_id ?? '').trim();
-    const name = String(row?.type_name ?? '').trim();
-    if (!id || !name || seen.has(id)) continue;
-    if (explicitAiDrama(name) === null) continue;
-    seen.add(id);
-    categories.push({ id, name });
-    if (categories.length >= AI_SHORT_MAX_CATEGORIES_PER_SOURCE) break;
-  }
-  return categories;
-}
-
-async function fetchAiCategoryPage(source, category, pg) {
-  const sep = source.api_url.includes('?') ? '&' : '?';
-  const url = `${source.api_url}${sep}ac=detail&t=${encodeURIComponent(category.id)}&pg=${pg}`;
-  const res = await fetch(url, {
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 BiroPagesBuilder/1.0',
-      Accept: 'application/json, text/plain, */*',
-    },
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const data = JSON.parse(await res.text());
-  const list = Array.isArray(data?.list) ? data.list : [];
-  return { source, category, pg, list };
-}
-
-async function fetchAndBuildAiShortCatalog() {
+async function fetchAndBuildAiShortCatalog(classMap) {
   const capabilities = [];
-  const probeResults = await Promise.all(
-    AI_SHORT_SOURCES.map(async (source) => {
-      try {
-        const categories = await probeAiCategories(source);
-        return { source, categories, failed: false };
-      } catch (err) {
-        console.warn(`[warn][ai-short] probe ${source.name} failed: ${err?.message || err}`);
-        return { source, categories: [], failed: true };
-      }
-    })
-  );
+  const probeResults = AI_SHORT_SOURCES.map((source) => {
+    const info = classMap.get(source.id);
+    if (!info || info.failed) return { source, categories: [], failed: true };
+    const seen = new Set();
+    const categories = [];
+    for (const row of info.classes) {
+      if (seen.has(row.id) || explicitAiDrama(row.name) === null) continue;
+      seen.add(row.id);
+      categories.push(row);
+      if (categories.length >= AI_SHORT_MAX_CATEGORIES_PER_SOURCE) break;
+    }
+    return { source, categories, failed: false };
+  });
 
   const pageTasks = [];
   for (const p of probeResults) {
@@ -842,10 +1078,12 @@ async function fetchAndBuildAiShortCatalog() {
     for (const cat of p.categories) {
       for (const pg of AI_SHORT_PAGES) {
         pageTasks.push(
-          fetchAiCategoryPage(p.source, cat, pg).catch((err) => {
-            console.warn(`[warn][ai-short] ${p.source.name} t=${cat.id}(${cat.name}) pg=${pg} failed: ${err?.message || err}`);
-            return { source: p.source, category: cat, pg, error: true, list: [] };
-          })
+          fetchSourceCategoryPage(p.source, cat.id, pg)
+            .then((r) => ({ source: p.source, category: cat, pg, list: r.list }))
+            .catch((err) => {
+              console.warn(`[warn][ai-short] ${p.source.name} t=${cat.id}(${cat.name}) pg=${pg} failed: ${err?.message || err}`);
+              return { source: p.source, category: cat, pg, error: true, list: [] };
+            })
         );
       }
     }
@@ -1027,7 +1265,8 @@ async function stageSite(discover, catalog, aiShortCatalog) {
 
   // 2. Data JSONs
   await fs.writeFile(path.join(SITE_DATA_DIR, 'discover.json'), JSON.stringify(discover), 'utf8');
-  await fs.writeFile(path.join(SITE_DATA_DIR, 'catalog.json'), JSON.stringify(catalog), 'utf8');
+  const catalogJson = JSON.stringify(catalog);
+  await fs.writeFile(path.join(SITE_DATA_DIR, 'catalog.json'), catalogJson, 'utf8');
   const aiJson = JSON.stringify(aiShortCatalog);
   await fs.writeFile(path.join(SITE_DATA_DIR, 'ai-short-dramas.json'), aiJson, 'utf8');
 
@@ -1053,20 +1292,36 @@ async function stageSite(discover, catalog, aiShortCatalog) {
   // 5. index.html -> _site/index.html (with referrer meta, static web flag, relative ./assets/)
   const indexHtml = await fs.readFile(path.join(WEB_SRC_DIR, 'index.html'), 'utf8');
   await fs.writeFile(path.join(SITE_DIR, 'index.html'), rewriteIndexHtml(indexHtml), 'utf8');
-  return Buffer.byteLength(aiJson, 'utf8');
+  return { catalogBytes: Buffer.byteLength(catalogJson, 'utf8'), aiBytes: Buffer.byteLength(aiJson, 'utf8') };
 }
 
 async function main() {
   const t0 = Date.now();
-  console.log(`[biro-pages] Fetching live HD catalogs from ${CURATED_SOURCES.length} MacCMS sources (pg=1..2) & AI short dramas from ${AI_SHORT_SOURCES.length} sources...`);
+  console.log(`[biro-pages] Probing ${AI_SHORT_SOURCES.length} MacCMS sources & building per-category HD catalogs + AI short dramas...`);
+  const classEntries = await Promise.all(
+    AI_SHORT_SOURCES.map(async (source) => {
+      try {
+        const classes = await probeSourceClasses(source);
+        return [source.id, { failed: false, classes }];
+      } catch (err) {
+        console.warn(`[warn] probe ${source.name} failed: ${err?.message || err}`);
+        return [source.id, { failed: true, classes: [] }];
+      }
+    })
+  );
+  const classMap = new Map(classEntries);
   const [{ discover, catalog }, aiShortCatalog] = await Promise.all([
-    fetchAndBuildCatalog(),
-    fetchAndBuildAiShortCatalog(),
+    fetchAndBuildCatalog(classMap),
+    fetchAndBuildAiShortCatalog(classMap),
   ]);
-  const aiBytes = await stageSite(discover, catalog, aiShortCatalog);
+  const { catalogBytes, aiBytes } = await stageSite(discover, catalog, aiShortCatalog);
 
   const elapsedSec = ((Date.now() - t0) / 1000).toFixed(2);
   const stats = discover.quality_stats;
+  const kindTotals = catalog.items.reduce((acc, it) => {
+    acc[it.kind] = (acc[it.kind] || 0) + 1;
+    return acc;
+  }, {});
   const aiCats = aiShortCatalog.items.reduce((acc, it) => {
     const k = it.ai_short?.category || 'unknown';
     acc[k] = (acc[k] || 0) + 1;
@@ -1074,7 +1329,7 @@ async function main() {
   }, {});
   console.log(`[biro-pages] Staged _site/ in ${elapsedSec}s`);
   console.log(
-    `[biro-pages] Sources OK: ${stats.sources_ok}/${stats.sources_queried} | Raw: ${stats.raw_records} | Filtered LQ/NSFW: ${stats.filtered_low_quality} | Unique HD items: ${catalog.items.length}`
+    `[biro-pages] Sources OK: ${stats.sources_ok}/${stats.sources_queried} | Raw: ${stats.raw_records} | Filtered: ${stats.filtered_low_quality} | Catalog items: ${catalog.items.length} bytes=${catalogBytes} kinds=${JSON.stringify(kindTotals)}`
   );
   console.log(
     `[biro-pages] Discover buckets: hero=${discover.hero.length}, hot_all=${discover.hot_all.length}, movies=${discover.movies.length}, series=${discover.series.length}, cn_anime=${discover.cn_anime.length}, jp_anime=${discover.jp_anime.length}, variety=${discover.variety.length}, documentary=${discover.documentary.length}, calendar_days=${discover.calendar.length}`

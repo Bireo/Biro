@@ -171,6 +171,12 @@ function matchSubFilter(item, filterSub) {
   ]
     .filter(Boolean)
     .join(' ');
+  if (f === '纪录片') return item.kind === 'documentary' || /纪录片|记录片/.test(hay);
+  if (f === '动画片') return /动画片|动画电影|动漫电影/.test(hay);
+  if (f === '动漫电影') return /动漫电影|动画电影|动画片|剧场版/.test(hay);
+  if (f === '恐怖片') return /恐怖片|惊悚片|恐怖|惊悚/.test(hay);
+  if (f === '悬疑片') return /悬疑片|犯罪片|悬疑|犯罪/.test(hay);
+  if (f === '泰剧') return /泰剧|泰国剧|马泰剧/.test(hay) || (item.kind === 'series' && /泰国/.test(String(item.region || '')));
   if (hay.includes(f)) return true;
   if (f === '华语电影') return item.kind === 'movie' && /中国|大陆|内地|香港|台湾|港台/.test(String(item.region || ''));
   if (f === '国漫') return item.kind === 'anime' && /国漫|国产|大陆|内地|中国/.test(`${hay} ${item.region || ''}`);
@@ -325,6 +331,8 @@ async function liveClientMacCmsSearch(query, filterLq) {
         for (const vod of (json?.list || []).slice(0, 8)) {
           const title = String(vod.vod_name || '').trim();
           if (!title) continue;
+          const liveHay = `${title} ${vod.vod_remarks || ''} ${vod.type_name || ''} ${vod.vod_class || ''}`;
+          if (/(同步图片专用|请勿删除|\b(?:NBA|CBA|WCBA|LPL|UFC|WWE)\b|常规赛|季后赛|篮球|足球|体育|赛事|短剧|漫剧|动态漫|沙雕漫|AI漫剧|AI短剧)/i.test(liveHay)) continue;
           if (filterLq && LQ_RE.test(`${title} ${vod.vod_remarks || ''} ${vod.type_name || ''}`)) continue;
           const parsed = parseMacCmsPlayLines(vod, src.name);
           if (!parsed.streams.length) continue;
@@ -666,16 +674,40 @@ export function createStaticWebApi() {
 
   function buildDetailResponse(item, catalog) {
     if (!item) return { ok: false, error: '未找到影片详情' };
-    const episodes = Array.isArray(item.episodes) && item.episodes.length
+    const rawLines = Array.isArray(item.lines) ? item.lines : [];
+    const expandEpisode = (ep, idx) => {
+      const epNum = Number(ep.episode ?? ep.e) || idx + 1;
+      const title = ep.title ?? ep.t ?? `第${epNum}集`;
+      if (Array.isArray(ep.streams)) return { episode: epNum, title, streams: ep.streams };
+      if (Array.isArray(ep.s)) {
+        const streams = ep.s
+          .map(([li, url], sIdx) => {
+            const ln = rawLines[li] || {};
+            return {
+              id: `${ln.id || `line_${li ?? sIdx}`}_ep${epNum}`,
+              label: ln.label || ln.name || `高清线路 ${(li ?? sIdx) + 1}`,
+              url,
+              quality: ln.quality || item.quality || '1080P',
+              source_kind: 'vod',
+              is_hls: isHttpsM3u8(url),
+            };
+          })
+          .filter((s) => Boolean(s.url));
+        return { episode: epNum, title, streams };
+      }
+      return { episode: epNum, title, streams: [] };
+    };
+    const rawEpisodes = Array.isArray(item.episodes) && item.episodes.length
       ? item.episodes
       : item.streams?.length
         ? [{ episode: 1, title: item.episodeLabel || '正片', streams: item.streams }]
         : [];
+    const episodes = rawEpisodes.map(expandEpisode);
     const streams = Array.isArray(item.streams) && item.streams.length
       ? item.streams
       : (episodes[0]?.streams || []);
-    const lines = Array.isArray(item.lines) && item.lines.length
-      ? item.lines
+    const lines = rawLines.length
+      ? rawLines
       : streams.map((s, idx) => ({
           id: s.id || `line_${idx}`,
           name: s.label || `高清线路 ${idx + 1}`,
@@ -761,7 +793,16 @@ export function createStaticWebApi() {
         filteredLqCount = before - items.length;
       }
       if (kind && kind !== 'all') {
-        items = items.filter((it) => String(it.kind || '').toLowerCase() === kind);
+        items = items.filter((it) => {
+          const itKind = String(it.kind || '').toLowerCase();
+          if (itKind === kind) return true;
+          if (kind === 'movie' && sub === '纪录片' && itKind === 'documentary') return true;
+          if (kind === 'movie' && sub === '动画片' && itKind === 'anime') {
+            const subAndGenres = [it.sub_category, it.sub, ...(Array.isArray(it.genres) ? it.genres : [])].join(' ');
+            return /动漫电影|动画电影/.test(subAndGenres);
+          }
+          return false;
+        });
       }
 
       // Compute facets before sub/area/year narrowing so filter chips remain discoverable

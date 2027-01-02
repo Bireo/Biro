@@ -374,6 +374,8 @@ export function createStaticWebApi() {
   let discoverCache = null;
   let catalogCache = null;
   let catalogLoadPromise = null;
+  let aiShortCatalogCache = null;
+  let aiShortLoadPromise = null;
   let manifestCache = null;
   const liveItemCache = new Map();
   const suggestionIndex = new CatalogSuggestionIndex();
@@ -424,6 +426,146 @@ export function createStaticWebApi() {
     return await catalogLoadPromise;
   }
 
+  function aiYearBucket(year) {
+    const y = parseYearNumber(year);
+    if (!y) return null;
+    if (y >= 2023) return String(y);
+    if (y >= 2020) return '2020-2022';
+    return '更早';
+  }
+
+  function matchAiYear(itemYear, filterYear) {
+    if (!filterYear || filterYear === '全部' || filterYear === 'all') return true;
+    const y = parseYearNumber(itemYear);
+    if (!y) return false;
+    if (filterYear === '2020-2022') return y >= 2020 && y <= 2022;
+    if (filterYear === '更早') return y < 2020;
+    return String(y) === String(filterYear).trim();
+  }
+
+  function toAiShortCard(item, sourceCountOverride = null) {
+    const { episodes: _e, lines: _l, streams: _s, ...card } = item;
+    if (card.ai_short && Number.isSafeInteger(sourceCountOverride) && sourceCountOverride > 0) {
+      card.ai_short = { ...card.ai_short, source_count: sourceCountOverride };
+    }
+    return card;
+  }
+
+  function dedupAiDisplayItems(items) {
+    const groups = new Map();
+    for (const it of items) {
+      const key = normKey(it.title) || String(it.id);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(it);
+    }
+    const out = [];
+    for (const group of groups.values()) {
+      const distinctSources = new Set(group.map((x) => x.source_id).filter(Boolean)).size || 1;
+      group.sort((a, b) => {
+        const aNative = a.ai_short?.availability === 'native_source' ? 1 : 0;
+        const bNative = b.ai_short?.availability === 'native_source' ? 1 : 0;
+        if (bNative !== aNative) return bNative - aNative;
+        const aPoster = a.poster_url ? 1 : 0;
+        const bPoster = b.poster_url ? 1 : 0;
+        if (bPoster !== aPoster) return bPoster - aPoster;
+        const epDiff = (b.episodes?.length || 0) - (a.episodes?.length || 0);
+        if (epDiff !== 0) return epDiff;
+        return (Number(b.hot_score) || Number(b.heat_score) || 0) - (Number(a.hot_score) || Number(a.heat_score) || 0);
+      });
+      out.push({ item: group[0], sourceCount: distinctSources });
+    }
+    return out;
+  }
+
+  function buildAiShortDetailResponse(item) {
+    const card = toAiShortCard(item);
+    let episodes = [];
+    let streams = [];
+    let lines = [];
+    if (item.ai_short?.availability === 'official_watch') {
+      const links = Array.isArray(item.ai_short.official_episode_links) ? item.ai_short.official_episode_links : [];
+      episodes = links.map((e) => ({
+        id: e.episode_id,
+        season: 0,
+        episode: e.number,
+        title: e.title,
+        overview: '',
+        thumbnail: null,
+        released: null,
+        streams: [],
+      }));
+    } else if (Array.isArray(item.episodes) && item.episodes.length) {
+      const quality = item.quality || '1080P';
+      const label = `${item.source_label || 'AI短剧片源'} · ${quality}`;
+      episodes = item.episodes.map((ep, idx) => {
+        const epNum = Number(ep.episode) || idx + 1;
+        const epStreams = ep.url ? [{
+          id: `${item.source_id || 'ai'}:ep${epNum}`,
+          label,
+          quality,
+          url: ep.url,
+          format: 'hls',
+          is_hls: true,
+          source_kind: 'vod',
+          note: 'AI短剧专区 · 原片源线路（制作方式由片源声明）',
+        }] : [];
+        return {
+          id: ep.id || `${item.id}:e${epNum}`,
+          season: Number(ep.season) || 1,
+          episode: epNum,
+          title: ep.title || `第${epNum}集`,
+          overview: '',
+          thumbnail: card.poster_url || null,
+          released: card.year || null,
+          streams: epStreams,
+        };
+      });
+      streams = episodes[0]?.streams || [];
+      lines = streams.map((s, idx) => ({
+        id: s.id || `line_${idx}`,
+        name: s.label || label,
+        label: s.label || label,
+        quality: s.quality || quality,
+        url: s.url,
+        is_hls: true,
+      }));
+    }
+    const detail = { item: card, episodes, streams, lines, similar: [], ai_short: card.ai_short };
+    return {
+      ok: true,
+      ...detail,
+      detail,
+      hub_streams: [],
+      pansou_hits: [],
+      magnet_hits: [],
+      priority_policy: '4k_first',
+    };
+  }
+
+  function indexAiShortSuggestions(data) {
+    for (const item of Array.isArray(data?.items) ? data.items : []) {
+      const entry = catalogSuggestionEntry(toAiShortCard(item), {
+        scope: 'ai_short_drama',
+        lowQuality: isLowQualityItem(item),
+      });
+      if (entry) suggestionIndex.upsert(entry);
+    }
+  }
+
+  async function loadAiShortCatalog() {
+    if (aiShortCatalogCache) return aiShortCatalogCache;
+    if (!aiShortLoadPromise) aiShortLoadPromise = (async () => {
+      const loaded = await fetchJsonSafe('./data/ai-short-dramas.json', null);
+      if (loaded && Array.isArray(loaded.items)) {
+        aiShortCatalogCache = loaded;
+        indexAiShortSuggestions(loaded);
+        return loaded;
+      }
+      return null;
+    })().finally(() => { aiShortLoadPromise = null; });
+    return await aiShortLoadPromise;
+  }
+
   function updateStaticSuggestion(item){
     const entry=isAdmittedStaticSuggestion(item)?catalogSuggestionEntry(item,{lowQuality:isLowQualityItem(item)}):null;
     if(entry)suggestionIndex.upsert(entry);
@@ -433,15 +575,19 @@ export function createStaticWebApi() {
     if (suggestCatalogLoaded) return;
     if (!suggestCatalogLoad) suggestCatalogLoad = (async () => {
       // No partial query reaches the network. This fetch is a fixed same-origin bundled data file.
-      const [catalog, discover] = await Promise.all([loadCatalog(), loadDiscover()]);
-      if (!catalogCache) throw new Error('Suggestion catalog unavailable');
+      const [catalog, discover, aiCatalog] = await Promise.all([
+        loadCatalog(),
+        loadDiscover(),
+        loadAiShortCatalog().catch(() => null),
+      ]);
+      if (!catalogCache && !aiCatalog) throw new Error('Suggestion catalog unavailable');
       const pools = [catalog?.items, discover?.hero, discover?.hot_all, discover?.movies,
         discover?.series, discover?.cn_anime, discover?.jp_anime, discover?.anime,
         discover?.variety, discover?.documentary, [...liveItemCache.values()]];
       for (const items of pools) for (const item of (Array.isArray(items)?items:[])) {
-        // Static deployment currently has no admitted AI provider index. Never infer from titles.
         updateStaticSuggestion(item);
       }
+      if (aiCatalog) indexAiShortSuggestions(aiCatalog);
       suggestCatalogLoaded = true;
     })().finally(() => { suggestCatalogLoad = null; });
     await suggestCatalogLoad;
@@ -672,15 +818,116 @@ export function createStaticWebApi() {
     if (pathname === '/api/search/suggest' && m === 'GET') {
       try {
         await loadSuggestionCatalog();
-        return staticSuggestionResponse(suggestionIndex, qs);
+        const coverage = qs.get('scope') === 'ai_short_drama' ? 'ai_provider_catalog' : 'static_catalog';
+        return staticSuggestionResponse(suggestionIndex, qs, { coverage });
       } catch {
         return { ok: false, error: 'suggestion_unavailable' };
       }
     }
     if (pathname === '/api/ai-short-dramas' && m === 'GET') {
-      return { ok: true, items: [], page: Number(qs.get('page') || 1), page_size: Number(qs.get('page_size') || 24),
-        total: 0, has_more: false, source_status: 'unavailable', sources_queried: 0,
-        classified_count: 0, source_options: [] };
+      const page = Math.max(1, Math.trunc(Number(qs.get('page') || 1) || 1));
+      const pageSize = Math.max(1, Math.min(60, Math.trunc(Number(qs.get('page_size') || 24) || 24)));
+      const aiCatalog = await loadAiShortCatalog();
+      if (!aiCatalog) {
+        return {
+          ok: true, items: [], page, page_size: pageSize, total: 0, has_more: false,
+          source_status: 'unavailable', sources_queried: 0, sources_succeeded: 0,
+          classified_count: 0, source_options: [], snapshot_id: null,
+          source_revision: 'static:0', scan_truncated: false,
+          available_years: [], available_regions: [], has_ratings: false,
+          stale: false, stale_sources: [],
+        };
+      }
+      const allItems = aiCatalog.items || [];
+      const category = qs.get('category') || 'all';
+      const status = qs.get('status') || 'all';
+      const source = qs.get('source') || 'all';
+      const q = (qs.get('q') || '').trim().toLowerCase();
+      const year = qs.get('year') || '全部';
+      const region = qs.get('region') || '全部';
+      const sort = qs.get('sort') || 'hot';
+      const filterLq = qs.get('filter_low_quality') !== 'false';
+
+      const availableYears = Array.from(new Set(allItems.map((it) => aiYearBucket(it.year)).filter(Boolean))).sort().reverse();
+      const availableRegions = Array.from(new Set(allItems.map((it) => it.region).filter(Boolean))).sort();
+      const hasRatings = allItems.some((it) => Number(it.rating) > 0);
+
+      const filtered = allItems.filter((it) => {
+        if (filterLq && isLowQualityItem(it)) return false;
+        if (category !== 'all' && it.ai_short?.category !== category) return false;
+        if (status !== 'all' && it.ai_short?.status !== status) return false;
+        if (source !== 'all' && it.source_id !== source) return false;
+        if (!matchAiYear(it.year, year)) return false;
+        if (region !== '全部' && region !== 'all' && it.region !== region) return false;
+        if (q) {
+          const t = String(it.title || '').toLowerCase();
+          const o = String(it.original_title || '').toLowerCase();
+          if (!t.includes(q) && !o.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const entries = source === 'all'
+        ? dedupAiDisplayItems(filtered)
+        : filtered.map((item) => ({ item, sourceCount: 1 }));
+
+      entries.sort((a, b) => {
+        const ia = a.item;
+        const ib = b.item;
+        if (sort === 'newest') {
+          return String(ib.updated_at || '').localeCompare(String(ia.updated_at || ''))
+            || (parseYearNumber(ib.year) - parseYearNumber(ia.year))
+            || ((Number(ib.hot_score) || 0) - (Number(ia.hot_score) || 0));
+        }
+        if (sort === 'rating') {
+          const pa = ia.poster_url ? 1 : 0;
+          const pb = ib.poster_url ? 1 : 0;
+          if (pb !== pa) return pb - pa;
+          const ra = Number(ia.rating) || 0;
+          const rb = Number(ib.rating) || 0;
+          if (rb !== ra) return rb - ra;
+          return (Number(ib.hot_score) || 0) - (Number(ia.hot_score) || 0);
+        }
+        if (sort === 'title') {
+          return String(ia.title || '').localeCompare(String(ib.title || ''), 'zh-Hans-CN');
+        }
+        return (Number(ib.hot_score) || 0) - (Number(ia.hot_score) || 0)
+          || (Number(ib.heat_score) || 0) - (Number(ia.heat_score) || 0);
+      });
+
+      const total = entries.length;
+      const start = (page - 1) * pageSize;
+      const pageItems = entries.slice(start, start + pageSize).map(({ item, sourceCount }) => toAiShortCard(item, sourceCount));
+      const sourcesSucceeded = Number(aiCatalog.sources_succeeded) || 0;
+      const sourcesFailed = Number(aiCatalog.sources_failed) || 0;
+      const sourceStatus = allItems.length === 0 && !sourcesSucceeded
+        ? 'unavailable'
+        : total === 0
+          ? 'empty'
+          : sourcesFailed > 0 && sourcesSucceeded > 0
+            ? 'partial'
+            : 'ready';
+      return {
+        ok: true,
+        items: pageItems,
+        page,
+        page_size: pageSize,
+        total,
+        has_more: start + pageSize < total,
+        source_status: sourceStatus,
+        sources_queried: Number(aiCatalog.sources_queried) || 0,
+        sources_succeeded: sourcesSucceeded,
+        classified_count: allItems.length,
+        source_options: Array.isArray(aiCatalog.source_options) ? aiCatalog.source_options : [],
+        snapshot_id: aiCatalog.snapshot_id || null,
+        source_revision: aiCatalog.source_revision || 'static:0',
+        scan_truncated: aiCatalog.scan_truncated === true,
+        available_years: availableYears,
+        available_regions: availableRegions,
+        has_ratings: hasRatings,
+        stale: false,
+        stale_sources: [],
+      };
     }
     if (pathname === '/api/ai-short-dramas/sources') {
       return { ok: false, error: '静态网页没有已授权的 AI 短剧来源管理服务' };
@@ -758,7 +1005,14 @@ export function createStaticWebApi() {
     // 5. Detail
     if (pathname.startsWith('/api/detail/')) {
       if (pathname === '/api/detail/enrich' && m === 'POST') {
-        if (/^ai-short:/i.test(String(body?.id || ''))) return { ok: false, error: '静态网页没有该 AI 短剧专属索引' };
+        const bodyId = String(body?.id || '');
+        if (/^ai-short:/i.test(bodyId)) {
+          const aiCatalog = await loadAiShortCatalog();
+          const found = aiCatalog?.items?.find((it) => String(it?.id) === bodyId);
+          return found
+            ? buildAiShortDetailResponse(found)
+            : { ok: false, error: 'AI 短剧索引已失效，请回专区刷新；不会匹配其他同名影片' };
+        }
         const [catalog, discover] = await Promise.all([loadCatalog(), loadDiscover()]);
         const item = findItemInAllSources(catalog, discover, body?.id, body?.title);
         return item
@@ -768,7 +1022,13 @@ export function createStaticWebApi() {
       const parts = pathname.replace(/^\/api\/detail\//, '').split('/');
       const id = decodeURIComponent(parts.slice(1).join('/') || parts[0] || '');
       const titleHint = qs.get('title') || '';
-      if (/^ai-short:/i.test(id)) return { ok: false, error: '静态网页没有该 AI 短剧专属索引' };
+      if (/^ai-short:/i.test(id)) {
+        const aiCatalog = await loadAiShortCatalog();
+        const found = aiCatalog?.items?.find((it) => String(it?.id) === String(id));
+        return found
+          ? buildAiShortDetailResponse(found)
+          : { ok: false, error: 'AI 短剧索引已失效，请回专区刷新；不会匹配其他同名影片' };
+      }
       const [catalog, discover] = await Promise.all([loadCatalog(), loadDiscover()]);
       const item = findItemInAllSources(catalog, discover, id, titleHint);
       return buildDetailResponse(item, catalog);
@@ -863,7 +1123,27 @@ export function createStaticWebApi() {
 
     if (pathname === '/api/vod/sources') {
       if(m!=='GET')return {ok:false,error:'静态网页的片源设置为只读'};
-      return { ok: true, static_web: true, sources: CURATED_VOD_SOURCES.map(v=>({...v,ai_short:{mode:'auto',state:'unknown',categories:[],category_hints:[],provider_kind:'maccms',metadata_only:false,official_watch:false}})) };
+      const aiCatalog = aiShortCatalogCache || await loadAiShortCatalog().catch(() => null);
+      const capById = new Map((Array.isArray(aiCatalog?.source_capabilities) ? aiCatalog.source_capabilities : []).map((c) => [c.id, c]));
+      return {
+        ok: true,
+        static_web: true,
+        sources: CURATED_VOD_SOURCES.map((v) => {
+          const cap = capById.get(v.id);
+          return {
+            ...v,
+            ai_short: {
+              mode: 'auto',
+              state: cap?.state || 'unknown',
+              categories: Array.isArray(cap?.categories) ? cap.categories : [],
+              category_hints: [],
+              provider_kind: 'maccms',
+              metadata_only: false,
+              official_watch: false,
+            },
+          };
+        }),
+      };
     }
 
     // 11. Hardware & AI status

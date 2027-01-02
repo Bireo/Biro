@@ -36,6 +36,18 @@ const CURATED_SOURCES = [
   { id: 'yinghua', name: '樱花动漫', api_url: 'https://m3u8.apiyhzy.com/api.php/provide/vod/' },
 ];
 
+const AI_SHORT_SOURCES = [
+  ...CURATED_SOURCES,
+  { id: 'huya', name: '虎牙高清', api_url: 'https://huyazy.net/api.php/provide/vod/' },
+  { id: 'liangzi', name: '量子高清', api_url: 'https://cj.lziapi.com/api.php/provide/vod/' },
+  { id: 'xinlang', name: '新浪高清', api_url: 'https://api.xinlangapi.com/xinlangapi.php/provide/vod/' },
+];
+
+const AI_SHORT_PAGES = [1, 2];
+const AI_SHORT_MAX_CATEGORIES_PER_SOURCE = 2;
+const AI_SHORT_MAX_ITEMS_PER_CATEGORY = 40;
+const AI_SHORT_MAX_ITEMS_PER_SOURCE = 60;
+
 const BLOCK_LQ_NSFW_RE =
   /(TC|TS|CAM|HDTC|HDTS|枪版|抢先|抢版|预告|先导|片花|解说|伦理|福利|写真|色情|三级|里番|情色|成人)/i;
 
@@ -605,7 +617,407 @@ async function copyWebAssets(srcDir, destDir, isRoot = true) {
   }
 }
 
-async function stageSite(discover, catalog) {
+function normalizeAiText(s) {
+  return String(s || '')
+    .trim()
+    .replace(/\u3000/g, ' ')
+    .replace(/[\uff01-\uff5e]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+    .toLowerCase();
+}
+
+function exactAiKey(s) {
+  return normalizeAiText(s).replace(/[\s\-_]+/g, '');
+}
+
+const AI_DRAMA_EXACT_MAP = new Map([
+  ...['ai短剧','ai微短剧','ai生成短剧','ai生成微短剧','ai原创短剧','人工智能生成短剧','生成式ai短剧','aigc短剧','ai短剧专区','ai微短剧专区','aigeneratedshortdrama','aishortdrama','aigeneratedmicrodrama'].map((k) => [k, 'unknown']),
+  ...['ai真人短剧','ai真人剧','ai真人','ai真人微短剧','ai生成真人短剧','ai仿真短剧','ai写实短剧','ai影视短剧','ai实拍短剧','ai古装短剧','ai都市短剧','ai科幻短剧','ai悬疑短剧','ai短剧真人','aigc真人短剧','aigc真人剧','aigc真人微短剧','aigeneratedliveactionshortdrama','ailiveactiondrama','aishortliveaction'].map((k) => [k, 'live_action']),
+  ...['ai漫剧','ai漫画短剧','ai漫画剧','ai生成漫剧','aigc漫剧','ai漫剧专区','ai动态漫','ai动态漫画','ai沙雕漫','ai二次元漫剧','ai玄幻漫剧','ai爽剧漫剧','aigeneratedcomicdrama','aicomicdrama'].map((k) => [k, 'comic']),
+  ...['ai动画短剧','ai动画剧','ai动画','ai动画片','ai动漫','ai动漫短剧','ai动画微短剧','ai生成动画短剧','ai三维短剧','ai3d短剧','ai3d动画短剧','ai2d动画短剧','ai国漫短剧','ai卡通短剧','aigc动画短剧','aigc动画剧','aigc动画','aianimatedshortdrama','aigeneratedanimatedshortdrama'].map((k) => [k, 'animation']),
+]);
+
+function explicitAiDrama(s) {
+  return AI_DRAMA_EXACT_MAP.get(exactAiKey(s)) || null;
+}
+
+const AI_DENY_RE = /(伦理|福利|成人|里番|写真|三级|情色|午夜|美女|热舞|有声|解说|预告|花絮|体育|足球|篮球|赛事|电影解说|影视解说|porn|adult video|nsfw|xxx|18\+)/i;
+const AI_ORDINARY_TAG_SET = new Set(['真人短剧','普通短剧','传统短剧','非ai','非ai生成','真人实拍','notai','nonaigenerated']);
+const AI_OTHER_KIND_SET = new Set(['教程','教学','网课','软件教程','短剧教程','ai短剧教程','ai漫剧教程','影视解说','短剧解说','幕后花絮','预告片','综艺','纪录片','体育','tutorial','howto','review','trailer','behindthescenes']);
+const AI_NON_NARRATIVE_TITLE_KW = ['ai短剧制作教程','ai漫剧制作教程','ai短剧教程','ai漫剧教程','ai短剧教学','ai短剧培训','ai短剧工具推荐','如何制作ai短剧','如何制作ai漫剧','aishortdramatutorial','howtomakeaishortdrama','aicomicdramatutorial'];
+
+function isAiUnsafeOrNonNarrative(title, rawCategory, tags) {
+  const fields = [rawCategory, ...tags];
+  if (AI_DENY_RE.test(normalizeAiText(title))) return true;
+  if (fields.some((f) => AI_DENY_RE.test(normalizeAiText(f)))) return true;
+  if (fields.some((f) => AI_ORDINARY_TAG_SET.has(exactAiKey(f)))) return true;
+  if (fields.some((f) => AI_OTHER_KIND_SET.has(exactAiKey(f)))) return true;
+  const titleKey = exactAiKey(title);
+  if (AI_NON_NARRATIVE_TITLE_KW.some((kw) => titleKey.includes(kw))) return true;
+  return false;
+}
+
+const AI_ANIM_TAGS = new Set(['动画','动画片','动画剧','3d','3d动画','三维','三维动画','cg','卡通','国漫','番剧','二次元动画','神话','animation','animated','anime','cartoon','cgi']);
+const AI_COMIC_TAGS = new Set(['漫剧','漫画','动态漫','动态漫画','条漫','沙雕漫','comic','manga']);
+const AI_LIVE_TAGS = new Set(['真人','真人剧','写实','实拍','仿真','古装','都市','现代','现代都市','甜宠','霸总','年代','民国','言情','现代言情','职场','家庭','战神','赘婿','重生','逆袭','悬疑','脑洞悬疑','科幻','仙侠','古装仙侠','宫斗','女频','女频恋爱','爽文','反转','反转爽剧','剧情','爱情','喜剧','动作','惊悚','drama','liveaction','scifi','thriller','romance','action','comedy','horror','mystery']);
+
+function inferAdmittedAiStyle(title, tags, extraText = '') {
+  let animScore = 0;
+  let comicScore = 0;
+  let liveScore = 0;
+  for (const tag of tags) {
+    const exp = explicitAiDrama(tag);
+    if (exp === 'animation') animScore += 8;
+    else if (exp === 'comic') comicScore += 8;
+    else if (exp === 'live_action') liveScore += 8;
+    const k = exactAiKey(tag);
+    if (AI_ANIM_TAGS.has(k)) animScore += 4;
+    if (AI_COMIC_TAGS.has(k)) comicScore += 4;
+    if (AI_LIVE_TAGS.has(k)) liveScore += 3;
+  }
+  const hay = normalizeAiText(`${title} ${extraText}`);
+  for (const kw of ['ai动画','动画短剧','动画片','3d动画','三维动画','cg动画','文生视频ai系列动画','文生视频动画','卡通动画','国漫动画']) {
+    if (hay.includes(kw)) animScore += 4;
+  }
+  for (const kw of ['动态漫','动态漫画','沙雕漫','漫剧','条漫']) {
+    if (hay.includes(kw)) comicScore += 4;
+  }
+  for (const kw of ['ai真人','真人剧','真人短剧','写实短剧','仿真短剧','实拍感','数字人演员','古装短剧','都市短剧','悬疑短剧','霸总','甜宠']) {
+    if (hay.includes(kw)) liveScore += 4;
+  }
+  if (animScore === 0 && comicScore === 0 && liveScore === 0) return 'unknown';
+  if (animScore >= comicScore && animScore >= liveScore) return 'animation';
+  if (comicScore >= liveScore) return 'comic';
+  return 'live_action';
+}
+
+function normalizeAiRegion(raw) {
+  const s = String(raw || '').trim().split(/[,，/\s]+/)[0] || '';
+  if (!s || s === '未知' || s === '内详') return null;
+  if (/^(中国大陆|中国内地|大陆|内地|国产|中国)$/.test(s)) return '中国大陆';
+  if (/^(香港|中国香港|台湾|中国台湾|港台|中国港台)$/.test(s)) return '中国港台';
+  if (/^(日本|日漫)$/.test(s)) return '日本';
+  if (/^(韩国)$/.test(s)) return '韩国';
+  if (/^(美国|北美|英国|法国|德国|加拿大|澳大利亚|欧洲|欧美)$/.test(s)) return '欧美';
+  return '其他';
+}
+
+function hexEncode(s) {
+  return Buffer.from(String(s), 'utf8').toString('hex');
+}
+
+function makeAiProviderId(sourceId, providerSeriesId) {
+  return `ai-short:p:${hexEncode(sourceId)}:${hexEncode(providerSeriesId)}`;
+}
+
+function sha256Hex(s) {
+  return crypto.createHash('sha256').update(String(s), 'utf8').digest('hex');
+}
+
+function buildCctvOfficialAiItem() {
+  const sourceId = 'official_catalog:cctv_ai';
+  const rawSeriesId = sha256Hex('biro:cctv-ai-curated:中国神话:2024');
+  const itemId = makeAiProviderId(sourceId, rawSeriesId);
+  const rawEpisodes = [
+    ['补天', 'VIDEMFg2fMYhgfIbT5AXqKKM240430'],
+    ['逐日', 'VIDE25Pe5uwSgWYEzRCNmAqM240430'],
+    ['填海', 'VIDEhT2Qk1ovU2SUPNVLQTzB240430'],
+    ['奔月', 'VIDEnB0hJgdoEZHH3jphlHfX240430'],
+    ['尝百草', 'VIDElr1V1YXXKPRWxQqf4RI2240430'],
+    ['治水', 'VIDEEWkc5zIFUHFSdd01SWWu240430'],
+  ];
+  const officialEpisodeLinks = rawEpisodes.map(([title, rawId], i) => ({
+    episode_id: `ai-short:official:ep:${sha256Hex(`${itemId}\0${rawId}`)}`,
+    number: i + 1,
+    title,
+    runtime_minutes: null,
+    official_watch_url: `https://5gai.cctv.com/2024/04/30/${rawId}.shtml`,
+  }));
+  const primaryUrl = officialEpisodeLinks[0].official_watch_url;
+  return {
+    id: itemId,
+    kind: 'series',
+    title: '中国神话',
+    original_title: null,
+    sub_category: 'AI短剧',
+    region: null,
+    year: null,
+    rating: null,
+    heat_score: 0,
+    hot_score: 10,
+    overview: '',
+    genres: ['神话', '动画'],
+    poster_url: null,
+    backdrop_url: null,
+    runtime: '6 集 · 官方目录',
+    badges: ['官方AI目录', '原站观看', 'zh'],
+    source_id: sourceId,
+    source_label: '央视AI创作官方作品精选',
+    quality: null,
+    updated_at: '2024-04-30T00:00:00.000Z',
+    episodes: [],
+    ai_short: {
+      status: 'source_declared',
+      category: 'animation',
+      confidence: 'strong',
+      source_count: 1,
+      availability: 'official_watch',
+      official_watch_url: primaryUrl,
+      official_episode_links: officialEpisodeLinks,
+      numbering_ambiguous: false,
+      declared_episode_count: 6,
+      missing_episode_numbers: [],
+      creator: '央视频、中央广播电视总台人工智能工作室、清华大学新闻与传播学院元宇宙文化实验室',
+      language: 'zh',
+      rights_note: '官方目录；仅原站观看入口',
+      stale: false,
+      evidence: [
+        { source_id: sourceId, kind: 'source_category', label: '片源明确标注 AI 短剧' },
+        { source_id: sourceId, kind: 'structured_short_drama', label: '结构化短剧类型' },
+      ],
+    },
+  };
+}
+
+async function probeAiCategories(source) {
+  const sep = source.api_url.includes('?') ? '&' : '?';
+  const url = `${source.api_url}${sep}ac=list&pg=1&pagesize=1`;
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 BiroPagesBuilder/1.0',
+      Accept: 'application/json, text/plain, */*',
+    },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = JSON.parse(await res.text());
+  const classes = Array.isArray(data?.class) ? data.class : [];
+  const seen = new Set();
+  const categories = [];
+  for (const row of classes) {
+    const id = String(row?.type_id ?? '').trim();
+    const name = String(row?.type_name ?? '').trim();
+    if (!id || !name || seen.has(id)) continue;
+    if (explicitAiDrama(name) === null) continue;
+    seen.add(id);
+    categories.push({ id, name });
+    if (categories.length >= AI_SHORT_MAX_CATEGORIES_PER_SOURCE) break;
+  }
+  return categories;
+}
+
+async function fetchAiCategoryPage(source, category, pg) {
+  const sep = source.api_url.includes('?') ? '&' : '?';
+  const url = `${source.api_url}${sep}ac=detail&t=${encodeURIComponent(category.id)}&pg=${pg}`;
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 BiroPagesBuilder/1.0',
+      Accept: 'application/json, text/plain, */*',
+    },
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = JSON.parse(await res.text());
+  const list = Array.isArray(data?.list) ? data.list : [];
+  return { source, category, pg, list };
+}
+
+async function fetchAndBuildAiShortCatalog() {
+  const capabilities = [];
+  const probeResults = await Promise.all(
+    AI_SHORT_SOURCES.map(async (source) => {
+      try {
+        const categories = await probeAiCategories(source);
+        return { source, categories, failed: false };
+      } catch (err) {
+        console.warn(`[warn][ai-short] probe ${source.name} failed: ${err?.message || err}`);
+        return { source, categories: [], failed: true };
+      }
+    })
+  );
+
+  const pageTasks = [];
+  for (const p of probeResults) {
+    const state = p.failed ? 'failed' : p.categories.length ? 'supported' : 'unsupported';
+    capabilities.push({ id: p.source.id, name: p.source.name, state, categories: p.categories });
+    for (const cat of p.categories) {
+      for (const pg of AI_SHORT_PAGES) {
+        pageTasks.push(
+          fetchAiCategoryPage(p.source, cat, pg).catch((err) => {
+            console.warn(`[warn][ai-short] ${p.source.name} t=${cat.id}(${cat.name}) pg=${pg} failed: ${err?.message || err}`);
+            return { source: p.source, category: cat, pg, error: true, list: [] };
+          })
+        );
+      }
+    }
+  }
+
+  const pageResults = await Promise.all(pageTasks);
+  // Keep page order deterministic (pg 1 before pg 2)
+  const items = [];
+  const seenIds = new Set();
+  const countBySource = new Map();
+  const countByCategoryKey = new Map();
+  const okSources = new Set();
+  let scanTruncated = false;
+
+  for (const res of pageResults) {
+    if (res.error || !res.list.length) continue;
+    const { source, category } = res;
+    const declaredStyle = explicitAiDrama(category.name);
+    if (!declaredStyle) continue;
+    const catKey = `${source.id}:${category.id}`;
+
+    for (const vod of res.list) {
+      const srcCount = countBySource.get(source.id) || 0;
+      const cCount = countByCategoryKey.get(catKey) || 0;
+      if (srcCount >= AI_SHORT_MAX_ITEMS_PER_SOURCE || cCount >= AI_SHORT_MAX_ITEMS_PER_CATEGORY) {
+        scanTruncated = true;
+        break;
+      }
+
+      const rawId = String(vod?.vod_id ?? '').trim();
+      const title = cleanText(vod?.vod_name, 120);
+      if (!rawId || !title) continue;
+
+      const actualType = cleanText(vod?.type_name, 60);
+      const rawCategory = actualType || category.name;
+      const actualStyle = explicitAiDrama(rawCategory);
+      if (!actualStyle) continue;
+      if (declaredStyle !== 'unknown' && actualStyle !== 'unknown' && declaredStyle !== actualStyle) continue;
+
+      const tags = splitList(vod?.vod_class, 24);
+      const remarks = cleanText(vod?.vod_remarks, 60);
+      if (isAiUnsafeOrNonNarrative(title, rawCategory, tags)) continue;
+      if (BLOCK_LQ_NSFW_RE.test(`${title} ${remarks}`)) continue;
+
+      const parsedLines = parseMacCmsM3u8Lines(vod, source);
+      if (!parsedLines.length) continue;
+      const line = parsedLines[0];
+      if (!line.episodes.length) continue;
+
+      const itemId = makeAiProviderId(source.id, rawId);
+      if (seenIds.has(itemId)) continue;
+      seenIds.add(itemId);
+
+      const overview = cleanText(vod?.vod_content || vod?.vod_blurb, 240);
+      let finalCategory = actualStyle !== 'unknown' ? actualStyle : declaredStyle;
+      if (finalCategory === 'unknown') {
+        finalCategory = inferAdmittedAiStyle(title, tags, `${remarks} ${overview}`);
+      }
+
+      const poster = normalizePosterUrl(vod?.vod_pic) || null;
+      const year = normalizeYear(vod?.vod_year) || null;
+      const region = normalizeAiRegion(vod?.vod_area);
+      const score = parseScore(vod);
+      const alias = cleanText(vod?.vod_sub, 120);
+      const originalTitle = alias && alias !== title ? alias : null;
+      const genres = [rawCategory, ...tags.filter((t) => t !== rawCategory)].slice(0, 6);
+      const updatedAt = String(vod?.vod_time || '').trim() || new Date().toISOString();
+      const hits = Math.max(0, Math.min(1000000, Math.round(Number(vod?.vod_hits) || 0)));
+
+      const episodes = line.episodes.map((ep, idx) => {
+        const epNum = ep.episode || idx + 1;
+        return {
+          id: `${itemId}:e${epNum}`,
+          season: 1,
+          episode: epNum,
+          title: cleanText(ep.title || `第${epNum}集`, 60),
+          url: ep.url,
+        };
+      });
+
+      const evidence = [
+        { source_id: source.id, kind: 'source_category', label: '片源明确标注 AI 短剧' },
+      ];
+      if (tags.some((t) => explicitAiDrama(t) !== null)) {
+        evidence.push({ source_id: source.id, kind: 'source_tag', label: '片源明确标注 AI 短剧' });
+      }
+      const confidence = evidence.length >= 2 ? 'strong' : 'moderate';
+
+      let hotScore = 40 + (poster ? 14 : 0) + Math.min(20, episodes.length * 0.5) + (score > 0 ? score * 3 : 0);
+      const yr = Number(year) || 0;
+      if (yr >= 2026) hotScore += 12;
+      else if (yr >= 2025) hotScore += 8;
+      else if (yr >= 2023) hotScore += 4;
+      hotScore = Math.round((hotScore + hits * 0.0001) * 10) / 10;
+
+      items.push({
+        id: itemId,
+        kind: 'series',
+        title,
+        original_title: originalTitle,
+        sub_category: 'AI短剧',
+        region,
+        year,
+        rating: score > 0 ? score : null,
+        heat_score: hits || Math.round(hotScore * 10),
+        hot_score: hotScore,
+        overview,
+        genres,
+        poster_url: poster,
+        backdrop_url: poster,
+        runtime: remarks || `${episodes.length}集`,
+        badges: ['AI短剧', '来源声明'],
+        source_id: source.id,
+        source_label: source.name,
+        quality: line.quality,
+        updated_at: updatedAt,
+        episodes,
+        ai_short: {
+          status: 'source_declared',
+          category: finalCategory,
+          confidence,
+          source_count: 1,
+          availability: 'native_source',
+          rights_note: '片源分类声明；实际播放权限及版权归属未独立核验',
+          stale: false,
+          evidence,
+        },
+      });
+
+      okSources.add(source.id);
+      countBySource.set(source.id, srcCount + 1);
+      countByCategoryKey.set(catKey, cCount + 1);
+    }
+  }
+
+  const cctvItem = buildCctvOfficialAiItem();
+  items.push(cctvItem);
+  capabilities.push({
+    id: cctvItem.source_id,
+    name: cctvItem.source_label,
+    state: 'supported',
+    categories: [{ id: 'official', name: '官方AI目录' }],
+  });
+
+  const sourceOptions = [];
+  for (const s of AI_SHORT_SOURCES) {
+    if (okSources.has(s.id)) sourceOptions.push({ id: s.id, label: s.name });
+  }
+  sourceOptions.push({ id: cctvItem.source_id, label: cctvItem.source_label });
+
+  const sourcesFailed = probeResults.filter((p) => p.failed).length;
+  const sourcesSucceeded = okSources.size + 1;
+  const generatedAt = new Date().toISOString();
+  const snapshotId = `static-ai-${crypto.createHash('sha1').update(`${generatedAt}:${items.length}`).digest('hex').slice(0, 12)}`;
+  const sourceRevision = `static:${Date.now()}`;
+
+  return {
+    generated_at: generatedAt,
+    snapshot_id: snapshotId,
+    source_revision: sourceRevision,
+    sources_queried: AI_SHORT_SOURCES.length + 1,
+    sources_succeeded: sourcesSucceeded,
+    sources_failed: sourcesFailed,
+    scan_truncated: scanTruncated,
+    source_options: sourceOptions,
+    source_capabilities: capabilities,
+    total: items.length,
+    items,
+  };
+}
+
+async function stageSite(discover, catalog, aiShortCatalog) {
   await fs.rm(SITE_DIR, { recursive: true, force: true });
   await fs.mkdir(SITE_ASSETS_DIR, { recursive: true });
   await fs.mkdir(SITE_DATA_DIR, { recursive: true });
@@ -616,6 +1028,8 @@ async function stageSite(discover, catalog) {
   // 2. Data JSONs
   await fs.writeFile(path.join(SITE_DATA_DIR, 'discover.json'), JSON.stringify(discover), 'utf8');
   await fs.writeFile(path.join(SITE_DATA_DIR, 'catalog.json'), JSON.stringify(catalog), 'utf8');
+  const aiJson = JSON.stringify(aiShortCatalog);
+  await fs.writeFile(path.join(SITE_DATA_DIR, 'ai-short-dramas.json'), aiJson, 'utf8');
 
   // 3. update.json + iOS ESign / AltStore software sources
   await fs.copyFile(UPDATE_MANIFEST_SRC, path.join(SITE_DIR, 'update.json'));
@@ -639,22 +1053,34 @@ async function stageSite(discover, catalog) {
   // 5. index.html -> _site/index.html (with referrer meta, static web flag, relative ./assets/)
   const indexHtml = await fs.readFile(path.join(WEB_SRC_DIR, 'index.html'), 'utf8');
   await fs.writeFile(path.join(SITE_DIR, 'index.html'), rewriteIndexHtml(indexHtml), 'utf8');
+  return Buffer.byteLength(aiJson, 'utf8');
 }
 
 async function main() {
   const t0 = Date.now();
-  console.log(`[biro-pages] Fetching live HD catalogs from ${CURATED_SOURCES.length} MacCMS sources (pg=1..2)...`);
-  const { discover, catalog } = await fetchAndBuildCatalog();
-  await stageSite(discover, catalog);
+  console.log(`[biro-pages] Fetching live HD catalogs from ${CURATED_SOURCES.length} MacCMS sources (pg=1..2) & AI short dramas from ${AI_SHORT_SOURCES.length} sources...`);
+  const [{ discover, catalog }, aiShortCatalog] = await Promise.all([
+    fetchAndBuildCatalog(),
+    fetchAndBuildAiShortCatalog(),
+  ]);
+  const aiBytes = await stageSite(discover, catalog, aiShortCatalog);
 
   const elapsedSec = ((Date.now() - t0) / 1000).toFixed(2);
   const stats = discover.quality_stats;
+  const aiCats = aiShortCatalog.items.reduce((acc, it) => {
+    const k = it.ai_short?.category || 'unknown';
+    acc[k] = (acc[k] || 0) + 1;
+    return acc;
+  }, {});
   console.log(`[biro-pages] Staged _site/ in ${elapsedSec}s`);
   console.log(
     `[biro-pages] Sources OK: ${stats.sources_ok}/${stats.sources_queried} | Raw: ${stats.raw_records} | Filtered LQ/NSFW: ${stats.filtered_low_quality} | Unique HD items: ${catalog.items.length}`
   );
   console.log(
     `[biro-pages] Discover buckets: hero=${discover.hero.length}, hot_all=${discover.hot_all.length}, movies=${discover.movies.length}, series=${discover.series.length}, cn_anime=${discover.cn_anime.length}, jp_anime=${discover.jp_anime.length}, variety=${discover.variety.length}, documentary=${discover.documentary.length}, calendar_days=${discover.calendar.length}`
+  );
+  console.log(
+    `[biro-pages] AI short dramas: ok=${aiShortCatalog.sources_succeeded}/${aiShortCatalog.sources_queried} failed=${aiShortCatalog.sources_failed} items=${aiShortCatalog.total} bytes=${aiBytes} cats=${JSON.stringify(aiCats)}`
   );
 }
 
